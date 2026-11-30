@@ -137,7 +137,7 @@ client counts that answer as delivered.
 | AddOffsetsToTxn | 25 | 0-4 | No | No | No | No | |
 | EndTxn | 26 | 0-4 | No | No | No | No | |
 | TxnOffsetCommit | 28 | 0-4 | No | No | No | No | |
-| DescribeProducers | 61 | – | No | No | No | No | |
+| DescribeProducers | 61 | 0 | No | No | No | No | Answers UNSUPPORTED_VERSION for each partition. A storage engine that keeps producer state implements `Storage::describe_producers`. |
 | DescribeTransactions | 65 | – | No | No | No | No | |
 | ListTransactions | 66 | – | No | No | No | No | |
 

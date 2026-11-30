@@ -156,17 +156,17 @@ async fn full_route_table_has_the_expected_route_count() -> Result<()> {
     )?;
     // The broker does not register a route for GetTelemetrySubscriptions, so it does not
     // advertise the client telemetry APIs.
-    assert_eq!(24, with_storage_routes.len());
+    assert_eq!(25, with_storage_routes.len());
 
     let with_coordinator_routes = coordinator::services(with_storage_routes, coordinator)?;
-    assert_eq!(24 + 9, with_coordinator_routes.len());
+    assert_eq!(25 + 9, with_coordinator_routes.len());
 
     let with_auth_routes = auth::services(with_coordinator_routes)?;
-    assert_eq!(24 + 9 + 2, with_auth_routes.len());
+    assert_eq!(25 + 9 + 2, with_auth_routes.len());
 
     let route_table = with_auth_routes.build().map_err(Error::from)?;
     // `build` adds the `ApiVersions` route itself.
-    assert_eq!(24 + 9 + 2 + 1, route_table.len());
+    assert_eq!(25 + 9 + 2 + 1, route_table.len());
 
     Ok(())
 }
@@ -271,6 +271,7 @@ async fn api_versions_advertises_the_expected_table() -> Result<()> {
         (50, 0, 0), // DescribeUserScramCredentials
         (51, 0, 0), // AlterUserScramCredentials
         (60, 0, 1), // DescribeCluster
+        (61, 0, 0), // DescribeProducers
         (69, 0, 0), // ConsumerGroupDescribe
         (75, 0, 0), // DescribeTopicPartitions
     ];
