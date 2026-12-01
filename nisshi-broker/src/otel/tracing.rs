@@ -18,8 +18,13 @@ use tracing::{Level, Subscriber};
 use tracing_subscriber::{
     EnvFilter, Layer,
     filter::{FilterExt, LevelFilter, filter_fn},
-    fmt::{format::FmtSpan, writer::BoxMakeWriter},
+    fmt::{
+        self,
+        format::{DefaultFields, FmtSpan, Format, Full},
+        writer::BoxMakeWriter,
+    },
     layer::{Filter, SubscriberExt},
+    registry::LookupSpan,
     util::SubscriberInitExt,
 };
 
@@ -92,6 +97,23 @@ fn log_writer(to_stderr: bool) -> BoxMakeWriter {
     }
 }
 
+/// The text-format log layer, before the log filter is applied.
+///
+/// Prints an event's span name and fields, and no span lifecycle line. A new, enter, exit or
+/// close line carries the span's own level, so an `error_span!` would log at ERROR on a healthy
+/// broker, where an alert on ERROR fires.
+fn text_layer<S>(writer: BoxMakeWriter) -> fmt::Layer<S, DefaultFields, Format<Full>, BoxMakeWriter>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fmt::layer()
+        .with_writer(writer)
+        .with_level(true)
+        .with_line_number(true)
+        .with_thread_ids(false)
+        .with_span_events(FmtSpan::NONE)
+}
+
 pub(super) fn init_tracing_subscriber(
     tracing_format: TracingFormat,
     to_stderr: bool,
@@ -102,21 +124,13 @@ pub(super) fn init_tracing_subscriber(
 
     match tracing_format {
         TracingFormat::Text => tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(log_writer(to_stderr))
-                    .with_level(true)
-                    .with_line_number(true)
-                    .with_thread_ids(false)
-                    .with_span_events(FmtSpan::FULL)
-                    .with_filter(log_filter()?),
-            )
+            .with(text_layer(log_writer(to_stderr)).with_filter(log_filter()?))
             // .with(OpenTelemetryLayer::new(tracer))
             .init(),
 
         TracingFormat::Json => tracing_subscriber::registry()
             .with(
-                tracing_subscriber::fmt::layer()
+                fmt::layer()
                     .with_writer(log_writer(to_stderr))
                     .json()
                     .with_filter(log_filter()?),
@@ -131,12 +145,43 @@ pub(super) fn init_tracing_subscriber(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
     use tracing::{
         Metadata,
         callsite::{DefaultCallsite, Identifier},
+        error, error_span,
         field::FieldSet,
         metadata::Kind,
     };
+
+    /// A log writer that keeps what the layer writes, so a test can read it.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn lines(&self) -> Vec<String> {
+            let bytes = self.0.lock().unwrap().clone();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
 
     /// A `'static` event metadata with the given target and level, built as the `event!`
     /// macros build theirs. Nothing registers its callsite, so no process-wide state changes.
@@ -169,8 +214,8 @@ mod tests {
     /// `filter_fn` reads only metadata, so the answer is always or never, never sometimes.
     fn enables(rust_log: Option<&str>, meta: &'static Metadata<'static>) -> Result<bool> {
         let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::sink)
+            fmt::layer()
+                .with_writer(io::sink)
                 .with_filter(log_filter_from(rust_log)?),
         );
         let interest = Subscriber::register_callsite(&subscriber, meta);
@@ -266,8 +311,8 @@ mod tests {
             (Some("warn,nisshi_broker=debug"), LevelFilter::DEBUG),
         ] {
             let subscriber = tracing_subscriber::registry().with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(std::io::sink)
+                fmt::layer()
+                    .with_writer(io::sink)
                     .with_filter(log_filter_from(rust_log)?),
             );
             assert_eq!(
@@ -276,6 +321,33 @@ mod tests {
                 "{rust_log:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_span_prints_no_line_of_its_own_under_the_default_filter() -> Result<()> {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            text_layer(BoxMakeWriter::new(move || writer.clone()))
+                .with_ansi(false)
+                .with_filter(log_filter_from(None)?),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = error_span!("renew_broker_session", cluster = "ssk");
+            let _entered = span.enter();
+            error!("lease expired");
+        });
+
+        let lines = captured.lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        let (_timestamp, line) = lines[0].split_once(' ').unwrap();
+        assert!(
+            line.starts_with("ERROR renew_broker_session{cluster=\"ssk\"}:"),
+            "{line}"
+        );
+        assert!(line.ends_with("lease expired"), "{line}");
         Ok(())
     }
 }
