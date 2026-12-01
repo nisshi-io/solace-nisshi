@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::storage_double::storage_double;
+use crate::{ByteLimit, storage_double::storage_double};
 use nisshi_sans_io::alter_user_scram_credentials_request::ScramCredentialDeletion;
 use rama::extensions::Extensions;
 

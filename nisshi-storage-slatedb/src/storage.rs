@@ -52,12 +52,12 @@ use nisshi_sans_io::{
 };
 use nisshi_schema::lake::LakeHouse as _;
 use nisshi_storage::{
-    BrokerRegistrationRequest, CommittedOffset, DELETE_RECORDS_INVALID_LOW_WATERMARK, Error,
-    FetchedSender, GroupDetail, ListOffsetResponse, MetadataResponse, NamedGroupDetail,
-    OffsetCommitRequest, OffsetStage, ProducerIdResponse, Result, ScramCredential, Storage,
-    TopicId, Topition, TxnAddPartitionsRequest, TxnAddPartitionsResponse, TxnOffsetCommitRequest,
-    TxnState, UpdateError, Version, check_claim, config::apply_op, delete_records_cutoff, inflate,
-    max_message_bytes, producer_claim,
+    BrokerRegistrationRequest, ByteLimit, CommittedOffset, DELETE_RECORDS_INVALID_LOW_WATERMARK,
+    Error, FetchedSender, GroupDetail, ListOffsetResponse, MetadataResponse, NamedGroupDetail,
+    OffsetCommitRequest, OffsetStage, ProducerIdResponse, ReadEnd, Result, ScramCredential,
+    Storage, TopicId, Topition, TxnAddPartitionsRequest, TxnAddPartitionsResponse,
+    TxnOffsetCommitRequest, TxnState, UpdateError, Version, check_claim, config::apply_op,
+    delete_records_cutoff, inflate, max_message_bytes, producer_claim,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::sleep;
@@ -106,7 +106,6 @@ impl Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let mut topics: Topics = self.load_metadata(&tx, Self::TOPICS).await?;
@@ -260,7 +259,6 @@ impl Engine {
                 let tx = self
                     .db
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .inspect_err(|err| debug!(?err))?;
 
                 let prefix = postcard::to_stdvec(&BatchKeyPrefix::new(metadata.id, partition))?;
@@ -347,7 +345,6 @@ impl Engine {
                 let tx = self
                     .db
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .inspect_err(|err| debug!(?err))?;
 
                 // Working from the newest batch to the oldest, a record is
@@ -452,7 +449,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let mut brokers: Brokers = self.load_metadata(&tx, Self::BROKERS).await?;
@@ -531,7 +527,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         // NOTE: Contention Hotspot
@@ -565,7 +560,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let all_topics: Topics = self.load_metadata(&tx, Self::TOPICS).await?;
@@ -717,7 +711,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let mut topics: Topics = self.load_metadata(&tx, Self::TOPICS).await?;
@@ -872,7 +865,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let topics: Topics = self.load_metadata(&tx, Self::TOPICS).await?;
@@ -1073,10 +1065,11 @@ impl Storage for Engine {
         topition: &Topition,
         offset: i64,
         min_bytes: u32,
-        max_bytes: u32,
+        limit: ByteLimit,
         isolation_level: IsolationLevel,
         fetched_sender: FetchedSender,
-    ) -> Result<()> {
+    ) -> Result<ReadEnd> {
+        let max_bytes = limit.bytes();
         // Get the high watermark based on isolation level
         let offset_stage = self.offset_stage(topition).await?;
         let high_watermark = if isolation_level == IsolationLevel::ReadCommitted {
@@ -1112,7 +1105,7 @@ impl Storage for Engine {
         let mut data = fetched_sender.send_offsets(offset_stage).await?;
 
         if offset >= high_watermark {
-            return Ok(());
+            return Ok(ReadEnd::Finished);
         }
 
         let prefix = postcard::to_stdvec(&BatchKeyPrefix::new(metadata.id, topition.partition))?;
@@ -1182,7 +1175,7 @@ impl Storage for Engine {
             }
         }
 
-        Ok(())
+        Ok(ReadEnd::Finished)
     }
 
     async fn offset_stage(&self, topition: &Topition) -> Result<OffsetStage> {
@@ -1266,7 +1259,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let mut group_inserted = false;
@@ -1831,7 +1823,6 @@ impl Storage for Engine {
             let tx = self
                 .db
                 .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                .await
                 .inspect_err(|err| debug!(?err))?;
 
             for group_id in group_ids {
@@ -1953,7 +1944,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))
             .map_err(|err| UpdateError::Error(Error::Slate(Arc::new(err))))?;
 
@@ -2035,7 +2025,6 @@ impl Storage for Engine {
             let tx = self
                 .db
                 .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                .await
                 .inspect_err(|err| debug!(?err))?;
 
             let mut transactions: Transactions =
@@ -2218,7 +2207,6 @@ impl Storage for Engine {
             let tx = self
                 .db
                 .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                .await
                 .inspect_err(|err| debug!(?err))?;
 
             let mut producers: Producers = self.load_metadata(&tx, Self::PRODUCERS).await?;
@@ -2288,7 +2276,6 @@ impl Storage for Engine {
                 let tx = self
                     .db
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .inspect_err(|err| debug!(?err))?;
 
                 // Helper to create error responses for all topics/partitions
@@ -2380,7 +2367,6 @@ impl Storage for Engine {
                 let tx = self
                     .db
                     .begin(slatedb::IsolationLevel::SerializableSnapshot)
-                    .await
                     .inspect_err(|err| debug!(?err))?;
 
                 let mut stored_transactions: Transactions =
@@ -2488,7 +2474,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let mut transactions: Transactions = self.load_metadata(&tx, Self::TRANSACTIONS).await?;
@@ -2590,7 +2575,6 @@ impl Storage for Engine {
         let tx = self
             .db
             .begin(slatedb::IsolationLevel::SerializableSnapshot)
-            .await
             .inspect_err(|err| debug!(?err))?;
 
         let mut transactions: Transactions = self.load_metadata(&tx, Self::TRANSACTIONS).await?;

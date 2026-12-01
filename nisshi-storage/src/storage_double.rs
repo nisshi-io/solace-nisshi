@@ -26,7 +26,8 @@
 ///   body of [`Storage::fetch`](crate::Storage::fetch), and leaves every other method
 ///   unimplemented.
 /// - `storage_double!(Double { ... })` takes whole methods. The double gives `fetch`,
-///   `offset_stage` and `metadata` itself, because this form leaves them out.
+///   `offset_stage`, `metadata` and `aborted_transactions` itself, because this form leaves them
+///   out.
 ///
 /// The macro puts the impl in a `const _` block with its own imports of the types in the
 /// signatures of [`Storage`](crate::Storage), so that a file that uses the macro does not import
@@ -41,16 +42,25 @@ macro_rules! storage_double {
                 _topition: &Topition,
                 _offset: i64,
                 _min_bytes: u32,
-                _max_bytes: u32,
+                _limit: ByteLimit,
                 _isolation_level: IsolationLevel,
                 $fetched_sender: FetchedSender,
-            ) -> Result<()> $body
+            ) -> Result<ReadEnd> $body
 
             async fn offset_stage(&self, _topition: &Topition) -> Result<OffsetStage> {
                 unimplemented!()
             }
 
             async fn metadata(&self, _topics: Option<&[TopicId]>) -> Result<MetadataResponse> {
+                unimplemented!()
+            }
+
+            async fn aborted_transactions(
+                &self,
+                _topition: &Topition,
+                _offset: i64,
+                _last_stable_offset: i64,
+            ) -> Result<Vec<AbortedTransaction>> {
                 unimplemented!()
             }
         });
@@ -85,7 +95,7 @@ macro_rules! storage_double {
             use $crate::{
                 BrokerRegistrationRequest, CommittedOffset, GroupDetail, ListOffsetResponse,
                 MetadataResponse, NamedGroupDetail, OffsetCommitRequest, OffsetStage,
-                ProducerIdResponse, Result, ScramCredential, Storage, TopicId, Topition,
+                ProducerIdResponse, ReadEnd, Result, ScramCredential, Storage, TopicId, Topition,
                 TxnAddPartitionsRequest, TxnAddPartitionsResponse, TxnOffsetCommitRequest,
                 UpdateError, Version, fetched::FetchedSender,
             };
@@ -279,15 +289,6 @@ macro_rules! storage_double {
                 }
 
                 async fn maintain_transactions(&self, _now: SystemTime) -> Result<()> {
-                    unimplemented!()
-                }
-
-                async fn aborted_transactions(
-                    &self,
-                    _topition: &Topition,
-                    _offset: i64,
-                    _last_stable_offset: i64,
-                ) -> Result<Vec<AbortedTransaction>> {
                     unimplemented!()
                 }
 

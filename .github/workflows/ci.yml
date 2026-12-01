@@ -21,7 +21,7 @@ name: ci
 # cap; it keeps per-push runner time and queue time down. So:
 #
 # - Tier A runs on every pull_request push: fmt, clippy, rust-version, typos,
-#   shellcheck, third-party-license, the memory leg of each compat suite,
+#   shellcheck, lock-downgrade, third-party-license, the memory leg of each compat suite,
 #   `test` on postgres:16 (the oldest version the project tests), and ci-gate.
 # - Tier B runs once per merge-queue entry (`merge_group`) and, trimmed, on
 #   push to main: the full build-storage/build-storage-lake matrix, `test` on
@@ -41,7 +41,8 @@ name: ci
 #
 # The push to main repeats a tree that the merge queue has already tested, so
 # it runs only the jobs that save a cache (see the first paragraph), plus
-# `changes`, `typos`, `shellcheck` and ci-gate. `github.ref !=
+# `changes`, `typos`, `shellcheck`, `lock-downgrade` (whose steps skip there)
+# and ci-gate. `github.ref !=
 # 'refs/heads/main'` turns off every other job. pull_request, merge_group
 # and tag runs do not have that ref, so they run what they ran before.
 # ci-gate's "Only trimmed jobs skipped on main" step names the jobs that may
@@ -224,7 +225,7 @@ jobs:
           # under the same key and never save it.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-shared-key: dev
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-nextest@0.9.146
       - run: df -h
@@ -603,6 +604,47 @@ jobs:
       - run: echo "## franz-go compatibility report card" >> "${GITHUB_STEP_SUMMARY}"
       - run: |
           "${DUCKDB_CLI}/duckdb" -markdown -f reports/.github/workflows/scripts/pivot-integration-report.sql >> "${GITHUB_STEP_SUMMARY}"
+  # Apache Kafka 3.9.1's own integration tests, against a broker on the memory engine. The job is
+  # experimental, so a failure here does not fail ci-gate, and `continue-on-error` shows the job
+  # green either way: the verdict is the PASS or FAIL heading in the job's step summary. Once it
+  # has 10 green runs in a row, drop `continue-on-error`, and add the leg for each other storage
+  # engine.
+  compat-kafka-java:
+    if: needs.changes.outputs.rust == 'true' && github.ref != 'refs/heads/main'
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      RESULTS_FILE: results-memory.csv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/docker-hub-mirror
+        with:
+          ecr-fallback-images: eclipse-temurin:17-jdk
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: 1.58.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-shared-key: dev
+          cache-save-if: false
+      # RUST_* on the step, not the job, for the cache key (see `test`).
+      - run: just compat-kafka-java 'memory://' 'dynostore'
+        env:
+          RUST_BACKTRACE: 1
+          RUST_LOG: warn
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-kafka-java-results-memory
+          path: |
+            ${{env.RESULTS_FILE}}
+            target/compat/kafka-java/*.log
+            target/compat/kafka-java/*.xml
+          if-no-files-found: warn
   cargo-publish-dry-run:
     if: &tier_b needs.changes.outputs.rust == 'true' && (github.event_name != 'pull_request' || (vars.MERGE_QUEUE != 'on' && github.event.pull_request.head.repo.full_name == github.repository))
     needs: [changes]
@@ -632,7 +674,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
+      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
         with:
           config: typos.toml
   # actionlint already runs shellcheck on each workflow `run:` block. This
@@ -649,7 +691,7 @@ jobs:
           just-version: 1.58.0
       # We install a pinned version instead of using the runner image's copy,
       # so that a runner image update cannot fail this check on unchanged code.
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: shellcheck@0.11.0
       - run: just shellcheck
@@ -675,6 +717,53 @@ jobs:
           docker build --target base --output "type=local,dest=${RUNNER_TEMP}/base" .
           find "${RUNNER_TEMP}/base/image/etc/ssl" -type f -exec cat {} + > "${RUNNER_TEMP}/image-ca-certificates.pem"
           bash .github/scripts/check-ca-bundle.sh "${RUNNER_TEMP}/image-ca-certificates.pem"
+  # Fails when the PR's Cargo.lock or fuzz/Cargo.lock moves a package or a
+  # dependency edge to a lower version than the base branch. `cargo update -p`
+  # can re-point crates that it was not asked to update at older copies
+  # already in the lockfile (rust-lang/cargo#14446). The job has no `needs` on
+  # `changes`, so it runs on every pull request. A merge-queue entry and a
+  # push to main skip its steps and pass, because the PR run already compared
+  # the lockfiles with main.
+  lock-downgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The PR's merge commit and its first parent, the base it compares with.
+          fetch-depth: 2
+      - name: Check the lockfiles for downgrades
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -I .github/scripts/check-lock-downgrade.test.py
+          # A missing base fails the job, because each git command below would
+          # otherwise read the error as "nothing to compare" and pass.
+          git rev-parse --verify --quiet 'HEAD^1^{commit}' >/dev/null || {
+            echo "::error::The checkout is not the PR's merge commit, so the check cannot find the base."
+            exit 2
+          }
+          rc=0
+          for lock in Cargo.lock fuzz/Cargo.lock; do
+            changed=0
+            git diff --quiet HEAD^1 HEAD -- "$lock" || changed=$?
+            if [ "$changed" -eq 0 ]; then continue; fi
+            if [ "$changed" -ne 1 ]; then exit 2; fi
+            # A lockfile that the PR adds or deletes has nothing to compare.
+            if [ -z "$(git ls-tree HEAD^1 -- "$lock")" ] || [ ! -f "$lock" ]; then continue; fi
+            git show "HEAD^1:$lock" > "$RUNNER_TEMP/base.lock"
+            r=0
+            python3 -I .github/scripts/check-lock-downgrade.py "$RUNNER_TEMP/base.lock" "$lock" || r=$?
+            if [ "$r" -eq 1 ]; then
+              echo "::error file=$lock::$lock moves the dependencies above to lower versions than main. Point each edge back at main's version, as .github/AGENTS.md describes."
+            fi
+            # Exit 2 (could not run) outranks exit 1 (downgrade found).
+            if [ "$r" -gt "$rc" ]; then rc=$r; fi
+          done
+          exit "$rc"
   third-party-license:
     if: needs.changes.outputs.rust == 'true'
     needs: [changes]
@@ -687,7 +776,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-about@0.8.4
       # The release binary is built with --all-features, so the list is too.
@@ -761,7 +850,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-nextest@0.9.146
       # The image is built here from release's binaries and never pushed.
@@ -845,7 +934,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-nextest@0.9.146
       # The image is built here from release's binaries and never pushed.
@@ -974,7 +1063,7 @@ jobs:
       # dependencies. cargo-about writes the licence list that the tarball and
       # the image carry. This job generates it beside the build, instead of
       # waiting on the third-party-license job, which takes minutes.
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-auditable@0.7.6,cargo-about@0.8.4
           fallback: none
@@ -1060,7 +1149,7 @@ jobs:
       - if: ${{github.ref_type != 'tag'}}
         run: cargo check --bin nisshi --all-features --target "$TARGET"
       - if: ${{github.ref_type == 'tag'}}
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-auditable@0.7.6,cargo-about@0.8.4
           fallback: none
@@ -1118,7 +1207,7 @@ jobs:
       - if: ${{github.ref_type != 'tag'}}
         run: cargo check --bin nisshi --all-features --target "$TARGET"
       - if: ${{github.ref_type == 'tag'}}
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
           tool: cargo-auditable@0.7.6,cargo-about@0.8.4
           fallback: none
@@ -1184,10 +1273,12 @@ jobs:
       - test
       - compat-librdkafka
       - compat-franz-go
+      - compat-kafka-java
       - cargo-publish-dry-run
       - typos
       - shellcheck
       - image-ca-certificates
+      - lock-downgrade
       - third-party-license
       - src
       - smoke
@@ -1245,7 +1336,7 @@ jobs:
       - name: Only trimmed jobs skipped on main
         if: github.ref == 'refs/heads/main'
         env:
-          MAY_SKIP: build-storage build-storage-lake compat-librdkafka compat-franz-go src smoke smoke-oldest-client
+          MAY_SKIP: build-storage build-storage-lake compat-librdkafka compat-franz-go compat-kafka-java src smoke smoke-oldest-client
         run: |
           skipped=$(jq -r --arg may_skip "$MAY_SKIP" '($may_skip | split(" ")) as $exempt | to_entries[] | select(.value.result == "skipped") | select(.key as $k | $exempt | index($k) | not) | .key' <<<"$NEEDS")
           [ -z "$skipped" ] || { echo "::error::skipped on a push to main, only the trimmed jobs may skip here: $(tr '\n' ' ' <<<"$skipped")"; exit 1; }

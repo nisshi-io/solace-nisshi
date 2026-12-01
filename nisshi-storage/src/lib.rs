@@ -250,7 +250,7 @@ pub use batch::ProduceRequestBatcher;
 pub use decoded_budget::{
     configure_produce_decoded_bytes, default_bytes as default_produce_decoded_bytes,
 };
-pub use fetched::{FetchedDataSender, FetchedRecord, FetchedSender};
+pub use fetched::{ByteLimit, FetchedDataSender, FetchedRecord, FetchedSender, ReadEnd};
 pub use inflate::{inflate, offload};
 pub use latency::LatencyIntroducingStorage;
 pub use operation::StorageOperation;
@@ -274,7 +274,7 @@ pub use service::{
     DELETE_RECORDS_CONCURRENCY, DeleteAclsService, DeleteGroupsService, DeleteRecordsConcurrency,
     DeleteRecordsService, DeleteTopicsService, DescribeAclsService, DescribeClusterService,
     DescribeConfigsService, DescribeGroupsService, DescribeTopicPartitionsService,
-    DescribeUserScramCredentialsService, FetchService, FetchValidationLayer,
+    DescribeUserScramCredentialsService, Detached, FetchService, FetchValidationLayer,
     FetchValidationService, FindCoordinatorService, IncrementalAlterConfigsService,
     InitProducerIdService, KnownTopics, LIST_OFFSETS_CONCURRENCY, ListGroupsService,
     ListOffsetsService, ListPartitionReassignmentsService, MalformedCreateTopicsRequest,
@@ -286,8 +286,8 @@ pub use service::{
     TimestampService, TopicConfiguration, TxnAddOffsetsService, TxnAddPartitionService,
     TxnEndService, TxnOffsetCommitService, UnknownPartitionLayer, UnknownPartitionService,
     ValidatedCreateTopicsRequest, ValidatedFetchRequest, ValidatedProduceRequest, ValidatedTopic,
-    bounded_channel, describe_groups_response, inflate_produced, list_groups_response,
-    wait_for_detached_writes,
+    WriteOutcome, bounded_channel, describe_groups_response, inflate_produced,
+    list_groups_response, wait_for_detached_writes,
 };
 pub use service::{MAX_SCRAM_ITERATIONS, MIN_SCRAM_ITERATIONS};
 
@@ -1357,6 +1357,19 @@ impl OffsetStage {
             && (isolation == IsolationLevel::ReadUncommitted || self.last_stable >= next)
     }
 
+    /// Returns the stage that has, for each offset, the larger of this stage's and `other`'s.
+    ///
+    /// Offsets only grow, so the result bounds every record that either stage bounds. A caller
+    /// that combines the stages of several reads takes the larger of each offset, not the stage
+    /// that came last, because a read can send an older stage than one that was read before it.
+    pub(crate) fn latest(self, other: Self) -> Self {
+        Self {
+            last_stable: self.last_stable.max(other.last_stable),
+            high_watermark: self.high_watermark.max(other.high_watermark),
+            log_start: self.log_start.max(other.log_start),
+        }
+    }
+
     /// Returns this stage with its high watermark raised to at least `next`.
     pub(crate) fn with_high_watermark_at_least(self, next: i64) -> Self {
         Self {
@@ -2302,14 +2315,19 @@ pub trait Storage: Debug + Send + Sync + 'static {
     /// stored batches, in offset order from the batch that holds `offset`, with no gap. A read
     /// that finds nothing to read may send nothing at all.
     ///
-    /// The records hold at most `max_bytes`, except that a read can exceed it by one batch. A read
-    /// returns the first batch at or after `offset` even when that batch alone is larger than
-    /// `max_bytes`, so that a consumer gets past it (KIP-74). The fetch service relies on this
-    /// so that a consumer whose fetch limit is smaller than a record can read past that record.
+    /// The read stops once its records reach `limit`, by their encoded size. It may send a record
+    /// or batch past the limit, because an engine can count a record as fewer bytes than its
+    /// encoding. The caller discards what does not fit.
     ///
-    /// `max_bytes` can be 0, and the read still returns that first batch. The fetch service
-    /// passes 0 for the first partition that has records when the request's limit is 0, as Kafka
-    /// does.
+    /// Under a [`ByteLimit::Soft`] limit, the read returns the first record or batch at or after
+    /// `offset` even if it alone exceeds the limit, so that a consumer gets past it (KIP-74). This
+    /// holds also for a limit of 0.
+    ///
+    /// Under a [`ByteLimit::Hard`] limit, the read stops before a first record or batch that does
+    /// not fit, if it can without reading that data.
+    ///
+    /// The read returns [`ReadEnd::ReachedLimit`] if its limit stopped it before a record or
+    /// batch, and [`ReadEnd::Finished`] otherwise.
     ///
     /// For a topic or partition that does not exist, see [`Storage::offset_stage`].
     ///
@@ -2320,10 +2338,10 @@ pub trait Storage: Debug + Send + Sync + 'static {
         topition: &'_ Topition,
         offset: i64,
         min_bytes: u32,
-        max_bytes: u32,
+        limit: ByteLimit,
         isolation: IsolationLevel,
         fetched_sender: FetchedSender,
-    ) -> Result<()>;
+    ) -> Result<ReadEnd>;
 
     /// Query the offset stage for a topic partition.
     ///
@@ -2559,9 +2577,11 @@ pub trait Storage: Debug + Send + Sync + 'static {
     async fn maintain_transactions(&self, _now: SystemTime) -> Result<()>;
 
     /// Aborted transactions overlapping `[offset, last_stable_offset)`, reporting which producer
-    /// ranges a `read_committed` Fetch client should discard. No engine implements this yet:
-    /// every backend, Postgres included, returns `Ok(vec![])` (wrapper layers such as the proxy
-    /// forward to their inner storage), so a `read_committed` consumer would read aborted records.
+    /// ranges a `read_committed` Fetch client should discard. A `read_committed` Fetch that
+    /// returns records calls this and answers the result in the partition's aborted transactions.
+    /// No engine implements it yet: every backend, Postgres included, returns `Ok(vec![])`
+    /// (wrapper layers such as the proxy forward to their inner storage), so a `read_committed`
+    /// consumer would still read aborted records.
     async fn aborted_transactions(
         &self,
         _topition: &Topition,
@@ -2663,16 +2683,16 @@ where
         topition: &'_ Topition,
         offset: i64,
         min_bytes: u32,
-        max_bytes: u32,
+        limit: ByteLimit,
         isolation: IsolationLevel,
         fetched_sender: FetchedSender,
-    ) -> Result<()> {
+    ) -> Result<ReadEnd> {
         self.as_ref()
             .fetch(
                 topition,
                 offset,
                 min_bytes,
-                max_bytes,
+                limit,
                 isolation,
                 fetched_sender,
             )
@@ -2987,16 +3007,16 @@ where
         topition: &'_ Topition,
         offset: i64,
         min_bytes: u32,
-        max_bytes: u32,
+        limit: ByteLimit,
         isolation: IsolationLevel,
         fetched_sender: FetchedSender,
-    ) -> Result<()> {
+    ) -> Result<ReadEnd> {
         self.as_ref()
             .fetch(
                 topition,
                 offset,
                 min_bytes,
-                max_bytes,
+                limit,
                 isolation,
                 fetched_sender,
             )
