@@ -81,6 +81,15 @@ fn iterations_refusals(upsertions: &[ScramCredentialUpsertion]) -> BTreeMap<Stri
     refusals
 }
 
+/// Returns the UNACCEPTABLE_CREDENTIAL answer for `user` with `message`, Kafka's message for an
+/// iteration count outside its range.
+fn refusal_result(user: String, message: &str) -> AlterUserScramCredentialsResult {
+    AlterUserScramCredentialsResult::default()
+        .user(user)
+        .error_code(ErrorCode::UnacceptableCredential.into())
+        .error_message(Some(message.into()))
+}
+
 /// The answer for `user` once storage has upserted or deleted its credential.
 ///
 /// An engine that can't store credentials is answered `UNSUPPORTED_VERSION` with a message
@@ -130,6 +139,15 @@ where
 
         let input = input.into();
 
+        // [Kafka 3.9.1 refuses][kafka-range-check] an iteration count outside its range, and
+        // then runs none of the items of that user in the request. So this service refuses each
+        // upsertion and each deletion of such a user, with the message of the first refusal,
+        // and runs the items of every other user. The deletions need the refusal as well,
+        // because they run before the upsertions, and a deleted credential cannot come back.
+        //
+        // [kafka-range-check]: https://github.com/apache/kafka/blob/3.9.1/metadata/src/main/java/org/apache/kafka/controller/ScramControlManager.java#L284-L296
+        let refusals = iterations_refusals(input.request.upsertions.as_deref().unwrap_or_default());
+
         if let Some(deletions) = input.request.deletions {
             for deletion in deletions {
                 let mechanism = match ScramMechanism::try_from(deletion.mechanism) {
@@ -152,6 +170,12 @@ where
                     }
                 };
 
+                if let Some(message) = refusals.get(&deletion.name) {
+                    results.push(refusal_result(deletion.name.clone(), message));
+
+                    continue;
+                }
+
                 results.push(result(
                     deletion.name.clone(),
                     self.storage
@@ -162,26 +186,15 @@ where
         }
 
         if let Some(upsertions) = input.request.upsertions {
-            // [Kafka 3.9.1 refuses][kafka-range-check] an iteration count outside its range, and
-            // then stores none of the upsertions of that user in the request. So this loop
-            // refuses each upsertion of such a user with the message of the first refusal, and
-            // stores the upsertions of every other user.
+            // This service differs from Kafka in two ways. Kafka answers once per user, and this
+            // loop answers once per upsertion. Kafka answers DUPLICATE_RESOURCE for a user that
+            // the request names more than once, and runs none of that user's items. This
+            // service handles such a user as follows:
             //
-            // [kafka-range-check]: https://github.com/apache/kafka/blob/3.9.1/metadata/src/main/java/org/apache/kafka/controller/ScramControlManager.java#L284-L296
-            //
-            // Two differences from Kafka remain. Kafka answers once per user, and this loop
-            // answers once per upsertion. Kafka answers DUPLICATE_RESOURCE for a user that the
-            // request names more than once, and runs none of that user's items. This loop
-            // handles such a user as follows:
-            //
-            // - A deletion and an out-of-range upsertion: this service deletes the credential
-            //   and refuses the new one, so a delete-then-add rotation with a bad count ends
-            //   with no credential.
+            // - A deletion and a valid upsertion: this service runs both.
             // - A valid upsertion and a refused one: this service answers both with the refused
             //   message.
             // - Two valid upsertions with different mechanisms: this service stores both.
-            let refusals = iterations_refusals(&upsertions);
-
             for upsertion in upsertions {
                 let mechanism = match ScramMechanism::try_from(upsertion.mechanism)
                     .inspect(|mechanism| debug!(?mechanism))
@@ -206,12 +219,7 @@ where
                 };
 
                 if let Some(message) = refusals.get(&upsertion.name) {
-                    results.push(
-                        AlterUserScramCredentialsResult::default()
-                            .user(upsertion.name.clone())
-                            .error_code(ErrorCode::UnacceptableCredential.into())
-                            .error_message(Some((*message).into())),
-                    );
+                    results.push(refusal_result(upsertion.name.clone(), message));
 
                     continue;
                 }

@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::storage_double::storage_double;
+use nisshi_sans_io::alter_user_scram_credentials_request::ScramCredentialDeletion;
 use rama::extensions::Extensions;
 
 #[test]
@@ -85,9 +86,24 @@ fn upsertion(name: &str, mechanism: i8, iterations: i32) -> ScramCredentialUpser
         .salted_password(Bytes::from_static(b"salted password"))
 }
 
+fn deletion(name: &str, mechanism: i8) -> ScramCredentialDeletion {
+    ScramCredentialDeletion::default()
+        .name(name.into())
+        .mechanism(mechanism)
+}
+
 /// Serves a request with the given upsertions on a storage that panics if the service calls
 /// it.
 async fn serve(
+    upsertions: Vec<ScramCredentialUpsertion>,
+) -> Result<Vec<AlterUserScramCredentialsResult>> {
+    serve_with_deletions(vec![], upsertions).await
+}
+
+/// Serves a request with the given deletions and upsertions on a storage that panics if the
+/// service calls it.
+async fn serve_with_deletions(
+    deletions: Vec<ScramCredentialDeletion>,
     upsertions: Vec<ScramCredentialUpsertion>,
 ) -> Result<Vec<AlterUserScramCredentialsResult>> {
     let response = AlterUserScramCredentialsService {
@@ -95,7 +111,7 @@ async fn serve(
     }
     .serve(RequestInput {
         request: AlterUserScramCredentialsRequest::default()
-            .deletions(Some(vec![]))
+            .deletions(Some(deletions))
             .upsertions(Some(upsertions)),
         extensions: Extensions::default(),
     })
@@ -286,6 +302,59 @@ async fn the_same_user_and_mechanism_twice_with_one_refused_count_refuses_both()
     assert_eq!(2, results.len());
     assert_refused(&results[0], "alice", "Too few iterations")?;
     assert_refused(&results[1], "alice", "Too few iterations")?;
+    Ok(())
+}
+
+/// Kafka runs none of the items of a user with a refused upsertion, so the service refuses the
+/// user's deletions as well and does not call storage for them.
+#[tokio::test]
+async fn a_refused_upsertion_refuses_the_deletion_of_its_user() -> Result<()> {
+    let results = serve_with_deletions(
+        vec![deletion("alice", SCRAM_SHA_256)],
+        vec![upsertion("alice", SCRAM_SHA_256, 20000)],
+    )
+    .await?;
+
+    assert_eq!(2, results.len());
+    assert_refused(&results[0], "alice", "Too many iterations")?;
+    assert_refused(&results[1], "alice", "Too many iterations")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_upsertion_refuses_the_deletion_of_the_other_mechanism_of_its_user() -> Result<()>
+{
+    let results = serve_with_deletions(
+        vec![deletion("alice", SCRAM_SHA_256)],
+        vec![upsertion("alice", SCRAM_SHA_512, 100)],
+    )
+    .await?;
+
+    assert_eq!(2, results.len());
+    assert_refused(&results[0], "alice", "Too few iterations")?;
+    assert_refused(&results[1], "alice", "Too few iterations")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deletion_with_an_unknown_mechanism_keeps_its_own_error_beside_a_refused_upsertion()
+-> Result<()> {
+    let results = serve_with_deletions(
+        vec![deletion("alice", UNKNOWN_MECHANISM)],
+        vec![upsertion("alice", SCRAM_SHA_256, 20000)],
+    )
+    .await?;
+
+    assert_eq!(2, results.len());
+    assert_eq!(
+        ErrorCode::UnsupportedSaslMechanism,
+        ErrorCode::try_from(results[0].error_code)?
+    );
+    assert_eq!(
+        Some("Unknown SCRAM mechanism"),
+        results[0].error_message.as_deref()
+    );
+    assert_refused(&results[1], "alice", "Too many iterations")?;
     Ok(())
 }
 

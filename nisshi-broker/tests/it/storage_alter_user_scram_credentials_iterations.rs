@@ -60,6 +60,12 @@ fn upsertion(name: &str, mechanism: i8, iterations: i32) -> ScramCredentialUpser
         .salted_password(Bytes::from_static(b"salted password"))
 }
 
+fn deletion(name: &str, mechanism: i8) -> ScramCredentialDeletion {
+    ScramCredentialDeletion::default()
+        .name(name.into())
+        .mechanism(mechanism)
+}
+
 async fn alter(
     storage: &ArcDynStorage,
     deletions: Vec<ScramCredentialDeletion>,
@@ -210,42 +216,105 @@ async fn a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users(
     Ok(())
 }
 
-/// A deletion for the same user as a refused upsertion still deletes, as the deletion is not
-/// checked against the iteration range.
-async fn a_refused_upsertion_does_not_stop_a_deletion_for_its_user(
+/// Kafka runs none of the items of a user when one upsertion of that user is refused, so a
+/// rotation that deletes a credential and adds one with a bad count keeps the old credential.
+async fn a_refused_upsertion_refuses_the_deletions_of_its_user(
     storage: ArcDynStorage,
 ) -> Result<()> {
     let user = alphanumeric_string(15);
 
-    let results = alter(
-        &storage,
-        vec![],
-        vec![upsertion(&user, SCRAM_SHA_256, 8192)],
-    )
-    .await?;
-    assert_stored(&results[0], &user)?;
+    for (wire, _) in MECHANISMS {
+        let results = alter(&storage, vec![], vec![upsertion(&user, wire, 8192)]).await?;
+        assert_stored(&results[0], &user)?;
+    }
 
+    // The deletion and the refused upsertion are for different mechanisms, and the deletion
+    // is still refused, as the refusal covers the whole user.
     let results = alter(
         &storage,
-        vec![
-            ScramCredentialDeletion::default()
-                .name(user.clone())
-                .mechanism(SCRAM_SHA_256),
-        ],
+        vec![deletion(&user, SCRAM_SHA_256)],
         vec![upsertion(&user, SCRAM_SHA_512, 99999)],
     )
     .await?;
 
     assert_eq!(2, results.len());
-    assert_stored(&results[0], &user)?;
+    assert_refused(&results[0], &user, TOO_MANY)?;
     assert_refused(&results[1], &user, TOO_MANY)?;
+    for (_, mechanism) in MECHANISMS {
+        assert_eq!(
+            Some(8192),
+            stored_iterations(&storage, &user, mechanism).await?
+        );
+    }
+
+    Ok(())
+}
+
+/// A deletion and an upsertion of one mechanism for one user both run when the count is in
+/// range, so the credential ends up replaced. Kafka answers DUPLICATE_RESOURCE for such a user
+/// instead.
+async fn a_deletion_and_a_valid_upsertion_for_one_user_both_run(
+    storage: ArcDynStorage,
+) -> Result<()> {
+    for (wire, mechanism) in MECHANISMS {
+        let user = alphanumeric_string(15);
+
+        let results = alter(&storage, vec![], vec![upsertion(&user, wire, 8192)]).await?;
+        assert_stored(&results[0], &user)?;
+
+        let results = alter(
+            &storage,
+            vec![deletion(&user, wire)],
+            vec![upsertion(&user, wire, 9000)],
+        )
+        .await?;
+
+        assert_eq!(2, results.len());
+        assert_stored(&results[0], &user)?;
+        assert_stored(&results[1], &user)?;
+        assert_eq!(
+            Some(9000),
+            stored_iterations(&storage, &user, mechanism).await?
+        );
+    }
+
+    Ok(())
+}
+
+/// A refused upsertion refuses only the deletions of its own user. A deletion for another user
+/// in the same request still deletes.
+async fn a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(
+    storage: ArcDynStorage,
+) -> Result<()> {
+    let refused = alphanumeric_string(15);
+    let other = alphanumeric_string(15);
+
+    for user in [&refused, &other] {
+        let results = alter(&storage, vec![], vec![upsertion(user, SCRAM_SHA_256, 8192)]).await?;
+        assert_stored(&results[0], user)?;
+    }
+
+    let results = alter(
+        &storage,
+        vec![
+            deletion(&refused, SCRAM_SHA_256),
+            deletion(&other, SCRAM_SHA_256),
+        ],
+        vec![upsertion(&refused, SCRAM_SHA_256, 99999)],
+    )
+    .await?;
+
+    assert_eq!(3, results.len());
+    assert_refused(&results[0], &refused, TOO_MANY)?;
+    assert_stored(&results[1], &other)?;
+    assert_refused(&results[2], &refused, TOO_MANY)?;
     assert_eq!(
-        None,
-        stored_iterations(&storage, &user, ScramMechanism::Scram256).await?
+        Some(8192),
+        stored_iterations(&storage, &refused, ScramMechanism::Scram256).await?
     );
     assert_eq!(
         None,
-        stored_iterations(&storage, &user, ScramMechanism::Scram512).await?
+        stored_iterations(&storage, &other, ScramMechanism::Scram256).await?
     );
 
     Ok(())
@@ -359,11 +428,24 @@ macro_rules! stored_backend {
             }
 
             #[tokio::test]
-            async fn a_refused_upsertion_does_not_stop_a_deletion_for_its_user() -> Result<()> {
+            async fn a_refused_upsertion_refuses_the_deletions_of_its_user() -> Result<()> {
                 let _guard = init_tracing()?;
 
-                super::a_refused_upsertion_does_not_stop_a_deletion_for_its_user(storage().await?)
-                    .await
+                super::a_refused_upsertion_refuses_the_deletions_of_its_user(storage().await?).await
+            }
+
+            #[tokio::test]
+            async fn a_deletion_and_a_valid_upsertion_for_one_user_both_run() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                super::a_deletion_and_a_valid_upsertion_for_one_user_both_run(storage().await?).await
+            }
+
+            #[tokio::test]
+            async fn a_refused_upsertion_does_not_refuse_the_deletions_of_other_users() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                super::a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(storage().await?).await
             }
 
             #[tokio::test]
