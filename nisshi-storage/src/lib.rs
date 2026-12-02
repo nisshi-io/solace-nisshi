@@ -156,6 +156,7 @@ use nisshi_sans_io::{
     describe_cluster_response::DescribeClusterBroker,
     describe_configs_response::DescribeConfigsResult,
     describe_groups_response,
+    describe_producers_response::ProducerState,
     describe_topic_partitions_request::{Cursor, TopicRequest},
     describe_topic_partitions_response::DescribeTopicPartitionsResponseTopic,
     fetch_request::FetchTopic,
@@ -271,23 +272,23 @@ pub use service::{
     AutoCreateRefusals, BatchValidationLayer, BatchValidationService, ChannelRequest,
     ChannelRequestLayer, ChannelRequestService, ConsumerGroupDescribeService, CreateAclsService,
     CreateTopicsService, CreateTopicsValidationLayer, CreateTopicsValidationService,
-    DELETE_RECORDS_CONCURRENCY, DeleteAclsService, DeleteGroupsService, DeleteRecordsConcurrency,
-    DeleteRecordsService, DeleteTopicsService, DescribeAclsService, DescribeClusterService,
-    DescribeConfigsService, DescribeGroupsService, DescribeTopicPartitionsService,
-    DescribeUserScramCredentialsService, Detached, FetchService, FetchValidationLayer,
-    FetchValidationService, FindCoordinatorService, IncrementalAlterConfigsService,
-    InitProducerIdService, KnownTopics, LIST_OFFSETS_CONCURRENCY, ListGroupsService,
-    ListOffsetsService, ListPartitionReassignmentsService, MalformedCreateTopicsRequest,
-    MalformedFetchRequest, MetadataService, OutcomeSender, PRODUCE_CONCURRENCY, PartitionProduce,
-    ProduceRequestValidationLayer, ProduceRequestValidationService, ProduceService, ProduceTopic,
-    ProduceTopicService, Request, RequestChannelService, RequestLayer, RequestReceiver,
-    RequestSender, RequestService, RequestStorageService, Response, SchemaValidationLayer,
-    SchemaValidationService, StillRunning, StorePartitionService, StoredPartitions, TimestampLayer,
-    TimestampService, TopicConfiguration, TxnAddOffsetsService, TxnAddPartitionService,
-    TxnEndService, TxnOffsetCommitService, UnknownPartitionLayer, UnknownPartitionService,
-    ValidatedCreateTopicsRequest, ValidatedFetchRequest, ValidatedProduceRequest, ValidatedTopic,
-    WriteOutcome, bounded_channel, describe_groups_response, inflate_produced,
-    list_groups_response, wait_for_detached_writes,
+    DELETE_RECORDS_CONCURRENCY, DESCRIBE_PRODUCERS_CONCURRENCY, DeleteAclsService,
+    DeleteGroupsService, DeleteRecordsConcurrency, DeleteRecordsService, DeleteTopicsService,
+    DescribeAclsService, DescribeClusterService, DescribeConfigsService, DescribeGroupsService,
+    DescribeProducersService, DescribeTopicPartitionsService, DescribeUserScramCredentialsService,
+    Detached, FetchService, FetchValidationLayer, FetchValidationService, FindCoordinatorService,
+    IncrementalAlterConfigsService, InitProducerIdService, KnownTopics, LIST_OFFSETS_CONCURRENCY,
+    ListGroupsService, ListOffsetsService, ListPartitionReassignmentsService,
+    MalformedCreateTopicsRequest, MalformedFetchRequest, MetadataService, OutcomeSender,
+    PRODUCE_CONCURRENCY, PartitionProduce, ProduceRequestValidationLayer,
+    ProduceRequestValidationService, ProduceService, ProduceTopic, ProduceTopicService, Request,
+    RequestChannelService, RequestLayer, RequestReceiver, RequestSender, RequestService,
+    RequestStorageService, Response, SchemaValidationLayer, SchemaValidationService, StillRunning,
+    StorePartitionService, StoredPartitions, TimestampLayer, TimestampService, TopicConfiguration,
+    TxnAddOffsetsService, TxnAddPartitionService, TxnEndService, TxnOffsetCommitService,
+    UnknownPartitionLayer, UnknownPartitionService, ValidatedCreateTopicsRequest,
+    ValidatedFetchRequest, ValidatedProduceRequest, ValidatedTopic, WriteOutcome, bounded_channel,
+    describe_groups_response, inflate_produced, list_groups_response, wait_for_detached_writes,
 };
 
 #[cfg(feature = "dynostore")]
@@ -2588,6 +2589,19 @@ pub trait Storage: Debug + Send + Sync + 'static {
         _last_stable_offset: i64,
     ) -> Result<Vec<AbortedTransaction>>;
 
+    /// The producers that have written to a partition, each with its newest epoch and sequence and
+    /// the first offset of its open transaction, as Kafka's `DescribeProducers` reports them.
+    ///
+    /// The default answers [`ErrorCode::UnsupportedVersion`], for an engine that does not keep
+    /// this state. A type that wraps a [`Storage`] must forward this method, or the wrapped
+    /// engine's answer never reaches the caller.
+    ///
+    /// Returns [`Error::Api`] with [`ErrorCode::UnknownTopicOrPartition`] for a partition that
+    /// the storage does not hold.
+    async fn describe_producers(&self, _topition: &Topition) -> Result<Vec<ProducerState>> {
+        Err(Error::Api(ErrorCode::UnsupportedVersion))
+    }
+
     async fn cluster_id(&self) -> Result<String>;
 
     async fn node(&self) -> Result<i32>;
@@ -2906,6 +2920,10 @@ where
         self.as_ref()
             .aborted_transactions(topition, offset, last_stable_offset)
             .await
+    }
+
+    async fn describe_producers(&self, topition: &Topition) -> Result<Vec<ProducerState>> {
+        self.as_ref().describe_producers(topition).await
     }
 
     async fn cluster_id(&self) -> Result<String> {
@@ -3230,6 +3248,10 @@ where
         self.as_ref()
             .aborted_transactions(topition, offset, last_stable_offset)
             .await
+    }
+
+    async fn describe_producers(&self, topition: &Topition) -> Result<Vec<ProducerState>> {
+        self.as_ref().describe_producers(topition).await
     }
 
     async fn cluster_id(&self) -> Result<String> {

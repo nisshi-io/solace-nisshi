@@ -137,7 +137,7 @@ client counts that answer as delivered.
 | AddOffsetsToTxn | 25 | 0-4 | No | No | No | No | |
 | EndTxn | 26 | 0-4 | No | No | No | No | |
 | TxnOffsetCommit | 28 | 0-4 | No | No | No | No | |
-| DescribeProducers | 61 | – | No | No | No | No | |
+| DescribeProducers | 61 | 0 | No | No | No | No | `ApiVersions` lists this API on every engine, but no engine in this repository keeps producer state yet, so each partition answers UNSUPPORTED_VERSION. `Admin.describeProducers`, `kafka-transactions describe-producers` and `find-hanging` therefore send the request and fail each partition, where they failed up front with `UnsupportedVersionException` before. Partitions are read 4 at a time, and a partition not answered within 5 seconds answers REQUEST_TIMED_OUT. |
 | DescribeTransactions | 65 | – | No | No | No | No | |
 | ListTransactions | 66 | – | No | No | No | No | |
 

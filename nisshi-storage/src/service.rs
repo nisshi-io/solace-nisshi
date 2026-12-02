@@ -30,6 +30,7 @@ mod describe_acls;
 mod describe_cluster;
 mod describe_configs;
 mod describe_groups;
+mod describe_producers;
 mod describe_topic_partitions;
 mod describe_user_scram_credentials;
 mod fetch;
@@ -79,6 +80,7 @@ pub use describe_acls::DescribeAclsService;
 pub use describe_cluster::DescribeClusterService;
 pub use describe_configs::DescribeConfigsService;
 pub use describe_groups::{DescribeGroupsService, describe_groups_response};
+pub use describe_producers::{DESCRIBE_PRODUCERS_CONCURRENCY, DescribeProducersService};
 pub use describe_topic_partitions::DescribeTopicPartitionsService;
 pub use describe_user_scram_credentials::DescribeUserScramCredentialsService;
 pub use fetch::{
@@ -102,6 +104,7 @@ use nisshi_sans_io::{
     delete_records_response::DeleteRecordsTopicResult,
     describe_cluster_response::DescribeClusterBroker,
     describe_configs_response::DescribeConfigsResult,
+    describe_producers_response::ProducerState,
     describe_topic_partitions_response::DescribeTopicPartitionsResponseTopic,
     fetch_response::AbortedTransaction,
     incremental_alter_configs_request::AlterConfigsResource,
@@ -244,6 +247,7 @@ pub enum Request {
         offset: i64,
         last_stable_offset: i64,
     },
+    DescribeProducers(Topition),
     ClusterId,
     Node,
     AdvertisedListener,
@@ -287,6 +291,7 @@ impl Request {
             Self::Maintain(_) => StorageOperation::Maintain,
             Self::MaintainTransactions(_) => StorageOperation::MaintainTransactions,
             Self::AbortedTransactions { .. } => StorageOperation::AbortedTransactions,
+            Self::DescribeProducers(_) => StorageOperation::DescribeProducers,
             Self::Metadata(_) => StorageOperation::Metadata,
             Self::Node => StorageOperation::Node,
             Self::OffsetCommit { .. } => StorageOperation::OffsetCommit,
@@ -332,6 +337,7 @@ pub enum Response {
     Maintain(Result<()>),
     MaintainTransactions(Result<()>),
     AbortedTransactions(Result<Vec<AbortedTransaction>>),
+    DescribeProducers(Result<Vec<ProducerState>>),
     Metadata(Result<MetadataResponse>),
     Node(Result<i32>),
     OffsetCommit(Result<Vec<(Topition, ErrorCode)>>),
@@ -1155,6 +1161,15 @@ impl Storage for RequestChannelService {
     }
 
     #[instrument(skip_all)]
+    async fn describe_producers(&self, topition: &Topition) -> Result<Vec<ProducerState>> {
+        serve_and_extract!(
+            self,
+            Request::DescribeProducers(topition.clone()),
+            DescribeProducers
+        )
+    }
+
+    #[instrument(skip_all)]
     async fn cluster_id(&self) -> Result<String> {
         serve_and_extract!(self, Request::ClusterId, ClusterId)
     }
@@ -1619,6 +1634,9 @@ where
                     .aborted_transactions(&topition, offset, last_stable_offset)
                     .await,
             )),
+            Request::DescribeProducers(topition) => Ok(Response::DescribeProducers(
+                self.storage.describe_producers(&topition).await,
+            )),
             Request::ClusterId => Ok(Response::ClusterId(self.storage.cluster_id().await)),
             Request::Node => Ok(Response::Node(self.storage.node().await)),
             Request::AdvertisedListener => Ok(Response::AdvertisedListener(
@@ -1840,6 +1858,10 @@ mod tests {
             (
                 Request::MaintainTransactions(SystemTime::UNIX_EPOCH),
                 "maintain_transactions",
+            ),
+            (
+                Request::DescribeProducers(topition.clone()),
+                "describe_producers",
             ),
             (
                 Request::AbortedTransactions {

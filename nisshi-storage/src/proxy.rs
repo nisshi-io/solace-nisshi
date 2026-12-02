@@ -31,6 +31,7 @@ use nisshi_sans_io::{
     delete_records_response::DeleteRecordsTopicResult,
     describe_cluster_response::DescribeClusterBroker,
     describe_configs_response::DescribeConfigsResult,
+    describe_producers_response::ProducerState,
     describe_topic_partitions_response::DescribeTopicPartitionsResponseTopic,
     fetch_response::AbortedTransaction,
     incremental_alter_configs_request::AlterConfigsResource,
@@ -673,6 +674,12 @@ where
         self.storage
             .aborted_transactions(topition, offset, last_stable_offset)
             .await
+    }
+
+    async fn describe_producers(&self, topition: &Topition) -> Result<Vec<ProducerState>> {
+        // No permit, like `aborted_transactions`: the default answers without I/O. An engine that
+        // reads producer state for each partition should bound that read itself or take a permit.
+        self.storage.describe_producers(topition).await
     }
 
     async fn cluster_id(&self) -> Result<String> {
