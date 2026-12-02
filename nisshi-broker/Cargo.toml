@@ -99,3 +99,4 @@ syn = { workspace = true, features = ["visit"] }
 tempfile.workspace = true
 tokio-postgres.workspace = true
 traceforge.workspace = true
+tracing-core.workspace = true
