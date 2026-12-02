@@ -263,6 +263,22 @@ mod tests {
     }
 
     #[test]
+    fn the_reqsign_core_cap_covers_the_crate_and_its_modules_only() -> Result<()> {
+        let debug = Some("debug");
+        assert!(!enables(debug, metadata!("reqsign_core", Level::DEBUG))?);
+        assert!(!enables(debug, metadata!("reqsign_core::x", Level::DEBUG))?);
+        assert!(enables(
+            debug,
+            metadata!("reqsign_core_other", Level::DEBUG)
+        )?);
+        assert!(enables(
+            debug,
+            metadata!("reqsign_core_other::x", Level::DEBUG)
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn reqsign_core_is_capped_at_info_under_mixed_filters() -> Result<()> {
         for rust_log in [
             "warn,nisshi_broker=debug",
