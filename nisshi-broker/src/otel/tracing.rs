@@ -201,11 +201,9 @@ mod tests {
     /// Whether a subscriber filtered by `rust_log` enables `meta`, without reading or changing
     /// the process environment.
     ///
-    /// This asks `Subscriber::register_callsite` and not `enabled!`. `enabled!` caches an
-    /// interest on its callsite, shared by every thread, and combines the interest of every
-    /// live dispatcher in the process. Another dispatcher can turn a `false` into a `true`.
-    /// Without a span or field directive, the filter can decide from metadata alone and returns
-    /// an always or never interest.
+    /// Direct registration gives this subscriber's interest independently of the callsite cache,
+    /// which combines interest from all live dispatchers. Without a span or field directive,
+    /// the filter can decide from metadata alone and returns an always or never interest.
     fn enables(rust_log: Option<&str>, meta: &'static Metadata<'static>) -> Result<bool> {
         let subscriber = tracing_subscriber::registry().with(
             fmt::layer()
