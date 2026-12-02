@@ -38,6 +38,12 @@ use crate::{METER, StorageOperation};
 /// read still stops at this deadline.
 pub(crate) const LIST_OFFSETS_READ_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long DescribeProducers may spend in storage, for the whole request.
+///
+/// A partition that is unanswered at this deadline answers `REQUEST_TIMED_OUT`. The value is the
+/// one of [`LIST_OFFSETS_READ_DEADLINE`], under the Java admin client's 30s `request.timeout.ms`.
+pub(crate) const DESCRIBE_PRODUCERS_READ_DEADLINE: Duration = Duration::from_secs(5);
+
 /// How long DeleteRecords may spend starting storage calls, for the whole
 /// request.
 ///

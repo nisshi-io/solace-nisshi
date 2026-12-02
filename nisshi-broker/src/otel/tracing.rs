@@ -18,8 +18,13 @@ use tracing::{Level, Subscriber};
 use tracing_subscriber::{
     EnvFilter, Layer,
     filter::{FilterExt, LevelFilter, filter_fn},
-    fmt::{format::FmtSpan, writer::BoxMakeWriter},
+    fmt::{
+        self,
+        format::{DefaultFields, FmtSpan, Format, Full},
+        writer::BoxMakeWriter,
+    },
     layer::{Filter, SubscriberExt},
+    registry::LookupSpan,
     util::SubscriberInitExt,
 };
 
@@ -92,6 +97,23 @@ fn log_writer(to_stderr: bool) -> BoxMakeWriter {
     }
 }
 
+/// The text-format log layer, before the log filter is applied.
+///
+/// Prints an event's span name and fields, and no span lifecycle line. A new, enter, exit or
+/// close line carries the span's own level, so an `error_span!` would log at ERROR on a healthy
+/// broker, where an alert on ERROR fires.
+fn text_layer<S>(writer: BoxMakeWriter) -> fmt::Layer<S, DefaultFields, Format<Full>, BoxMakeWriter>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fmt::layer()
+        .with_writer(writer)
+        .with_level(true)
+        .with_line_number(true)
+        .with_thread_ids(false)
+        .with_span_events(FmtSpan::NONE)
+}
+
 pub(super) fn init_tracing_subscriber(
     tracing_format: TracingFormat,
     to_stderr: bool,
@@ -102,21 +124,13 @@ pub(super) fn init_tracing_subscriber(
 
     match tracing_format {
         TracingFormat::Text => tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(log_writer(to_stderr))
-                    .with_level(true)
-                    .with_line_number(true)
-                    .with_thread_ids(false)
-                    .with_span_events(FmtSpan::FULL)
-                    .with_filter(log_filter()?),
-            )
+            .with(text_layer(log_writer(to_stderr)).with_filter(log_filter()?))
             // .with(OpenTelemetryLayer::new(tracer))
             .init(),
 
         TracingFormat::Json => tracing_subscriber::registry()
             .with(
-                tracing_subscriber::fmt::layer()
+                fmt::layer()
                     .with_writer(log_writer(to_stderr))
                     .json()
                     .with_filter(log_filter()?),
@@ -131,65 +145,120 @@ pub(super) fn init_tracing_subscriber(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
-    use tracing::enabled;
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+    use tracing::{
+        Metadata,
+        callsite::{DefaultCallsite, Identifier},
+        error, error_span,
+        field::FieldSet,
+        metadata::Kind,
+    };
 
-    /// Runs `check` under a thread-local subscriber filtered by `rust_log`, so
-    /// the process environment is never read or changed.
-    fn with_filter<T>(rust_log: Option<&str>, check: impl FnOnce() -> T) -> Result<T> {
+    /// A log writer that keeps what the layer writes, so a test can read it.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn lines(&self) -> Vec<String> {
+            let bytes = self.0.lock().unwrap().clone();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// A `'static` event metadata with the given target and level, built as the `event!`
+    /// macros build theirs. Nothing registers its callsite, so no process-wide state changes.
+    macro_rules! metadata {
+        ($target:expr, $level:expr) => {{
+            static META: Metadata<'static> = Metadata::new(
+                "test",
+                $target,
+                $level,
+                None,
+                None,
+                None,
+                FieldSet::new(&[], Identifier(&CALLSITE)),
+                Kind::EVENT,
+            );
+            static CALLSITE: DefaultCallsite = DefaultCallsite::new(&META);
+            &META
+        }};
+    }
+
+    const HERE: &str = module_path!();
+
+    /// Whether a subscriber filtered by `rust_log` enables `meta`, without reading or changing
+    /// the process environment.
+    ///
+    /// This asks `Subscriber::register_callsite` and not `enabled!`. `enabled!` caches an
+    /// interest on its callsite, shared by every thread, and combines the interest of every
+    /// live dispatcher in the process. A test that holds another dispatcher, in this module or
+    /// not, then turns a `false` into a `true`. The `EnvFilter` here has no span directive and
+    /// `filter_fn` reads only metadata, so the answer is always or never, never sometimes.
+    fn enables(rust_log: Option<&str>, meta: &'static Metadata<'static>) -> Result<bool> {
         let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::sink)
+            fmt::layer()
+                .with_writer(io::sink)
                 .with_filter(log_filter_from(rust_log)?),
         );
-        Ok(tracing::subscriber::with_default(subscriber, check))
+        let interest = Subscriber::register_callsite(&subscriber, meta);
+        assert!(!interest.is_sometimes(), "{rust_log:?} {meta:?}");
+        Ok(interest.is_always())
     }
 
     #[test]
     fn unset_rust_log_enables_warn_but_not_info() -> Result<()> {
-        let levels = with_filter(None, || (enabled!(Level::WARN), enabled!(Level::INFO)))?;
-        assert_matches!(levels, (true, false));
+        assert!(enables(None, metadata!(HERE, Level::WARN))?);
+        assert!(!enables(None, metadata!(HERE, Level::INFO))?);
         Ok(())
     }
 
     #[test]
     fn empty_rust_log_enables_warn_but_not_info() -> Result<()> {
-        let levels = with_filter(Some(""), || (enabled!(Level::WARN), enabled!(Level::INFO)))?;
-        assert_matches!(levels, (true, false));
+        assert!(enables(Some(""), metadata!(HERE, Level::WARN))?);
+        assert!(!enables(Some(""), metadata!(HERE, Level::INFO))?);
         Ok(())
     }
 
     #[test]
     fn explicit_rust_log_replaces_the_default() -> Result<()> {
-        let debug = with_filter(Some("debug"), || enabled!(Level::DEBUG))?;
-        assert_matches!(debug, true);
+        assert!(enables(Some("debug"), metadata!(HERE, Level::DEBUG))?);
 
-        let levels = with_filter(Some("error"), || {
-            (enabled!(Level::ERROR), enabled!(Level::WARN))
-        })?;
-        assert_matches!(levels, (true, false));
+        assert!(enables(Some("error"), metadata!(HERE, Level::ERROR))?);
+        assert!(!enables(Some("error"), metadata!(HERE, Level::WARN))?);
         Ok(())
     }
 
     #[test]
     fn malformed_rust_log_is_ignored() -> Result<()> {
-        let levels = with_filter(Some("=nonsense=["), || {
-            (enabled!(Level::WARN), enabled!(Level::INFO))
-        })?;
-        assert_matches!(levels, (true, false));
+        assert!(enables(Some("=nonsense=["), metadata!(HERE, Level::WARN))?);
+        assert!(!enables(Some("=nonsense=["), metadata!(HERE, Level::INFO))?);
         Ok(())
     }
 
     #[test]
     fn reqsign_core_stays_capped_at_info_under_debug() -> Result<()> {
-        let levels = with_filter(Some("debug"), || {
-            (
-                enabled!(target: "reqsign_core", Level::INFO),
-                enabled!(target: "reqsign_core", Level::DEBUG),
-                enabled!(target: "other_crate", Level::DEBUG),
-            )
-        })?;
-        assert_matches!(levels, (true, false, true));
+        let debug = Some("debug");
+        assert!(enables(debug, metadata!("reqsign_core", Level::INFO))?);
+        assert!(!enables(debug, metadata!("reqsign_core", Level::DEBUG))?);
+        assert!(enables(debug, metadata!("other_crate", Level::DEBUG))?);
         Ok(())
     }
 
@@ -202,35 +271,34 @@ mod tests {
             "warn,reqsign_core=trace",
             "trace",
         ] {
-            let debug = with_filter(
-                Some(rust_log),
-                || enabled!(target: "reqsign_core", Level::DEBUG),
-            )?;
-            assert_matches!(debug, false, "{rust_log}");
+            let debug = enables(Some(rust_log), metadata!("reqsign_core", Level::DEBUG))?;
+            assert!(!debug, "{rust_log}");
         }
         Ok(())
     }
 
     #[test]
     fn reqsign_core_keeps_the_level_the_filter_gives_it() -> Result<()> {
-        let levels = with_filter(Some("warn,nisshi_broker=debug"), || {
-            (
-                enabled!(target: "reqsign_core", Level::WARN),
-                enabled!(target: "reqsign_core", Level::INFO),
-                enabled!(target: "reqsign_core::sign", Level::DEBUG),
-                enabled!(target: "reqsign_core_other", Level::INFO),
-                enabled!(target: "nisshi_broker", Level::DEBUG),
-            )
-        })?;
-        assert_matches!(levels, (true, false, false, false, true));
+        let rust_log = Some("warn,nisshi_broker=debug");
+        assert!(enables(rust_log, metadata!("reqsign_core", Level::WARN))?);
+        assert!(!enables(rust_log, metadata!("reqsign_core", Level::INFO))?);
+        assert!(!enables(
+            rust_log,
+            metadata!("reqsign_core::sign", Level::DEBUG)
+        )?);
+        assert!(!enables(
+            rust_log,
+            metadata!("reqsign_core_other", Level::INFO)
+        )?);
+        assert!(enables(rust_log, metadata!("nisshi_broker", Level::DEBUG))?);
         Ok(())
     }
 
     #[test]
     fn reqsign_core_is_not_raised_to_info_by_a_quiet_filter() -> Result<()> {
         for rust_log in [None, Some(""), Some("warn"), Some("error")] {
-            let info = with_filter(rust_log, || enabled!(target: "reqsign_core", Level::INFO))?;
-            assert_matches!(info, false);
+            let info = enables(rust_log, metadata!("reqsign_core", Level::INFO))?;
+            assert!(!info, "{rust_log:?}");
         }
         Ok(())
     }
@@ -243,8 +311,8 @@ mod tests {
             (Some("warn,nisshi_broker=debug"), LevelFilter::DEBUG),
         ] {
             let subscriber = tracing_subscriber::registry().with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(std::io::sink)
+                fmt::layer()
+                    .with_writer(io::sink)
                     .with_filter(log_filter_from(rust_log)?),
             );
             assert_eq!(
@@ -253,6 +321,33 @@ mod tests {
                 "{rust_log:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_span_prints_no_line_of_its_own_under_the_default_filter() -> Result<()> {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            text_layer(BoxMakeWriter::new(move || writer.clone()))
+                .with_ansi(false)
+                .with_filter(log_filter_from(None)?),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = error_span!("renew_broker_session", cluster = "ssk");
+            let _entered = span.enter();
+            error!("lease expired");
+        });
+
+        let lines = captured.lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        let (_timestamp, line) = lines[0].split_once(' ').unwrap();
+        assert!(
+            line.starts_with("ERROR renew_broker_session{cluster=\"ssk\"}:"),
+            "{line}"
+        );
+        assert!(line.ends_with("lease expired"), "{line}");
         Ok(())
     }
 }

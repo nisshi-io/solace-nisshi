@@ -16,11 +16,11 @@ use nisshi_sans_io::{
     AddOffsetsToTxnRequest, AddPartitionsToTxnRequest, AlterUserScramCredentialsRequest,
     ApiKey as _, ConsumerGroupDescribeRequest, CreateAclsRequest, CreateTopicsRequest,
     DeleteAclsRequest, DeleteRecordsRequest, DeleteTopicsRequest, DescribeAclsRequest,
-    DescribeClusterRequest, DescribeConfigsRequest, DescribeTopicPartitionsRequest,
-    DescribeUserScramCredentialsRequest, EndTxnRequest, FetchRequest, FindCoordinatorRequest,
-    IncrementalAlterConfigsRequest, InitProducerIdRequest, ListOffsetsRequest,
-    ListPartitionReassignmentsRequest, MetadataRequest, ProduceRequest, RequestInput,
-    TxnOffsetCommitRequest,
+    DescribeClusterRequest, DescribeConfigsRequest, DescribeProducersRequest,
+    DescribeTopicPartitionsRequest, DescribeUserScramCredentialsRequest, EndTxnRequest,
+    FetchRequest, FindCoordinatorRequest, IncrementalAlterConfigsRequest, InitProducerIdRequest,
+    ListOffsetsRequest, ListPartitionReassignmentsRequest, MetadataRequest, ProduceRequest,
+    RequestInput, TxnOffsetCommitRequest,
 };
 use nisshi_schema::Registry;
 use nisshi_service::{
@@ -30,11 +30,12 @@ use nisshi_storage::{
     AlterUserScramCredentialsService, AutoCreateRefusals, ConsumerGroupDescribeService,
     CreateAclsService, CreateTopicsService, CreateTopicsValidationLayer, DeleteAclsService,
     DeleteRecordsService, DeleteTopicsService, DescribeAclsService, DescribeClusterService,
-    DescribeConfigsService, DescribeTopicPartitionsService, DescribeUserScramCredentialsService,
-    FetchService, FetchValidationLayer, FindCoordinatorService, IncrementalAlterConfigsService,
-    InitProducerIdService, KnownTopics, ListOffsetsService, ListPartitionReassignmentsService,
-    MetadataService, ProduceService, Storage, TopicCreationConfig, TxnAddOffsetsService,
-    TxnAddPartitionService, TxnEndService, TxnOffsetCommitService,
+    DescribeConfigsService, DescribeProducersService, DescribeTopicPartitionsService,
+    DescribeUserScramCredentialsService, FetchService, FetchValidationLayer,
+    FindCoordinatorService, IncrementalAlterConfigsService, InitProducerIdService, KnownTopics,
+    ListOffsetsService, ListPartitionReassignmentsService, MetadataService, ProduceService,
+    Storage, TopicCreationConfig, TxnAddOffsetsService, TxnAddPartitionService, TxnEndService,
+    TxnOffsetCommitService,
 };
 use rama::{Layer as _, Service, layer::MapErrLayer};
 
@@ -63,6 +64,7 @@ where
         describe_acls,
         describe_cluster,
         describe_configs,
+        describe_producers,
         describe_topic_partitions,
         describe_user_scram_credentials,
         fetch,
@@ -308,6 +310,26 @@ where
                 FrameRequestLayer::<DescribeConfigsRequest>::new(),
             )
                 .into_layer(DescribeConfigsService { storage })
+                .boxed(),
+        )
+        .map_err(Into::into)
+}
+
+pub fn describe_producers<S>(
+    builder: FrameRouteBuilder<Error>,
+    storage: S,
+) -> Result<FrameRouteBuilder<Error>, Error>
+where
+    S: Storage,
+{
+    builder
+        .with_route(
+            DescribeProducersRequest::KEY,
+            (
+                MapErrLayer::new(Error::from),
+                FrameRequestLayer::<DescribeProducersRequest>::new(),
+            )
+                .into_layer(DescribeProducersService { storage })
                 .boxed(),
         )
         .map_err(Into::into)
