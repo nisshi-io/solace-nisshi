@@ -12,22 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use futures::{StreamExt as _, stream};
 use nisshi_sans_io::{
     ApiKey, DescribeProducersRequest, DescribeProducersResponse, ErrorCode, RequestInput,
     describe_producers_request::TopicRequest,
-    describe_producers_response::{PartitionResponse, TopicResponse},
+    describe_producers_response::{PartitionResponse, ProducerState, TopicResponse},
     topic::is_valid_topic_name,
 };
 use rama::Service;
+use tokio::time::Instant;
 use tracing::{debug, instrument, warn};
 
-use crate::{Error, Result, Storage, Topition, service::storage_error_code};
+use crate::{
+    Error, Result, Storage, StorageOperation, Topition,
+    service::{
+        read_deadline::{DESCRIBE_PRODUCERS_READ_DEADLINE, ReadDeadline, TimedOut},
+        storage_error_code,
+    },
+};
 
-/// How many failed partitions the per-request warning names.
+/// How many partitions of one DescribeProducers request are read from storage at once.
+///
+/// The value is the one of [`LIST_OFFSETS_CONCURRENCY`](crate::LIST_OFFSETS_CONCURRENCY).
+pub const DESCRIBE_PRODUCERS_CONCURRENCY: usize = 4;
+
+/// How many partitions each per-request warning of a timeout or a storage error names.
 const PARTITION_SAMPLE: usize = 8;
 
-/// A partition whose producers could not be read, and why.
-type Failure = (String, i32, Error);
+/// What a request's partition came to.
+enum Described {
+    /// The partition's topic name is not valid, so storage was not called.
+    InvalidTopic,
+
+    /// The read of the partition, or the reason that the deadline stopped it.
+    Read(Result<Result<Vec<ProducerState>>, TimedOut>),
+}
 
 /// A [`Service`] using its [`Storage`] taking [`DescribeProducersRequest`] returning
 /// [`DescribeProducersResponse`].
@@ -40,7 +59,16 @@ type Failure = (String, i32, Error);
 /// A topic name that is not valid is answered with [`ErrorCode::InvalidTopicException`] for each of
 /// its partitions, without a call to the storage, as Kafka does ([`KafkaApis.scala`]).
 ///
+/// The partitions are read [`DESCRIBE_PRODUCERS_CONCURRENCY`] at a time, under one deadline for
+/// the whole request: a partition that is unanswered at the deadline answers
+/// [`ErrorCode::RequestTimedOut`]. Kafka reads each partition without a time limit, so it never
+/// answers this code. Nisshi does, so that a slow engine, or a request with very many partitions,
+/// does not hold the storage channel after its client has given up. The Java admin client fails
+/// a partition that answers an error it does not handle by name, and the caller of the admin
+/// client asks again ([`DescribeProducersHandler.java`]).
+///
 /// [`KafkaApis.scala`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L3727-L3771
+/// [`DescribeProducersHandler.java`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/admin/internals/DescribeProducersHandler.java#L102-L151
 #[derive(Clone, Debug)]
 pub struct DescribeProducersService<G> {
     pub storage: G,
@@ -54,67 +82,131 @@ impl<G> DescribeProducersService<G>
 where
     G: Storage,
 {
-    async fn describe_partition(
-        &self,
-        topic: &str,
-        partition_index: i32,
-    ) -> (PartitionResponse, Option<Failure>) {
-        let partition = PartitionResponse::default().partition_index(partition_index);
+    /// Reads each partition of `topics` with its own storage call, at most
+    /// [`DESCRIBE_PRODUCERS_CONCURRENCY`] at once, and returns the answers in the order of the
+    /// request.
+    async fn describe_producers(&self, topics: &[TopicRequest]) -> Vec<TopicResponse> {
+        let started_at = Instant::now();
+        let deadline = started_at + DESCRIBE_PRODUCERS_READ_DEADLINE;
 
-        match self
-            .storage
-            .describe_producers(&Topition::new(topic, partition_index))
-            .await
-        {
-            Ok(producers) => (
-                partition
+        // The reads are built up front (but not started) rather than in a `StreamExt::map`
+        // closure, whose lifetimes keep `serve` from being `Send`.
+        let reads = topics
+            .iter()
+            .enumerate()
+            .flat_map(|(topic_index, topic)| {
+                topic
+                    .partition_indexes
+                    .iter()
+                    .flatten()
+                    .map(move |partition_index| (topic_index, topic, *partition_index))
+            })
+            .map(|(topic_index, topic, partition_index)| async move {
+                let described =
+                    if is_valid_topic_name(&topic.name) {
+                        Described::Read(
+                            ReadDeadline::new(StorageOperation::DescribeProducers, deadline)
+                                .run_until_deadline(self.storage.describe_producers(
+                                    &Topition::new(&topic.name, partition_index),
+                                ))
+                                .await,
+                        )
+                    } else {
+                        Described::InvalidTopic
+                    };
+
+                (topic_index, partition_index, described)
+            })
+            .collect::<Vec<_>>();
+
+        // `buffered`, not `buffer_unordered`, so that the answers come in the order of the
+        // request, which the response keeps.
+        let mut answers = stream::iter(reads).buffered(DESCRIBE_PRODUCERS_CONCURRENCY);
+
+        let mut responses = topics
+            .iter()
+            .map(|topic| {
+                TopicResponse::default()
+                    .name(topic.name.clone())
+                    .partitions(Some(Vec::new()))
+            })
+            .collect::<Vec<_>>();
+
+        let mut partitions = 0;
+        let mut timed_out = Vec::new();
+        let mut failed = Vec::new();
+
+        while let Some((topic_index, partition_index, described)) = answers.next().await {
+            let topic = &topics[topic_index].name;
+            let partition = PartitionResponse::default().partition_index(partition_index);
+            partitions += 1;
+
+            let partition = match described {
+                Described::InvalidTopic => partition
+                    .error_code(ErrorCode::InvalidTopicException.into())
+                    .active_producers(Some([].into())),
+
+                Described::Read(Ok(Ok(producers))) => partition
                     .error_code(ErrorCode::None.into())
                     .active_producers(Some(producers)),
-                None,
-            ),
 
-            Err(err) => {
-                // Each partition is at `debug!`, and `serve` writes one line per request: an
-                // engine that keeps no producer state fails every partition of every request.
-                debug!(
-                    ?err,
-                    topic, partition_index, "the producers could not be described"
-                );
+                Described::Read(Ok(Err(error))) => {
+                    let topition = Topition::new(topic, partition_index);
+                    let error_code = storage_error_code(&error);
 
-                (
+                    // Each partition is at `debug!`, and one line per request follows the loop:
+                    // an engine that keeps no producer state fails every partition of every
+                    // request.
+                    debug!(?error, ?topition, ?error_code, "describe producers");
+
+                    failed.push((topition, error));
+
                     partition
-                        .error_code(storage_error_code(&err).into())
-                        .active_producers(Some([].into())),
-                    Some((topic.to_owned(), partition_index, err)),
-                )
-            }
-        }
-    }
+                        .error_code(error_code.into())
+                        .active_producers(Some([].into()))
+                }
 
-    async fn describe_topic(&self, topic: &TopicRequest) -> (TopicResponse, Vec<Failure>) {
-        let mut partitions = Vec::new();
-        let mut failures = Vec::new();
+                Described::Read(Err(reason)) => {
+                    timed_out.push((Topition::new(topic, partition_index), reason));
 
-        for partition_index in topic.partition_indexes.as_deref().unwrap_or_default() {
-            partitions.push(if is_valid_topic_name(&topic.name) {
-                let (partition, failure) =
-                    self.describe_partition(&topic.name, *partition_index).await;
-                failures.extend(failure);
-                partition
-            } else {
-                PartitionResponse::default()
-                    .partition_index(*partition_index)
-                    .error_code(ErrorCode::InvalidTopicException.into())
-                    .active_producers(Some([].into()))
-            });
+                    partition
+                        .error_code(ErrorCode::RequestTimedOut.into())
+                        .active_producers(Some([].into()))
+                }
+            };
+
+            responses[topic_index]
+                .partitions
+                .get_or_insert_default()
+                .push(partition);
         }
 
-        (
-            TopicResponse::default()
-                .name(topic.name.clone())
-                .partitions(Some(partitions)),
-            failures,
-        )
+        if !timed_out.is_empty() {
+            warn!(
+                deadline = ?DESCRIBE_PRODUCERS_READ_DEADLINE,
+                elapsed = ?started_at.elapsed(),
+                timed_out = timed_out.len(),
+                partitions,
+                sample = ?&timed_out[..timed_out.len().min(PARTITION_SAMPLE)],
+                "describe producers answered REQUEST_TIMED_OUT for partitions unread at the deadline"
+            );
+        }
+
+        if let Some((_, first_error)) = failed.first() {
+            warn!(
+                failed = failed.len(),
+                partitions,
+                sample = ?failed
+                    .iter()
+                    .take(PARTITION_SAMPLE)
+                    .map(|(topition, _)| topition)
+                    .collect::<Vec<_>>(),
+                ?first_error,
+                "describe producers answered an error for partitions whose producers could not be read"
+            );
+        }
+
+        responses
     }
 }
 
@@ -130,31 +222,12 @@ where
     async fn serve(&self, input: I) -> Result<Self::Output, Self::Error> {
         let input = input.into();
 
-        let mut topics = Vec::new();
-        let mut failures = Vec::new();
-
-        for topic in input.request.topics.as_deref().unwrap_or_default() {
-            let (response, failed) = self.describe_topic(topic).await;
-            topics.push(response);
-            failures.extend(failed);
-        }
-
-        if let Some((_, _, first_error)) = failures.first() {
-            warn!(
-                failed = failures.len(),
-                sample = ?failures
-                    .iter()
-                    .take(PARTITION_SAMPLE)
-                    .map(|(topic, partition, _)| (topic.as_str(), *partition))
-                    .collect::<Vec<_>>(),
-                ?first_error,
-                "describe producers answered an error for partitions whose producers could not be read"
-            );
-        }
-
         Ok(DescribeProducersResponse::default()
             .throttle_time_ms(0)
-            .topics(Some(topics)))
+            .topics(Some(
+                self.describe_producers(input.request.topics.as_deref().unwrap_or_default())
+                    .await,
+            )))
     }
 }
 
@@ -166,12 +239,18 @@ mod tests {
     };
     use rama::{Service as _, extensions::Extensions};
 
-    use std::{assert_matches, sync::Arc};
+    use std::{
+        assert_matches,
+        future::pending,
+        sync::{Arc, Mutex},
+    };
+    use tokio::time::Instant;
 
     use rama::Layer as _;
     use tokio_util::sync::CancellationToken;
 
-    use super::DescribeProducersService;
+    use super::{DESCRIBE_PRODUCERS_CONCURRENCY, DescribeProducersService};
+    use crate::service::read_deadline::DESCRIBE_PRODUCERS_READ_DEADLINE;
     use crate::{
         ByteLimit, ChannelRequestLayer, Error, LatencyIntroducingStorage, ProduceRequestBatcher,
         RequestChannelService, RequestStorageService, Result, SemaphoreProxy, Storage, Topition,
@@ -227,6 +306,54 @@ mod tests {
                 ("t", 0) => Ok(vec![producer()]),
                 ("t", 2) => Ok(vec![]),
                 _ => Err(Error::Api(ErrorCode::UnknownTopicOrPartition)),
+            }
+        }
+    });
+
+    /// An engine that never answers for partition 1, and answers the other partitions of topic `t`
+    /// with a producer. It records the partitions that it was asked about.
+    #[derive(Clone, Debug, Default)]
+    struct Stalling {
+        asked: Arc<Mutex<Vec<i32>>>,
+    }
+
+    storage_double!(Stalling {
+        async fn fetch(
+            &self,
+            _topition: &Topition,
+            _offset: i64,
+            _min_bytes: u32,
+            _limit: ByteLimit,
+            _isolation_level: IsolationLevel,
+            _fetched_sender: FetchedSender,
+        ) -> Result<ReadEnd> {
+            unimplemented!()
+        }
+
+        async fn offset_stage(&self, _topition: &Topition) -> Result<OffsetStage> {
+            unimplemented!()
+        }
+
+        async fn metadata(&self, _topics: Option<&[TopicId]>) -> Result<MetadataResponse> {
+            unimplemented!()
+        }
+
+        async fn aborted_transactions(
+            &self,
+            _topition: &Topition,
+            _offset: i64,
+            _last_stable_offset: i64,
+        ) -> Result<Vec<AbortedTransaction>> {
+            unimplemented!()
+        }
+
+        async fn describe_producers(&self, topition: &Topition) -> Result<Vec<ProducerState>> {
+            self.asked.lock().unwrap().push(topition.partition());
+
+            if topition.partition() == 1 {
+                pending().await
+            } else {
+                Ok(vec![producer()])
             }
         }
     });
@@ -436,6 +563,70 @@ mod tests {
 
         cancellation.cancel();
         let _ = server.await;
+
+        Ok(())
+    }
+
+    fn answered(response: &nisshi_sans_io::DescribeProducersResponse) -> Vec<(i32, i16)> {
+        response
+            .topics
+            .iter()
+            .flatten()
+            .flat_map(|topic| topic.partitions.iter().flatten())
+            .map(|partition| (partition.partition_index, partition.error_code))
+            .collect()
+    }
+
+    /// A partition that is slow in storage answers `REQUEST_TIMED_OUT` at the deadline, and the
+    /// partitions either side of it get their producers.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_partition_times_out_alone() -> Result<()> {
+        let started_at = Instant::now();
+
+        let response = DescribeProducersService {
+            storage: Stalling::default(),
+        }
+        .serve(request(&[("t", &[0, 1, 2])]))
+        .await?;
+
+        assert_eq!(DESCRIBE_PRODUCERS_READ_DEADLINE, started_at.elapsed());
+        assert_eq!(
+            vec![
+                (0, i16::from(ErrorCode::None)),
+                (1, i16::from(ErrorCode::RequestTimedOut)),
+                (2, i16::from(ErrorCode::None)),
+            ],
+            answered(&response)
+        );
+
+        Ok(())
+    }
+
+    /// At most `DESCRIBE_PRODUCERS_CONCURRENCY` partitions are read at once, and a partition that
+    /// has not started at the deadline is never sent to storage.
+    #[tokio::test(start_paused = true)]
+    async fn partitions_not_started_at_the_deadline_are_not_read() -> Result<()> {
+        let storage = Stalling::default();
+
+        // Every partition is 1, which stalls, so each read that starts holds its place until the
+        // deadline.
+        let partitions = vec![1; DESCRIBE_PRODUCERS_CONCURRENCY + 2];
+
+        let response = DescribeProducersService {
+            storage: storage.clone(),
+        }
+        .serve(request(&[("t", &partitions)]))
+        .await?;
+
+        assert!(
+            answered(&response)
+                .iter()
+                .all(|(_, error_code)| *error_code == i16::from(ErrorCode::RequestTimedOut))
+        );
+        assert_eq!(
+            DESCRIBE_PRODUCERS_CONCURRENCY,
+            storage.asked.lock().unwrap().len()
+        );
 
         Ok(())
     }

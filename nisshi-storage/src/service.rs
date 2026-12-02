@@ -80,7 +80,7 @@ pub use describe_acls::DescribeAclsService;
 pub use describe_cluster::DescribeClusterService;
 pub use describe_configs::DescribeConfigsService;
 pub use describe_groups::{DescribeGroupsService, describe_groups_response};
-pub use describe_producers::DescribeProducersService;
+pub use describe_producers::{DESCRIBE_PRODUCERS_CONCURRENCY, DescribeProducersService};
 pub use describe_topic_partitions::DescribeTopicPartitionsService;
 pub use describe_user_scram_credentials::DescribeUserScramCredentialsService;
 pub use fetch::{
