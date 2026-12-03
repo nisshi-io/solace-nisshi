@@ -63,6 +63,7 @@ nisshi_storage_integration_test::storage_integration_tests! {
         group_cache_miss,
         new_cg,
         rebalance_timing,
+        scram_iteration_counts,
         offset_commit_fence,
         offset_commit_v1_timestamp,
         offset_fetch_commit_metadata,
