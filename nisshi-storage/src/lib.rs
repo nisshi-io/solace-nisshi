@@ -3509,6 +3509,9 @@ impl<N, C, A, S> Builder<N, C, A, S> {
         }
     }
 
+    /// Adds `factory` to the factories that this builder's [`build`](Builder::build) chooses from.
+    /// `build` uses the first added factory whose scheme matches the scheme of the storage URL. It
+    /// fails if it reaches a factory whose scheme does not compile.
     pub fn with_factory(&mut self, factory: ArcDynStorageFactory) {
         self.factories.push(factory);
     }
@@ -3530,16 +3533,18 @@ impl From<Builder<i32, String, Url, Url>> for StorageFactoryConfiguration {
 
 impl Builder<i32, String, Url, Url> {
     pub async fn build(self) -> Result<ArcDynStorage> {
-        let Some(factory) = self
-            .factories
-            .iter()
-            .find(|factory| {
-                factory
-                    .scheme()
-                    .is_ok_and(|scheme| scheme.is_match(self.storage.scheme()))
-            })
-            .cloned()
-        else {
+        let mut matched = None;
+
+        // The build fails on a factory whose scheme does not compile, instead of skipping it. A
+        // skipped factory would let a later one take its scheme, and nothing would report why.
+        for factory in &self.factories {
+            if factory.scheme()?.is_match(self.storage.scheme()) {
+                matched = Some(factory.clone());
+                break;
+            }
+        }
+
+        let Some(factory) = matched else {
             return Err(Error::NoEngineForScheme {
                 scheme: self.storage.scheme().into(),
                 storage: redact_url(&self.storage).to_string(),

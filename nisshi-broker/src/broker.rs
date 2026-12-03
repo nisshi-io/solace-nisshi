@@ -41,8 +41,8 @@ use nisshi_schema::{
 };
 use nisshi_service::{PeerAddressExtension, ProgressBarExtension, ShutdownExtension};
 use nisshi_storage::{
-    ArcDynStorage, AutoCreateRefusals, BrokerRegistrationRequest, KnownTopics, Storage,
-    StorageContainer, TopicCreationConfig, wait_for_detached_writes,
+    ArcDynStorage, ArcDynStorageFactory, AutoCreateRefusals, BrokerRegistrationRequest,
+    KnownTopics, Storage, StorageContainer, TopicCreationConfig, wait_for_detached_writes,
 };
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use rama::{Service, ServiceInput, extensions::Extensions, tcp::TcpStream};
@@ -77,8 +77,7 @@ use uuid::Uuid;
 /// connects and never speaks, much like Kafka's `connections.max.idle.ms`.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a broker that shuts down waits for its connections to answer the requests that
-/// they hold, and then for the produce writes that run on after their request, unless
+/// The shutdown grace that a broker uses unless [`Builder::shutdown_grace`] or
 /// [`Broker::with_shutdown_grace`] sets another value.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -417,10 +416,8 @@ where
         )
     }
 
-    /// Returns the broker with the given cancellation token: cancelling it starts the broker's
-    /// shutdown.
-    ///
-    /// The token replaces the one that the broker had. It does not stop the broker's storage.
+    /// Returns the broker with the given cancellation token, as [`Builder::cancellation`]
+    /// describes. The token replaces the one that the broker had.
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self {
         Self {
             cancellation,
@@ -436,13 +433,8 @@ where
         self.connection_drain.clone()
     }
 
-    /// Returns the broker with the given shutdown grace: how long a broker that shuts down
-    /// waits for its connections to answer the requests that they hold, before it aborts them.
-    /// The produce writes that run on after their request get what is left of the same grace
-    /// once the connections have ended, and a write that still runs then is left running.
-    ///
-    /// The default is [`DEFAULT_SHUTDOWN_GRACE`]. An interrupt signal to [`Self::main`] ends the
-    /// grace at once.
+    /// Returns the broker with the given shutdown grace, as [`Builder::shutdown_grace`]
+    /// describes.
     pub fn with_shutdown_grace(self, shutdown_grace: Duration) -> Self {
         Self {
             shutdown_grace,
@@ -1011,6 +1003,71 @@ where
     }
 }
 
+/// Builds a [`Broker`] from its settings.
+///
+/// The broker's storage engine comes from a storage factory whose scheme matches the scheme of
+/// the storage URL. [`Builder::with_factory`] says how the builder chooses among the caller's
+/// factories and Nisshi's own. [`Builder::build`] fails if no factory matches.
+///
+/// A program that embeds the broker with a storage engine of its own adds the engine's factory,
+/// and names the factory's scheme in the storage URL:
+///
+/// ```
+/// use std::{fmt, sync::Arc};
+///
+/// use async_trait::async_trait;
+/// use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
+/// use nisshi_storage::{
+///     ArcDynStorage, Result, StorageCapabilities, StorageFactory, StorageFactoryConfiguration,
+/// };
+/// use regex::Regex;
+/// use url::Url;
+/// use uuid::Uuid;
+///
+/// /// The storage factory of the program's own engine, for `embedded://`.
+/// #[derive(Debug)]
+/// struct EmbeddedFactory;
+///
+/// impl fmt::Display for EmbeddedFactory {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         f.write_str("embedded (embedded://)")
+///     }
+/// }
+///
+/// #[async_trait]
+/// impl StorageFactory for EmbeddedFactory {
+///     fn scheme(&self) -> Result<Regex> {
+///         Regex::new("^embedded$").map_err(Into::into)
+///     }
+///
+///     fn capabilities(&self) -> StorageCapabilities {
+///         StorageCapabilities::default()
+///     }
+///
+///     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
+///         // This example builds the null engine in place of a custom engine.
+///         nisshi_storage_null::EngineFactory.build(configuration).await
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> anyhow::Result<()> {
+/// let listener = Url::parse("tcp://127.0.0.1:9092")?;
+///
+/// let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+///     .with_factory(Arc::new(EmbeddedFactory))
+///     .node_id(NODE_ID)
+///     .cluster_id("embedded")
+///     .incarnation_id(Uuid::now_v7())
+///     .advertised_listener(listener.clone())
+///     .storage(Url::parse("embedded://")?)
+///     .listener(listener)
+///     .silent(true)
+///     .build()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Builder<N, C, I, A, S, L> {
     node_id: N,
@@ -1036,7 +1093,9 @@ struct Settings {
     group_coordinator: GroupCoordinatorConfig,
     topic_creation: TopicCreationConfig,
     extend_routes: Option<ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>>,
+    factories: Vec<ArcDynStorageFactory>,
     cancellation: CancellationToken,
+    shutdown_grace: Option<Duration>,
 }
 
 type PhantomBuilder = Builder<
@@ -1187,6 +1246,43 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
         self.settings.extend_routes = Some(extend_routes);
         self
     }
+
+    /// Returns this builder with `factory` added to its storage factories.
+    ///
+    /// The first factory whose scheme matches the storage URL builds the engine. The builder tries
+    /// the caller's factories in the order added, then Nisshi's own. [`Builder::build`] fails if it
+    /// reaches a factory whose scheme does not compile.
+    pub fn with_factory(mut self, factory: ArcDynStorageFactory) -> Self {
+        self.settings.factories.push(factory);
+        self
+    }
+
+    /// Returns this builder with the given cancellation token: cancelling it starts the shutdown
+    /// of the broker that the builder builds.
+    ///
+    /// [`Broker::run`] and [`Broker::main`] stop the broker's storage when they return, so that the
+    /// storage keeps serving the connections while they drain.
+    pub fn cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.settings.cancellation = cancellation;
+        self
+    }
+
+    /// Returns this builder with the given shutdown grace: how long the broker waits for its work
+    /// in progress to finish once it starts to shut down.
+    ///
+    /// The broker first waits for its connections to answer the requests that they hold. When the
+    /// grace ends, it aborts each connection that is still open. It then waits for the produce
+    /// writes that run in tasks of their own, for whatever remains of the same grace. Such a write
+    /// keeps running after its request has answered or its connection has closed. The process
+    /// tracks these writes, so the wait covers the writes of every broker in it. When the grace
+    /// ends, the broker stops waiting and leaves any unfinished write running.
+    ///
+    /// The default is [`DEFAULT_SHUTDOWN_GRACE`]. An interrupt signal to [`Broker::main`] ends the
+    /// grace at once.
+    pub fn shutdown_grace(mut self, shutdown_grace: Duration) -> Self {
+        self.settings.shutdown_grace = Some(shutdown_grace);
+        self
+    }
 }
 
 impl Builder<i32, String, Uuid, Url, Url, Url> {
@@ -1204,6 +1300,13 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
 
         let builder = {
             let mut builder = StorageContainer::builder();
+
+            // A caller's factory takes precedence over Nisshi's own for the same scheme. The
+            // storage builder uses the first factory whose scheme matches, so the caller's
+            // factories go in first.
+            for factory in self.settings.factories {
+                builder.with_factory(factory);
+            }
 
             builder.with_factory(Arc::new(nisshi_storage_null::EngineFactory));
 
@@ -1284,7 +1387,10 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             storage_engine,
             cancellation: self.settings.cancellation,
             connection_drain: ConnectionDrain::new(),
-            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            shutdown_grace: self
+                .settings
+                .shutdown_grace
+                .unwrap_or(DEFAULT_SHUTDOWN_GRACE),
             shutdown_deadline: CancellationToken::new(),
             storage_cancellation,
             meter_provider,

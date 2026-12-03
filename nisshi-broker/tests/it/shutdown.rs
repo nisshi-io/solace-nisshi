@@ -62,6 +62,8 @@ async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<Running
     let token = CancellationToken::new();
 
     let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+        .cancellation(token.clone())
+        .shutdown_grace(shutdown_grace)
         .node_id(NODE_ID)
         .cluster_id(format!("shutdown-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())
@@ -70,9 +72,7 @@ async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<Running
         .listener(listener)
         .silent(true)
         .build()
-        .await?
-        .with_cancellation(token.clone())
-        .with_shutdown_grace(shutdown_grace);
+        .await?;
 
     let connection_drain = broker.connection_drain();
     let run = tokio::spawn(broker.run(Instant::now()));
