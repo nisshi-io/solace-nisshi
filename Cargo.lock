@@ -6040,6 +6040,7 @@ dependencies = [
  "tokio-util",
  "traceforge",
  "tracing",
+ "tracing-core",
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",

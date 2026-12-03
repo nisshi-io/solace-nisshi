@@ -97,11 +97,9 @@ fn log_writer(to_stderr: bool) -> BoxMakeWriter {
     }
 }
 
-/// The text-format log layer, before the log filter is applied.
+/// Formats text log events with their span names and fields.
 ///
-/// Prints an event's span name and fields, and no span lifecycle line. A new, enter, exit or
-/// close line carries the span's own level, so an `error_span!` would log at ERROR on a healthy
-/// broker, where an alert on ERROR fires.
+/// Spans emit no lifecycle lines at any level.
 fn text_layer<S>(writer: BoxMakeWriter) -> fmt::Layer<S, DefaultFields, Format<Full>, BoxMakeWriter>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -150,11 +148,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
     use tracing::{
-        Metadata,
-        callsite::{DefaultCallsite, Identifier},
-        error, error_span,
-        field::FieldSet,
-        metadata::Kind,
+        Metadata, callsite::DefaultCallsite, error, error_span, field::FieldSet, metadata::Kind,
     };
 
     /// A log writer that keeps what the layer writes, so a test can read it.
@@ -183,8 +177,8 @@ mod tests {
         }
     }
 
-    /// A `'static` event metadata with the given target and level, built as the `event!`
-    /// macros build theirs. Nothing registers its callsite, so no process-wide state changes.
+    /// Metadata for an event with the given target and level. The filter reads only those two,
+    /// so the location fields are empty. The callsite stays unregistered.
     macro_rules! metadata {
         ($target:expr, $level:expr) => {{
             static META: Metadata<'static> = Metadata::new(
@@ -194,7 +188,7 @@ mod tests {
                 None,
                 None,
                 None,
-                FieldSet::new(&[], Identifier(&CALLSITE)),
+                FieldSet::new(&[], tracing_core::identify_callsite!(&CALLSITE)),
                 Kind::EVENT,
             );
             static CALLSITE: DefaultCallsite = DefaultCallsite::new(&META);
@@ -207,11 +201,9 @@ mod tests {
     /// Whether a subscriber filtered by `rust_log` enables `meta`, without reading or changing
     /// the process environment.
     ///
-    /// This asks `Subscriber::register_callsite` and not `enabled!`. `enabled!` caches an
-    /// interest on its callsite, shared by every thread, and combines the interest of every
-    /// live dispatcher in the process. A test that holds another dispatcher, in this module or
-    /// not, then turns a `false` into a `true`. The `EnvFilter` here has no span directive and
-    /// `filter_fn` reads only metadata, so the answer is always or never, never sometimes.
+    /// Direct registration gives this subscriber's interest independently of the callsite cache,
+    /// which combines interest from all live dispatchers. Without a span or field directive,
+    /// the filter can decide from metadata alone and returns an always or never interest.
     fn enables(rust_log: Option<&str>, meta: &'static Metadata<'static>) -> Result<bool> {
         let subscriber = tracing_subscriber::registry().with(
             fmt::layer()
@@ -219,7 +211,10 @@ mod tests {
                 .with_filter(log_filter_from(rust_log)?),
         );
         let interest = Subscriber::register_callsite(&subscriber, meta);
-        assert!(!interest.is_sometimes(), "{rust_log:?} {meta:?}");
+        assert!(
+            !interest.is_sometimes(),
+            "filter {rust_log:?} gave a sometimes interest for {meta:?}: a span or field directive needs a dispatcher-based check"
+        );
         Ok(interest.is_always())
     }
 
