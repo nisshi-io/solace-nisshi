@@ -35,8 +35,10 @@ use tokio::{
 };
 
 use crate::{
-    common::{alphanumeric_string, init_tracing, wire::round_trip},
-    fetch_wire::create_topic,
+    common::{
+        alphanumeric_string, init_tracing,
+        wire::{create_topic, round_trip},
+    },
     shutdown::run_broker,
 };
 

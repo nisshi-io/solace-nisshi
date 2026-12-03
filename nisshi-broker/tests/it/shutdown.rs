@@ -35,7 +35,10 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::{init_tracing, wire::free_port};
+use crate::common::{
+    init_tracing,
+    wire::{free_port, stuck_connection, wait_until_listening},
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -74,15 +77,7 @@ async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<Running
     let connection_drain = broker.connection_drain();
     let run = tokio::spawn(broker.run(Instant::now()));
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
-            Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
-        }
-    }
+    wait_until_listening(addr).await?;
 
     Ok(RunningBroker {
         addr,
@@ -90,19 +85,6 @@ async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<Running
         connection_drain,
         run,
     })
-}
-
-/// Opens a connection that holds a request in progress: the client sends the first byte of a
-/// size prefix and nothing more, so the broker waits for the rest until its I/O idle timeout.
-pub(crate) async fn stuck_connection(addr: SocketAddr) -> Result<TcpStream> {
-    let mut client = TcpStream::connect(addr).await?;
-    client.write_all(&[0]).await?;
-
-    // Gives the broker time to read the byte, so that the request has started to arrive when
-    // the test cancels the token.
-    sleep(Duration::from_millis(100)).await;
-
-    Ok(client)
 }
 
 #[tokio::test]
