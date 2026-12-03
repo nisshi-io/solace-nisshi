@@ -20,31 +20,28 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{Context as _, Result, anyhow};
-use bytes::Bytes;
+use anyhow::{Context as _, Result};
 use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
 use nisshi_sans_io::{
-    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, Frame, Header, MetadataRequest,
-    MetadataResponse,
+    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, MetadataRequest, MetadataResponse,
 };
 use nisshi_storage::ArcDynStorage;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
-    time::{Instant, sleep, timeout},
+    time::{Instant, timeout},
 };
 use tracing::debug;
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::{init_tracing, lite_url};
+use crate::common::{
+    init_tracing, lite_url,
+    wire::{round_trip, wait_until_listening},
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Largest response the test client will read; anything bigger is not a
-/// Kafka frame.
-const MAXIMUM_RESPONSE: usize = 16 * 1024 * 1024;
 
 struct RunningBroker {
     handle: JoinHandle<()>,
@@ -91,56 +88,9 @@ async fn spawn_authenticating_broker() -> Result<RunningBroker> {
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
-            Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
-        }
-    }
+    wait_until_listening(addr).await?;
 
     Ok(RunningBroker { handle, addr })
-}
-
-/// Send one Kafka request frame and read back the response frame.
-async fn round_trip<S>(
-    stream: &mut S,
-    api_key: i16,
-    api_version: i16,
-    correlation_id: i32,
-    body: Body,
-) -> Result<Frame>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let request = Frame::request(
-        Header::Request {
-            api_key,
-            api_version,
-            correlation_id,
-            client_id: Some(env!("CARGO_PKG_NAME").into()),
-        },
-        body,
-    )?;
-
-    stream.write_all(&request).await?;
-    stream.flush().await?;
-
-    let mut size = [0u8; 4];
-    _ = stream.read_exact(&mut size).await?;
-
-    let length = usize::try_from(i32::from_be_bytes(size))
-        .ok()
-        .filter(|length| *length <= MAXIMUM_RESPONSE)
-        .ok_or_else(|| anyhow!("not a kafka frame length prefix: {size:02x?}"))?;
-
-    let mut buffer = vec![0u8; length + size.len()];
-    buffer[..size.len()].copy_from_slice(&size);
-    _ = stream.read_exact(&mut buffer[size.len()..]).await?;
-
-    Frame::response_from_bytes(Bytes::from(buffer), api_key, api_version).map_err(Into::into)
 }
 
 async fn api_versions<S>(stream: &mut S) -> Result<ApiVersionsResponse>
