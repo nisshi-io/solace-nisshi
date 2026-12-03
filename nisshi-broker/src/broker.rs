@@ -1019,6 +1019,13 @@ pub struct Builder<N, C, I, A, S, L> {
     advertised_listener: A,
     storage: S,
     listener: L,
+    settings: Settings,
+}
+
+/// The settings of a [`Builder`] whose types do not change with the builder's type. A setter
+/// that changes the builder's type carries them over as one value.
+#[derive(Clone, Debug, Default)]
+struct Settings {
     otlp_endpoint_url: Option<Url>,
     schema_registry: Option<Registry>,
     lake_house: Option<House>,
@@ -1029,7 +1036,6 @@ pub struct Builder<N, C, I, A, S, L> {
     group_coordinator: GroupCoordinatorConfig,
     topic_creation: TopicCreationConfig,
     extend_routes: Option<ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>>,
-
     cancellation: CancellationToken,
 }
 
@@ -1051,17 +1057,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1073,18 +1069,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1096,18 +1081,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1122,18 +1096,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: advertised_listener.into(),
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1147,18 +1110,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1172,96 +1124,75 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
-    pub fn schema_registry(self, schema_registry: Option<Registry>) -> Self {
-        Self {
-            schema_registry,
-            ..self
-        }
+    pub fn schema_registry(mut self, schema_registry: Option<Registry>) -> Self {
+        self.settings.schema_registry = schema_registry;
+        self
     }
 
-    pub fn lake_house(self, lake_house: Option<House>) -> Self {
+    pub fn lake_house(mut self, lake_house: Option<House>) -> Self {
         _ = lake_house.as_ref().inspect(|lake_house| {
             debug!(lake_house = ?LakeHouseType::from(*lake_house));
         });
 
-        Self { lake_house, ..self }
+        self.settings.lake_house = lake_house;
+        self
     }
 
-    pub fn otlp_endpoint_url(self, otlp_endpoint_url: Option<Url>) -> Self {
-        Self {
-            otlp_endpoint_url,
-            ..self
-        }
+    pub fn otlp_endpoint_url(mut self, otlp_endpoint_url: Option<Url>) -> Self {
+        self.settings.otlp_endpoint_url = otlp_endpoint_url;
+        self
     }
 
-    pub fn authentication(self, authentication: bool) -> Self {
-        Self {
-            authentication,
-            ..self
-        }
+    pub fn authentication(mut self, authentication: bool) -> Self {
+        self.settings.authentication = authentication;
+        self
     }
 
-    pub fn tls_server_config(self, tls_server_config: Option<ServerConfig>) -> Self {
-        Self {
-            tls_server_config,
-            ..self
-        }
+    pub fn tls_server_config(mut self, tls_server_config: Option<ServerConfig>) -> Self {
+        self.settings.tls_server_config = tls_server_config;
+        self
     }
-    pub fn silent(self, silent: bool) -> Self {
-        Self { silent, ..self }
+    pub fn silent(mut self, silent: bool) -> Self {
+        self.settings.silent = silent;
+        self
     }
 
     /// Text that the broker prints to stdout once its listener is bound, before `ready in`,
     /// unless it is silent. A broker that fails to start prints none of it.
-    pub fn banner(self, banner: Option<String>) -> Self {
-        Self { banner, ..self }
+    pub fn banner(mut self, banner: Option<String>) -> Self {
+        self.settings.banner = banner;
+        self
     }
 
-    pub fn group_coordinator(self, group_coordinator: GroupCoordinatorConfig) -> Self {
-        Self {
-            group_coordinator,
-            ..self
-        }
+    pub fn group_coordinator(mut self, group_coordinator: GroupCoordinatorConfig) -> Self {
+        self.settings.group_coordinator = group_coordinator;
+        self
     }
 
-    pub fn topic_creation(self, topic_creation: TopicCreationConfig) -> Self {
-        Self {
-            topic_creation,
-            ..self
-        }
+    pub fn topic_creation(mut self, topic_creation: TopicCreationConfig) -> Self {
+        self.settings.topic_creation = topic_creation;
+        self
     }
 
     /// Returns this builder with the given [`ExtendRoutes`], which changes the routes of the
     /// service that the broker builds for each connection.
     pub fn extend_routes(
-        self,
+        mut self,
         extend_routes: ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>,
     ) -> Self {
-        Self {
-            extend_routes: Some(extend_routes),
-            ..self
-        }
+        self.settings.extend_routes = Some(extend_routes);
+        self
     }
 }
 
 impl Builder<i32, String, Uuid, Url, Url, Url> {
     pub async fn build(self) -> Result<Broker<Controller<ArcDynStorage>, ArcDynStorage>> {
         let meter_provider = self
+            .settings
             .otlp_endpoint_url
             .clone()
             .inspect(|otlp_endpoint_url| debug!(%otlp_endpoint_url))
@@ -1310,19 +1241,19 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             .cluster_id(self.cluster_id.clone())
             .node_id(self.node_id)
             .advertised_listener(self.advertised_listener.clone())
-            .schema_registry(self.schema_registry.clone())
-            .lake_house(self.lake_house.clone())
+            .schema_registry(self.settings.schema_registry.clone())
+            .lake_house(self.settings.lake_house.clone())
             .storage(storage)
             .cancellation(storage_cancellation.clone())
-            .silent(self.silent)
-            .user_credentials_required(self.authentication)
+            .silent(self.settings.silent)
+            .user_credentials_required(self.settings.authentication)
             .build()
             .await
             .map(|storage| Arc::new(storage) as ArcDynStorage)?;
 
-        let groups = Controller::new(storage.clone(), self.group_coordinator);
+        let groups = Controller::new(storage.clone(), self.settings.group_coordinator);
 
-        let sasl_config = if self.authentication {
+        let sasl_config = if self.settings.authentication {
             nisshi_auth::configuration(storage.clone()).map(Some)?
         } else {
             None
@@ -1338,20 +1269,20 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             advertised_listener: self.advertised_listener,
             storage,
             groups,
-            schemas: self.schema_registry,
-            topic_creation: self.topic_creation,
+            schemas: self.settings.schema_registry,
+            topic_creation: self.settings.topic_creation,
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),
-            extend_routes: self.extend_routes,
+            extend_routes: self.settings.extend_routes,
             sasl_config,
-            tls_server_config: self.tls_server_config.map(Arc::new),
+            tls_server_config: self.settings.tls_server_config.map(Arc::new),
 
-            silent: self.silent,
-            banner: self.banner,
+            silent: self.settings.silent,
+            banner: self.settings.banner,
             maintenance_interval: intervals.maintenance,
             transaction_maintenance_interval: intervals.transaction_maintenance,
             storage_engine,
-            cancellation: self.cancellation,
+            cancellation: self.settings.cancellation,
             connection_drain: ConnectionDrain::new(),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             shutdown_deadline: CancellationToken::new(),
