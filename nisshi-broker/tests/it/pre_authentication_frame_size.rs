@@ -58,12 +58,12 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MAXIMUM_RESPONSE: usize = 16 * 1024 * 1024;
 
-const PRINCIPAL: &str = "alice";
+pub(crate) const PRINCIPAL: &str = "alice";
 const PASSWORD: &str = "secret";
 const SASL_API_VERSION: i16 = 1;
 
 /// The SCRAM-SHA-256 credential for [`PRINCIPAL`] with [`PASSWORD`].
-fn credential() -> ScramCredential {
+pub(crate) fn credential() -> ScramCredential {
     ScramCredential {
         salt: Bytes::from_static(&[
             107, 53, 50, 116, 97, 121, 49, 118, 118, 116, 105, 97, 53, 101, 54, 108, 99, 51, 55,
@@ -317,7 +317,8 @@ async fn sasl_authenticate(stream: &mut TcpStream, correlation_id: &mut i32) -> 
     }
 }
 
-async fn authenticate(stream: &mut TcpStream, correlation_id: &mut i32) -> Result<()> {
+/// Logs in as [`PRINCIPAL`] with [`PASSWORD`], over SCRAM-SHA-256.
+pub(crate) async fn authenticate(stream: &mut TcpStream, correlation_id: &mut i32) -> Result<()> {
     sasl_handshake(stream, correlation_id).await?;
     sasl_authenticate(stream, correlation_id).await
 }

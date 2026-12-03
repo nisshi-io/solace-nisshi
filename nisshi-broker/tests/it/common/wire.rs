@@ -35,7 +35,7 @@ use tracing::debug;
 use url::Url;
 use uuid::Uuid;
 
-use super::lite_url;
+use super::{lite_url, memory_storage};
 
 /// Largest response the test client will read; anything bigger is not a
 /// Kafka frame (a TLS alert read as a length prefix decodes to ~350 MiB).
@@ -88,6 +88,52 @@ pub(crate) async fn spawn_broker_with_schemas(schemas: Option<Registry>) -> Resu
     spawn(None, false, Url::parse("memory://")?, schemas).await
 }
 
+/// How a test makes its broker: through [`Broker::builder`], which builds the storage from a URL,
+/// or with [`Broker::new`] over a storage that the test built.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Made {
+    ByBuilder,
+    ByNew,
+}
+
+/// Like [`spawn_broker`], with the broker made as `made` says.
+pub(crate) async fn spawn_broker_made(
+    made: Made,
+    tls: Option<ServerConfig>,
+) -> Result<RunningBroker> {
+    match made {
+        Made::ByBuilder => spawn_broker(tls).await,
+
+        Made::ByNew => {
+            let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
+            let listener = Url::parse(&format!("tcp://{addr}"))?;
+            let cluster_id = format!("wire-{}", Uuid::now_v7());
+            let storage = memory_storage(cluster_id.clone(), NODE_ID).await?;
+
+            let mut broker = Broker::new(
+                NODE_ID,
+                &cluster_id,
+                listener.clone(),
+                listener,
+                storage.clone(),
+                Controller::with_storage(storage)?,
+                Uuid::now_v7(),
+            )
+            .tls_server_config(tls);
+
+            let handle = tokio::spawn(async move {
+                if let Err(err) = broker.serve(Instant::now()).await {
+                    debug!(?err);
+                }
+            });
+
+            wait_until_listening(addr).await?;
+
+            Ok(RunningBroker { handle, addr })
+        }
+    }
+}
+
 /// Like [`spawn_broker_with_authentication`], on the storage at `storage`.
 pub(crate) async fn spawn_broker_on(
     tls: Option<ServerConfig>,
@@ -127,17 +173,23 @@ async fn spawn(
         }
     });
 
+    wait_until_listening(addr).await?;
+
+    Ok(RunningBroker { handle, addr })
+}
+
+/// Waits until a connection to `addr` succeeds, for a broker that binds its listener inside the
+/// task that runs it. Fails after 10 seconds.
+async fn wait_until_listening(addr: SocketAddr) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
 
     loop {
         match TcpStream::connect(addr).await {
-            Ok(_) => break,
+            Ok(_) => return Ok(()),
             Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
             Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
         }
     }
-
-    Ok(RunningBroker { handle, addr })
 }
 
 /// Send one Kafka request frame and read back the response frame, over any byte stream.
