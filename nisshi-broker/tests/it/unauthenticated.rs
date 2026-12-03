@@ -17,6 +17,8 @@
 //! connection closed promptly, the same way `nisshi-broker/tests/it/auth.rs`
 //! proves the error type without ever opening a socket. These tests open a
 //! real socket, so they can show the connection actually closes.
+//!
+//! A client that logs in with a stored credential gets its requests answered.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -25,9 +27,9 @@ use bytes::Bytes;
 use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
 use nisshi_sans_io::{
     ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, Frame, Header, MetadataRequest,
-    MetadataResponse,
+    MetadataResponse, ScramMechanism,
 };
-use nisshi_storage::ArcDynStorage;
+use nisshi_storage::{ArcDynStorage, Storage as _};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -38,7 +40,10 @@ use tracing::debug;
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::{init_tracing, lite_url};
+use crate::{
+    common::{init_tracing, lite_storage, lite_url, wire::Made},
+    pre_authentication_frame_size::{PRINCIPAL, authenticate, credential},
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -64,26 +69,49 @@ async fn free_port() -> Result<u16> {
     Ok(port)
 }
 
-/// A plaintext broker with `--authentication` enabled and no credentials
-/// configured: every client is unauthenticated. The broker refuses
-/// `--authentication` on storage that can't store SCRAM users, so it runs on
-/// SQLite.
-async fn spawn_authenticating_broker() -> Result<RunningBroker> {
+/// A plaintext broker with `--authentication` enabled, made as `made` says, whose storage holds
+/// the credential of [`PRINCIPAL`]. The broker refuses `--authentication` on storage that can't
+/// store SCRAM users, so it runs on SQLite.
+async fn spawn_authenticating_broker(made: Made) -> Result<RunningBroker> {
     let port = free_port().await?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = Url::parse(&format!("tcp://{addr}"))?;
+    let cluster_id = format!("unauthenticated-{}", Uuid::now_v7());
 
-    let mut broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
-        .node_id(NODE_ID)
-        .cluster_id(format!("unauthenticated-{}", Uuid::now_v7()))
-        .incarnation_id(Uuid::now_v7())
-        .advertised_listener(listener.clone())
-        .storage(lite_url().await?)
-        .listener(listener)
-        .authentication(true)
-        .silent(true)
-        .build()
+    // `lite_url` removes this test's database and names it, and `lite_storage` then creates it.
+    // The builder opens the database at `url`, so it reads the credential stored below.
+    let url = lite_url().await?;
+    let storage = lite_storage(cluster_id.clone(), NODE_ID).await?;
+    storage
+        .upsert_user_scram_credential(PRINCIPAL, ScramMechanism::Scram256, credential())
         .await?;
+
+    let mut broker = match made {
+        Made::ByBuilder => {
+            Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+                .node_id(NODE_ID)
+                .cluster_id(cluster_id)
+                .incarnation_id(Uuid::now_v7())
+                .advertised_listener(listener.clone())
+                .storage(url)
+                .listener(listener)
+                .authentication(true)
+                .silent(true)
+                .build()
+                .await?
+        }
+
+        Made::ByNew => Broker::new(
+            NODE_ID,
+            &cluster_id,
+            listener.clone(),
+            listener,
+            storage.clone(),
+            Controller::with_storage(storage)?,
+            Uuid::now_v7(),
+        )
+        .authentication(true)?,
+    };
 
     let handle = tokio::spawn(async move {
         if let Err(err) = broker.serve(Instant::now()).await {
@@ -191,7 +219,7 @@ async fn api_versions_exempt_before_authentication() -> Result<()> {
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
-        let broker = spawn_authenticating_broker().await?;
+        let broker = spawn_authenticating_broker(Made::ByBuilder).await?;
 
         let mut stream = TcpStream::connect(broker.addr).await?;
         let response = api_versions(&mut stream).await?;
@@ -206,15 +234,24 @@ async fn api_versions_exempt_before_authentication() -> Result<()> {
     .await?
 }
 
+#[tokio::test]
+async fn request_before_authentication_closes_connection_made_by_builder() -> Result<()> {
+    request_before_authentication_closes_connection(Made::ByBuilder).await
+}
+
+#[tokio::test]
+async fn request_before_authentication_closes_connection_made_by_new() -> Result<()> {
+    request_before_authentication_closes_connection(Made::ByNew).await
+}
+
 /// A request other than `ApiVersions`/`SaslHandshake`/`SaslAuthenticate`,
 /// sent before any SASL exchange, must close the connection promptly rather
 /// than hang.
-#[tokio::test]
-async fn request_before_authentication_closes_connection() -> Result<()> {
+async fn request_before_authentication_closes_connection(made: Made) -> Result<()> {
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
-        let broker = spawn_authenticating_broker().await?;
+        let broker = spawn_authenticating_broker(made).await?;
 
         let mut stream = TcpStream::connect(broker.addr).await?;
         let outcome = metadata(&mut stream).await;
@@ -230,6 +267,38 @@ async fn request_before_authentication_closes_connection() -> Result<()> {
             .await
             .context("a later connection must still be served")?;
         assert!(!response.api_keys.unwrap_or_default().is_empty());
+
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn request_after_authentication_is_answered_made_by_builder() -> Result<()> {
+    request_after_authentication_is_answered(Made::ByBuilder).await
+}
+
+#[tokio::test]
+async fn request_after_authentication_is_answered_made_by_new() -> Result<()> {
+    request_after_authentication_is_answered(Made::ByNew).await
+}
+
+/// A client that logs in with a stored credential gets an answer to a request that needs
+/// authentication.
+async fn request_after_authentication_is_answered(made: Made) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    timeout(TEST_TIMEOUT, async {
+        let broker = spawn_authenticating_broker(made).await?;
+
+        let mut stream = TcpStream::connect(broker.addr).await?;
+        let mut correlation_id = 0;
+        authenticate(&mut stream, &mut correlation_id)
+            .await
+            .context("login with the stored credential failed")?;
+
+        let response = metadata(&mut stream).await?;
+        assert_eq!(Some(NODE_ID), response.controller_id);
 
         Ok(())
     })

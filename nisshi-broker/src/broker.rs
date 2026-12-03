@@ -389,6 +389,32 @@ where
         Self { schemas, ..self }
     }
 
+    /// Returns this broker with the given TLS server config: with `Some`, the broker serves each
+    /// connection over TLS, and with `None`, over plain TCP.
+    pub fn tls_server_config(self, tls_server_config: Option<ServerConfig>) -> Self {
+        Self {
+            tls_server_config: tls_server_config.map(Arc::new),
+            ..self
+        }
+    }
+
+    /// Returns this broker with authentication on or off. When on, a client must log in before
+    /// the broker serves its other requests.
+    ///
+    /// Returns [`Error::Auth`] if the configuration fails to build.
+    pub fn authentication(self, authentication: bool) -> Result<Self> {
+        let sasl_config = if authentication {
+            Some(nisshi_auth::configuration(self.storage.clone())?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            sasl_config,
+            ..self
+        })
+    }
+
     pub fn builder() -> PhantomBuilder {
         Builder::default()
     }

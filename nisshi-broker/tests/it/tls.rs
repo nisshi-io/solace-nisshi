@@ -43,7 +43,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::common::{
     init_tracing,
-    wire::{round_trip, spawn_broker},
+    wire::{Made, round_trip, spawn_broker, spawn_broker_made},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -163,16 +163,25 @@ async fn plaintext_listener_without_tls() -> Result<()> {
     .await?
 }
 
+#[tokio::test]
+async fn tls_handshake_and_kafka_request_made_by_builder() -> Result<()> {
+    tls_handshake_and_kafka_request(Made::ByBuilder).await
+}
+
+#[tokio::test]
+async fn tls_handshake_and_kafka_request_made_by_new() -> Result<()> {
+    tls_handshake_and_kafka_request(Made::ByNew).await
+}
+
 /// With a TLS configuration a TLS client completes the handshake and Kafka
 /// requests are served over the encrypted stream.
-#[tokio::test]
-async fn tls_handshake_and_kafka_request() -> Result<()> {
+async fn tls_handshake_and_kafka_request(made: Made) -> Result<()> {
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
         let certified = certified_key()?;
         let server = server_config_from_pem(&certified.cert, &certified.key)?;
-        let broker = spawn_broker(Some(server)).await?;
+        let broker = spawn_broker_made(made, Some(server)).await?;
 
         let connector = TlsConnector::from(Arc::new(client_config_trusting(&certified.cert)?));
         let tcp = TcpStream::connect(broker.addr).await?;
