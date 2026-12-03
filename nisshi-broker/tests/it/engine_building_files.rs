@@ -111,7 +111,6 @@ const NOT_YET_MOVED: &[&str] = &[
     "retention_bytes",
     "retention_ms",
     "storage_alter_user_scram_credentials",
-    "storage_alter_user_scram_credentials_iterations",
     "storage_describe_cluster",
     "storage_describe_configs",
     "storage_list_offsets",

@@ -22,7 +22,8 @@ use std::{env, io, process::Command};
 
 // The in-memory engine answers a DeleteGroups request for a group that it never stored with
 // `NONE`, because deleting an absent object store key succeeds, so it leaves out the cases that
-// check Kafka's `GROUP_ID_NOT_FOUND`.
+// check Kafka's `GROUP_ID_NOT_FOUND`. It also does not store SCRAM credentials, and answers each
+// change with `UNSUPPORTED_VERSION`, so it leaves out the cases that store a credential.
 #[cfg(feature = "dynostore")]
 nisshi_storage_integration_test::storage_integration_tests! {
     engine: in_memory,
@@ -70,6 +71,9 @@ nisshi_storage_integration_test::storage_integration_tests! {
 // and files on Turso, so the list records no known failure. When a file passes on Turso, remove
 // its name.
 //
+// The exception is `not_on_turso`: Turso does not store SCRAM credentials, and answers each
+// change with `UNSUPPORTED_VERSION`, so it leaves out the cases that store a credential.
+//
 // [#866]: https://github.com/nisshi-io/solace-nisshi/issues/866
 #[cfg(feature = "turso")]
 nisshi_storage_integration_test::storage_integration_tests! {
@@ -77,6 +81,7 @@ nisshi_storage_integration_test::storage_integration_tests! {
     storage: crate::common::turso_storage,
     before_each: crate::common::init_tracing,
     without: [
+        not_on_turso,
         cg_dynamic,
         consumer_group_describe,
         describe_groups,
@@ -111,17 +116,17 @@ const TEST_FLOORS: &[TestFloor] = &[
     #[cfg(feature = "dynostore")]
     TestFloor {
         engine: "in_memory",
-        minimum_tests: 101,
+        minimum_tests: 103,
     },
     #[cfg(feature = "libsql")]
     TestFloor {
         engine: "lite",
-        minimum_tests: 106,
+        minimum_tests: 115,
     },
     #[cfg(feature = "postgres")]
     TestFloor {
         engine: "pg",
-        minimum_tests: 106,
+        minimum_tests: 115,
     },
     #[cfg(feature = "slatedb")]
     TestFloor {
@@ -131,7 +136,7 @@ const TEST_FLOORS: &[TestFloor] = &[
     #[cfg(feature = "turso")]
     TestFloor {
         engine: "turso",
-        minimum_tests: 37,
+        minimum_tests: 39,
     },
 ];
 

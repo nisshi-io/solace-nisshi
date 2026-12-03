@@ -57,6 +57,7 @@ pub mod offset;
 pub mod producer_id;
 pub mod random;
 pub mod transactions;
+pub mod user_credentials;
 
 #[doc(hidden)]
 pub mod __private {
@@ -130,6 +131,7 @@ macro_rules! __areas {
         $crate::__area_offset!($config);
         $crate::__area_producer_id!($config);
         $crate::__area_transactions!($config);
+        $crate::__area_user_credentials!($config);
     };
 }
 
@@ -427,6 +429,39 @@ macro_rules! __area_transactions {
     };
 }
 
+/// Defines the `user_credentials` area, unless `without` names it. The case lists follow the rules
+/// of `__file!`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __area_user_credentials {
+    ($config:tt) => {
+        $crate::__unless_listed!(user_credentials; $config;
+            pub mod user_credentials {
+                #[allow(unused_imports)]
+                use super::*;
+
+                $crate::__file!(user_credentials, scram_iteration_counts, [
+                    [not_on_slatedb] refused_counts_are_answered_before_storage(storage),
+                    [not_on_slatedb] refused_counts_store_nothing(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso] the_bounds_are_stored(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso]
+                    a_refused_upsertion_leaves_the_stored_credential_unchanged(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso]
+                    a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso]
+                    a_refused_upsertion_refuses_the_deletions_of_its_user(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso]
+                    a_deletion_and_a_valid_upsertion_for_one_user_both_run(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso]
+                    a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(storage),
+                    [not_on_in_memory, not_on_slatedb, not_on_turso]
+                    an_unknown_mechanism_does_not_refuse_a_valid_upsertion_for_its_user(storage),
+                ], $config);
+            }
+        );
+    };
+}
+
 /// Defines the module of one file, with one test for each case, unless `without` names the file.
 ///
 /// Each case lists the arguments that its function takes, from the ones that `__case!` passes:
@@ -567,11 +602,18 @@ macro_rules! __unless_listed {
     (@search offset; [offset $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search producer_id; [producer_id $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search transactions; [transactions $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search user_credentials; [user_credentials $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search init_producer_id; [init_producer_id $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search fetch_limits; [fetch_limits $(, $rest:ident)*]; $($item:tt)*) => {};
+    (
+        @search scram_iteration_counts;
+        [scram_iteration_counts $(, $rest:ident)*];
+        $($item:tt)*
+    ) => {};
     (@search new_cg; [new_cg $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search not_on_slatedb; [not_on_slatedb $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search not_on_in_memory; [not_on_in_memory $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search not_on_turso; [not_on_turso $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search cg_dynamic; [cg_dynamic $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search cg_static; [cg_static $(, $rest:ident)*]; $($item:tt)*) => {};
     (

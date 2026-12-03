@@ -72,6 +72,7 @@ renamed changes which cases a `without` name leaves out.
 | `offset` | Committing and fetching a group's offsets, without a transaction |
 | `producer_id` | The producer IDs that the broker gives an idempotent producer |
 | `transactions` | Anything that needs a transactional ID |
+| `user_credentials` | Creating, replacing and deleting the SCRAM credentials of users |
 
 ## Add a test
 

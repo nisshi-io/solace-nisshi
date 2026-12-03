@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Cases about the iteration count of a SCRAM credential in an AlterUserScramCredentials request:
+//! the service refuses a count outside Kafka's range before it calls storage, and then runs none
+//! of that user's items.
+
 use bytes::Bytes;
 use nisshi_broker::Result;
 use nisshi_sans_io::{
@@ -19,14 +23,10 @@ use nisshi_sans_io::{
     alter_user_scram_credentials_request::{ScramCredentialDeletion, ScramCredentialUpsertion},
     alter_user_scram_credentials_response::AlterUserScramCredentialsResult,
 };
-use nisshi_storage::{
-    AlterUserScramCredentialsService, ArcDynStorage, Storage, user_credentials_unsupported_message,
-};
+use nisshi_storage::{AlterUserScramCredentialsService, Storage};
 use rama::{Service, extensions::Extensions};
-use rand::{prelude::*, rng};
-use uuid::Uuid;
 
-use crate::common::{alphanumeric_string, init_tracing};
+use crate::random::alphanumeric_string;
 
 const SCRAM_SHA_256: i8 = 1;
 const SCRAM_SHA_512: i8 = 2;
@@ -67,7 +67,7 @@ fn deletion(name: &str, mechanism: i8) -> ScramCredentialDeletion {
 }
 
 async fn alter(
-    storage: &ArcDynStorage,
+    storage: &(impl Storage + Clone),
     deletions: Vec<ScramCredentialDeletion>,
     upsertions: Vec<ScramCredentialUpsertion>,
 ) -> Result<Vec<AlterUserScramCredentialsResult>> {
@@ -107,7 +107,7 @@ fn assert_stored(answered: &AlterUserScramCredentialsResult, user: &str) -> Resu
 
 /// Returns the iteration count that storage holds for the user's credential, if it holds one.
 async fn stored_iterations(
-    storage: &ArcDynStorage,
+    storage: &impl Storage,
     user: &str,
     mechanism: ScramMechanism,
 ) -> Result<Option<i32>> {
@@ -117,7 +117,26 @@ async fn stored_iterations(
         .map(|credential| credential.iterations))
 }
 
-async fn refused_counts_store_nothing(storage: ArcDynStorage) -> Result<()> {
+/// Every engine, also one that stores no credentials, answers an out-of-range count
+/// `UNACCEPTABLE_CREDENTIAL`, because the service refuses the count before it calls storage.
+pub async fn refused_counts_are_answered_before_storage(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    for (wire, mechanism) in MECHANISMS {
+        for (iterations, message) in REFUSED_COUNTS {
+            let user = alphanumeric_string(15);
+
+            let results = alter(&storage, vec![], vec![upsertion(&user, wire, iterations)]).await?;
+
+            assert_eq!(1, results.len(), "{mechanism:?} {iterations}");
+            assert_refused(&results[0], &user, message)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn refused_counts_store_nothing(storage: impl Storage + Clone) -> Result<()> {
     for (wire, mechanism) in MECHANISMS {
         for (iterations, message) in REFUSED_COUNTS {
             let user = alphanumeric_string(15);
@@ -133,7 +152,7 @@ async fn refused_counts_store_nothing(storage: ArcDynStorage) -> Result<()> {
     Ok(())
 }
 
-async fn the_bounds_are_stored(storage: ArcDynStorage) -> Result<()> {
+pub async fn the_bounds_are_stored(storage: impl Storage + Clone) -> Result<()> {
     for (wire, mechanism) in MECHANISMS {
         for iterations in [4096, 16384] {
             let user = alphanumeric_string(15);
@@ -152,8 +171,8 @@ async fn the_bounds_are_stored(storage: ArcDynStorage) -> Result<()> {
     Ok(())
 }
 
-async fn a_refused_upsertion_leaves_the_stored_credential_unchanged(
-    storage: ArcDynStorage,
+pub async fn a_refused_upsertion_leaves_the_stored_credential_unchanged(
+    storage: impl Storage + Clone,
 ) -> Result<()> {
     for (wire, mechanism) in MECHANISMS {
         let user = alphanumeric_string(15);
@@ -175,8 +194,8 @@ async fn a_refused_upsertion_leaves_the_stored_credential_unchanged(
 
 /// Kafka stores nothing for a user when any one of the user's upsertions is refused, and stores
 /// the other users of the request.
-async fn a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users(
-    storage: ArcDynStorage,
+pub async fn a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users(
+    storage: impl Storage + Clone,
 ) -> Result<()> {
     // The refused upsertion comes first for one user and last for the other.
     let refused_first = alphanumeric_string(15);
@@ -218,8 +237,8 @@ async fn a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users(
 
 /// Kafka runs none of the items of a user when one upsertion of that user is refused, so a
 /// rotation that deletes a credential and adds one with a bad count keeps the old credential.
-async fn a_refused_upsertion_refuses_the_deletions_of_its_user(
-    storage: ArcDynStorage,
+pub async fn a_refused_upsertion_refuses_the_deletions_of_its_user(
+    storage: impl Storage + Clone,
 ) -> Result<()> {
     let user = alphanumeric_string(15);
 
@@ -253,8 +272,8 @@ async fn a_refused_upsertion_refuses_the_deletions_of_its_user(
 /// A deletion and an upsertion of one mechanism for one user both run when the count is in
 /// range, so the credential ends up replaced. Kafka answers DUPLICATE_RESOURCE for such a user
 /// instead.
-async fn a_deletion_and_a_valid_upsertion_for_one_user_both_run(
-    storage: ArcDynStorage,
+pub async fn a_deletion_and_a_valid_upsertion_for_one_user_both_run(
+    storage: impl Storage + Clone,
 ) -> Result<()> {
     for (wire, mechanism) in MECHANISMS {
         let user = alphanumeric_string(15);
@@ -283,8 +302,8 @@ async fn a_deletion_and_a_valid_upsertion_for_one_user_both_run(
 
 /// A refused upsertion refuses only the deletions of its own user. A deletion for another user
 /// in the same request still deletes.
-async fn a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(
-    storage: ArcDynStorage,
+pub async fn a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(
+    storage: impl Storage + Clone,
 ) -> Result<()> {
     let refused = alphanumeric_string(15);
     let other = alphanumeric_string(15);
@@ -322,8 +341,8 @@ async fn a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(
 
 /// An item with an unknown mechanism is answered with the mechanism error, and its count is not
 /// checked, so it does not refuse the user's valid upsertion.
-async fn an_unknown_mechanism_does_not_refuse_a_valid_upsertion_for_its_user(
-    storage: ArcDynStorage,
+pub async fn an_unknown_mechanism_does_not_refuse_a_valid_upsertion_for_its_user(
+    storage: impl Storage + Clone,
 ) -> Result<()> {
     let user = alphanumeric_string(15);
 
@@ -353,129 +372,4 @@ async fn an_unknown_mechanism_does_not_refuse_a_valid_upsertion_for_its_user(
     );
 
     Ok(())
-}
-
-/// The in-memory engine answers every upsertion `UNSUPPORTED_VERSION`. A refused count is
-/// answered `UNACCEPTABLE_CREDENTIAL` instead, so the refusal comes before the storage call.
-async fn memory_refuses_counts_before_storage(storage: ArcDynStorage) -> Result<()> {
-    for (wire, _) in MECHANISMS {
-        for (iterations, message) in REFUSED_COUNTS {
-            let user = alphanumeric_string(15);
-
-            let results = alter(&storage, vec![], vec![upsertion(&user, wire, iterations)]).await?;
-
-            assert_eq!(1, results.len());
-            assert_refused(&results[0], &user, message)?;
-        }
-
-        let user = alphanumeric_string(15);
-        let results = alter(&storage, vec![], vec![upsertion(&user, wire, 4096)]).await?;
-
-        assert_eq!(
-            ErrorCode::UnsupportedVersion,
-            ErrorCode::try_from(results[0].error_code)?
-        );
-        assert_eq!(
-            Some(user_credentials_unsupported_message("in-memory (memory://)").as_str()),
-            results[0].error_message.as_deref()
-        );
-    }
-
-    Ok(())
-}
-
-macro_rules! stored_backend {
-    ($name:ident, $feature:literal, $storage:path) => {
-        #[cfg(feature = $feature)]
-        mod $name {
-            use super::*;
-
-            async fn storage() -> Result<ArcDynStorage> {
-                $storage(Uuid::now_v7(), rng().random_range(0..i32::MAX)).await
-            }
-
-            #[tokio::test]
-            async fn refused_counts_store_nothing() -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::refused_counts_store_nothing(storage().await?).await
-            }
-
-            #[tokio::test]
-            async fn the_bounds_are_stored() -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::the_bounds_are_stored(storage().await?).await
-            }
-
-            #[tokio::test]
-            async fn a_refused_upsertion_leaves_the_stored_credential_unchanged() -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::a_refused_upsertion_leaves_the_stored_credential_unchanged(storage().await?)
-                    .await
-            }
-
-            #[tokio::test]
-            async fn a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users()
-            -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::a_refused_upsertion_stores_nothing_for_its_user_but_stores_other_users(
-                    storage().await?,
-                )
-                .await
-            }
-
-            #[tokio::test]
-            async fn a_refused_upsertion_refuses_the_deletions_of_its_user() -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::a_refused_upsertion_refuses_the_deletions_of_its_user(storage().await?).await
-            }
-
-            #[tokio::test]
-            async fn a_deletion_and_a_valid_upsertion_for_one_user_both_run() -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::a_deletion_and_a_valid_upsertion_for_one_user_both_run(storage().await?).await
-            }
-
-            #[tokio::test]
-            async fn a_refused_upsertion_does_not_refuse_the_deletions_of_other_users() -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::a_refused_upsertion_does_not_refuse_the_deletions_of_other_users(storage().await?).await
-            }
-
-            #[tokio::test]
-            async fn an_unknown_mechanism_does_not_refuse_a_valid_upsertion_for_its_user()
-            -> Result<()> {
-                let _guard = init_tracing()?;
-
-                super::an_unknown_mechanism_does_not_refuse_a_valid_upsertion_for_its_user(
-                    storage().await?,
-                )
-                .await
-            }
-        }
-    };
-}
-
-stored_backend!(lite, "libsql", crate::common::lite_storage);
-stored_backend!(pg, "postgres", crate::common::postgres_storage);
-
-#[cfg(feature = "dynostore")]
-mod in_memory {
-    use super::*;
-
-    #[tokio::test]
-    async fn refused_counts_are_answered_before_storage() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let storage =
-            crate::common::memory_storage(Uuid::now_v7(), rng().random_range(0..i32::MAX)).await?;
-
-        memory_refuses_counts_before_storage(storage).await
-    }
 }
