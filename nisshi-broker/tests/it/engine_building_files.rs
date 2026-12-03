@@ -171,6 +171,7 @@ const ENGINE_DOES_NOT_MATTER: &[&str] = &[
 /// engine, or how the broker starts on each engine's URL.
 const ONE_ENGINE: &[&str] = &[
     "authentication_storage",
+    "builder",
     "dynostore_meta_cache",
     "pg_init_producer",
     "pg_txn",
