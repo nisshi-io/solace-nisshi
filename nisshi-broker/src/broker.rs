@@ -420,6 +420,9 @@ where
 
     /// Returns the broker with the given cancellation token, as [`Builder::cancellation`]
     /// describes. The token replaces the one that the broker had.
+    ///
+    /// A broker from [`Broker::new`] never stops its storage, because the caller created that
+    /// storage. The caller stops it.
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self {
         Self {
             cancellation,
