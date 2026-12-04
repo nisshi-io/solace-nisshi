@@ -4203,32 +4203,9 @@ mod tests {
         let builder = {
             let mut builder = StorageContainer::builder();
 
-            builder.with_factory(Arc::new(nisshi_storage_null::EngineFactory));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(nisshi_storage_dynostore::MemoryEngineFactory));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(
-                nisshi_storage_dynostore::S3OptimisticConcurrencyEngineFactory,
-            ));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(
-                nisshi_storage_dynostore::GoogleCloudStorageEngineFactory,
-            ));
-
-            #[cfg(feature = "libsql")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::LiteEngineFactory));
-
-            #[cfg(feature = "postgres")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::PostgresEngineFactory));
-
-            #[cfg(feature = "slatedb")]
-            builder.with_factory(Arc::new(nisshi_storage_slatedb::EngineFactory));
-
-            #[cfg(feature = "turso")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::LimboEngineFactory));
+            for factory in crate::broker::builtin_storage_factories() {
+                builder.with_factory(factory);
+            }
 
             builder
         };
