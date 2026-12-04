@@ -17,24 +17,18 @@
 
 use std::{
     fmt::{self, Display, Formatter},
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
-use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
 use nisshi_sans_io::{
     Ack, ApiKey as _, ErrorCode, ProduceRequest, ProduceResponse, record::inflated,
 };
 use nisshi_storage::{
-    ArcDynStorage, ArcDynStorageFactory, StorageCapabilities, StorageFactory,
-    StorageFactoryConfiguration,
+    ArcDynStorage, StorageCapabilities, StorageFactory, StorageFactoryConfiguration,
 };
 use nisshi_storage_dynostore::MemoryEngineFactory;
 use regex::Regex;
@@ -42,63 +36,15 @@ use tokio::{
     net::TcpStream,
     time::{Instant, timeout},
 };
-use url::Url;
-use uuid::Uuid;
 
 use crate::common::{
     alphanumeric_string, init_tracing,
-    wire::{create_topic, fetch, free_port, produce_body, round_trip, wait_until_listening},
+    recording_factory::RecordingFactory,
+    test_broker,
+    wire::{create_topic, fetch, produce_body, round_trip, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-type MemoryBroker = Broker<Controller<ArcDynStorage>, ArcDynStorage>;
-
-/// A storage factory for `scheme` that counts the engines it builds. Each engine is an in-memory
-/// dynostore engine.
-#[derive(Clone, Debug)]
-struct CountingFactory {
-    scheme: &'static str,
-    engines_built: Arc<AtomicUsize>,
-}
-
-impl CountingFactory {
-    fn new(scheme: &'static str) -> Self {
-        Self {
-            scheme,
-            engines_built: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn engines_built(&self) -> usize {
-        self.engines_built.load(Ordering::SeqCst)
-    }
-}
-
-impl Display for CountingFactory {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "the test's engine ({}://)", self.scheme)
-    }
-}
-
-#[async_trait]
-impl StorageFactory for CountingFactory {
-    fn scheme(&self) -> nisshi_storage::Result<Regex> {
-        Regex::new(&format!("^{}$", self.scheme)).map_err(Into::into)
-    }
-
-    fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::default()
-    }
-
-    async fn build(
-        &self,
-        configuration: StorageFactoryConfiguration,
-    ) -> nisshi_storage::Result<ArcDynStorage> {
-        _ = self.engines_built.fetch_add(1, Ordering::SeqCst);
-        MemoryEngineFactory.build(configuration).await
-    }
-}
 
 /// A storage factory whose scheme is a regular expression that does not compile.
 #[derive(Debug)]
@@ -130,37 +76,6 @@ impl StorageFactory for InvalidSchemeFactory {
     ) -> nisshi_storage::Result<ArcDynStorage> {
         MemoryEngineFactory.build(configuration).await
     }
-}
-
-/// Builds a broker on `storage`, with `factories` added in order as the caller's storage
-/// factories.
-async fn build_with_factories(
-    factories: Vec<ArcDynStorageFactory>,
-    storage: &str,
-) -> Result<(MemoryBroker, SocketAddr)> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
-    let listener = Url::parse(&format!("tcp://{addr}"))?;
-
-    // The factories go in before every setter that changes the builder's type, so each of those
-    // setters must carry them over for the build to use them.
-    let builder = factories
-        .into_iter()
-        .fold(MemoryBroker::builder(), |builder, factory| {
-            builder.with_factory(factory)
-        });
-
-    let broker = builder
-        .node_id(NODE_ID)
-        .cluster_id(format!("builder-{}", Uuid::now_v7()))
-        .incarnation_id(Uuid::now_v7())
-        .advertised_listener(listener.clone())
-        .storage(Url::parse(storage)?)
-        .listener(listener)
-        .silent(true)
-        .build()
-        .await?;
-
-    Ok((broker, addr))
 }
 
 async fn produce(stream: &mut TcpStream, topic: &str, value: &'static [u8]) -> Result<()> {
@@ -227,9 +142,10 @@ async fn a_broker_on_a_scheme_only_the_callers_factory_matches_serves_produce_an
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
-        let factory = CountingFactory::new("embedded");
-        let (broker, addr) =
-            build_with_factories(vec![Arc::new(factory.clone())], "embedded://").await?;
+        let factory = RecordingFactory::new("embedded");
+        let (builder, addr) =
+            test_broker::builder(vec![Arc::new(factory.clone())], "embedded://").await?;
+        let broker = builder.build().await?;
 
         let run = tokio::spawn(broker.run(Instant::now()));
         wait_until_listening(addr).await?;
@@ -257,8 +173,9 @@ async fn a_broker_on_a_scheme_only_the_callers_factory_matches_serves_produce_an
 async fn a_callers_factory_builds_the_engine_for_a_scheme_nisshi_also_matches() -> Result<()> {
     let _guard = init_tracing()?;
 
-    let factory = CountingFactory::new("null");
-    let (_broker, _) = build_with_factories(vec![Arc::new(factory.clone())], "null://").await?;
+    let factory = RecordingFactory::new("null");
+    let (builder, _) = test_broker::builder(vec![Arc::new(factory.clone())], "null://").await?;
+    let _broker = builder.build().await?;
 
     assert_eq!(1, factory.engines_built());
 
@@ -270,8 +187,9 @@ async fn nisshis_factory_builds_the_engine_for_a_scheme_the_callers_factory_does
 -> Result<()> {
     let _guard = init_tracing()?;
 
-    let factory = CountingFactory::new("embedded");
-    let (_broker, _) = build_with_factories(vec![Arc::new(factory.clone())], "null://").await?;
+    let factory = RecordingFactory::new("embedded");
+    let (builder, _) = test_broker::builder(vec![Arc::new(factory.clone())], "null://").await?;
+    let _broker = builder.build().await?;
 
     assert_eq!(0, factory.engines_built());
 
@@ -282,13 +200,14 @@ async fn nisshis_factory_builds_the_engine_for_a_scheme_the_callers_factory_does
 async fn the_callers_factory_added_first_builds_the_engine() -> Result<()> {
     let _guard = init_tracing()?;
 
-    let first = CountingFactory::new("embedded");
-    let second = CountingFactory::new("embedded");
-    let (_broker, _) = build_with_factories(
+    let first = RecordingFactory::new("embedded");
+    let second = RecordingFactory::new("embedded");
+    let (builder, _) = test_broker::builder(
         vec![Arc::new(first.clone()), Arc::new(second.clone())],
         "embedded://",
     )
     .await?;
+    let _broker = builder.build().await?;
 
     assert_eq!((1, 0), (first.engines_built(), second.engines_built()));
 
@@ -301,8 +220,9 @@ async fn a_callers_factory_with_an_invalid_scheme_fails_the_build() -> Result<()
 
     // Nisshi's null factory matches `null://` in every build, so a build that skipped the invalid
     // factory would succeed with Nisshi's factory.
-    let Err(err) = build_with_factories(vec![Arc::new(InvalidSchemeFactory)], "null://").await
-    else {
+    let (builder, _) =
+        test_broker::builder(vec![Arc::new(InvalidSchemeFactory)], "null://").await?;
+    let Err(err) = builder.build().await else {
         return Err(anyhow!(
             "the build succeeded with a factory whose scheme does not compile"
         ));
@@ -310,10 +230,8 @@ async fn a_callers_factory_with_an_invalid_scheme_fails_the_build() -> Result<()
 
     assert!(
         matches!(
-            err.downcast_ref::<nisshi_broker::Error>(),
-            Some(nisshi_broker::Error::Storage(nisshi_storage::Error::Regex(
-                _
-            )))
+            err,
+            nisshi_broker::Error::Storage(nisshi_storage::Error::Regex(_))
         ),
         "{err:?}"
     );

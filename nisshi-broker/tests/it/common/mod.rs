@@ -17,6 +17,8 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod recording_factory;
+pub(crate) mod test_broker;
 pub(crate) mod wire;
 
 pub(crate) use nisshi_storage_integration_test::{broker::*, group::*, random::*};

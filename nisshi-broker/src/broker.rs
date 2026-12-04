@@ -18,10 +18,11 @@
 mod connection_drain;
 pub mod group;
 mod maintenance;
+mod storage_stopper;
 mod sweep_failures;
 
 pub use self::connection_drain::ConnectionDrain;
-use self::sweep_failures::SweepFailures;
+use self::{storage_stopper::StorageStopper, sweep_failures::SweepFailures};
 use crate::{
     CancelKind, Error, Result,
     coordinator::group::{
@@ -315,13 +316,14 @@ pub struct Broker<G, S> {
     /// still running.
     shutdown_deadline: CancellationToken,
 
-    /// The token of the storage container that [`Builder::build`] made, cancelled after the
-    /// connections have drained and the produce writes that ran on after their request have
-    /// ended.
+    /// The stopper of the storage container that [`Builder::build`] made. A run stops the storage
+    /// after the connections have drained and the produce writes that ran on after their request
+    /// have ended. The stopper is `None` for a broker from [`Broker::new`], because that broker's
+    /// caller built the storage and stops it.
     ///
-    /// It differs from `cancellation`, because an engine that stops on its token would fail the
-    /// requests that the connections answer while they drain, and those writes.
-    storage_cancellation: CancellationToken,
+    /// The stopper's token differs from `cancellation`, because an engine that stops on its token
+    /// would fail the requests that the connections answer while they drain, and those writes.
+    storage_stopper: Option<StorageStopper>,
 
     /// Present when OTLP metrics are enabled; flushed and shut down when
     /// `main` returns so the last export interval is not lost on exit.
@@ -374,7 +376,7 @@ where
             connection_drain: ConnectionDrain::new(),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             shutdown_deadline: CancellationToken::new(),
-            storage_cancellation: CancellationToken::new(),
+            storage_stopper: None,
 
             meter_provider: None,
         }
@@ -532,7 +534,10 @@ where
 
         let cancellation = self.cancellation.clone();
         let shutdown_deadline = self.shutdown_deadline.clone();
-        let storage_cancellation = self.storage_cancellation.clone();
+        // The run holds the stopper itself instead of leaving it in the broker that the serve task
+        // owns. Dropping the run then drops this copy at once, while the runtime drops an aborted
+        // task's future only later.
+        let storage_stopper = self.storage_stopper.take();
 
         let meter_provider = self.meter_provider.take();
 
@@ -603,7 +608,9 @@ where
             }
         };
 
-        storage_cancellation.cancel();
+        if let Some(storage_stopper) = &storage_stopper {
+            storage_stopper.stop();
+        }
 
         // A failed final export should not turn a clean shutdown into an
         // error exit; it is reported and the broker still exits cleanly.
@@ -1315,7 +1322,10 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             builder
         };
 
+        // The stopper exists before the storage starts, so a build that fails after the storage has
+        // started drops the stopper, and the storage stops.
         let storage_cancellation = CancellationToken::new();
+        let storage_stopper = StorageStopper::new(storage_cancellation.clone());
 
         let storage = builder
             .cluster_id(self.cluster_id.clone())
@@ -1369,7 +1379,7 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
                 .shutdown_grace
                 .unwrap_or(DEFAULT_SHUTDOWN_GRACE),
             shutdown_deadline: CancellationToken::new(),
-            storage_cancellation,
+            storage_stopper: Some(storage_stopper),
             meter_provider,
         })
     }

@@ -119,6 +119,7 @@ pub mod storage_integration;
 pub mod storage_list_offsets;
 pub mod storage_metadata;
 pub mod storage_options;
+pub mod storage_stopping;
 pub mod tls;
 pub mod topic;
 pub mod topic_config_aliases;
