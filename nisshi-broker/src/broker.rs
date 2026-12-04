@@ -18,10 +18,11 @@
 mod connection_drain;
 pub mod group;
 mod maintenance;
+mod storage_stopper;
 mod sweep_failures;
 
 pub use self::connection_drain::ConnectionDrain;
-use self::sweep_failures::SweepFailures;
+use self::{storage_stopper::StorageStopper, sweep_failures::SweepFailures};
 use crate::{
     CancelKind, Error, Result,
     coordinator::group::{
@@ -41,8 +42,8 @@ use nisshi_schema::{
 };
 use nisshi_service::{PeerAddressExtension, ProgressBarExtension, ShutdownExtension};
 use nisshi_storage::{
-    ArcDynStorage, AutoCreateRefusals, BrokerRegistrationRequest, KnownTopics, Storage,
-    StorageContainer, TopicCreationConfig, wait_for_detached_writes,
+    ArcDynStorage, ArcDynStorageFactory, AutoCreateRefusals, BrokerRegistrationRequest,
+    KnownTopics, Storage, StorageContainer, TopicCreationConfig, wait_for_detached_writes,
 };
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use rama::{Service, ServiceInput, extensions::Extensions, tcp::TcpStream};
@@ -77,8 +78,7 @@ use uuid::Uuid;
 /// connects and never speaks, much like Kafka's `connections.max.idle.ms`.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a broker that shuts down waits for its connections to answer the requests that
-/// they hold, and then for the produce writes that run on after their request, unless
+/// The shutdown grace that a broker uses unless [`Builder::shutdown_grace`] or
 /// [`Broker::with_shutdown_grace`] sets another value.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -316,13 +316,14 @@ pub struct Broker<G, S> {
     /// still running.
     shutdown_deadline: CancellationToken,
 
-    /// The token of the storage container that [`Builder::build`] made, cancelled after the
-    /// connections have drained and the produce writes that ran on after their request have
-    /// ended.
+    /// The stopper of the storage container that [`Builder::build`] made. A run stops the storage
+    /// after the connections have drained and the produce writes that ran on after their request
+    /// have ended. The stopper is `None` for a broker from [`Broker::new`], because that broker's
+    /// caller built the storage and stops it.
     ///
-    /// It differs from `cancellation`, because an engine that stops on its token would fail the
-    /// requests that the connections answer while they drain, and those writes.
-    storage_cancellation: CancellationToken,
+    /// The stopper's token differs from `cancellation`, because an engine that stops on its token
+    /// would fail the requests that the connections answer while they drain, and those writes.
+    storage_stopper: Option<StorageStopper>,
 
     /// Present when OTLP metrics are enabled; flushed and shut down when
     /// `main` returns so the last export interval is not lost on exit.
@@ -375,7 +376,7 @@ where
             connection_drain: ConnectionDrain::new(),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             shutdown_deadline: CancellationToken::new(),
-            storage_cancellation: CancellationToken::new(),
+            storage_stopper: None,
 
             meter_provider: None,
         }
@@ -417,10 +418,11 @@ where
         )
     }
 
-    /// Returns the broker with the given cancellation token: cancelling it starts the broker's
-    /// shutdown.
+    /// Returns the broker with the given cancellation token, as [`Builder::cancellation`]
+    /// describes. The token replaces the one that the broker had.
     ///
-    /// The token replaces the one that the broker had. It does not stop the broker's storage.
+    /// A broker from [`Broker::new`] never stops its storage, because the caller created that
+    /// storage. The caller stops it.
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self {
         Self {
             cancellation,
@@ -436,13 +438,8 @@ where
         self.connection_drain.clone()
     }
 
-    /// Returns the broker with the given shutdown grace: how long a broker that shuts down
-    /// waits for its connections to answer the requests that they hold, before it aborts them.
-    /// The produce writes that run on after their request get what is left of the same grace
-    /// once the connections have ended, and a write that still runs then is left running.
-    ///
-    /// The default is [`DEFAULT_SHUTDOWN_GRACE`]. An interrupt signal to [`Self::main`] ends the
-    /// grace at once.
+    /// Returns the broker with the given shutdown grace, as [`Builder::shutdown_grace`]
+    /// describes.
     pub fn with_shutdown_grace(self, shutdown_grace: Duration) -> Self {
         Self {
             shutdown_grace,
@@ -540,7 +537,10 @@ where
 
         let cancellation = self.cancellation.clone();
         let shutdown_deadline = self.shutdown_deadline.clone();
-        let storage_cancellation = self.storage_cancellation.clone();
+        // The run holds the stopper itself instead of leaving it in the broker that the serve task
+        // owns. Dropping the run then drops this copy at once, while the runtime drops an aborted
+        // task's future only later.
+        let storage_stopper = self.storage_stopper.take();
 
         let meter_provider = self.meter_provider.take();
 
@@ -611,7 +611,9 @@ where
             }
         };
 
-        storage_cancellation.cancel();
+        if let Some(storage_stopper) = &storage_stopper {
+            storage_stopper.stop();
+        }
 
         // A failed final export should not turn a clean shutdown into an
         // error exit; it is reported and the broker still exits cleanly.
@@ -1011,6 +1013,71 @@ where
     }
 }
 
+/// Builds a [`Broker`] from its settings.
+///
+/// The broker's storage engine comes from a storage factory whose scheme matches the scheme of
+/// the storage URL. [`Builder::with_factory`] says how the builder chooses among the caller's
+/// factories and Nisshi's own. [`Builder::build`] fails if no factory matches.
+///
+/// A program that embeds the broker with a storage engine of its own adds the engine's factory,
+/// and names the factory's scheme in the storage URL:
+///
+/// ```
+/// use std::{fmt, sync::Arc};
+///
+/// use async_trait::async_trait;
+/// use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
+/// use nisshi_storage::{
+///     ArcDynStorage, Result, StorageCapabilities, StorageFactory, StorageFactoryConfiguration,
+/// };
+/// use regex::Regex;
+/// use url::Url;
+/// use uuid::Uuid;
+///
+/// /// The storage factory of the program's own engine, for `embedded://`.
+/// #[derive(Debug)]
+/// struct EmbeddedFactory;
+///
+/// impl fmt::Display for EmbeddedFactory {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         f.write_str("embedded (embedded://)")
+///     }
+/// }
+///
+/// #[async_trait]
+/// impl StorageFactory for EmbeddedFactory {
+///     fn scheme(&self) -> Result<Regex> {
+///         Regex::new("^embedded$").map_err(Into::into)
+///     }
+///
+///     fn capabilities(&self) -> StorageCapabilities {
+///         StorageCapabilities::default()
+///     }
+///
+///     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
+///         // This example builds the null engine in place of a custom engine.
+///         nisshi_storage_null::EngineFactory.build(configuration).await
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> anyhow::Result<()> {
+/// let listener = Url::parse("tcp://127.0.0.1:9092")?;
+///
+/// let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+///     .with_factory(Arc::new(EmbeddedFactory))
+///     .node_id(NODE_ID)
+///     .cluster_id("embedded")
+///     .incarnation_id(Uuid::now_v7())
+///     .advertised_listener(listener.clone())
+///     .storage(Url::parse("embedded://")?)
+///     .listener(listener)
+///     .silent(true)
+///     .build()
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Builder<N, C, I, A, S, L> {
     node_id: N,
@@ -1019,6 +1086,13 @@ pub struct Builder<N, C, I, A, S, L> {
     advertised_listener: A,
     storage: S,
     listener: L,
+    settings: Settings,
+}
+
+/// The settings of a [`Builder`] whose types do not change with the builder's type. A setter
+/// that changes the builder's type carries them over as one value.
+#[derive(Clone, Debug, Default)]
+struct Settings {
     otlp_endpoint_url: Option<Url>,
     schema_registry: Option<Registry>,
     lake_house: Option<House>,
@@ -1029,8 +1103,9 @@ pub struct Builder<N, C, I, A, S, L> {
     group_coordinator: GroupCoordinatorConfig,
     topic_creation: TopicCreationConfig,
     extend_routes: Option<ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>>,
-
+    factories: Vec<ArcDynStorageFactory>,
     cancellation: CancellationToken,
+    shutdown_grace: Option<Duration>,
 }
 
 type PhantomBuilder = Builder<
@@ -1051,17 +1126,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1073,18 +1138,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1096,18 +1150,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1122,18 +1165,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: advertised_listener.into(),
             storage: self.storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1147,18 +1179,7 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage,
             listener: self.listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
@@ -1172,96 +1193,112 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             advertised_listener: self.advertised_listener,
             storage: self.storage,
             listener,
-            otlp_endpoint_url: self.otlp_endpoint_url,
-            schema_registry: self.schema_registry,
-            lake_house: self.lake_house,
-            authentication: self.authentication,
-            tls_server_config: self.tls_server_config,
-            silent: self.silent,
-            banner: self.banner,
-            group_coordinator: self.group_coordinator,
-            topic_creation: self.topic_creation,
-
-            extend_routes: self.extend_routes,
-            cancellation: self.cancellation,
+            settings: self.settings,
         }
     }
 
-    pub fn schema_registry(self, schema_registry: Option<Registry>) -> Self {
-        Self {
-            schema_registry,
-            ..self
-        }
+    pub fn schema_registry(mut self, schema_registry: Option<Registry>) -> Self {
+        self.settings.schema_registry = schema_registry;
+        self
     }
 
-    pub fn lake_house(self, lake_house: Option<House>) -> Self {
+    pub fn lake_house(mut self, lake_house: Option<House>) -> Self {
         _ = lake_house.as_ref().inspect(|lake_house| {
             debug!(lake_house = ?LakeHouseType::from(*lake_house));
         });
 
-        Self { lake_house, ..self }
+        self.settings.lake_house = lake_house;
+        self
     }
 
-    pub fn otlp_endpoint_url(self, otlp_endpoint_url: Option<Url>) -> Self {
-        Self {
-            otlp_endpoint_url,
-            ..self
-        }
+    pub fn otlp_endpoint_url(mut self, otlp_endpoint_url: Option<Url>) -> Self {
+        self.settings.otlp_endpoint_url = otlp_endpoint_url;
+        self
     }
 
-    pub fn authentication(self, authentication: bool) -> Self {
-        Self {
-            authentication,
-            ..self
-        }
+    pub fn authentication(mut self, authentication: bool) -> Self {
+        self.settings.authentication = authentication;
+        self
     }
 
-    pub fn tls_server_config(self, tls_server_config: Option<ServerConfig>) -> Self {
-        Self {
-            tls_server_config,
-            ..self
-        }
+    pub fn tls_server_config(mut self, tls_server_config: Option<ServerConfig>) -> Self {
+        self.settings.tls_server_config = tls_server_config;
+        self
     }
-    pub fn silent(self, silent: bool) -> Self {
-        Self { silent, ..self }
+    pub fn silent(mut self, silent: bool) -> Self {
+        self.settings.silent = silent;
+        self
     }
 
     /// Text that the broker prints to stdout once its listener is bound, before `ready in`,
     /// unless it is silent. A broker that fails to start prints none of it.
-    pub fn banner(self, banner: Option<String>) -> Self {
-        Self { banner, ..self }
+    pub fn banner(mut self, banner: Option<String>) -> Self {
+        self.settings.banner = banner;
+        self
     }
 
-    pub fn group_coordinator(self, group_coordinator: GroupCoordinatorConfig) -> Self {
-        Self {
-            group_coordinator,
-            ..self
-        }
+    pub fn group_coordinator(mut self, group_coordinator: GroupCoordinatorConfig) -> Self {
+        self.settings.group_coordinator = group_coordinator;
+        self
     }
 
-    pub fn topic_creation(self, topic_creation: TopicCreationConfig) -> Self {
-        Self {
-            topic_creation,
-            ..self
-        }
+    pub fn topic_creation(mut self, topic_creation: TopicCreationConfig) -> Self {
+        self.settings.topic_creation = topic_creation;
+        self
     }
 
     /// Returns this builder with the given [`ExtendRoutes`], which changes the routes of the
     /// service that the broker builds for each connection.
     pub fn extend_routes(
-        self,
+        mut self,
         extend_routes: ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>,
     ) -> Self {
-        Self {
-            extend_routes: Some(extend_routes),
-            ..self
-        }
+        self.settings.extend_routes = Some(extend_routes);
+        self
+    }
+
+    /// Returns this builder with `factory` added to its storage factories.
+    ///
+    /// The first factory whose scheme matches the storage URL builds the engine. The builder tries
+    /// the caller's factories in the order added, then [`builtin_storage_factories`].
+    /// [`Builder::build`] fails if it reaches a factory whose scheme does not compile.
+    pub fn with_factory(mut self, factory: ArcDynStorageFactory) -> Self {
+        self.settings.factories.push(factory);
+        self
+    }
+
+    /// Returns this builder with the given cancellation token: cancelling it starts the shutdown
+    /// of the broker that the builder builds.
+    ///
+    /// [`Broker::run`] and [`Broker::main`] stop the broker's storage when they return, so that the
+    /// storage keeps serving the connections while they drain.
+    pub fn cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.settings.cancellation = cancellation;
+        self
+    }
+
+    /// Returns this builder with the given shutdown grace: how long the broker waits for its work
+    /// in progress to finish once it starts to shut down.
+    ///
+    /// The broker first waits for its connections to answer the requests that they hold. When the
+    /// grace ends, it aborts each connection that is still open. It then waits for the produce
+    /// writes that run in tasks of their own, for whatever remains of the same grace. Such a write
+    /// keeps running after its request has answered or its connection has closed. The process
+    /// tracks these writes, so the wait covers the writes of every broker in it. When the grace
+    /// ends, the broker stops waiting and leaves any unfinished write running.
+    ///
+    /// The default is [`DEFAULT_SHUTDOWN_GRACE`]. An interrupt signal to [`Broker::main`] ends the
+    /// grace at once.
+    pub fn shutdown_grace(mut self, shutdown_grace: Duration) -> Self {
+        self.settings.shutdown_grace = Some(shutdown_grace);
+        self
     }
 }
 
 impl Builder<i32, String, Uuid, Url, Url, Url> {
     pub async fn build(self) -> Result<Broker<Controller<ArcDynStorage>, ArcDynStorage>> {
         let meter_provider = self
+            .settings
             .otlp_endpoint_url
             .clone()
             .inspect(|otlp_endpoint_url| debug!(%otlp_endpoint_url))
@@ -1274,55 +1311,42 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
         let builder = {
             let mut builder = StorageContainer::builder();
 
-            builder.with_factory(Arc::new(nisshi_storage_null::EngineFactory));
+            // A caller's factory takes precedence over Nisshi's own for the same scheme. The
+            // storage builder uses the first factory whose scheme matches, so the caller's
+            // factories go in first.
+            for factory in self.settings.factories {
+                builder.with_factory(factory);
+            }
 
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(nisshi_storage_dynostore::MemoryEngineFactory));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(
-                nisshi_storage_dynostore::S3OptimisticConcurrencyEngineFactory,
-            ));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(
-                nisshi_storage_dynostore::GoogleCloudStorageEngineFactory,
-            ));
-
-            #[cfg(feature = "libsql")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::LiteEngineFactory));
-
-            #[cfg(feature = "postgres")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::PostgresEngineFactory));
-
-            #[cfg(feature = "slatedb")]
-            builder.with_factory(Arc::new(nisshi_storage_slatedb::EngineFactory));
-
-            #[cfg(feature = "turso")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::LimboEngineFactory));
+            for factory in builtin_storage_factories() {
+                builder.with_factory(factory);
+            }
 
             builder
         };
 
+        // The stopper exists before the storage starts, so a build that fails after the storage has
+        // started drops the stopper, and the storage stops.
         let storage_cancellation = CancellationToken::new();
+        let storage_stopper = StorageStopper::new(storage_cancellation.clone());
 
         let storage = builder
             .cluster_id(self.cluster_id.clone())
             .node_id(self.node_id)
             .advertised_listener(self.advertised_listener.clone())
-            .schema_registry(self.schema_registry.clone())
-            .lake_house(self.lake_house.clone())
+            .schema_registry(self.settings.schema_registry.clone())
+            .lake_house(self.settings.lake_house.clone())
             .storage(storage)
             .cancellation(storage_cancellation.clone())
-            .silent(self.silent)
-            .user_credentials_required(self.authentication)
+            .silent(self.settings.silent)
+            .user_credentials_required(self.settings.authentication)
             .build()
             .await
             .map(|storage| Arc::new(storage) as ArcDynStorage)?;
 
-        let groups = Controller::new(storage.clone(), self.group_coordinator);
+        let groups = Controller::new(storage.clone(), self.settings.group_coordinator);
 
-        let sasl_config = if self.authentication {
+        let sasl_config = if self.settings.authentication {
             nisshi_auth::configuration(storage.clone()).map(Some)?
         } else {
             None
@@ -1338,27 +1362,52 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             advertised_listener: self.advertised_listener,
             storage,
             groups,
-            schemas: self.schema_registry,
-            topic_creation: self.topic_creation,
+            schemas: self.settings.schema_registry,
+            topic_creation: self.settings.topic_creation,
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),
-            extend_routes: self.extend_routes,
+            extend_routes: self.settings.extend_routes,
             sasl_config,
-            tls_server_config: self.tls_server_config.map(Arc::new),
+            tls_server_config: self.settings.tls_server_config.map(Arc::new),
 
-            silent: self.silent,
-            banner: self.banner,
+            silent: self.settings.silent,
+            banner: self.settings.banner,
             maintenance_interval: intervals.maintenance,
             transaction_maintenance_interval: intervals.transaction_maintenance,
             storage_engine,
-            cancellation: self.cancellation,
+            cancellation: self.settings.cancellation,
             connection_drain: ConnectionDrain::new(),
-            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            shutdown_grace: self
+                .settings
+                .shutdown_grace
+                .unwrap_or(DEFAULT_SHUTDOWN_GRACE),
             shutdown_deadline: CancellationToken::new(),
-            storage_cancellation,
+            storage_stopper: Some(storage_stopper),
             meter_provider,
         })
     }
+}
+
+/// Returns the storage factories of the engines that this build of Nisshi includes: the null
+/// engine always, and each other engine whose Cargo feature is on.
+pub fn builtin_storage_factories() -> Vec<ArcDynStorageFactory> {
+    vec![
+        Arc::new(nisshi_storage_null::EngineFactory),
+        #[cfg(feature = "dynostore")]
+        Arc::new(nisshi_storage_dynostore::MemoryEngineFactory),
+        #[cfg(feature = "dynostore")]
+        Arc::new(nisshi_storage_dynostore::S3OptimisticConcurrencyEngineFactory),
+        #[cfg(feature = "dynostore")]
+        Arc::new(nisshi_storage_dynostore::GoogleCloudStorageEngineFactory),
+        #[cfg(feature = "libsql")]
+        Arc::new(nisshi_storage_sql::LiteEngineFactory),
+        #[cfg(feature = "postgres")]
+        Arc::new(nisshi_storage_sql::PostgresEngineFactory),
+        #[cfg(feature = "slatedb")]
+        Arc::new(nisshi_storage_slatedb::EngineFactory),
+        #[cfg(feature = "turso")]
+        Arc::new(nisshi_storage_sql::LimboEngineFactory),
+    ]
 }
 
 /// Returns the error that ends the broker with a failure, from the result of its serve task.

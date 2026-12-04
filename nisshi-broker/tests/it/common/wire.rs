@@ -21,7 +21,14 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
-use nisshi_sans_io::{Body, Frame, Header};
+use nisshi_sans_io::{
+    ApiKey as _, Body, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, FetchRequest,
+    FetchResponse, Frame, Header, ProduceRequest,
+    create_topics_request::CreatableTopic,
+    fetch_request::{FetchPartition, FetchTopic},
+    produce_request::{PartitionProduceData, TopicProduceData},
+    record::{Record, deflated, inflated},
+};
 use nisshi_schema::Registry;
 use nisshi_storage::ArcDynStorage;
 use rustls::ServerConfig;
@@ -127,17 +134,147 @@ async fn spawn(
         }
     });
 
+    wait_until_listening(addr).await?;
+
+    Ok(RunningBroker { handle, addr })
+}
+
+/// Waits until a listener accepts connections on `addr`. Fails with the last connect error if
+/// no attempt succeeds before 10 seconds have passed.
+pub(crate) async fn wait_until_listening(addr: SocketAddr) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
 
     loop {
         match TcpStream::connect(addr).await {
-            Ok(_) => break,
+            Ok(_) => return Ok(()),
             Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
             Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
         }
     }
+}
 
-    Ok(RunningBroker { handle, addr })
+/// Creates the topic `name` with one partition, and fails unless the broker creates it.
+pub(crate) async fn create_topic<S>(stream: &mut S, name: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = round_trip(
+        stream,
+        CreateTopicsRequest::KEY,
+        7,
+        1,
+        CreateTopicsRequest::default()
+            .topics(Some(
+                [CreatableTopic::default()
+                    .name(name.into())
+                    .num_partitions(1)
+                    .replication_factor(1)
+                    .assignments(Some([].into()))
+                    .configs(Some([].into()))]
+                .into(),
+            ))
+            .timeout_ms(5_000)
+            .validate_only(Some(false))
+            .into(),
+    )
+    .await?;
+
+    let response = CreateTopicsResponse::try_from(frame.body)?;
+    let topics = response.topics.unwrap_or_default();
+    assert_eq!(1, topics.len());
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(topics[0].error_code)?);
+
+    Ok(())
+}
+
+/// Opens a connection that holds a request in progress: the client sends the first byte of a
+/// size prefix and nothing more, so the broker waits for the rest until its I/O idle timeout.
+pub(crate) async fn stuck_connection(addr: SocketAddr) -> Result<TcpStream> {
+    let mut client = TcpStream::connect(addr).await?;
+    client.write_all(&[0]).await?;
+
+    // Gives the broker time to read the byte, so that the connection most likely holds a request
+    // in progress when this function returns.
+    sleep(Duration::from_millis(100)).await;
+
+    Ok(client)
+}
+
+/// Returns a Produce request body with one record of `value` for `partition` of `topic`.
+pub(crate) fn produce_body(
+    topic: &str,
+    partition: i32,
+    value: &'static [u8],
+    acks: i16,
+) -> Result<Body> {
+    let batch = inflated::Batch::builder()
+        .record(Record::builder().value(Some(Bytes::from_static(value))))
+        .build()
+        .and_then(deflated::Batch::try_from)?;
+
+    Ok(ProduceRequest::default()
+        .acks(acks)
+        .timeout_ms(5_000)
+        .topic_data(Some(
+            [TopicProduceData::default()
+                .name(topic.into())
+                .partition_data(Some(
+                    [PartitionProduceData::default()
+                        .index(partition)
+                        .records(Some(deflated::Frame {
+                            batches: vec![batch],
+                        }))]
+                    .into(),
+                ))]
+            .into(),
+        ))
+        .into())
+}
+
+/// Fetches partition 0 of `topic` from `fetch_offset`, asking the broker to wait up to
+/// `max_wait_ms` for at least one byte of records.
+pub(crate) async fn fetch(
+    stream: &mut TcpStream,
+    correlation_id: i32,
+    topic: &str,
+    fetch_offset: i64,
+    max_wait_ms: i32,
+) -> Result<FetchResponse> {
+    let frame = round_trip(
+        stream,
+        FetchRequest::KEY,
+        12,
+        correlation_id,
+        FetchRequest::default()
+            .replica_id(Some(-1))
+            .max_wait_ms(max_wait_ms)
+            .min_bytes(1)
+            .max_bytes(Some(50 * 1024))
+            .isolation_level(Some(0))
+            .session_id(Some(0))
+            .session_epoch(Some(-1))
+            .topics(Some(
+                [FetchTopic::default()
+                    .topic(Some(topic.into()))
+                    .partitions(Some(
+                        [FetchPartition::default()
+                            .partition(0)
+                            .current_leader_epoch(Some(-1))
+                            .fetch_offset(fetch_offset)
+                            .last_fetched_epoch(Some(-1))
+                            .log_start_offset(Some(-1))
+                            .partition_max_bytes(50 * 1024)]
+                        .into(),
+                    ))]
+                .into(),
+            ))
+            .forgotten_topics_data(Some([].into()))
+            .rack_id(Some("".into()))
+            .into(),
+    )
+    .await?;
+
+    FetchResponse::try_from(frame.body).map_err(Into::into)
 }
 
 /// Send one Kafka request frame and read back the response frame, over any byte stream.
@@ -150,6 +287,21 @@ pub(crate) async fn round_trip<S>(
 ) -> Result<Frame>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_request(stream, api_key, api_version, correlation_id, body).await?;
+    read_response(stream, api_key, api_version).await
+}
+
+/// Writes one Kafka request frame to `stream`.
+pub(crate) async fn write_request<S>(
+    stream: &mut S,
+    api_key: i16,
+    api_version: i16,
+    correlation_id: i32,
+    body: Body,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
 {
     let request = Frame::request(
         Header::Request {
@@ -164,6 +316,19 @@ where
     stream.write_all(&request).await?;
     stream.flush().await?;
 
+    Ok(())
+}
+
+/// Reads one response frame from `stream` and decodes it as a response to `api_key` at
+/// `api_version`.
+pub(crate) async fn read_response<S>(
+    stream: &mut S,
+    api_key: i16,
+    api_version: i16,
+) -> Result<Frame>
+where
+    S: AsyncRead + Unpin,
+{
     let mut size = [0u8; 4];
     _ = stream.read_exact(&mut size).await?;
 

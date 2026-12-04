@@ -23,8 +23,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Result, anyhow};
 use nisshi_sans_io::{
-    ApiKey as _, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, MetadataRequest,
-    MetadataResponse, NULL_TOPIC_ID, create_topics_request::CreatableTopic,
+    ApiKey as _, ErrorCode, MetadataRequest, MetadataResponse, NULL_TOPIC_ID,
     metadata_request::MetadataRequestTopic,
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -32,43 +31,10 @@ use url::Url;
 
 use crate::common::{
     alphanumeric_string, init_tracing,
-    wire::{round_trip, spawn_broker_on},
+    wire::{create_topic, round_trip, spawn_broker_on},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-const CREATE_TOPICS_VERSION: i16 = 7;
-
-async fn create_topic(stream: &mut TcpStream, name: &str) -> Result<()> {
-    let frame = round_trip(
-        stream,
-        CreateTopicsRequest::KEY,
-        CREATE_TOPICS_VERSION,
-        1,
-        CreateTopicsRequest::default()
-            .topics(Some(vec![
-                CreatableTopic::default()
-                    .name(name.into())
-                    .num_partitions(1)
-                    .replication_factor(1)
-                    .assignments(Some([].into()))
-                    .configs(Some([].into())),
-            ]))
-            .timeout_ms(30_000)
-            .validate_only(Some(false))
-            .into(),
-    )
-    .await?;
-
-    for topic in CreateTopicsResponse::try_from(frame.body)?
-        .topics
-        .unwrap_or_default()
-    {
-        assert_eq!(i16::from(ErrorCode::None), topic.error_code, "{topic:?}");
-    }
-
-    Ok(())
-}
 
 async fn metadata(
     stream: &mut TcpStream,

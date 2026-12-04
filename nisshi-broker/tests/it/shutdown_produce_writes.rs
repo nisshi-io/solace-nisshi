@@ -36,9 +36,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
 use nisshi_sans_io::{
-    Ack, ApiKey as _, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, ProduceRequest,
-    ProduceResponse,
-    create_topics_request::CreatableTopic,
+    Ack, ApiKey as _, ErrorCode, ProduceRequest, ProduceResponse,
     produce_request::{PartitionProduceData, TopicProduceData},
     produce_response::PartitionProduceResponse,
     record::{Record, deflated, inflated},
@@ -59,12 +57,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{
-    common::{
-        alphanumeric_string, init_tracing,
-        wire::{free_port, round_trip},
-    },
-    shutdown::stuck_connection,
+use crate::common::{
+    alphanumeric_string, init_tracing,
+    wire::{create_topic, free_port, round_trip, stuck_connection, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -227,15 +222,7 @@ async fn run_broker(shutdown_grace: Duration) -> Result<RunningBroker> {
 
     let run = tokio::spawn(broker.run(Instant::now()));
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
-            Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
-        }
-    }
+    wait_until_listening(addr).await?;
 
     Ok(RunningBroker {
         addr,
@@ -243,41 +230,6 @@ async fn run_broker(shutdown_grace: Duration) -> Result<RunningBroker> {
         run,
         writes,
     })
-}
-
-async fn create_topic(client: &mut TcpStream, name: &str) -> Result<()> {
-    let frame = round_trip(
-        client,
-        CreateTopicsRequest::KEY,
-        7,
-        1,
-        CreateTopicsRequest::default()
-            .validate_only(Some(false))
-            .topics(Some(
-                [CreatableTopic::default()
-                    .name(name.into())
-                    .num_partitions(1)
-                    .replication_factor(1)
-                    .assignments(Some([].into()))
-                    .configs(Some([].into()))]
-                .into(),
-            ))
-            .into(),
-    )
-    .await?;
-
-    let topics = CreateTopicsResponse::try_from(frame.body)?
-        .topics
-        .unwrap_or_default();
-
-    if topics
-        .first()
-        .is_some_and(|topic| topic.error_code == i16::from(ErrorCode::None))
-    {
-        Ok(())
-    } else {
-        Err(anyhow!("create_topic failed: {topics:?}"))
-    }
 }
 
 /// Produces one record to partition 0 of `topic` with `acks=1`, and returns the partition's

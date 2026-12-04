@@ -92,6 +92,7 @@ pbkdf2.workspace = true
 pretty_assertions.workspace = true
 proc-macro2.workspace = true
 rcgen.workspace = true
+regex.workspace = true
 sha2.workspace = true
 slatedb.workspace = true
 snap.workspace = true
