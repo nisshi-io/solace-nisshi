@@ -23,13 +23,13 @@ pub(crate) use nisshi_storage_integration_test::{broker::*, group::*, random::*}
 
 use glob::glob;
 use nisshi_broker::{
-    Error, Result,
+    Error, Result, broker,
     coordinator::group::{Coordinator, administrator::Controller},
 };
 use nisshi_sans_io::{OffsetFetchResponse, offset_fetch_request::OffsetFetchRequestTopic};
 use nisshi_schema::Registry;
 use nisshi_storage::{ArcDynStorage, Storage, StorageContainer};
-use std::{env, future::Future, io::ErrorKind, sync::Arc, thread};
+use std::{env, future::Future, io::ErrorKind, thread};
 use tokio::fs::remove_file;
 use tracing::{debug, subscriber::DefaultGuard};
 use tracing_subscriber::EnvFilter;
@@ -87,30 +87,9 @@ pub(crate) async fn storage_container(
     let builder = {
         let mut builder = StorageContainer::builder();
 
-        #[cfg(feature = "dynostore")]
-        builder.with_factory(Arc::new(nisshi_storage_dynostore::MemoryEngineFactory));
-
-        #[cfg(feature = "dynostore")]
-        builder.with_factory(Arc::new(
-            nisshi_storage_dynostore::S3OptimisticConcurrencyEngineFactory,
-        ));
-
-        #[cfg(feature = "dynostore")]
-        builder.with_factory(Arc::new(
-            nisshi_storage_dynostore::GoogleCloudStorageEngineFactory,
-        ));
-
-        #[cfg(feature = "libsql")]
-        builder.with_factory(Arc::new(nisshi_storage_sql::LiteEngineFactory));
-
-        #[cfg(feature = "postgres")]
-        builder.with_factory(Arc::new(nisshi_storage_sql::PostgresEngineFactory));
-
-        #[cfg(feature = "slatedb")]
-        builder.with_factory(Arc::new(nisshi_storage_slatedb::EngineFactory));
-
-        #[cfg(feature = "turso")]
-        builder.with_factory(Arc::new(nisshi_storage_sql::LimboEngineFactory));
+        for factory in broker::builtin_storage_factories() {
+            builder.with_factory(factory);
+        }
 
         builder
     };

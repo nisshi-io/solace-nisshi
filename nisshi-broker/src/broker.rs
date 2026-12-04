@@ -1250,8 +1250,8 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
     /// Returns this builder with `factory` added to its storage factories.
     ///
     /// The first factory whose scheme matches the storage URL builds the engine. The builder tries
-    /// the caller's factories in the order added, then Nisshi's own. [`Builder::build`] fails if it
-    /// reaches a factory whose scheme does not compile.
+    /// the caller's factories in the order added, then [`builtin_storage_factories`].
+    /// [`Builder::build`] fails if it reaches a factory whose scheme does not compile.
     pub fn with_factory(mut self, factory: ArcDynStorageFactory) -> Self {
         self.settings.factories.push(factory);
         self
@@ -1308,32 +1308,9 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
                 builder.with_factory(factory);
             }
 
-            builder.with_factory(Arc::new(nisshi_storage_null::EngineFactory));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(nisshi_storage_dynostore::MemoryEngineFactory));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(
-                nisshi_storage_dynostore::S3OptimisticConcurrencyEngineFactory,
-            ));
-
-            #[cfg(feature = "dynostore")]
-            builder.with_factory(Arc::new(
-                nisshi_storage_dynostore::GoogleCloudStorageEngineFactory,
-            ));
-
-            #[cfg(feature = "libsql")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::LiteEngineFactory));
-
-            #[cfg(feature = "postgres")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::PostgresEngineFactory));
-
-            #[cfg(feature = "slatedb")]
-            builder.with_factory(Arc::new(nisshi_storage_slatedb::EngineFactory));
-
-            #[cfg(feature = "turso")]
-            builder.with_factory(Arc::new(nisshi_storage_sql::LimboEngineFactory));
+            for factory in builtin_storage_factories() {
+                builder.with_factory(factory);
+            }
 
             builder
         };
@@ -1396,6 +1373,28 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             meter_provider,
         })
     }
+}
+
+/// Returns the storage factories of the engines that this build of Nisshi includes: the null
+/// engine always, and each other engine whose Cargo feature is on.
+pub fn builtin_storage_factories() -> Vec<ArcDynStorageFactory> {
+    vec![
+        Arc::new(nisshi_storage_null::EngineFactory),
+        #[cfg(feature = "dynostore")]
+        Arc::new(nisshi_storage_dynostore::MemoryEngineFactory),
+        #[cfg(feature = "dynostore")]
+        Arc::new(nisshi_storage_dynostore::S3OptimisticConcurrencyEngineFactory),
+        #[cfg(feature = "dynostore")]
+        Arc::new(nisshi_storage_dynostore::GoogleCloudStorageEngineFactory),
+        #[cfg(feature = "libsql")]
+        Arc::new(nisshi_storage_sql::LiteEngineFactory),
+        #[cfg(feature = "postgres")]
+        Arc::new(nisshi_storage_sql::PostgresEngineFactory),
+        #[cfg(feature = "slatedb")]
+        Arc::new(nisshi_storage_slatedb::EngineFactory),
+        #[cfg(feature = "turso")]
+        Arc::new(nisshi_storage_sql::LimboEngineFactory),
+    ]
 }
 
 /// Returns the error that ends the broker with a failure, from the result of its serve task.
