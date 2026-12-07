@@ -1015,12 +1015,14 @@ where
 
 /// Builds a [`Broker`] from its settings.
 ///
-/// The broker's storage engine comes from a storage factory whose scheme matches the scheme of
-/// the storage URL. [`Builder::with_factory`] says how the builder chooses among the caller's
-/// factories and Nisshi's own. [`Builder::build`] fails if no factory matches.
+/// The broker builds its storage engine with the first factory whose scheme matches the scheme
+/// of the storage URL, from [`builtin_storage_factories`] or from the list that
+/// [`Builder::storage_factories`] gives in its place. [`Builder::build`] fails if no factory
+/// matches.
 ///
-/// A program that embeds the broker with a storage engine of its own adds the engine's factory,
-/// and names the factory's scheme in the storage URL:
+/// A program that embeds the broker with a storage engine of its own gives the engine's factory,
+/// and names the factory's scheme in the storage URL. The broker then builds only that engine. To
+/// offer Nisshi's engines as well, the program adds [`builtin_storage_factories`] to the list:
 ///
 /// ```
 /// use std::{fmt, sync::Arc};
@@ -1065,7 +1067,7 @@ where
 /// let listener = Url::parse("tcp://127.0.0.1:9092")?;
 ///
 /// let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
-///     .with_factory(Arc::new(EmbeddedFactory))
+///     .storage_factories(vec![Arc::new(EmbeddedFactory)])
 ///     .node_id(NODE_ID)
 ///     .cluster_id("embedded")
 ///     .incarnation_id(Uuid::now_v7())
@@ -1103,7 +1105,7 @@ struct Settings {
     group_coordinator: GroupCoordinatorConfig,
     topic_creation: TopicCreationConfig,
     extend_routes: Option<ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>>,
-    factories: Vec<ArcDynStorageFactory>,
+    storage_factories: Option<Vec<ArcDynStorageFactory>>,
     cancellation: CancellationToken,
     shutdown_grace: Option<Duration>,
 }
@@ -1257,13 +1259,14 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
         self
     }
 
-    /// Returns this builder with `factory` added to its storage factories.
+    /// Returns this builder with `storage_factories` as the factories of the engines that the
+    /// broker can build, in place of [`builtin_storage_factories`].
     ///
-    /// The first factory whose scheme matches the storage URL builds the engine. The builder tries
-    /// the caller's factories in the order added, then [`builtin_storage_factories`].
-    /// [`Builder::build`] fails if it reaches a factory whose scheme does not compile.
-    pub fn with_factory(mut self, factory: ArcDynStorageFactory) -> Self {
-        self.settings.factories.push(factory);
+    /// The first factory in the list whose scheme matches the storage URL builds the engine, so
+    /// the list's order decides between two factories that match one scheme. [`Builder::build`]
+    /// fails if it reaches a factory whose scheme does not compile.
+    pub fn storage_factories(mut self, storage_factories: Vec<ArcDynStorageFactory>) -> Self {
+        self.settings.storage_factories = Some(storage_factories);
         self
     }
 
@@ -1311,14 +1314,11 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
         let builder = {
             let mut builder = StorageContainer::builder();
 
-            // A caller's factory takes precedence over Nisshi's own for the same scheme. The
-            // storage builder uses the first factory whose scheme matches, so the caller's
-            // factories go in first.
-            for factory in self.settings.factories {
-                builder.with_factory(factory);
-            }
-
-            for factory in builtin_storage_factories() {
+            for factory in self
+                .settings
+                .storage_factories
+                .unwrap_or_else(builtin_storage_factories)
+            {
                 builder.with_factory(factory);
             }
 

@@ -18,7 +18,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Result, anyhow};
-use nisshi_broker::broker::ConnectionDrain;
+use nisshi_broker::broker::{self, ConnectionDrain};
 use nisshi_sans_io::ErrorCode;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -53,7 +53,8 @@ pub(crate) async fn run_broker(shutdown_grace: Duration) -> Result<RunningBroker
 async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<RunningBroker> {
     let token = CancellationToken::new();
 
-    let (builder, addr) = test_broker::builder(vec![], storage.as_str()).await?;
+    let (builder, addr) =
+        test_broker::builder(broker::builtin_storage_factories(), storage.as_str()).await?;
     let broker = builder
         .cancellation(token.clone())
         .shutdown_grace(shutdown_grace)

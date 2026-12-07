@@ -34,8 +34,8 @@ pub(crate) type TestBroker = Broker<Controller<ArcDynStorage>, ArcDynStorage>;
 /// A `Builder` with every setting that it requires.
 pub(crate) type ReadyBuilder = Builder<i32, String, Uuid, Url, Url, Url>;
 
-/// Returns a builder for a silent broker on `storage`, with `factories` added in order as the
-/// caller's storage factories, and the address of the free port that the broker will listen on.
+/// Returns a builder for a silent broker on `storage` that can build the engines of `factories`,
+/// and the address of the free port that the broker will listen on.
 ///
 /// The caller adds any other setting and builds the broker.
 pub(crate) async fn builder(
@@ -45,15 +45,8 @@ pub(crate) async fn builder(
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
     let listener = Url::parse(&format!("tcp://{addr}"))?;
 
-    // The factories go in before every setter that changes the builder's type, so each of those
-    // setters must carry them over for the build to use them.
-    let builder = factories
-        .into_iter()
-        .fold(TestBroker::builder(), |builder, factory| {
-            builder.with_factory(factory)
-        });
-
-    let builder = builder
+    let builder = TestBroker::builder()
+        .storage_factories(factories)
         .node_id(NODE_ID)
         .cluster_id(format!("test-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())

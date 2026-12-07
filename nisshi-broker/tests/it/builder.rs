@@ -17,6 +17,7 @@
 
 use std::{
     fmt::{self, Display, Formatter},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -24,11 +25,13 @@ use std::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
+use nisshi_broker::{NODE_ID, broker::builtin_storage_factories};
 use nisshi_sans_io::{
     Ack, ApiKey as _, ErrorCode, ProduceRequest, ProduceResponse, record::inflated,
 };
 use nisshi_storage::{
-    ArcDynStorage, StorageCapabilities, StorageFactory, StorageFactoryConfiguration,
+    ArcDynStorage, ArcDynStorageFactory, StorageCapabilities, StorageFactory,
+    StorageFactoryConfiguration,
 };
 use nisshi_storage_dynostore::MemoryEngineFactory;
 use regex::Regex;
@@ -36,12 +39,14 @@ use tokio::{
     net::TcpStream,
     time::{Instant, timeout},
 };
+use url::Url;
+use uuid::Uuid;
 
 use crate::common::{
     alphanumeric_string, init_tracing,
     recording_factory::RecordingFactory,
     test_broker,
-    wire::{create_topic, fetch, produce_body, round_trip, wait_until_listening},
+    wire::{create_topic, fetch, free_port, produce_body, round_trip, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -170,11 +175,64 @@ async fn a_broker_on_a_scheme_only_the_callers_factory_matches_serves_produce_an
 }
 
 #[tokio::test]
-async fn a_callers_factory_builds_the_engine_for_a_scheme_nisshi_also_matches() -> Result<()> {
+async fn a_scheme_that_no_given_factory_matches_fails_the_build() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    // Nisshi's null engine matches `null://`, so a build that added Nisshi's engines to the list
+    // would succeed with it.
+    let factory = RecordingFactory::new("embedded");
+    let (builder, _) = test_broker::builder(vec![Arc::new(factory.clone())], "null://").await?;
+    let Err(err) = builder.build().await else {
+        return Err(anyhow!(
+            "the build succeeded with a scheme that no given factory matches"
+        ));
+    };
+
+    assert!(
+        matches!(
+            err,
+            nisshi_broker::Error::Storage(nisshi_storage::Error::NoEngineForScheme { .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(0, factory.engines_built());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_builder_without_a_factory_list_builds_with_nisshis_engines() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
+    let listener = Url::parse(&format!("tcp://{addr}"))?;
+
+    let _broker = test_broker::TestBroker::builder()
+        .node_id(NODE_ID)
+        .cluster_id(format!("builder-{}", Uuid::now_v7()))
+        .incarnation_id(Uuid::now_v7())
+        .advertised_listener(listener.clone())
+        .storage(Url::parse("null://")?)
+        .listener(listener)
+        .silent(true)
+        .build()
+        .await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_factory_listed_ahead_of_nisshis_builds_the_engine_for_a_scheme_both_match() -> Result<()>
+{
     let _guard = init_tracing()?;
 
     let factory = RecordingFactory::new("null");
-    let (builder, _) = test_broker::builder(vec![Arc::new(factory.clone())], "null://").await?;
+    let factories = [
+        vec![Arc::new(factory.clone()) as ArcDynStorageFactory],
+        builtin_storage_factories(),
+    ]
+    .concat();
+    let (builder, _) = test_broker::builder(factories, "null://").await?;
     let _broker = builder.build().await?;
 
     assert_eq!(1, factory.engines_built());
@@ -183,21 +241,7 @@ async fn a_callers_factory_builds_the_engine_for_a_scheme_nisshi_also_matches() 
 }
 
 #[tokio::test]
-async fn nisshis_factory_builds_the_engine_for_a_scheme_the_callers_factory_does_not_match()
--> Result<()> {
-    let _guard = init_tracing()?;
-
-    let factory = RecordingFactory::new("embedded");
-    let (builder, _) = test_broker::builder(vec![Arc::new(factory.clone())], "null://").await?;
-    let _broker = builder.build().await?;
-
-    assert_eq!(0, factory.engines_built());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_callers_factory_added_first_builds_the_engine() -> Result<()> {
+async fn the_first_matching_factory_in_the_list_builds_the_engine() -> Result<()> {
     let _guard = init_tracing()?;
 
     let first = RecordingFactory::new("embedded");
@@ -218,10 +262,13 @@ async fn the_callers_factory_added_first_builds_the_engine() -> Result<()> {
 async fn a_callers_factory_with_an_invalid_scheme_fails_the_build() -> Result<()> {
     let _guard = init_tracing()?;
 
-    // Nisshi's null factory matches `null://` in every build, so a build that skipped the invalid
-    // factory would succeed with Nisshi's factory.
-    let (builder, _) =
-        test_broker::builder(vec![Arc::new(InvalidSchemeFactory)], "null://").await?;
+    // The null factory after it matches `null://`, so a build that skipped the invalid factory
+    // would succeed with the null factory.
+    let factories: Vec<ArcDynStorageFactory> = vec![
+        Arc::new(InvalidSchemeFactory),
+        Arc::new(nisshi_storage_null::EngineFactory),
+    ];
+    let (builder, _) = test_broker::builder(factories, "null://").await?;
     let Err(err) = builder.build().await else {
         return Err(anyhow!(
             "the build succeeded with a factory whose scheme does not compile"
