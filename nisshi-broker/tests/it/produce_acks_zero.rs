@@ -24,25 +24,28 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
 use nisshi_sans_io::{
-    Ack, ApiKey as _, Body, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, Frame, Header,
-    IsolationLevel, ListOffset, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
-    ProduceRequest, ProduceResponse,
-    create_topics_request::CreatableTopic,
+    Ack, ApiKey as _, Body, Header, IsolationLevel, ListOffset, ListOffsetsRequest,
+    ListOffsetsResponse, MetadataRequest, ProduceRequest, ProduceResponse,
     list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
     produce_request::{PartitionProduceData, TopicProduceData},
     record::{Record, deflated, inflated},
 };
 use nisshi_storage::ArcDynStorage;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
-    time::{Instant, sleep, timeout},
+    time::{Instant, timeout},
 };
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::{alphanumeric_string, init_tracing};
+use crate::common::{
+    alphanumeric_string, init_tracing,
+    wire::{
+        create_topic, produce_body, read_response, round_trip, wait_until_listening, write_request,
+    },
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -88,42 +91,9 @@ async fn spawn_broker(storage: Url) -> Result<RunningBroker> {
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
-            Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
-        }
-    }
+    wait_until_listening(addr).await?;
 
     Ok(RunningBroker { handle, addr })
-}
-
-async fn write_request<S>(
-    stream: &mut S,
-    api_key: i16,
-    api_version: i16,
-    correlation_id: i32,
-    body: Body,
-) -> Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    let request = Frame::request(
-        Header::Request {
-            api_key,
-            api_version,
-            correlation_id,
-            client_id: Some(env!("CARGO_PKG_NAME").into()),
-        },
-        body,
-    )?;
-
-    stream.write_all(&request).await?;
-    stream.flush().await?;
-    Ok(())
 }
 
 /// Reads exactly one response frame's bytes off `stream`, decoding only the
@@ -148,101 +118,6 @@ where
     _ = stream.read_exact(&mut rest).await?;
 
     Ok(i32::from_be_bytes(correlation_id))
-}
-
-async fn round_trip<S>(
-    stream: &mut S,
-    api_key: i16,
-    api_version: i16,
-    correlation_id: i32,
-    body: Body,
-) -> Result<Frame>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    write_request(stream, api_key, api_version, correlation_id, body).await?;
-    read_response(stream, api_key, api_version).await
-}
-
-/// Reads one response frame off `stream` and decodes it as a response to
-/// `api_key` at `api_version`.
-async fn read_response<S>(stream: &mut S, api_key: i16, api_version: i16) -> Result<Frame>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut size = [0u8; 4];
-    _ = stream.read_exact(&mut size).await?;
-
-    let length = usize::try_from(i32::from_be_bytes(size))
-        .map_err(|_| anyhow!("negative frame length prefix: {size:02x?}"))?;
-
-    let mut buffer = vec![0u8; length + size.len()];
-    buffer[..size.len()].copy_from_slice(&size);
-    _ = stream.read_exact(&mut buffer[size.len()..]).await?;
-
-    Frame::response_from_bytes(Bytes::from(buffer), api_key, api_version).map_err(Into::into)
-}
-
-async fn create_topic<S>(stream: &mut S, name: &str) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let frame = round_trip(
-        stream,
-        CreateTopicsRequest::KEY,
-        7,
-        1,
-        CreateTopicsRequest::default()
-            .validate_only(Some(false))
-            .topics(Some(
-                [CreatableTopic::default()
-                    .name(name.into())
-                    .num_partitions(1)
-                    .replication_factor(1)
-                    .assignments(Some([].into()))
-                    .configs(Some([].into()))]
-                .into(),
-            ))
-            .into(),
-    )
-    .await?;
-
-    let response = CreateTopicsResponse::try_from(frame.body)?;
-    let topics = response.topics.unwrap_or_default();
-
-    if topics
-        .first()
-        .is_some_and(|topic| topic.error_code == i16::from(ErrorCode::None))
-    {
-        Ok(())
-    } else {
-        Err(anyhow!("create_topic failed: {topics:?}"))
-    }
-}
-
-fn produce_body(topic: &str, partition: i32, value: &'static [u8], acks: i16) -> Result<Body> {
-    let batch = inflated::Batch::builder()
-        .record(Record::builder().value(Some(Bytes::from_static(value))))
-        .build()
-        .and_then(deflated::Batch::try_from)?;
-
-    Ok(ProduceRequest::default()
-        .acks(acks)
-        .timeout_ms(5_000)
-        .topic_data(Some(
-            [TopicProduceData::default()
-                .name(topic.into())
-                .partition_data(Some(
-                    [PartitionProduceData::default()
-                        .index(partition)
-                        .records(Some(deflated::Frame {
-                            batches: vec![batch],
-                        }))]
-                    .into(),
-                ))]
-            .into(),
-        ))
-        .into())
 }
 
 /// A batch `ProduceService::partition`'s own `rejection` check rejects with

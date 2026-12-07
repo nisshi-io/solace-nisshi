@@ -45,14 +45,14 @@ use rama::{
 use tokio::{
     net::TcpStream,
     task::JoinHandle,
-    time::{Instant, sleep, timeout},
+    time::{Instant, timeout},
 };
 use url::Url;
 use uuid::Uuid;
 
 use crate::common::{
     init_tracing,
-    wire::{free_port, round_trip},
+    wire::{free_port, round_trip, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,15 +116,7 @@ async fn start_broker(built: BuiltBroker) -> Result<RunningBroker> {
 
     let serve = tokio::spawn(async move { broker.serve(Instant::now()).await });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
-            Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
-        }
-    }
+    wait_until_listening(addr).await?;
 
     Ok(RunningBroker {
         addr,

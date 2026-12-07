@@ -18,13 +18,8 @@
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Result, anyhow};
-use nisshi_broker::{
-    NODE_ID,
-    broker::{Broker, ConnectionDrain},
-    coordinator::group::administrator::Controller,
-};
+use nisshi_broker::broker::{self, ConnectionDrain};
 use nisshi_sans_io::ErrorCode;
-use nisshi_storage::ArcDynStorage;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -33,9 +28,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use uuid::Uuid;
 
-use crate::common::{init_tracing, wire::free_port};
+use crate::common::{
+    init_tracing, test_broker,
+    wire::{stuck_connection, wait_until_listening},
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -54,35 +51,20 @@ pub(crate) async fn run_broker(shutdown_grace: Duration) -> Result<RunningBroker
 
 /// Starts a broker on `storage`, as [`run_broker`] does.
 async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<RunningBroker> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
-    let listener = Url::parse(&format!("tcp://{addr}"))?;
     let token = CancellationToken::new();
 
-    let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
-        .node_id(NODE_ID)
-        .cluster_id(format!("shutdown-{}", Uuid::now_v7()))
-        .incarnation_id(Uuid::now_v7())
-        .advertised_listener(listener.clone())
-        .storage(storage)
-        .listener(listener)
-        .silent(true)
+    let (builder, addr) =
+        test_broker::builder(broker::builtin_storage_factories(), storage.as_str()).await?;
+    let broker = builder
+        .cancellation(token.clone())
+        .shutdown_grace(shutdown_grace)
         .build()
-        .await?
-        .with_cancellation(token.clone())
-        .with_shutdown_grace(shutdown_grace);
+        .await?;
 
     let connection_drain = broker.connection_drain();
     let run = tokio::spawn(broker.run(Instant::now()));
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
-            Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
-        }
-    }
+    wait_until_listening(addr).await?;
 
     Ok(RunningBroker {
         addr,
@@ -90,19 +72,6 @@ async fn run_broker_on(storage: Url, shutdown_grace: Duration) -> Result<Running
         connection_drain,
         run,
     })
-}
-
-/// Opens a connection that holds a request in progress: the client sends the first byte of a
-/// size prefix and nothing more, so the broker waits for the rest until its I/O idle timeout.
-pub(crate) async fn stuck_connection(addr: SocketAddr) -> Result<TcpStream> {
-    let mut client = TcpStream::connect(addr).await?;
-    client.write_all(&[0]).await?;
-
-    // Gives the broker time to read the byte, so that the request has started to arrive when
-    // the test cancels the token.
-    sleep(Duration::from_millis(100)).await;
-
-    Ok(client)
 }
 
 #[tokio::test]

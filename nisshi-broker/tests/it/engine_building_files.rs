@@ -46,6 +46,7 @@ const ENGINE_NAMES: &[&str] = &[
     "turso_storage",
     "EngineFactory",
     "spawn_broker",
+    "test_broker",
     "nisshi_storage_dynostore",
     "nisshi_storage_null",
     "nisshi_storage_slatedb",
@@ -162,6 +163,7 @@ const ENGINE_DOES_NOT_MATTER: &[&str] = &[
     "shutdown",
     "shutdown_produce_writes",
     "startup_failure",
+    "storage_stopping",
     "tls",
     "unauthenticated",
     "version_gate",
@@ -171,6 +173,7 @@ const ENGINE_DOES_NOT_MATTER: &[&str] = &[
 /// engine, or how the broker starts on each engine's URL.
 const ONE_ENGINE: &[&str] = &[
     "authentication_storage",
+    "builder",
     "dynostore_meta_cache",
     "pg_init_producer",
     "pg_txn",
