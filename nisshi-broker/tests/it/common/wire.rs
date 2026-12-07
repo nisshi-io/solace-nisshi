@@ -20,7 +20,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
-use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
+use nisshi_broker::broker;
 use nisshi_sans_io::{
     ApiKey as _, Body, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, FetchRequest,
     FetchResponse, Frame, Header, ProduceRequest,
@@ -30,7 +30,6 @@ use nisshi_sans_io::{
     record::{Record, deflated, inflated},
 };
 use nisshi_schema::Registry;
-use nisshi_storage::ArcDynStorage;
 use rustls::ServerConfig;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -40,9 +39,8 @@ use tokio::{
 };
 use tracing::debug;
 use url::Url;
-use uuid::Uuid;
 
-use super::lite_url;
+use super::{lite_url, test_broker};
 
 /// Largest response the test client will read; anything bigger is not a
 /// Kafka frame (a TLS alert read as a length prefix decodes to ~350 MiB).
@@ -110,21 +108,12 @@ async fn spawn(
     storage: Url,
     schemas: Option<Registry>,
 ) -> Result<RunningBroker> {
-    let port = free_port().await?;
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = Url::parse(&format!("tcp://{addr}"))?;
-
-    let mut broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
-        .node_id(NODE_ID)
-        .cluster_id(format!("wire-{}", Uuid::now_v7()))
-        .incarnation_id(Uuid::now_v7())
-        .advertised_listener(listener.clone())
-        .storage(storage)
-        .listener(listener)
+    let (builder, addr) =
+        test_broker::builder(broker::builtin_storage_factories(), storage.as_str()).await?;
+    let mut broker = builder
         .tls_server_config(tls)
         .authentication(authentication)
         .schema_registry(schemas)
-        .silent(true)
         .build()
         .await?;
 

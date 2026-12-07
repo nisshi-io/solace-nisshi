@@ -546,10 +546,12 @@ where
 
         _ = set.spawn(async move { self.serve(started).await });
 
-        // A serve task that ends on its own is a failed (or lost) broker: the
-        // process must exit non-zero so a supervisor restarts it.
         let failure = tokio::select! {
-            served = set.join_next() => serve_failure(served),
+            // A cancelled token also makes the serve task end, once its listener has drained, so
+            // both branches can be ready at the next poll. The shutdown branch goes first, so that
+            // a run whose token was cancelled always waits for the detached produce writes within
+            // the grace before it stops the storage.
+            biased;
 
             shutdown_grace = shutdown => {
                 info!(?shutdown_grace, "shutting down");
@@ -609,6 +611,10 @@ where
 
                 serve_failure(served)
             }
+
+            // A serve task that ends on its own is a failed (or lost) broker: the
+            // process must exit non-zero so a supervisor restarts it.
+            served = set.join_next() => serve_failure(served),
         };
 
         if let Some(storage_stopper) = &storage_stopper {
@@ -1274,7 +1280,14 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
     /// of the broker that the builder builds.
     ///
     /// [`Broker::run`] and [`Broker::main`] stop the broker's storage when they return, so that the
-    /// storage keeps serving the connections while they drain.
+    /// storage keeps serving the connections while they drain. A return stops the storage even
+    /// while another copy of the broker remains. If the run is dropped before it returns, or the
+    /// broker never runs, the storage stops once the last copy of the broker and of its run is
+    /// dropped.
+    ///
+    /// Stopping the storage cancels the token that the storage container gave its engine. The
+    /// engine's background work ends when it next sees the cancelled token, which can be after the
+    /// return or the drop.
     pub fn cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.settings.cancellation = cancellation;
         self

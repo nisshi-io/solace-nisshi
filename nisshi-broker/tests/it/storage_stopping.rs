@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A broker that the `Builder` built stops its storage's background work when its run ends, when
-//! its run is dropped, or when its last copy is dropped.
+//! A broker that the `Builder` built stops its storage's background work when its run ends, even
+//! while another copy of the broker remains. If its run is dropped instead, or the broker never
+//! runs, the storage stops once the last copy of the broker and of its run is dropped. Each case
+//! cancels the token that the engine watches, and the engine's background work may still be
+//! ending after that.
 
 use std::{sync::Arc, time::Duration};
 

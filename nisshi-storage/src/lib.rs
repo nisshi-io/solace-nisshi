@@ -3554,10 +3554,18 @@ impl Builder<i32, String, Url, Url> {
         if self.user_credentials_required && !factory.capabilities().user_credentials {
             return Err(Error::AuthenticationUnsupported {
                 engine: factory.to_string(),
+                // A credential-keeping engine that also matches this URL's scheme comes after the
+                // engine that the URL picked, so this URL never builds it. Naming it would send
+                // the operator back to the URL that failed.
                 supported: self
                     .factories
                     .iter()
                     .filter(|factory| factory.capabilities().user_credentials)
+                    .filter(|factory| {
+                        factory
+                            .scheme()
+                            .is_ok_and(|scheme| !scheme.is_match(self.storage.scheme()))
+                    })
                     .map(|factory| factory.to_string())
                     .collect(),
             });
@@ -4307,6 +4315,67 @@ mod tests {
             &refused,
             Err(Error::AuthenticationUnsupported { engine, supported })
                 if engine == "stub (stub://)" && supported.is_empty(),
+            "{refused:?}"
+        );
+
+        Ok(())
+    }
+
+    /// An engine that keeps credentials, for `scheme`, and panics if the builder asks it to
+    /// build.
+    #[derive(Debug)]
+    struct KeepsCredentials {
+        scheme: &'static str,
+    }
+
+    impl Display for KeepsCredentials {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "keeps credentials ({}://)", self.scheme)
+        }
+    }
+
+    #[async_trait]
+    impl StorageFactory for KeepsCredentials {
+        fn scheme(&self) -> Result<Regex> {
+            Regex::new(&format!("^{}$", self.scheme)).map_err(Into::into)
+        }
+
+        fn capabilities(&self) -> StorageCapabilities {
+            StorageCapabilities {
+                user_credentials: true,
+            }
+        }
+
+        async fn build(&self, _: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
+            panic!("the engine was built before the capability check");
+        }
+    }
+
+    /// The refusal names only the engines that another URL would reach. The credential-keeping
+    /// engine for `stub://` comes after the engine that the URL picks, so a `stub://` URL never
+    /// reaches it, and naming it would send the operator back to the URL that failed.
+    #[tokio::test]
+    async fn credentials_refusal_leaves_out_an_engine_that_the_failed_url_cannot_reach()
+    -> Result<()> {
+        let mut builder = StorageContainer::builder();
+        builder.with_factory(Arc::new(PanicsOnBuild));
+        builder.with_factory(Arc::new(KeepsCredentials { scheme: "stub" }));
+        builder.with_factory(Arc::new(KeepsCredentials { scheme: "other" }));
+
+        let refused = builder
+            .node_id(1)
+            .cluster_id("test")
+            .advertised_listener(Url::parse("tcp://localhost:9092")?)
+            .storage(Url::parse("stub://bucket")?)
+            .user_credentials_required(true)
+            .silent(true)
+            .build()
+            .await;
+
+        assert_matches!(
+            &refused,
+            Err(Error::AuthenticationUnsupported { supported, .. })
+                if supported == &["keeps credentials (other://)"],
             "{refused:?}"
         );
 

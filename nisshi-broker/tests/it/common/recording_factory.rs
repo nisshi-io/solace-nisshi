@@ -97,12 +97,14 @@ impl StorageFactory for RecordingFactory {
         &self,
         configuration: StorageFactoryConfiguration,
     ) -> nisshi_storage::Result<ArcDynStorage> {
+        // The factory records the configuration only once the engine exists, so a test that
+        // reads its token knows that an engine started.
+        let engine = MemoryEngineFactory.build(configuration.clone()).await?;
+
         self.configurations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(configuration.clone());
-
-        let engine = MemoryEngineFactory.build(configuration).await?;
+            .push(configuration);
 
         if self.fails_after_building {
             drop(engine);
