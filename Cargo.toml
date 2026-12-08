@@ -14,6 +14,7 @@ members = [
     "nisshi-generator",
     "nisshi-model",
     "nisshi-otel",
+    "nisshi-pem",
     "nisshi-perf",
     "nisshi-proxy",
     "nisshi-sans-io",
@@ -142,6 +143,7 @@ nisshi-fuzz-harness = { version = "0.8.2", path = "nisshi-fuzz-harness", default
 nisshi-generator = { version = "0.8.2", path = "nisshi-generator", default-features = false }
 nisshi-model = { version = "0.8.2", path = "nisshi-model", default-features = false }
 nisshi-otel = { version = "0.8.2", path = "nisshi-otel", default-features = false }
+nisshi-pem = { version = "0.8.2", path = "nisshi-pem", default-features = false }
 nisshi-perf = { version = "0.8.2", path = "nisshi-perf", default-features = false }
 nisshi-proxy = { version = "0.8.2", path = "nisshi-proxy", default-features = false }
 nisshi-sans-io = { version = "0.8.2", path = "nisshi-sans-io", default-features = false }
@@ -185,6 +187,7 @@ rhai-rand = "0.2"
 rsasl = { version = "2.2.0", features = ["config_builder", "provider", "oauthbearer", "scram-sha-2"], default-features = false }
 rustls = "0.23.27"
 rustls-native-certs = "0.8.1"
+rustls-pki-types = { version = "1.9", features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10.9"

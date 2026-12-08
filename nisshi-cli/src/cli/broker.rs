@@ -1006,7 +1006,7 @@ mod tests {
         );
     }
 
-    // OpenSSL-generated fixtures (`tests/fixtures/tls/`): interop guards so
+    // OpenSSL-generated fixtures (`nisshi-pem/tests/fixtures/`): interop guards so
     // the in-process encryption used by `encrypted_key_with_passphrase_builds`
     // cannot mask a mismatch with what `openssl pkcs8 -topk8` actually emits.
     // Every encrypted key uses the passphrase `correct-horse`. Neither key
@@ -1016,40 +1016,40 @@ mod tests {
 
     /// Self-signed P-256 certificate:
     /// `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -days 1`
-    const EC_CERT: &str = include_str!("../../tests/fixtures/tls/ec-cert.pem");
+    const EC_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/ec-cert.pem");
 
     /// The P-256 key as PBES2 / PBKDF2-HMAC-SHA256 (100 000 iterations) / AES-256-CBC:
     /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 100000`
     const EC_KEY_ENCRYPTED: &str =
-        include_str!("../../tests/fixtures/tls/ec-key-pkcs8-encrypted.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-pkcs8-encrypted.pem");
 
     /// The P-256 key with legacy OpenSSL PEM encryption: `openssl ec -aes256`
     const EC_KEY_LEGACY_ENCRYPTED: &str =
-        include_str!("../../tests/fixtures/tls/ec-key-legacy-encrypted.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-legacy-encrypted.pem");
 
     /// Self-signed RSA-2048 certificate:
     /// `openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 397`
-    const RSA_CERT: &str = include_str!("../../tests/fixtures/tls/rsa-cert.pem");
+    const RSA_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/rsa-cert.pem");
 
     /// The RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / AES-256-CBC:
     /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 2048`
     const RSA_KEY_ENCRYPTED_AES: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-aes.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-aes.pem");
 
     /// The same RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / Triple DES CBC:
     /// `openssl pkcs8 -topk8 -v2 des3 -v2prf hmacWithSHA256 -iter 2048`
     const RSA_KEY_ENCRYPTED_3DES: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-3des.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-3des.pem");
 
     /// The same RSA key as PBES2 / scrypt / AES-256-CBC: `openssl pkcs8 -topk8 -scrypt`
     const RSA_KEY_ENCRYPTED_SCRYPT: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-scrypt.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-scrypt.pem");
 
     /// The same RSA key as PBES2 / PBKDF2-HMAC-SHA1 (2048 iterations) / AES-256-CBC,
     /// older OpenSSL releases' default PRF, which this build does not support:
     /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA1 -iter 2048`
     const RSA_KEY_ENCRYPTED_SHA1_PRF: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-sha1-prf.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-sha1-prf.pem");
 
     /// Writes `contents` next to the generated PEM files and returns its path.
     fn write(pem: &Pem, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {

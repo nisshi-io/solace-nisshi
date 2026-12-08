@@ -6214,6 +6214,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nisshi-pem"
+version = "0.8.2"
+dependencies = [
+ "pkcs8",
+ "rcgen",
+ "rustls-pki-types",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nisshi-perf"
 version = "0.8.2"
 dependencies = [
