@@ -16,8 +16,8 @@
 /// hold none.
 ///
 /// The passphrase is `file_contents` without its trailing line endings, because an editor or
-/// `echo` adds one that is not part of the passphrase. Empty contents mean "no passphrase",
-/// as OpenSSL reads a `file:` password source.
+/// `echo` adds one that is not part of the passphrase. Empty contents, and contents of line
+/// endings only, mean "no passphrase", as OpenSSL reads a `file:` password source.
 pub fn passphrase(file_contents: &[u8]) -> Option<&[u8]> {
     let length = file_contents
         .iter()
