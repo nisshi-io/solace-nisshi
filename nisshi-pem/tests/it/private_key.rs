@@ -99,6 +99,21 @@ fn a_malformed_encrypted_key_fails_to_decrypt() {
     );
 }
 
+/// An encrypted section that is not UTF-8 is a malformed encrypted key.
+#[test]
+fn an_encrypted_key_that_is_not_utf8_fails_to_decrypt() {
+    let pem = [
+        &b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n\xFF\n"[..],
+        b"-----END ENCRYPTED PRIVATE KEY-----\n",
+    ]
+    .concat();
+
+    assert_matches!(
+        private_key(&pem, Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::Decrypt(_))
+    );
+}
+
 /// The passphrase is right, so the error must name the algorithm and not blame the passphrase.
 #[test]
 fn an_unsupported_encryption_is_named() {
