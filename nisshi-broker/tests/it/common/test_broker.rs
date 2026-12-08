@@ -42,10 +42,20 @@ pub(crate) async fn builder(
     factories: Vec<ArcDynStorageFactory>,
     storage: &str,
 ) -> Result<(ReadyBuilder, SocketAddr)> {
+    builder_from(TestBroker::builder(), factories, storage).await
+}
+
+/// Returns `start` with the settings that [`builder`] gives, for a builder that starts with
+/// another group coordinator.
+pub(crate) async fn builder_from<N, C, I, A, S, L, G>(
+    start: Builder<N, C, I, A, S, L, G>,
+    factories: Vec<ArcDynStorageFactory>,
+    storage: &str,
+) -> Result<(Builder<i32, String, Uuid, Url, Url, Url, G>, SocketAddr)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
     let listener = Url::parse(&format!("tcp://{addr}"))?;
 
-    let builder = TestBroker::builder()
+    let builder = start
         .storage_factories(factories)
         .node_id(NODE_ID)
         .cluster_id(format!("test-{}", Uuid::now_v7()))

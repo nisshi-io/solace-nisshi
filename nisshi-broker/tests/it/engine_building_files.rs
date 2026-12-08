@@ -148,6 +148,7 @@ const TESTS_THE_ENGINE: &[&str] = &[
 /// Files that test the broker's network, authentication, routes, shutdown or wire-level request
 /// handling, which work the same on every engine, so one engine is enough.
 const ENGINE_DOES_NOT_MATTER: &[&str] = &[
+    "builder_coordinator",
     "decode_error_log",
     "extend_routes",
     "fetch_wire",
