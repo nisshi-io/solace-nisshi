@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The TLS and SASL options that every tool connecting to a broker shares.
-
 //! The OpenSSL-generated fixtures in `tests/fixtures/`, which show that the crate reads what
 //! `openssl` writes. Neither key protects anything.
 

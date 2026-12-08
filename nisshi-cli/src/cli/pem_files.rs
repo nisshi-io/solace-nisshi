@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The TLS and SASL options that every tool connecting to a broker shares.
-
 //! Reads the PEM files that the TLS options name, and reports a file that cannot be used with
 //! the option that named it.
 

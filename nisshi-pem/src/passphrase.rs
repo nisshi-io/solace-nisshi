@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The TLS and SASL options that every tool connecting to a broker shares.
-
 /// Returns the passphrase that the contents of a passphrase file hold, or `None` when they
 /// hold none.
 ///
