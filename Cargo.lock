@@ -6082,6 +6082,7 @@ dependencies = [
  "nisshi-cat",
  "nisshi-client",
  "nisshi-generator",
+ "nisshi-pem",
  "nisshi-perf",
  "nisshi-proxy",
  "nisshi-sans-io",

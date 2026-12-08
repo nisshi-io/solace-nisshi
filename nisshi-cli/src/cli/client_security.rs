@@ -20,7 +20,7 @@ use clap::{Args, ValueEnum};
 use nisshi_client::{Sasl, SaslMechanism, Security, Tls, TlsOptions};
 use zeroize::Zeroizing;
 
-use super::broker::{KeyOptions, load_certs, load_passphrase, load_private_key};
+use super::pem_files::{self, KeyOptions};
 use crate::{Error, Result};
 
 /// The environment variable that holds the SASL password, as an alternative to
@@ -136,20 +136,20 @@ impl ClientSecurity {
         let ca_certificates = self
             .tls_ca_file
             .as_deref()
-            .map(|ca| load_certs(ca, "--tls-ca-file"))
+            .map(|ca| pem_files::certificate_chain(ca, "--tls-ca-file"))
             .transpose()?
             .unwrap_or_default();
 
         let client_identity = match (self.tls_cert_file.as_deref(), self.tls_key_file.as_deref()) {
             (Some(cert), Some(key)) => {
-                let passphrase = load_passphrase(
+                let passphrase = pem_files::passphrase(
                     self.tls_key_passphrase_file.as_deref(),
                     CLIENT_KEY_OPTIONS.passphrase_file,
                 )?;
 
                 Some((
-                    load_certs(cert, "--tls-cert-file")?,
-                    load_private_key(
+                    pem_files::certificate_chain(cert, "--tls-cert-file")?,
+                    pem_files::private_key(
                         key,
                         passphrase.as_deref().map(Vec::as_slice),
                         CLIENT_KEY_OPTIONS,
