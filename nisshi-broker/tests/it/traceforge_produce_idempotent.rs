@@ -490,6 +490,18 @@ impl Storage for FaultInjectingProduceStorage {
             .await
     }
 
+    async fn offset_commit_in_generation(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        retention_time_ms: Option<Duration>,
+        offsets: &[(Topition, OffsetCommitRequest)],
+    ) -> StorageResult<Vec<(Topition, ErrorCode)>> {
+        self.inner
+            .offset_commit_in_generation(group_id, generation_id, retention_time_ms, offsets)
+            .await
+    }
+
     async fn offset_fetch(
         &self,
         group_id: Option<&str>,

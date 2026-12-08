@@ -192,6 +192,13 @@ pub enum Request {
         retention_time_ms: Option<Duration>,
         offsets: Vec<(Topition, OffsetCommitRequest)>,
     },
+    /// See [`Storage::offset_commit_in_generation`]. Answered with [`Response::OffsetCommit`].
+    OffsetCommitInGeneration {
+        group_id: String,
+        generation_id: i32,
+        retention_time_ms: Option<Duration>,
+        offsets: Vec<(Topition, OffsetCommitRequest)>,
+    },
     CommittedOffsetTopitions(String),
     OffsetFetch {
         group_id: Option<String>,
@@ -296,7 +303,9 @@ impl Request {
             Self::DescribeProducers(_) => StorageOperation::DescribeProducers,
             Self::Metadata(_) => StorageOperation::Metadata,
             Self::Node => StorageOperation::Node,
-            Self::OffsetCommit { .. } => StorageOperation::OffsetCommit,
+            Self::OffsetCommit { .. } | Self::OffsetCommitInGeneration { .. } => {
+                StorageOperation::OffsetCommit
+            }
             Self::OffsetFetch { .. } => StorageOperation::OffsetFetch,
             Self::OffsetStage(_) => StorageOperation::OffsetStage,
             Self::CurrentOffsetStage(_) => StorageOperation::CurrentOffsetStage,
@@ -880,6 +889,29 @@ impl Storage for RequestChannelService {
             self,
             Request::OffsetCommit {
                 group_id,
+                retention_time_ms,
+                offsets,
+            },
+            OffsetCommit
+        )
+    }
+
+    #[instrument(skip_all)]
+    async fn offset_commit_in_generation(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        retention_time_ms: Option<Duration>,
+        offsets: &[(Topition, OffsetCommitRequest)],
+    ) -> Result<Vec<(Topition, ErrorCode)>> {
+        let group_id = group_id.to_string();
+        let offsets = Vec::from(offsets);
+
+        serve_and_extract!(
+            self,
+            Request::OffsetCommitInGeneration {
+                group_id,
+                generation_id,
                 retention_time_ms,
                 offsets,
             },
@@ -1518,6 +1550,21 @@ where
                     .offset_commit(&group_id, retention_time_ms, &offsets[..])
                     .await,
             )),
+            Request::OffsetCommitInGeneration {
+                group_id,
+                generation_id,
+                retention_time_ms,
+                offsets,
+            } => Ok(Response::OffsetCommit(
+                self.storage
+                    .offset_commit_in_generation(
+                        &group_id,
+                        generation_id,
+                        retention_time_ms,
+                        &offsets[..],
+                    )
+                    .await,
+            )),
             Request::CommittedOffsetTopitions(group_id) => Ok(Response::CommittedOffsetTopitions(
                 self.storage.committed_offset_topitions(&group_id).await,
             )),
@@ -1754,6 +1801,15 @@ mod tests {
             (
                 Request::OffsetCommit {
                     group_id: "g".into(),
+                    retention_time_ms: None,
+                    offsets: vec![],
+                },
+                "offset_commit",
+            ),
+            (
+                Request::OffsetCommitInGeneration {
+                    group_id: "g".into(),
+                    generation_id: 0,
                     retention_time_ms: None,
                     offsets: vec![],
                 },

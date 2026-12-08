@@ -17,6 +17,8 @@ use std::{assert_matches, fs::File, sync::Arc, thread};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::EnvFilter;
 
+mod offset_commit_in_generation;
+
 /// A stage covers the records before `next` when its high watermark reaches `next`, and, for
 /// a `ReadCommitted` read, its last stable offset does too.
 #[test]

@@ -2227,6 +2227,26 @@ impl Storage for Engine {
     }
 
     #[instrument(skip_all)]
+    async fn offset_commit_in_generation(
+        &self,
+        group: &str,
+        generation_id: i32,
+        retention: Option<Duration>,
+        offsets: &[(Topition, OffsetCommitRequest)],
+    ) -> Result<Vec<(Topition, ErrorCode)>> {
+        let start = SystemTime::now();
+        self.inner
+            .offset_commit_in_generation(group, generation_id, retention, offsets)
+            .await
+            .inspect(|_| {
+                ENGINE_REQUEST_DURATION.record(
+                    elapsed_millis(start),
+                    &[StorageOperation::OffsetCommit.attribute()],
+                )
+            })
+    }
+
+    #[instrument(skip_all)]
     async fn committed_offset_topitions(
         &self,
         group_id: &str,

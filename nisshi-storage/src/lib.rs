@@ -2397,6 +2397,43 @@ pub trait Storage: Debug + Send + Sync + 'static {
         offsets: &[(Topition, OffsetCommitRequest)],
     ) -> Result<Vec<(Topition, ErrorCode)>>;
 
+    /// Commits offsets for one or more topic partitions in a consumer group, as
+    /// [`Storage::offset_commit`] does, for a commit that the group coordinator checked against
+    /// the group at `generation_id`.
+    ///
+    /// `generation_id` is the generation of the group as stored: the group that the coordinator
+    /// wrote for this commit, or the group that it read when the check changed nothing. It is
+    /// never the generation in the request. A commit with generation -1 to an empty group is
+    /// accepted whatever the group's generation is, as Kafka's [`validateOffsetCommit`] accepts
+    /// it, and an empty group keeps its generation.
+    ///
+    /// Another broker can move the group to a new generation between the check and this call. An
+    /// engine that sees that the stored group is no longer at `generation_id` can refuse the
+    /// commit, so that a member that paused through a rebalance does not overwrite the offset of
+    /// the partition's new owner. It answers each refused partition with
+    /// [`ErrorCode::IllegalGeneration`] in the returned list, which is Kafka's answer to a stale
+    /// generation: the Java consumer then throws `CommitFailedException` and joins the group
+    /// again. An `Err` fails every partition of the request, and an `Err` without an error code
+    /// answers `COORDINATOR_NOT_AVAILABLE`, which the member retries with the same stale commit.
+    ///
+    /// The default ignores `generation_id` and calls [`Storage::offset_commit`]. A type that
+    /// wraps a [`Storage`] must forward this method, and apply here any permit, fault or latency
+    /// that it adds to `offset_commit`. The default calls the wrapper's own `offset_commit`,
+    /// which skips the wrapped engine's version of this method.
+    ///
+    /// [`validateOffsetCommit`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/classic/ClassicGroup.java#L825
+    async fn offset_commit_in_generation(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        retention_time_ms: Option<Duration>,
+        offsets: &[(Topition, OffsetCommitRequest)],
+    ) -> Result<Vec<(Topition, ErrorCode)>> {
+        _ = generation_id;
+        self.offset_commit(group_id, retention_time_ms, offsets)
+            .await
+    }
+
     /// Fetch committed offsets for one or more topic partitions in a consumer group.
     ///
     /// The group coordinator answers `require_stable` with
@@ -2740,6 +2777,18 @@ where
             .await
     }
 
+    async fn offset_commit_in_generation(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        retention_time_ms: Option<Duration>,
+        offsets: &[(Topition, OffsetCommitRequest)],
+    ) -> Result<Vec<(Topition, ErrorCode)>> {
+        self.as_ref()
+            .offset_commit_in_generation(group_id, generation_id, retention_time_ms, offsets)
+            .await
+    }
+
     async fn offset_fetch(
         &self,
         group_id: Option<&str>,
@@ -3065,6 +3114,18 @@ where
     ) -> Result<Vec<(Topition, ErrorCode)>> {
         self.as_ref()
             .offset_commit(group_id, retention_time_ms, offsets)
+            .await
+    }
+
+    async fn offset_commit_in_generation(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        retention_time_ms: Option<Duration>,
+        offsets: &[(Topition, OffsetCommitRequest)],
+    ) -> Result<Vec<(Topition, ErrorCode)>> {
+        self.as_ref()
+            .offset_commit_in_generation(group_id, generation_id, retention_time_ms, offsets)
             .await
     }
 
