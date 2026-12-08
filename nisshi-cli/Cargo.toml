@@ -36,6 +36,7 @@ nisshi-broker.workspace = true
 nisshi-cat.workspace = true
 nisshi-client.workspace = true
 nisshi-generator.workspace = true
+nisshi-pem.workspace = true
 nisshi-perf.workspace = true
 nisshi-proxy.workspace = true
 nisshi-sans-io.workspace = true

@@ -38,6 +38,7 @@ mod client_security;
 mod generator;
 mod missing_feature;
 mod output;
+mod pem_files;
 mod perf;
 mod proxy;
 mod topic;
