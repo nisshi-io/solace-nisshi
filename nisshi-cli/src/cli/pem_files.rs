@@ -142,3 +142,118 @@ pub(super) fn private_key(
 
     Ok(key)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
+    use tempfile::TempDir;
+    use tracing::{
+        Event, Level, Subscriber,
+        field::{Field, Visit},
+    };
+    use tracing_subscriber::{
+        Layer,
+        layer::{Context, SubscriberExt as _},
+        registry,
+    };
+
+    use super::*;
+
+    const KEY_OPTIONS: KeyOptions = KeyOptions {
+        key: "--key",
+        passphrase_file: "--key-passphrase-file",
+    };
+
+    const PASSPHRASE: &[u8] = b"correct-horse";
+
+    /// A P-256 key that `PASSPHRASE` decrypts.
+    const ENCRYPTED_KEY: &str =
+        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-pkcs8-encrypted.pem");
+
+    /// The message of each WARN event, in the order of the events.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for Warnings {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+    }
+
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    /// Returns the outcome of `read`, and the warnings that it logged.
+    fn warnings_of<T>(read: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let warnings = Warnings::default();
+        let outcome = tracing::subscriber::with_default(registry().with(warnings.clone()), read);
+        let logged = warnings.0.lock().unwrap().clone();
+        (outcome, logged)
+    }
+
+    /// Writes `pem` to a key file in a new directory, and returns both.
+    fn key_file(pem: &str) -> (TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key.pem");
+        fs::write(&path, pem).unwrap();
+        (directory, path)
+    }
+
+    fn unencrypted_key() -> String {
+        rcgen::generate_simple_self_signed(["localhost".to_owned()])
+            .unwrap()
+            .signing_key
+            .serialize_pem()
+    }
+
+    #[test]
+    fn a_passphrase_for_an_unencrypted_key_is_warned_about_once() {
+        let (_directory, path) = key_file(&unencrypted_key());
+
+        let (key, warnings) = warnings_of(|| private_key(&path, Some(b"unused"), KEY_OPTIONS));
+
+        _ = key.expect("a passphrase for an unencrypted key is ignored");
+        assert_eq!(
+            vec![format!(
+                "TLS private key {} is not encrypted; --key-passphrase-file ignored",
+                path.display()
+            )],
+            warnings
+        );
+    }
+
+    #[test]
+    fn an_unencrypted_key_without_a_passphrase_is_not_warned_about() {
+        let (_directory, path) = key_file(&unencrypted_key());
+
+        let (key, warnings) = warnings_of(|| private_key(&path, None, KEY_OPTIONS));
+
+        _ = key.expect("an unencrypted key");
+        assert_eq!(Vec::<String>::new(), warnings);
+    }
+
+    #[test]
+    fn a_passphrase_that_decrypts_the_key_is_not_warned_about() {
+        let (_directory, path) = key_file(ENCRYPTED_KEY);
+
+        let (key, warnings) = warnings_of(|| private_key(&path, Some(PASSPHRASE), KEY_OPTIONS));
+
+        _ = key.expect("the passphrase decrypts the key");
+        assert_eq!(Vec::<String>::new(), warnings);
+    }
+}
