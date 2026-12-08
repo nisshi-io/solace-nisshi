@@ -2411,10 +2411,19 @@ pub trait Storage: Debug + Send + Sync + 'static {
     /// engine that sees that the stored group is no longer at `generation_id` can refuse the
     /// commit, so that a member that paused through a rebalance does not overwrite the offset of
     /// the partition's new owner. It answers each refused partition with
-    /// [`ErrorCode::IllegalGeneration`] in the returned list, which is Kafka's answer to a stale
-    /// generation: the Java consumer then throws `CommitFailedException` and joins the group
-    /// again. An `Err` fails every partition of the request, and an `Err` without an error code
-    /// answers `COORDINATOR_NOT_AVAILABLE`, which the member retries with the same stale commit.
+    /// [`ErrorCode::IllegalGeneration`] in the returned list, which is Kafka's answer to a
+    /// member's stale generation: the Java consumer then throws `CommitFailedException` and
+    /// joins the group again.
+    ///
+    /// A commit with generation -1 comes from an admin client or an `assign()` consumer, which
+    /// never joins the group. If a join moves the empty group to a new generation between the
+    /// check and this call, Kafka would answer such a commit `UNKNOWN_MEMBER_ID`, because its
+    /// check of the member comes before its check of the generation.
+    ///
+    /// An `Err` fails every partition of the request, with the code that
+    /// [`Error::error_code`] picks: an [`Error::Api`] keeps its code, a transient error answers
+    /// `COORDINATOR_NOT_AVAILABLE`, which the client retries with the same commit, and any other
+    /// error answers `UNKNOWN_SERVER_ERROR`.
     ///
     /// The default ignores `generation_id` and calls [`Storage::offset_commit`]. A type that
     /// wraps a [`Storage`] must forward this method, and apply here any permit, fault or latency
