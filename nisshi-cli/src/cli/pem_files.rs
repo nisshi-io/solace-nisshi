@@ -79,7 +79,10 @@ pub(super) fn certificate_chain(
     filename: &Path,
     option: &'static str,
 ) -> Result<Vec<CertificateDer<'static>>> {
+    // The file can also hold the private key, when one bundle is given for both options, so
+    // we wipe our copy of it.
     fs::read(filename)
+        .map(Zeroizing::new)
         .map_err(TlsPkiPemError::Io)
         .and_then(|pem| {
             nisshi_pem::certificate_chain(&pem).map_err(|error| match error {
