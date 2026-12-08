@@ -5607,6 +5607,8 @@ mod tests {
     use super::*;
     use nisshi_storage::fetched::FetchUntilLimit as _;
 
+    mod offset_commit_in_generation;
+
     fn init_tracing() -> Result<DefaultGuard> {
         use std::{fs::File, sync::Arc, thread};
 
