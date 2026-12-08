@@ -78,8 +78,15 @@ const ENCRYPTED_PKCS8_END: &[u8] = b"-----END ENCRYPTED PRIVATE KEY-----";
 /// `pem` can also hold the certificate chain. When `pem` holds an encrypted PKCS#8 key, this
 /// function returns that key, also when an unencrypted key comes before it.
 ///
+/// A `Proc-Type: 4,ENCRYPTED` header anywhere in `pem` fails the call with
+/// [`PrivateKeyError::LegacyEncryption`], also when `pem` holds another key.
+///
 /// A wrong passphrase can decrypt a key to bytes that are not the key, without an error. The
 /// caller finds that out when it pairs the key with its certificate.
+///
+/// The caller owns `pem` and `passphrase`, and wipes them when it is done: this function keeps
+/// no copy of either. The returned key is not wiped when it is dropped, because
+/// [`PrivateKeyDer`] does not zeroize its bytes.
 pub fn private_key(
     pem: &[u8],
     passphrase: Option<&[u8]>,
