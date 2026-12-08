@@ -1035,9 +1035,11 @@ where
     /// gives takes it from the closure: the closure captures the handles that the program holds.
     ///
     /// The coordinator is set before any other setting, so that each setting whose type names the
-    /// coordinator, such as [`Builder::extend_routes`], is typed for it. The builder has no
-    /// [`Builder::group_coordinator`], which configures only the [`Controller`] of
-    /// [`Broker::builder`].
+    /// coordinator, such as [`Builder::extend_routes`], is typed for it.
+    ///
+    /// [`Builder::group_coordinator`] configures only the [`Controller`] that [`Broker::builder`]
+    /// makes. A `Controller` that `coordinator` makes, as in the example below, takes its
+    /// configuration in the closure, and `group_coordinator` has no effect on it.
     ///
     /// ```
     /// use nisshi_broker::{
@@ -1198,8 +1200,8 @@ where
 /// Makes the group coordinator of the broker from the storage that [`Builder::build`] makes.
 ///
 /// The configuration from [`Builder::group_coordinator`] reaches only the default factory, which
-/// makes a [`Controller`]. A factory from [`Broker::builder_with_coordinator`] ignores it, and a
-/// builder with such a factory has no `group_coordinator` setter.
+/// makes a [`Controller`]. A factory from [`Broker::builder_with_coordinator`] ignores it, also
+/// when that factory makes a `Controller`.
 struct CoordinatorFactory<G>(Arc<dyn Fn(ArcDynStorage, GroupCoordinatorConfig) -> G + Send + Sync>);
 
 impl<G> Clone for CoordinatorFactory<G> {
@@ -1599,17 +1601,51 @@ fn engine_label(scheme: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        address_family_unsupported_os_error, arm, bind, configure_listener, engine_label,
+        Broker, address_family_unsupported_os_error, arm, bind, configure_listener, engine_label,
         ipv4_fallback, listener_addr, preferred_listener_addr,
     };
-    use crate::Error;
+    use crate::{
+        Error,
+        coordinator::group::administrator::{Controller, GroupCoordinatorConfig},
+    };
+    use nisshi_storage::ArcDynStorage;
     use socket2::{Domain, Protocol, Socket, Type};
+    use std::time::Duration;
     use std::{
         assert_matches, io,
         net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     };
     use tokio::net::{TcpListener, TcpStream};
     use url::Url;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn group_coordinator_configures_the_controller_that_the_builder_makes()
+    -> anyhow::Result<()> {
+        let config = GroupCoordinatorConfig {
+            initial_rebalance_delay: Duration::from_millis(1_234),
+            poll_interval: Duration::from_millis(567),
+        };
+        assert_ne!(GroupCoordinatorConfig::default(), config);
+
+        let listener = Url::parse("tcp://127.0.0.1:9092")?;
+
+        let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+            .node_id(crate::NODE_ID)
+            .cluster_id("group-coordinator-config")
+            .incarnation_id(Uuid::now_v7())
+            .advertised_listener(listener.clone())
+            .storage(Url::parse("null://")?)
+            .listener(listener)
+            .silent(true)
+            .group_coordinator(config)
+            .build()
+            .await?;
+
+        assert_eq!(config, broker.groups.config());
+
+        Ok(())
+    }
 
     #[test]
     fn engine_label_reports_one_label_per_engine() {
