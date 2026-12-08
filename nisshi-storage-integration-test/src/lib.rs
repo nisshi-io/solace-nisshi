@@ -312,6 +312,15 @@ macro_rules! __area_offset {
                     ),
                 ], $config);
 
+                $crate::__file!(offset, offset_commit_generation, [
+                    [not_on_slatedb]
+                    member_commit_passes_the_generation_of_the_group_it_wrote(storage),
+                    [not_on_slatedb]
+                    commit_to_an_empty_group_passes_its_stored_generation(storage),
+                    [not_on_slatedb]
+                    commit_to_a_new_group_passes_the_generation_it_wrote(storage),
+                ], $config);
+
                 $crate::__file!(offset, offset_commit_v1_timestamp, [
                     offset_commit_stores_offsets_with_the_default_commit_timestamp(
                         cluster_id, broker_id, storage
@@ -629,6 +638,11 @@ macro_rules! __unless_listed {
     (@search list_groups; [list_groups $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search rebalance_timing; [rebalance_timing $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search offset_commit_fence; [offset_commit_fence $(, $rest:ident)*]; $($item:tt)*) => {};
+    (
+        @search offset_commit_generation;
+        [offset_commit_generation $(, $rest:ident)*];
+        $($item:tt)*
+    ) => {};
     (
         @search offset_commit_v1_timestamp;
         [offset_commit_v1_timestamp $(, $rest:ident)*];

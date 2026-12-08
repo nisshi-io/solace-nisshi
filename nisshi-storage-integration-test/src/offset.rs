@@ -15,6 +15,7 @@
 //! Cases about committing and fetching the offsets of a consumer group, without a transaction.
 
 pub mod offset_commit_fence;
+pub mod offset_commit_generation;
 pub mod offset_commit_v1_timestamp;
 pub mod offset_fetch_commit_metadata;
 pub mod offset_metadata_max_size;

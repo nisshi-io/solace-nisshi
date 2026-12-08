@@ -2235,8 +2235,16 @@ where
                 }
             }
 
+            // The stored group's generation, not the request's: a generation -1 commit to an
+            // empty group is accepted at any generation, and an engine compares the generation
+            // with the group that it holds.
             self.storage
-                .offset_commit(detail.group_id, retention_time_ms, offsets.deref())
+                .offset_commit_in_generation(
+                    detail.group_id,
+                    self.generation_id,
+                    retention_time_ms,
+                    offsets.deref(),
+                )
                 .await
                 .map(|mut value| {
                     value.append(&mut too_large);
