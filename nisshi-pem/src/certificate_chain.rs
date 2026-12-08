@@ -19,6 +19,7 @@ use rustls_pki_types::{
 
 /// Why [`certificate_chain`] returned no chain.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CertificateChainError {
     /// The PEM has no `CERTIFICATE` section.
     #[error("no certificate found")]

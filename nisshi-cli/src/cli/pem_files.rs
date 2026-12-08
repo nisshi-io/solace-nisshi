@@ -15,7 +15,7 @@
 //! Reads the PEM files that the TLS options name, and reports a file that cannot be used with
 //! the option that named it.
 
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 use nisshi_pem::{CertificateChainError, KeyEncryption, PrivateKeyError};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::Error as TlsPkiPemError};
@@ -62,6 +62,14 @@ impl KeyOptions {
             PrivateKeyError::UnsupportedEncryption { algorithm } => {
                 Error::TlsKeyUnsupportedEncryption { path, algorithm }
             }
+            // `PrivateKeyError` is non-exhaustive. A variant that this match does not name is
+            // reported as a key that could not be loaded, with the library's message as the
+            // cause.
+            unnamed => Error::TlsPrivateKey {
+                option: self.key,
+                path,
+                cause: TlsPkiPemError::Io(io::Error::other(unnamed.to_string())),
+            },
         }
     }
 }
@@ -77,6 +85,9 @@ pub(super) fn certificate_chain(
             nisshi_pem::certificate_chain(&pem).map_err(|error| match error {
                 CertificateChainError::NoCertificate => TlsPkiPemError::NoItemsFound,
                 CertificateChainError::Pem(cause) => cause,
+                // `CertificateChainError` is non-exhaustive. A variant that this match does not
+                // name keeps its message, as the cause of `Error::TlsCertificate`.
+                unnamed => TlsPkiPemError::Io(io::Error::other(unnamed.to_string())),
             })
         })
         .map_err(|cause| Error::TlsCertificate {

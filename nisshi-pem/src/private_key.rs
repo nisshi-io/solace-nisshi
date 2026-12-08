@@ -24,6 +24,7 @@ use rustls_pki_types::{
 
 /// How the PEM stored a private key that [`private_key`] returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum KeyEncryption {
     /// The key was not encrypted, so a passphrase given for it was not used.
     Unencrypted,
@@ -36,6 +37,7 @@ pub enum KeyEncryption {
 /// The message of a variant with a cause carries the cause, so `source()` does not return it:
 /// a reporter that prints the chain would show it twice.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PrivateKeyError {
     /// The PEM has no private key section.
     #[error("no private key found")]
