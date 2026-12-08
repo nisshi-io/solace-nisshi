@@ -144,6 +144,7 @@ pub(super) fn private_key(
 #[cfg(test)]
 mod tests {
     use std::{
+        assert_matches,
         path::PathBuf,
         sync::{Arc, Mutex},
     };
@@ -233,6 +234,17 @@ mod tests {
             )],
             warnings
         );
+    }
+
+    /// The warning says that the key is not encrypted, so it waits until the key is read.
+    #[test]
+    fn a_passphrase_for_a_file_without_a_key_is_not_warned_about() {
+        let (_directory, path) = key_file("not a pem file");
+
+        let (key, warnings) = warnings_of(|| private_key(&path, Some(b"unused"), KEY_OPTIONS));
+
+        assert_matches!(key, Err(Error::TlsPrivateKey { path: named, .. }) if named == path);
+        assert_eq!(Vec::<String>::new(), warnings);
     }
 
     #[test]
