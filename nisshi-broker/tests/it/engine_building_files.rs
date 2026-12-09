@@ -202,6 +202,7 @@ const FAULTY_ENGINE: &[&str] = &[
 /// the in-memory engine. A shared case takes its engine from the caller, so these files stay.
 const NO_SHARED_CASE: &[&str] = &[
     "cg_latency",
+    "classic_group_member",
     "produce_acks_zero",
     "storage_create_acls",
     "storage_delete_acls",

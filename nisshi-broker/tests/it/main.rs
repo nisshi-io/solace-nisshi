@@ -26,6 +26,7 @@ pub mod builder;
 pub mod builder_coordinator;
 pub mod cg;
 pub mod cg_latency;
+pub mod classic_group_member;
 pub mod connection_drain;
 pub mod create_topics;
 pub mod create_topics_validate_only;

@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+#[allow(deprecated)]
 use nisshi_sans_io::{
     ApiKey as _, Frame, FrameInput, Header, HeartbeatRequest, MetadataResponse,
     consumer::{GroupConsumer, MemberAssignment},
@@ -35,6 +36,9 @@ use tracing::debug;
 /// The service rejects either JoinGroup timeout before sending a request if the number of
 /// whole milliseconds exceeds [`i32::MAX`].
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[deprecated(
+    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
+)]
 pub struct ConsumerGroupLayer {
     group_id: String,
     topics: Vec<String>,
@@ -44,6 +48,7 @@ pub struct ConsumerGroupLayer {
     heartbeat_interval: Option<Duration>,
 }
 
+#[allow(deprecated)]
 impl ConsumerGroupLayer {
     pub fn new(
         group_id: impl Into<String>,
@@ -105,6 +110,7 @@ impl ConsumerGroupLayer {
     }
 }
 
+#[allow(deprecated)]
 impl<S> Layer<S> for ConsumerGroupLayer {
     type Service = ConsumerGroupService<S>;
 
@@ -141,6 +147,10 @@ fn third_in_whole_millis(session_timeout: Duration) -> Duration {
 }
 
 #[derive(Clone)]
+#[deprecated(
+    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
+)]
+#[allow(deprecated)]
 pub struct ConsumerGroupService<S> {
     inner: S,
     consumer: Arc<Mutex<GroupConsumer>>,
@@ -148,12 +158,14 @@ pub struct ConsumerGroupService<S> {
     extensions: Extensions,
 }
 
+#[allow(deprecated)]
 impl<S> fmt::Debug for ConsumerGroupService<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(stringify!(ConsumerGroupService)).finish()
     }
 }
 
+#[allow(deprecated)]
 impl<S> Service<()> for ConsumerGroupService<S>
 where
     S: Service<FrameInput, Output = Frame>,
