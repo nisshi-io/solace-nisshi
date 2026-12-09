@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+#[allow(deprecated)]
 use nisshi_sans_io::{
     ApiKey as _, Body, ErrorCode, Frame, FrameInput, Header, HeartbeatResponse, MetadataResponse,
     consumer::{DynConsumerAssignment, GroupConsumer, MemberAssignment},
@@ -28,6 +29,9 @@ use tokio::time::sleep;
 use tracing::debug;
 
 #[derive(Clone, Default)]
+#[deprecated(
+    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
+)]
 pub struct ConsumerGroupLayer {
     group_id: String,
     topics: Vec<String>,
@@ -37,6 +41,7 @@ pub struct ConsumerGroupLayer {
     on_assignment: Option<Arc<DynConsumerAssignment>>,
 }
 
+#[allow(deprecated)]
 impl fmt::Debug for ConsumerGroupLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(stringify!(ConsumerGroupLayer))
@@ -49,6 +54,7 @@ impl fmt::Debug for ConsumerGroupLayer {
     }
 }
 
+#[allow(deprecated)]
 impl ConsumerGroupLayer {
     pub fn new(
         group_id: impl Into<String>,
@@ -90,6 +96,7 @@ impl ConsumerGroupLayer {
     }
 }
 
+#[allow(deprecated)]
 impl<S> Layer<S> for ConsumerGroupLayer {
     type Service = ConsumerGroupService<S>;
 
@@ -112,6 +119,10 @@ impl<S> Layer<S> for ConsumerGroupLayer {
 }
 
 #[derive(Clone)]
+#[deprecated(
+    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
+)]
+#[allow(deprecated)]
 pub struct ConsumerGroupService<S> {
     inner: S,
     consumer: Arc<Mutex<GroupConsumer>>,
@@ -119,6 +130,7 @@ pub struct ConsumerGroupService<S> {
     extensions: Extensions,
 }
 
+#[allow(deprecated)]
 impl<S> ConsumerGroupService<S> {
     pub fn is_leader(&self) -> Result<bool, crate::Error> {
         self.consumer
@@ -163,12 +175,14 @@ impl<S> ConsumerGroupService<S> {
     }
 }
 
+#[allow(deprecated)]
 impl<S> fmt::Debug for ConsumerGroupService<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(stringify!(ConsumerGroupService)).finish()
     }
 }
 
+#[allow(deprecated)]
 impl<S> Service<Option<Body>> for ConsumerGroupService<S>
 where
     S: Service<FrameInput, Output = Frame>,
