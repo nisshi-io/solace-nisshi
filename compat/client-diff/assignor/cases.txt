@@ -1,0 +1,316 @@
+# Group cases taken from Apache Kafka 3.9.1's assignor tests, without their rack-aware variants.
+# Each case is named after the Java test method it comes from. The format is in README.md.
+#
+# https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/RangeAssignorTest.java
+# https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/RoundRobinAssignorTest.java
+# https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignorTest.java
+# https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignorTest.java
+# https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/StickyAssignorTest.java
+
+case testOneConsumerNoTopic
+assignors range roundrobin sticky cooperative-sticky
+member consumer topics=
+end
+
+case testOneConsumerNonexistentTopic
+assignors range roundrobin sticky cooperative-sticky
+member consumer topics=topic
+end
+
+case testOneConsumerOneTopic
+assignors range roundrobin sticky cooperative-sticky
+topic topic 3
+member consumer topics=topic
+end
+
+case testOnlyAssignsPartitionsFromSubscribedTopics
+assignors range roundrobin sticky cooperative-sticky
+topic topic 3
+topic other 3
+member consumer topics=topic
+end
+
+case testOneConsumerMultipleTopics
+assignors range roundrobin sticky cooperative-sticky
+topic topic1 1
+topic topic2 2
+member consumer topics=topic1,topic2
+end
+
+case testTwoConsumersOneTopicOnePartition
+assignors range roundrobin sticky cooperative-sticky
+topic topic 1
+member consumer1 topics=topic
+member consumer2 topics=topic
+end
+
+case testTwoConsumersOneTopicTwoPartitions
+assignors range roundrobin sticky cooperative-sticky
+topic topic 2
+member consumer1 topics=topic
+member consumer2 topics=topic
+end
+
+case testMultipleConsumersMixedTopics
+assignors range roundrobin sticky cooperative-sticky
+topic topic1 3
+topic topic2 2
+member consumer1 topics=topic1
+member consumer2 topics=topic1,topic2
+member consumer3 topics=topic1
+end
+
+case testTwoConsumersTwoTopicsSixPartitions
+assignors range roundrobin sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer1 topics=topic1,topic2
+member consumer2 topics=topic1,topic2
+end
+
+# The member ids sort in the opposite order to the group instance ids, so an assignor that sorts
+# static members by member id gives a different answer.
+case testTwoStaticConsumersTwoTopicsSixPartitions
+assignors range roundrobin sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer-b instance=instance1 topics=topic1,topic2
+member consumer-a instance=instance2 topics=topic1,topic2
+end
+
+case testOneStaticConsumerAndOneDynamicConsumerTwoTopicsSixPartitions
+assignors range roundrobin sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer-a topics=topic1,topic2
+member consumer-b instance=instance1 topics=topic1,topic2
+end
+
+case testStaticMemberRangeAssignmentPersistent
+assignors range roundrobin
+topic topic1 5
+topic topic2 5
+member consumer1 instance=instance1 topics=topic1,topic2
+member consumer2 instance=instance2 topics=topic1,topic2
+member consumer3 instance=instance3 topics=topic1,topic2
+member consumer4 topics=topic1,topic2
+end
+
+case testStaticMemberRangeAssignmentPersistentAfterMemberIdChanges
+assignors range roundrobin
+topic topic1 5
+topic topic2 5
+member consumer1 instance=instance1 topics=topic1,topic2
+member consumer5 instance=instance2 topics=topic1,topic2
+member consumer4 instance=instance3 topics=topic1,topic2
+end
+
+case testCoPartitionedAssignmentWithSameSubscription
+assignors range
+topic topic1 6
+topic topic2 6
+topic topic3 2
+member consumer1 topics=topic1,topic2,topic3
+member consumer2 topics=topic1,topic2,topic3
+member consumer3 topics=topic1,topic2,topic3
+end
+
+case testConsumerOwningMinQuotaExpectedMaxQuota
+assignors sticky cooperative-sticky
+topic topic1 2
+topic topic2 3
+member consumer1 topics=topic1,topic2 owned=topic1-0,topic2-1 generation=1
+member consumer2 topics=topic1,topic2 owned=topic1-1,topic2-2 generation=1
+end
+
+case testMaxQuotaConsumerMoreThanNumExpectedMaxCapacityMembers
+assignors sticky cooperative-sticky
+topic topic1 2
+topic topic2 2
+member consumer1 topics=topic1,topic2 owned=topic1-0,topic2-0 generation=1
+member consumer2 topics=topic1,topic2 owned=topic1-1,topic2-1 generation=1
+member consumer3 topics=topic1,topic2 generation=1
+end
+
+case testAllConsumersAreUnderMinQuota
+assignors sticky cooperative-sticky
+topic topic1 2
+topic topic2 3
+member consumer1 topics=topic1,topic2 owned=topic1-0 generation=1
+member consumer2 topics=topic1,topic2 owned=topic1-1 generation=1
+member consumer3 topics=topic1,topic2 generation=1
+end
+
+case testAddRemoveConsumerOneTopic-added
+assignors sticky cooperative-sticky
+topic topic 3
+member consumer1 topics=topic owned=topic-0,topic-1,topic-2 generation=1
+member consumer2 topics=topic
+end
+
+case testAddRemoveConsumerOneTopic-removed
+assignors sticky cooperative-sticky
+topic topic 3
+member consumer2 topics=topic owned=topic-1 generation=2
+end
+
+case testAddRemoveTopicTwoConsumers
+assignors sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer1 topics=topic1,topic2 owned=topic1-0,topic1-2 generation=1
+member consumer2 topics=topic1,topic2 owned=topic1-1 generation=1
+end
+
+case testPoorRoundRobinAssignmentScenario
+assignors range roundrobin sticky cooperative-sticky
+topic topic1 2
+topic topic2 1
+topic topic3 2
+topic topic4 1
+topic topic5 2
+member consumer1 topics=topic1,topic2,topic3,topic4,topic5
+member consumer2 topics=topic1,topic3,topic5
+member consumer3 topics=topic1,topic3,topic5
+member consumer4 topics=topic1,topic2,topic3,topic4,topic5
+end
+
+case testStickiness
+assignors sticky cooperative-sticky
+topic topic01 3
+member consumer01 topics=topic01 owned=topic01-0 generation=1
+member consumer02 topics=topic01 owned=topic01-1 generation=1
+member consumer04 topics=topic01 owned=topic01-2 generation=1
+member consumer03 topics=topic01
+end
+
+case testNoReassignmentOnCurrentMembers
+assignors sticky cooperative-sticky
+topic topic 3
+topic topic1 3
+topic topic2 3
+topic topic3 3
+member consumer topics=topic,topic1,topic2,topic3 generation=-1
+member consumer1 topics=topic,topic1,topic2,topic3 owned=topic-0,topic1-0,topic2-0 generation=1
+member consumer2 topics=topic,topic1,topic2,topic3 owned=topic-1,topic1-1,topic2-1 generation=1
+member consumer3 topics=topic,topic1,topic2,topic3 owned=topic-2,topic1-2,topic2-2,topic3-0,topic3-1,topic3-2 generation=1
+end
+
+case testOwnedPartitionsAreInvalidatedForConsumerWithStaleGeneration
+assignors sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer1 topics=topic1,topic2 owned=topic1-0,topic1-2,topic2-1 generation=2
+member consumer2 topics=topic1,topic2 owned=topic1-0,topic1-2,topic2-1 generation=1
+end
+
+case testOwnedPartitionsAreInvalidatedForConsumerWithNoGeneration
+assignors sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer1 topics=topic1,topic2 owned=topic1-0,topic1-2,topic2-1 generation=2
+member consumer2 topics=topic1,topic2 owned=topic1-0,topic1-2,topic2-1
+end
+
+case testEnsurePartitionsAssignedToHighestGeneration
+assignors sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+topic topic3 3
+member consumer1 topics=topic1,topic2,topic3 owned=topic1-0,topic2-0,topic3-0 generation=3
+member consumer2 topics=topic1,topic2,topic3 owned=topic1-1,topic2-1,topic3-1 generation=2
+member consumer3 topics=topic1,topic2,topic3 owned=topic2-1,topic3-0,topic3-2 generation=1
+end
+
+case testOwnedPartitionsAreInvalidatedForConsumerWithMultipleGeneration
+assignors sticky cooperative-sticky
+topic topic1 3
+topic topic2 3
+member consumer1 topics=topic1,topic2 owned=topic1-0,topic2-1,topic1-1 generation=2
+member consumer2 topics=topic1,topic2 owned=topic1-0,topic2-1,topic2-2 generation=1
+member consumer3 topics=topic1,topic2 owned=topic2-1,topic1-2 generation=0
+end
+
+case testAllConsumersHaveOwnedPartitionInvalidatedWhenClaimedByMultipleConsumersInSameGenerationWithEqualPartitionsPerConsumer
+assignors sticky cooperative-sticky
+topic topic 3
+member consumer1 topics=topic owned=topic-0,topic-1 generation=1
+member consumer2 topics=topic owned=topic-0,topic-2 generation=1
+member consumer3 topics=topic generation=1
+end
+
+case testAllConsumersHaveOwnedPartitionInvalidatedWhenClaimedByMultipleConsumersInSameGenerationWithUnequalPartitionsPerConsumer
+assignors sticky cooperative-sticky
+topic topic 4
+member consumer1 topics=topic owned=topic-0,topic-1 generation=1
+member consumer2 topics=topic owned=topic-0,topic-2 generation=1
+member consumer3 topics=topic generation=1
+end
+
+case testUniformSubscriptionTransferOwnershipListIsRight
+assignors sticky cooperative-sticky
+topic topic1 4
+member c0 topics=topic1 owned=topic1-0,topic1-1 generation=1
+member c1 topics=topic1 owned=topic1-2,topic1-3 generation=1
+member c2 topics=topic1
+end
+
+case testAssignmentWithMultipleGenerations1
+assignors sticky cooperative-sticky
+topic topic 6
+member consumer1 topics=topic owned=topic-0,topic-1 generation=2
+member consumer2 topics=topic owned=topic-2,topic-3 generation=2
+member consumer3 topics=topic owned=topic-4,topic-5 generation=1
+end
+
+case testAssignmentWithConflictingPreviousGenerations-equal-subscriptions
+assignors sticky cooperative-sticky
+topic topic 4
+topic topic2 4
+topic topic3 4
+member consumer1 topics=topic,topic2,topic3 owned=topic-0,topic-1,topic-2,topic2-2,topic2-3,topic3-0 generation=1
+member consumer2 topics=topic,topic2,topic3 owned=topic-0,topic-1,topic2-0,topic2-1,topic2-2,topic2-3 generation=2
+member consumer3 topics=topic,topic2,topic3 owned=topic-2,topic-3,topic3-0,topic3-1,topic3-2,topic3-3 generation=2
+end
+
+case testAssignmentWithConflictingPreviousGenerations-different-subscriptions
+assignors sticky cooperative-sticky
+topic topic 4
+topic topic2 4
+topic topic3 4
+member consumer1 topics=topic owned=topic-0,topic-1,topic-2,topic-3 generation=1
+member consumer2 topics=topic,topic2 owned=topic-0,topic-1,topic2-0,topic2-1,topic2-2,topic2-3 generation=2
+member consumer3 topics=topic,topic2,topic3 owned=topic-2,topic-3,topic3-0,topic3-1,topic3-2,topic3-3 generation=2
+end
+
+case testAssignmentUpdatedForDeletedTopic
+assignors range roundrobin sticky cooperative-sticky
+topic topic01 1
+topic topic03 100
+member consumer topics=topic01,topic02,topic03
+end
+
+case testNoExceptionThrownWhenOnlySubscribedTopicDeleted
+assignors sticky cooperative-sticky
+member consumer topics=topic owned=topic-0,topic-1,topic-2 generation=1
+end
+
+case testMultipleConsumersMixedTopicSubscriptions
+assignors sticky cooperative-sticky
+topic topic1 3
+topic topic2 2
+member consumer1 topics=topic1
+member consumer2 topics=topic1,topic2
+member consumer3 topics=topic1
+end
+
+case testReassignmentAfterOneConsumerLeaves
+assignors sticky cooperative-sticky
+topic topic1 1
+topic topic2 2
+topic topic3 3
+topic topic4 4
+member consumer1 topics=topic1 owned=topic1-0 generation=1
+member consumer3 topics=topic1,topic2,topic3 owned=topic2-1,topic3-0,topic3-2 generation=1
+member consumer4 topics=topic1,topic2,topic3,topic4 owned=topic4-0,topic4-1,topic4-2,topic4-3 generation=1
+end

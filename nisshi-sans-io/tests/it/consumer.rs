@@ -1054,3 +1054,106 @@ fn heartbeat_unknown_member_id_rejoins_without_member_id_and_drops_assignment() 
 
     Ok(())
 }
+
+/// Kafka reads a subscription of a later version as the highest version it knows, and ignores
+/// the fields that the later version adds.
+///
+/// [`ConsumerProtocolTest.deserializeFutureSubscriptionVersion`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/internals/ConsumerProtocolTest.java#L184-L195
+#[test]
+fn future_subscription_version_decodes_as_version_3() -> Result<()> {
+    let mut encoded = BytesMut::new();
+    encoded.put_i16(100);
+    encoded.put_i32(1);
+    encoded.put_i16(5);
+    encoded.put_slice(b"topic");
+    encoded.put_i32(0);
+    encoded.put_i32(1);
+    encoded.put_i16(3);
+    encoded.put_slice(b"foo");
+    encoded.put_i32(1);
+    encoded.put_i32(2);
+    encoded.put_i32(7);
+    encoded.put_i16(4);
+    encoded.put_slice(b"rack");
+    // A field that only version 100 has.
+    encoded.put_i16(3);
+    encoded.put_slice(b"bar");
+
+    let decoded = MemberMetadata::try_from(encoded.freeze())?;
+
+    assert_eq!(vec!["topic".to_owned()], decoded.subscription.topics);
+    assert_eq!(
+        Some(vec![TopicPartition {
+            topic: "foo".into(),
+            partitions: vec![2],
+        }]),
+        decoded.subscription.owned_partitions
+    );
+    assert_eq!(Some(7), decoded.subscription.generation_id);
+    assert_eq!(Some("rack".into()), decoded.subscription.rack_id);
+    Ok(())
+}
+
+#[test]
+fn future_subscription_version_encodes_as_version_3() -> Result<()> {
+    let encoded = Bytes::try_from(
+        &MemberMetadata::default().version(100).subscription(
+            ConsumerProtocolSubscription::default()
+                .topics(["topic".to_owned()])
+                .generation_id(Some(7)),
+        ),
+    )?;
+
+    assert_eq!(&[0, 3], &encoded[..2]);
+    assert_eq!(
+        Some(7),
+        MemberMetadata::try_from(encoded)?
+            .subscription
+            .generation_id
+    );
+    Ok(())
+}
+
+#[test]
+fn negative_subscription_version_does_not_encode() {
+    assert!(Bytes::try_from(&MemberMetadata::default().version(-1)).is_err());
+}
+
+/// A Kafka consumer that owns more than 1024 partitions of one topic sends them in one array,
+/// and Kafka limits only the size of the whole message.
+#[test]
+fn subscription_with_many_owned_partitions_round_trips() -> Result<()> {
+    let owned = TopicPartition {
+        topic: "topic".into(),
+        partitions: (0..5_000).collect(),
+    };
+
+    let encoded = Bytes::try_from(
+        &MemberMetadata::default().version(3).subscription(
+            ConsumerProtocolSubscription::default()
+                .topics(["topic".to_owned()])
+                .owned_partitions([owned.clone()].into_iter()),
+        ),
+    )?;
+
+    assert_eq!(
+        Some(vec![owned]),
+        MemberMetadata::try_from(encoded)?
+            .subscription
+            .owned_partitions
+    );
+    Ok(())
+}
+
+/// An array whose length runs past the end of the message fails to decode, instead of
+/// allocating for the length.
+#[test]
+fn subscription_with_an_array_longer_than_the_message_fails() {
+    let mut encoded = BytesMut::new();
+    encoded.put_i16(3);
+    encoded.put_i32(i32::MAX);
+    encoded.put_i16(5);
+    encoded.put_slice(b"topic");
+
+    assert!(MemberMetadata::try_from(encoded.freeze()).is_err());
+}

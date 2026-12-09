@@ -35,7 +35,9 @@ use crate::{
 mod assignor;
 mod codec;
 
-pub use assignor::{CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, UniformAssignor};
+pub use assignor::{
+    CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, StickyAssignor, UniformAssignor,
+};
 
 pub const CONSUMER: &str = "consumer";
 
@@ -47,10 +49,12 @@ pub trait ConsumerAssignor {
     ) -> Result<Vec<SyncGroupRequestAssignment>, Error>;
 }
 
+#[non_exhaustive]
 pub enum Assignor {
     Uniform,
     Range,
     RoundRobin,
+    Sticky,
     CooperativeSticky,
 }
 
@@ -58,6 +62,7 @@ impl Assignor {
     pub const COOPERATIVE_STICKY: &str = "cooperative-sticky";
     pub const RANGE: &str = "range";
     pub const ROUND_ROBIN: &str = "roundrobin";
+    pub const STICKY: &str = "sticky";
     pub const UNIFORM: &str = "uniform";
 }
 
@@ -67,6 +72,7 @@ impl AsRef<str> for Assignor {
             Self::CooperativeSticky => Self::COOPERATIVE_STICKY,
             Self::Range => Self::RANGE,
             Self::RoundRobin => Self::ROUND_ROBIN,
+            Self::Sticky => Self::STICKY,
             Self::Uniform => Self::UNIFORM,
         }
     }
@@ -80,6 +86,7 @@ impl FromStr for Assignor {
             Self::COOPERATIVE_STICKY => Ok(Self::CooperativeSticky),
             Self::RANGE => Ok(Self::Range),
             Self::ROUND_ROBIN => Ok(Self::RoundRobin),
+            Self::STICKY => Ok(Self::Sticky),
             Self::UNIFORM => Ok(Self::Uniform),
             otherwise => Err(Error::UnknownAssignor(otherwise.into())),
         }
@@ -96,14 +103,14 @@ impl ConsumerAssignor for Assignor {
             Self::CooperativeSticky => CooperativeStickyAssignor.assign(members, metadata),
             Self::Range => RangeAssignor.assign(members, metadata),
             Self::RoundRobin => RoundRobinAssignor.assign(members, metadata),
+            Self::Sticky => StickyAssignor.assign(members, metadata),
             Self::Uniform => UniformAssignor.assign(members, metadata),
         }
     }
 }
 
-#[derive(Clone, Default, Deserialize, Eq, Hash, Debug, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, Hash, Debug, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "codec::MemberMetadata")]
-#[serde(into = "codec::MemberMetadata")]
 pub struct MemberMetadata {
     pub version: i16,
     pub subscription: ConsumerProtocolSubscription,
@@ -125,6 +132,17 @@ impl MemberMetadata {
             subscription,
             ..self
         }
+    }
+}
+
+impl Serialize for MemberMetadata {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        codec::MemberMetadata::try_from(self.clone())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 

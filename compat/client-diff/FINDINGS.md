@@ -1,0 +1,49 @@
+# Findings: Nisshi's consumer client against Kafka's Java consumer
+
+Each finding compares `nisshi-client` and `nisshi-sans-io` with Apache Kafka 3.9.1's Java
+consumer (`kafka-clients`), and is classified as in AGENTS.md: matches, stricter, looser, or not
+applicable by design.
+
+## Assignors
+
+Checked by `assignor/`: 1,099 cases, from Kafka's assignor tests and seeded random groups.
+
+| Finding | Was | Now |
+| --- | --- | --- |
+| `range` and `roundrobin` ordered members by member id only. Kafka orders static members first, by group instance id, so a static member keeps its partitions when it rejoins with a new member id. | Differed | Matches |
+| `cooperative-sticky` was the round-robin assignment. It could give a partition to one member while another member still owned it, which the cooperative protocol forbids, so two members of a mixed Java and Nisshi group could consume one partition at once. | Differed | Matches |
+| `sticky` did not exist. | Missing | Matches |
+| A subscription of a version above 3 failed to decode, and failed the whole assignment. Kafka reads it as version 3. | Stricter | Matches |
+| Encoding a subscription of a version above 3 panicked. Kafka writes it as version 3. | Panic | Matches |
+| A subscription that held more than 1,024 topics or partitions in one array failed to decode, and failed the whole assignment. Kafka limits only the size of the whole message. | Stricter | Matches |
+| The sticky assignors break ties between members in member id order, and Kafka breaks them in `HashMap` order. Each gives a valid assignment of the same balance, and only the leader assigns, so a group does not see the difference. The oracle compares exactly the cases in which the two orders agree. | | Not applicable by design |
+| The sticky assignors drop each owned partition that does not exist, and a partition that a member claims twice. Kafka keeps a partition of a subscribed topic whatever its index, and a member that claims one partition twice loses it. A Kafka consumer sends neither, and the leader would otherwise expand and compare every claim that a member chooses to send. | | Stricter |
+| Kafka's rack-aware assignment. A Nisshi consumer does not send a rack. | | Not applicable by design |
+
+### Kafka bugs that the oracle found
+
+Both are in `GeneralAssignmentBuilder.performReassignments`, at 3.9.1 and on trunk, where Kafka
+gives a partition back to the member that owned it in an earlier generation without checking
+that member.
+
+- When that member keeps a fixed assignment, Kafka throws a `NullPointerException`, so the
+  leader fails to assign the group (case `claims-42`, `sticky`). Nisshi leaves the partition
+  with its owner.
+- When that member no longer subscribes to the partition's topic, Kafka gives it the partition
+  anyway. A Java member that gets a partition of a topic it does not subscribe to rejoins the
+  group. Nisshi leaves the partition with its owner.
+
+Kafka trunk also changed `allSubscriptionsEqual` (KAFKA-21606), so that a member with an empty
+subscription no longer sets the topics that the others are compared with. Nisshi matches 3.9.1.
+
+## Open, for the group membership step
+
+- `GroupConsumer` offers `uniform`, which Kafka's classic protocol does not know, and offers it
+  before `cooperative-sticky`. Kafka's consumer offers `range` and `cooperative-sticky` by default.
+- `GroupConsumer` offers `cooperative-sticky`, but does not follow the cooperative protocol: it
+  does not revoke a partition that leaves its assignment, and does not rejoin after a revocation.
+- `GroupConsumer` does not send the `sticky` user data, so a `sticky` group never keeps a
+  partition with its previous owner.
+- The leader assigns from the metadata it had when it was built, which covers only its own
+  topics. Kafka's leader fetches metadata for the topics of every member first.
+- The leader falls back to `range` for a protocol it does not know. Kafka's leader fails.
