@@ -1,0 +1,85 @@
+#! skip nisshi | Broker: When a third member joins a stable group of two cooperative members
+#! mixed
+# Three members with cooperative-sticky, which commit in their listener before they give up a
+# partition. m1 and m2 read every record before m3 joins: m3's join revokes only the partitions
+# that move, in a first rebalance, and assigns them in a second, and m3 must start after the
+# records that their last owner read, so that no record is read twice.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor driver.commit-on-revoke=true
+consumer m2 group.id=g auto.offset.reset=earliest enable.auto.commit=false partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor driver.commit-on-revoke=true
+consumer m3 group.id=g auto.offset.reset=earliest enable.auto.commit=false partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor driver.commit-on-revoke=true
+
+p topic t 6
+p barrier ready
+
+m1 barrier ready
+m1 start
+m1 subscribe t
+m1 poll assigned=6
+m1 barrier m1-alone
+
+m2 barrier m1-alone
+m2 start
+m2 subscribe t
+m2 poll assigned=3
+m2 barrier two poll
+m1 poll assigned=3
+m1 barrier two poll
+
+m1 assignment two
+m2 assignment two
+m1 barrier two-printed poll
+m2 barrier two-printed poll
+
+p barrier two-printed
+p produce t 0 2
+p produce t 1 2
+p produce t 2 2
+p produce t 3 2
+p produce t 4 2
+p produce t 5 2
+p barrier produced
+
+m1 barrier produced
+m1 poll records=6
+m1 barrier consumed poll
+m2 barrier produced
+m2 poll records=6
+m2 barrier consumed poll
+
+m3 barrier consumed
+m3 start
+m3 subscribe t
+m3 poll assigned=2
+m3 barrier three poll
+m1 poll assigned=2
+m1 barrier three poll
+m2 poll assigned=2
+m2 barrier three poll
+
+m1 assignment three
+m2 assignment three
+m3 assignment three
+
+p barrier three
+p produce t 0 1
+p produce t 1 1
+p produce t 2 1
+p produce t 3 1
+p produce t 4 1
+p produce t 5 1
+p barrier produced-again
+
+m1 barrier produced-again
+m1 poll records=8
+m1 barrier done poll
+m2 barrier produced-again
+m2 poll records=8
+m2 barrier done poll
+m3 barrier produced-again
+m3 poll records=2
+m3 barrier done poll
+
+m3 close
+m2 close
+m1 close

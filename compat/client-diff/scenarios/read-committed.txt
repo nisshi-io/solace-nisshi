@@ -1,0 +1,31 @@
+#! skip nisshi | Broker: Nisshi answers InitProducerId with a transactional id
+# A transactional producer commits, aborts and commits again. m1 (read_committed) skips the
+# aborted records, and m2 (read_uncommitted) reads them. Both positions move past the
+# transaction markers.
+producer p transactional.id=tx
+consumer m1 group.id=committed isolation.level=read_committed auto.offset.reset=earliest enable.auto.commit=false
+consumer m2 group.id=uncommitted isolation.level=read_uncommitted auto.offset.reset=earliest enable.auto.commit=false
+
+p topic t 1
+p produce t 0 2 commit
+p produce t 0 2 abort
+p produce t 0 2 commit
+p barrier produced
+
+m1 barrier produced
+m1 start
+m1 subscribe t
+m1 poll records=4
+m1 poll ms=1000
+m1 position t:0
+m1 commit-sync
+m1 committed t:0
+m1 close
+
+m2 barrier produced
+m2 start
+m2 subscribe t
+m2 poll records=6
+m2 poll ms=1000
+m2 position t:0
+m2 close

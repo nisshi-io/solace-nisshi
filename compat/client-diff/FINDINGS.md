@@ -40,8 +40,9 @@ subscription no longer sets the topics that the others are compared with. Nisshi
 
 Checked by `consumer/classic/tests/`: ports of Kafka's `FetcherTest`, `FetchCollectorTest`,
 `CompletedFetchTest`, `OffsetFetcherTest`, `SubscriptionStateTest`, `ConsumerCoordinatorTest` and
-`KafkaConsumerTest`, each naming its Java test. `ClassicConsumer` is new, so each finding
-compares it with Kafka's classic `KafkaConsumer` directly.
+`KafkaConsumerTest`, each naming its Java test, and by the trace diff (`README.md`).
+`ClassicConsumer` is new, so each finding compares it with Kafka's classic `KafkaConsumer`
+directly.
 
 | Finding | Classification |
 | --- | --- |
@@ -77,6 +78,30 @@ compares it with Kafka's classic `KafkaConsumer` directly.
 | `partition.assignment.strategy` also accepts the short names `range`, `roundrobin`, `sticky` and `cooperative-sticky`. Kafka accepts only class names. | Looser |
 | The consumer configuration supports the SASL mechanisms `PLAIN`, `SCRAM-SHA-256` and `SCRAM-SHA-512` and PEM stores only. It refuses Kafka's default `sasl.mechanism` `GSSAPI`, a `JKS` or `PKCS12` store, and an encrypted private key (`ssl.key.password`). | Missing |
 | The consumer configuration refuses a negative `session.timeout.ms` or `heartbeat.interval.ms` when it parses them. Kafka's `ConfigDef` accepts them, and the consumer fails later. | Stricter |
+
+### Found by the trace diff
+
+`README.md` describes the trace diff, which runs scenarios with both consumers through a
+recording proxy.
+
+| Finding | Was | Now |
+| --- | --- | --- |
+| A Fetch request of version 15 or later carried the tagged `ReplicaState` with its defaults, replica id -1 and epoch -1. Kafka writes a tagged field only when it differs from its default, so its consumer leaves the field out. A broker reads the same values either way. | Differed | Matches |
+| Each assignor of a JoinGroup request sent the member's last assignment in its user data, whichever assignor the group had chosen. Kafka tells only the chosen assignor about an assignment, so in a group that chose `range`, the `cooperative-sticky` protocol of a Java member sends generation -1, and the `sticky` protocol sends no user data. A Nisshi member sent the group's generation. A leader reads that generation only from a subscription older than version 2, so no assignment changed. | Differed | Matches |
+
+## Broker
+
+Checked by the trace diff against a Nisshi broker on the memory engine: each scenario's run
+against Nisshi is compared with the same run against `apache/kafka:3.9.1`. These are findings
+about the broker, not the client.
+
+| Finding | Classification |
+| --- | --- |
+| Nisshi answers InitProducerId with a transactional id with `TRANSACTIONAL_ID_AUTHORIZATION_FAILED`, because it does not support transactions. A Java transactional producer fails in `initTransactions`, so the `read-committed` scenario has no records to read, and neither consumer's `read_committed` handling is compared against Nisshi. | Missing |
+| Nisshi returns each batch with the partition leader epoch that the producer wrote, -1, while its Metadata response gives the partition leader epoch 0. Kafka's leader sets the epoch of each batch that it appends to its own. A consumer commits the epoch of the last record that it read, so a Java consumer commits leader epoch -1 to Nisshi, and 0 to Kafka. | Differs |
+| When a third member joins a stable group of two cooperative members, Nisshi can end the rebalance about 2 s later with only the new member, and logs the other two as "removed after its session timeout", although their session timeout of 45 s has not passed and they sent their last request 3 s before. Their next heartbeat gets `UNKNOWN_MEMBER_ID`, they lose their partitions without the commit of their rebalance listener, and the next owner reads those records again. Kafka waits for every member to rejoin, up to the rebalance timeout. The `cooperative-join` scenario is skipped against Nisshi for this. | Differs |
+| Nisshi does not offer OffsetForLeaderEpoch, so a Java consumer does not validate a position against the log after it starts from a committed offset (KIP-320). Kafka offers versions 0 to 4, and a Java consumer that starts from a committed offset sends it. | Missing |
+| Nisshi offers ListOffsets up to version 6, and Kafka up to version 9. Versions 7 to 9 add timestamps that Nisshi's storage does not look up. A Java consumer sends version 6 to Nisshi and version 9 to Kafka, with the same partitions and timestamps. | Missing |
 
 ## Open, for the group membership step
 

@@ -810,6 +810,11 @@ compat-franz-go storage="memory://" features="dynostore": clean-nisshi-db (build
 compat-kafka-java storage="memory://" features="dynostore": clean-nisshi-db (build "dev" features)
     STORAGE_ENGINE='{{ storage }}' ALLOW_LIST_ONLY=1 ./compat/kafka-java/run.sh
 
+# run the client-diff scenarios with Kafka's Java consumer and nisshi_client::Consumer against apache/kafka:3.9.1 or a Nisshi broker, and report each difference (needs Docker)
+compat-client-diff target="kafka" storage="memory://": clean-nisshi-db (build "dev" "dynostore")
+    cargo build -p nisshi-client --example consumer_scenario
+    STORAGE_ENGINE='{{ storage }}' ./compat/client-diff/run.sh {{ target }}
+
 # run the Kafka CLI smoke suite (nisshi-smoke-test) against postgres, sqlite, memory or s3 (needs Docker; starts its own broker and services); passes extra arguments to `cargo nextest run`
 [positional-arguments]
 smoke engine *nextest_args:

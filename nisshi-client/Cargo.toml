@@ -43,3 +43,4 @@ workspace = true
 clap.workspace = true
 dotenv.workspace = true
 rcgen.workspace = true
+serde_json.workspace = true

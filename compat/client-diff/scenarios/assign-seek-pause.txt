@@ -1,0 +1,38 @@
+# A consumer without a group assigns partitions by hand, seeks, pauses one partition while new
+# records arrive, and resumes it.
+producer p
+consumer m1 auto.offset.reset=earliest
+
+p topic t 2
+p produce t 0 4
+p produce t 1 4
+p barrier produced
+
+m1 barrier produced
+m1 start
+m1 assign t:0,t:1
+m1 seek t:0 2
+m1 seek-end t:1
+m1 position t:1
+m1 seek-beginning t:1
+m1 poll records=6
+m1 position t:0
+m1 pause t:0
+m1 assignment
+m1 barrier paused
+
+p barrier paused
+p produce t 0 2
+p produce t 1 2
+p barrier produced-again
+
+m1 barrier produced-again
+m1 poll records=8
+m1 poll ms=1000
+m1 position t:0
+m1 resume t:0
+m1 poll records=10
+m1 position t:0
+m1 seek t:1 1
+m1 poll records=15
+m1 close

@@ -1,0 +1,65 @@
+#! mixed
+# Two members with the default assignors, so the group rebalances eagerly with range. m2 joins,
+# and the group splits the partitions. m2 leaves, and m1 takes them over. m1 then asks for a
+# rebalance, which revokes and assigns every partition again.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false
+consumer m2 group.id=g auto.offset.reset=earliest enable.auto.commit=false
+
+p topic t 4
+p barrier ready
+
+m1 barrier ready
+m1 start
+m1 subscribe t
+m1 poll assigned=4
+m1 barrier m1-alone
+
+m2 barrier m1-alone
+m2 start
+m2 subscribe t
+m2 poll assigned=2
+m2 barrier both poll
+m1 poll assigned=2
+m1 barrier both poll
+
+m1 assignment split
+m2 assignment split
+
+p barrier both
+p produce t 0 1
+p produce t 1 1
+p produce t 2 1
+p produce t 3 1
+p barrier produced
+
+m1 barrier produced
+m1 poll records=2
+m1 commit-sync
+m1 barrier consumed poll
+
+m2 barrier produced
+m2 poll records=2
+m2 commit-sync
+m2 barrier consumed poll
+m2 close
+m2 barrier m2-gone
+
+m1 barrier m2-gone
+m1 poll assigned=4
+m1 assignment alone
+m1 barrier alone
+
+p barrier alone
+p produce t 0 1
+p produce t 3 1
+p barrier produced-again
+
+m1 barrier produced-again
+m1 poll records=4
+m1 commit-sync
+m1 committed t:0,t:1,t:2,t:3
+m1 enforce-rebalance
+m1 poll ms=3000
+m1 assignment
+m1 close

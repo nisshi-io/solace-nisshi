@@ -1,0 +1,31 @@
+# One consumer subscribes, consumes every record, commits and closes. A new consumer of the
+# same group resumes from the commit, and reads only the records produced after it.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false
+
+p topic t 2
+p produce t 0 3
+p produce t 1 2
+p barrier produced
+
+m1 barrier produced
+m1 start
+m1 subscribe t
+m1 poll records=5
+m1 commit-sync
+m1 committed t:0,t:1
+m1 close
+m1 barrier closed
+
+p barrier closed
+p produce t 0 1
+p barrier produced-again
+
+m1 barrier produced-again
+m1 start
+m1 subscribe t
+m1 poll records=1
+m1 position t:0
+m1 position t:1
+m1 commit-async
+m1 close
