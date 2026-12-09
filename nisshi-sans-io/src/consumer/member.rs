@@ -835,6 +835,12 @@ impl ClassicGroupMember {
 }
 
 impl ClassicGroupMember {
+    /// Returns whether the member has closed, and has handed its LeaveGroup request, if any, to
+    /// the driver.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed && self.pending_leave.is_none()
+    }
+
     /// Sets whether the consumer driving the member waits for the coordinator. While it does,
     /// the member looks up the coordinator also without a subscription, as Kafka's
     /// `ensureCoordinatorReady` does for an offset request under manual assignment.

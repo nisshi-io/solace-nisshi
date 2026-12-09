@@ -40,6 +40,8 @@ use crate::{
     record::{Record, deflated, inflated},
 };
 
+mod auto_commit;
+mod commit;
 mod committed_positions;
 mod deadlines;
 mod fetch;
@@ -503,6 +505,27 @@ fn answer_committed(
     Ok(())
 }
 
+/// Returns a consumer of `config` in the group with `partitions` of [`TOPIC`], each at its
+/// committed offset 0.
+fn consuming(
+    config: ConsumerConfig,
+    partitions: &[i32],
+    now: Instant,
+) -> Result<ClassicConsumer, Error> {
+    let (mut consumer, request) = joined(config, partitions, now)?;
+    let request = request.ok_or_else(|| Error::Message("no OffsetFetch request".into()))?;
+    answer_committed(
+        &mut consumer,
+        &request,
+        now,
+        &partitions
+            .iter()
+            .map(|index| (*index, 0))
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(consumer)
+}
+
 #[test]
 fn consumer_without_a_group_refuses_auto_commit() {
     let config = ConsumerConfig {
@@ -585,4 +608,65 @@ fn response_of_another_api_is_raised() -> Result<(), Error> {
         }))
     );
     Ok(())
+}
+
+/// An OffsetCommit response for [`TOPIC`] with the error of each partition.
+fn commit_response(partitions: &[(i32, ErrorCode)]) -> Body {
+    OffsetCommitResponse::default()
+        .topics(Some(vec![
+            crate::offset_commit_response::OffsetCommitResponseTopic::default()
+                .name(TOPIC.into())
+                .partitions(Some(
+                    partitions
+                        .iter()
+                        .map(|(index, error)| {
+                            crate::offset_commit_response::OffsetCommitResponsePartition::default()
+                                .partition_index(*index)
+                                .error_code((*error).into())
+                        })
+                        .collect(),
+                )),
+        ]))
+        .into()
+}
+
+/// Returns the next request of `consumer`, an OffsetCommit request, with the offset of each
+/// partition in it.
+fn commit_request(
+    consumer: &mut ClassicConsumer,
+    now: Instant,
+) -> Result<(OutboundRequest, Vec<(i32, i64)>), Error> {
+    let mut request = next_request(consumer, now)?;
+
+    // The member sends its heartbeats in between.
+    while matches!(request.body, Body::HeartbeatRequest(_)) {
+        consumer.on_response(
+            request.id,
+            Ok(crate::HeartbeatResponse::default().into()),
+            now,
+        );
+        request = next_request(consumer, now)?;
+    }
+
+    let commit = body::<crate::OffsetCommitRequest>(&request)?;
+    let offsets = commit
+        .topics
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|topic| topic.partitions.as_deref().unwrap_or_default())
+        .map(|partition| (partition.partition_index, partition.committed_offset))
+        .collect();
+    Ok((request, offsets))
+}
+
+/// Returns each commit that `events` completed, with its result.
+fn completed_commits(events: &[ConsumerEvent]) -> Vec<(CommitHandle, &Result<(), Error>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ConsumerEvent::CommitCompleted { handle, result, .. } => Some((*handle, result)),
+            _ => None,
+        })
+        .collect()
 }
