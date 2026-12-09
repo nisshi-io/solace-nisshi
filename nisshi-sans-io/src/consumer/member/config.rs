@@ -103,7 +103,7 @@ impl MemberConfig {
     ///
     /// The durations that a member sends to the coordinator, and those that it adds to an
     /// `Instant`, must each fit in an `i32` of milliseconds, as Kafka's do.
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.heartbeat_interval >= self.session_timeout {
             return Err(MemberError::HeartbeatIntervalNotBelowSessionTimeout.into());
         }
@@ -141,6 +141,6 @@ pub(super) fn highest_common_protocol(
 }
 
 /// Returns `duration` in whole milliseconds, as the protocol sends a timeout.
-pub(super) fn milliseconds(name: &'static str, duration: Duration) -> Result<i32, Error> {
+pub(crate) fn milliseconds(name: &'static str, duration: Duration) -> Result<i32, Error> {
     i32::try_from(duration.as_millis()).map_err(|_| MemberError::DurationOutOfRange(name).into())
 }

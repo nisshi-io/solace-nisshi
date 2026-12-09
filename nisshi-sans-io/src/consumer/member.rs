@@ -51,23 +51,25 @@ use crate::{
     sync_group_request::SyncGroupRequestAssignment,
 };
 
-mod backoff;
-mod config;
+pub(crate) mod config;
 mod error;
 mod event;
 mod generation;
 mod heartbeat;
 mod partition;
-mod request;
 
+pub use crate::consumer::request::{
+    Coordinator, Destination, OutboundRequest, RequestFailure, RequestId,
+};
 pub use config::MemberConfig;
 pub use error::MemberError;
 pub use event::MemberEvent;
 pub use generation::Generation;
 pub use partition::Partition;
-pub use request::{Coordinator, Destination, OutboundRequest, RequestFailure, RequestId};
 
-use backoff::ExponentialBackoff;
+use crate::consumer::request::RequestIds;
+
+use crate::consumer::backoff::ExponentialBackoff;
 use heartbeat::Heartbeat;
 
 /// The time that Kafka adds to the rebalance timeout for the timeout of a JoinGroup request,
@@ -144,12 +146,15 @@ pub struct ClassicGroupMember {
     assignment_snapshot: Option<MetadataSnapshot>,
     metadata_not_before: Option<Instant>,
     coordinator: Option<Coordinator>,
+    /// Set while the consumer that drives the member waits for the coordinator to fetch or
+    /// commit offsets, which also needs the coordinator without a subscription.
+    coordinator_needed: bool,
     discovery_attempts: u32,
     discovery_not_before: Option<Instant>,
     retry_backoff: ExponentialBackoff,
     heartbeat: Heartbeat,
     in_flight: BTreeMap<RequestId, InFlight>,
-    next_request_id: u64,
+    request_ids: RequestIds,
     pending_leave: Option<(Coordinator, LeaveGroupRequest)>,
     events: VecDeque<MemberEvent>,
     /// Set by a fatal error, and cleared by the next poll: Kafka throws a fatal error out of
@@ -352,12 +357,13 @@ impl ClassicGroupMember {
             assignment_snapshot: None,
             metadata_not_before: None,
             coordinator: None,
+            coordinator_needed: false,
             discovery_attempts: 0,
             discovery_not_before: None,
             retry_backoff,
             heartbeat,
             in_flight: BTreeMap::new(),
-            next_request_id: 0,
+            request_ids: RequestIds::default(),
             pending_leave: None,
             events: VecDeque::new(),
             awaiting_poll: false,
@@ -557,7 +563,7 @@ impl ClassicGroupMember {
         self.clear_elapsed_backoffs(now);
 
         if self.subscription.is_empty() {
-            return None;
+            return self.discovery_step(now);
         }
 
         let request = self
@@ -695,6 +701,59 @@ impl ClassicGroupMember {
 }
 
 impl ClassicGroupMember {
+    /// Returns the sequence of request ids of the member, which the consumer driving the member
+    /// shares, so that the ids of both never collide.
+    pub(crate) fn request_ids(&mut self) -> &mut RequestIds {
+        &mut self.request_ids
+    }
+
+    /// Sets whether the consumer driving the member waits for the coordinator. While it does,
+    /// the member looks up the coordinator also without a subscription, as Kafka's
+    /// `ensureCoordinatorReady` does for an offset request under manual assignment.
+    pub(crate) fn set_coordinator_needed(&mut self, needed: bool) {
+        self.coordinator_needed = needed;
+    }
+
+    /// Applies `error` from a response of `api`, an offset request that the consumer sent to
+    /// the coordinator, to the membership, as Kafka's [`OffsetCommitResponseHandler`] and
+    /// [`OffsetFetchResponseHandler`] do.
+    ///
+    /// The consumer calls this only when Kafka changes the membership for the error: for
+    /// `UNKNOWN_MEMBER_ID` and `ILLEGAL_GENERATION`, only when the generation of the request is
+    /// still the member's or the member is not rejoining.
+    ///
+    /// [`OffsetCommitResponseHandler`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1335-L1413
+    /// [`OffsetFetchResponseHandler`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1449-L1527
+    pub(crate) fn on_coordinator_error(&mut self, api: &str, error: ErrorCode, now: Instant) {
+        match error {
+            ErrorCode::CoordinatorNotAvailable
+            | ErrorCode::NotCoordinator
+            | ErrorCode::RequestTimedOut => {
+                self.mark_coordinator_unknown(&format!("error response {}", error_name(error)), now)
+            }
+
+            ErrorCode::RebalanceInProgress => {
+                self.request_rejoin("offset commit failed since group is already rebalancing")
+            }
+
+            ErrorCode::UnknownMemberId | ErrorCode::IllegalGeneration => {
+                self.reset_state_on_response_error(api, error, error == ErrorCode::UnknownMemberId)
+            }
+
+            _ => {}
+        }
+    }
+
+    /// Forgets the coordinator after a request that the consumer sent to it ended without a
+    /// response, as Kafka does after a [disconnection].
+    ///
+    /// [disconnection]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L1296-L1303
+    pub(crate) fn coordinator_disconnected(&mut self, cause: &str, now: Instant) {
+        self.mark_coordinator_unknown(cause, now);
+    }
+}
+
+impl ClassicGroupMember {
     fn send(
         &mut self,
         destination: Destination,
@@ -703,8 +762,7 @@ impl ClassicGroupMember {
         purpose: Purpose,
         now: Instant,
     ) -> OutboundRequest {
-        let id = RequestId(self.next_request_id);
-        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let id = self.request_ids.allocate();
 
         _ = self.in_flight.insert(
             id,
@@ -719,6 +777,7 @@ impl ClassicGroupMember {
             destination,
             body,
             timeout,
+            max_version: None,
         }
     }
 
@@ -835,11 +894,13 @@ impl ClassicGroupMember {
     ///
     /// [`ensureCoordinatorReady`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L278-L321
     fn discovery_step(&mut self, now: Instant) -> Option<OutboundRequest> {
-        let wanted = self.application_is_polling(now)
-            || matches!(
-                self.state,
-                MemberState::CompletingRebalance | MemberState::Stable
-            );
+        let wanted = self.coordinator_needed
+            || (!self.subscription.is_empty()
+                && (self.application_is_polling(now)
+                    || matches!(
+                        self.state,
+                        MemberState::CompletingRebalance | MemberState::Stable
+                    )));
 
         let in_flight = self
             .in_flight

@@ -36,6 +36,28 @@ that member.
 Kafka trunk also changed `allSubscriptionsEqual` (KAFKA-21606), so that a member with an empty
 subscription no longer sets the topics that the others are compared with. Nisshi matches 3.9.1.
 
+## Consumer
+
+Checked by `consumer/classic/tests/`: ports of Kafka's `FetcherTest`, `FetchCollectorTest`,
+`CompletedFetchTest`, `OffsetFetcherTest`, `SubscriptionStateTest`, `ConsumerCoordinatorTest` and
+`KafkaConsumerTest`, each naming its Java test. `ClassicConsumer` is new, so each finding
+compares it with Kafka's classic `KafkaConsumer` directly.
+
+| Finding | Classification |
+| --- | --- |
+| The consumer fetches without a fetch session: each request sends `SessionId` 0 and `SessionEpoch` -1, which a broker serves without creating a session, and lists every partition. Kafka's consumer keeps a session with each broker and sends only the partitions that changed. The broker returns the same records, and the requests are larger. | Not applicable by design |
+| The consumer does not validate a position with OffsetsForLeaderEpoch (KIP-320). Kafka skips the validation in the same way for a broker below version 3 of that API. A committed offset with a leader epoch, or a seek with one, is therefore not checked for log truncation. On a single-node broker without unclean leader election, the log is not truncated below a committed offset. | Looser |
+| After `NOT_LEADER_OR_FOLLOWER` or `FENCED_LEADER_EPOCH`, the consumer refreshes its metadata, and does not read the leader of the response (KIP-951). Kafka takes the same path for a response without a new leader. | Not applicable by design |
+| The consumer always fetches from the leader. Kafka fetches from a preferred read replica when the broker names one. | Not applicable by design |
+| The consumer reads only batches of magic 2, and fails on an older batch as on a corrupt one. Kafka's consumer reads magic 0 and 1 too. A broker returns magic 2 to a Fetch request of version 4 or later. | Stricter |
+| An empty `group.id` means no group. Kafka 3.9.1 joins a group named `""`, which the broker refuses with `INVALID_GROUP_ID`. | Looser |
+| The consumer looks up committed offsets and resets positions as soon as a partition needs it. Kafka does this inside `poll` and `position` only. The requests are the same. | Not applicable by design |
+| `pause` and `resume` change no partition when one of them is not assigned. Kafka changes the partitions before the unassigned one, then throws. | Stricter |
+| Pattern subscriptions are not offered. | Missing |
+| A fetch response whose records hold no complete batch for a partition decodes without records for it, and the consumer fetches the same offset again. Kafka raises `Failed to make progress reading messages` from `poll` (its `testFetchRequestInternalError`). Kafka's broker returns at least one complete batch from Fetch version 3, so only a broker that misbehaves sends such a response. A cut last batch after complete ones decodes as Kafka reads it: the consumer keeps the complete batches. | Looser |
+| The consumer decodes a whole batch at once, within a budget of 16 times `max.partition.fetch.bytes`, and at least 16 times the encoded size of the batch. It fails on a batch that decodes to more, as on a corrupt batch. Kafka decompresses a batch as a stream, and reads any batch. | Stricter |
+| The consumer treats a broker of a Metadata response whose port is not a TCP port as unknown. | Stricter |
+
 ## Open, for the group membership step
 
 - `GroupConsumer` offers `uniform`, which Kafka's classic protocol does not know, and offers it

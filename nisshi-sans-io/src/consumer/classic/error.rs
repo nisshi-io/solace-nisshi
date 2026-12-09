@@ -1,0 +1,114 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{ErrorCode, consumer::member::Partition};
+
+/// Why a consumer refused a call or its configuration, or stopped on a response.
+///
+/// Each variant names the Java exception that Kafka's consumer throws in its place.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConsumerError {
+    /// A response of `api` carried `error`, which Kafka's consumer raises to the application.
+    #[error("{api} response: {error:?} ({code}): {error}", code = i16::from(*error))]
+    Response { api: &'static str, error: ErrorCode },
+    /// The error of `partition` in a response of `api`, which Kafka's consumer raises to the
+    /// application.
+    #[error("{api} response for {partition}: {error:?} ({code}): {error}", code = i16::from(*error))]
+    PartitionResponse {
+        api: &'static str,
+        partition: Partition,
+        error: ErrorCode,
+    },
+    /// Kafka's `TopicAuthorizationException`.
+    #[error("not authorized to access topics: {0:?}")]
+    TopicAuthorization(BTreeSet<String>),
+    /// Kafka's `NoOffsetForPartitionException`: these partitions have no position, and
+    /// `auto.offset.reset` is `none`.
+    #[error("undefined offset with no reset policy for partitions: {0:?}")]
+    NoOffsetForPartition(BTreeSet<Partition>),
+    /// Kafka's `OffsetOutOfRangeException`: the fetch position is out of range, and
+    /// `auto.offset.reset` is `none`.
+    #[error("fetch positions out of range with no reset policy: {0:?}")]
+    OffsetOutOfRange(BTreeMap<Partition, i64>),
+    /// The coordinator does not know a partition whose committed offset the consumer fetched.
+    #[error("topic or partition {0} does not exist")]
+    UnknownTopicOrPartition(Partition),
+    /// The consumer failed to read the record at `offset`, which is the position of
+    /// `partition`. A seek past the record continues the consumption.
+    #[error(
+        "received exception when fetching the next record from {partition}: {cause}. If needed, \
+         please seek past the record at offset {offset} to continue consumption"
+    )]
+    CorruptRecord {
+        partition: Partition,
+        offset: i64,
+        cause: String,
+    },
+    /// A fetch response carried `CORRUPT_MESSAGE` for `partition`.
+    #[error(
+        "encountered corrupt message when fetching offset {offset} for topic-partition {partition}"
+    )]
+    CorruptMessage { partition: Partition, offset: i64 },
+    /// Kafka's `IllegalStateException` for a fetch error that it does not expect.
+    #[error(
+        "unexpected error code {error:?} while fetching at offset {offset} from topic-partition \
+         {partition}"
+    )]
+    UnexpectedFetchError {
+        partition: Partition,
+        offset: i64,
+        error: ErrorCode,
+    },
+    /// Kafka's `IllegalStateException` for a poll without a subscription or an assignment.
+    #[error("consumer is not subscribed to any topics or assigned any partitions")]
+    NotSubscribed,
+    /// Kafka's `IllegalStateException` for an operation on a partition that the consumer does
+    /// not own.
+    #[error("no current assignment for partition {0}")]
+    NotAssigned(Partition),
+    /// Kafka's `IllegalStateException` for a subscription while partitions are assigned by
+    /// hand, or the reverse.
+    #[error("subscription to topics, partitions and pattern are mutually exclusive")]
+    SubscriptionsMutuallyExclusive,
+    /// Kafka's `IllegalArgumentException` for a topic name that is empty or blank.
+    #[error("topic name is empty or blank")]
+    BlankTopic,
+    /// Kafka's `IllegalArgumentException` for a negative offset.
+    #[error("invalid negative offset {0}")]
+    NegativeOffset(i64),
+    /// Kafka's `InvalidGroupIdException`: the operation needs a group, and the consumer has none.
+    #[error("to use the group management or offset commit APIs, you must provide a valid group.id")]
+    NoGroupId,
+    /// Kafka's `InvalidConfigurationException` for auto-commit without a group.
+    #[error("enable.auto.commit cannot be set to true when no group.id is configured")]
+    AutoCommitWithoutGroup,
+    /// Kafka's `ConfigException` for a negative size.
+    #[error("{0} must not be negative")]
+    NegativeSetting(&'static str),
+    /// Kafka's `ConfigException` for `max.poll.records` of 0.
+    #[error("max.poll.records must be at least 1")]
+    NoPollRecords,
+    /// The driver answered a request with the response of another API.
+    #[error("expected a response to {expected}, received {received}")]
+    UnexpectedResponse {
+        expected: &'static str,
+        received: &'static str,
+    },
+    /// Kafka's `IllegalStateException` for a call after `close`.
+    #[error("this consumer has already been closed")]
+    Closed,
+}

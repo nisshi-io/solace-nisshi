@@ -493,6 +493,19 @@ impl TryFrom<Batch> for Vec<Record> {
 
     #[instrument(skip_all)]
     fn try_from(batch: Batch) -> Result<Self, Self::Error> {
+        batch.records_within(MAX_DECODED_BATCH_BYTES)
+    }
+}
+
+impl Batch {
+    /// Returns the records of the batch, inflated when the batch is compressed. The records and
+    /// the inflated bytes take at most `decoded_limit` bytes together.
+    ///
+    /// Returns [`Error::MessageMaxSizeExceeded`] when the record count alone implies more, and
+    /// the error of the decompressor or of the record budget when the decoding does.
+    #[instrument(skip_all)]
+    pub fn records_within(&self, decoded_limit: usize) -> Result<Vec<Record>> {
+        let batch = self.clone();
         let record_count = usize::try_from(batch.record_count)?;
 
         debug!(?record_count);
@@ -511,7 +524,9 @@ impl TryFrom<Batch> for Vec<Record> {
             return Err(Error::Overflow);
         }
 
-        if batch.exceeds_decoded_record_count_limit() {
+        if batch.exceeds_decoded_record_count_limit()
+            || record_count.saturating_mul(size_of::<Record>()) > decoded_limit
+        {
             return Err(Error::MessageMaxSizeExceeded(
                 record_count.saturating_mul(size_of::<Record>()),
             ));
@@ -521,7 +536,7 @@ impl TryFrom<Batch> for Vec<Record> {
             decode_records(
                 batch.record_data,
                 record_count,
-                &mut DecodeBudget::new(MAX_DECODED_BATCH_BYTES),
+                &mut DecodeBudget::new(decoded_limit),
             )
         } else {
             batch.compression().and_then(|compression| {
@@ -529,8 +544,8 @@ impl TryFrom<Batch> for Vec<Record> {
                     compression,
                     batch.record_data.reader(),
                     record_count,
-                    MAX_DECODED_BATCH_BYTES,
-                    MAX_DECODED_BATCH_BYTES,
+                    decoded_limit,
+                    decoded_limit,
                 )
             })
         }

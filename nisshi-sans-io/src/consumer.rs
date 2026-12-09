@@ -33,8 +33,11 @@ use crate::{
 };
 
 mod assignor;
+pub(crate) mod backoff;
+pub mod classic;
 mod codec;
 pub mod member;
+pub mod request;
 
 pub use assignor::{
     CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, StickyAssignor, UniformAssignor,
