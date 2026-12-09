@@ -193,6 +193,8 @@ enum AfterRevocation {
 struct LastAssignment {
     partitions: Vec<TopicPartition>,
     generation_id: i32,
+    /// The name of the assignor that the group chose for the assignment.
+    protocol_name: Option<String>,
 }
 
 /// The step of a join that a member takes next: Kafka's `joinFuture`, with the steps that Kafka
@@ -1230,12 +1232,20 @@ impl ClassicGroupMember {
     /// [`metadata`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L259-L279
     fn join_protocols(&self) -> Result<Vec<JoinGroupRequestProtocol>, Error> {
         let owned = Partition::group(&self.assignment);
-        let last_assignment = self.last_assignment.as_ref();
 
         self.config
             .assignors
             .iter()
             .map(|assignor| {
+                // Kafka's [`onJoinComplete`] passes an assignment only to the assignor that the
+                // group chose, so every other assignor sends the user data of a member that has
+                // no assignment.
+                //
+                // [`onJoinComplete`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L346-L416
+                let last_assignment = self
+                    .last_assignment
+                    .as_ref()
+                    .filter(|last| last.protocol_name.as_deref() == Some(assignor.as_ref()));
                 let user_data = assignor.subscription_user_data(
                     last_assignment.map(|last| last.partitions.as_slice()),
                     last_assignment
@@ -1659,6 +1669,7 @@ impl ClassicGroupMember {
         self.last_assignment = Some(LastAssignment {
             partitions: decoded.assignment.assigned_partitions,
             generation_id: self.generation.generation_id,
+            protocol_name: self.generation.protocol_name.clone(),
         });
 
         info!(

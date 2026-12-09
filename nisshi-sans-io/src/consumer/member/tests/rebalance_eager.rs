@@ -169,6 +169,36 @@ fn sticky_member_sends_its_last_assignment() -> Result<(), Error> {
     Ok(())
 }
 
+/// Kafka calls `onAssignment` only on the assignor that the group chose. So when the group
+/// chose `range`, the `cooperative-sticky` protocol of the next JoinGroup still sends the
+/// generation of a member without an assignment, -1, in its user data.
+#[test]
+fn assignor_that_the_group_did_not_choose_sends_no_last_assignment() -> Result<(), Error> {
+    let now = Instant::now();
+    let config = MemberConfig {
+        assignors: vec![Assignor::Range, Assignor::CooperativeSticky],
+        ..MemberConfig::new(GROUP_ID)
+    };
+    let mut member = stable_member(config, &[TOPIC1], &[(TOPIC1, 0)], now)?;
+
+    member.enforce_rebalance(None);
+    let join = body::<JoinGroupRequest>(&next_request_after_revocation(&mut member, now)?)?;
+    let cooperative = join
+        .protocols
+        .unwrap_or_default()
+        .into_iter()
+        .find(|protocol| protocol.name == Assignor::COOPERATIVE_STICKY)
+        .ok_or_else(|| Error::Message("no cooperative-sticky protocol".into()))?;
+
+    assert_eq!(
+        Some(Bytes::copy_from_slice(&(-1_i32).to_be_bytes())),
+        MemberMetadata::try_from(cooperative.metadata)?
+            .subscription
+            .user_data
+    );
+    Ok(())
+}
+
 /// Kafka runs `onPartitionsRevoked`, and commits offsets, before it sends the JoinGroup
 /// request. The member waits for the application to complete the revocation, and keeps
 /// heartbeating meanwhile.
