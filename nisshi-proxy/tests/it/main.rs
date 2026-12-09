@@ -15,6 +15,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod produce_acks_zero;
+pub mod record;
 pub mod sasl;
 
 // Cargo only builds the modules declared above, so a file in `tests/it/` without a
