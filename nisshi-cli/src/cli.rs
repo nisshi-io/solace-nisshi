@@ -265,6 +265,7 @@ impl Cli {
                 arg.origin_url.into_inner(),
                 arg.otlp_endpoint_url
                     .map(|otlp_endpoint_url| otlp_endpoint_url.into_inner()),
+                arg.record,
             )
             .await
             .map(Outcome::from)

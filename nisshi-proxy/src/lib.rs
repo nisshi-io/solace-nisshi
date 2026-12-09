@@ -38,6 +38,7 @@ use rama::{
 };
 use std::{
     fmt, io,
+    path::PathBuf,
     sync::{Arc, LazyLock},
 };
 use tokio::{
@@ -52,12 +53,14 @@ use url::Url;
 use crate::{
     acks_zero::AcksZeroLayer,
     produce::BatchProduceLayer,
+    record::{ConnectionLayer, RecordLayer, Recorder},
     topic::{ResourceConfig, ResourceConfigValue, ResourceConfigValueMatcher, TopicConfigLayer},
 };
 
 mod acks_zero;
 mod metadata;
 mod produce;
+mod record;
 mod sasl;
 mod topic;
 
@@ -158,6 +161,8 @@ pub struct Proxy {
     advertised_listener: Url,
     origin: Url,
     origin_pool_max_size: usize,
+    record: Option<PathBuf>,
+    cancellation: CancellationToken,
 }
 
 impl Proxy {
@@ -167,6 +172,8 @@ impl Proxy {
             advertised_listener,
             origin,
             origin_pool_max_size: ORIGIN_POOL_MAX_SIZE,
+            record: None,
+            cancellation: CancellationToken::new(),
         }
     }
 
@@ -175,6 +182,31 @@ impl Proxy {
     pub fn origin_pool_max_size(self, origin_pool_max_size: usize) -> Self {
         Self {
             origin_pool_max_size,
+            ..self
+        }
+    }
+
+    /// Returns a proxy that records each request of its clients and each response that they
+    /// receive in the file at `record`, one JSON object per line, or records nothing for `None`.
+    ///
+    /// The first line names the format version and a random id of the recording. Each later line
+    /// holds the client connection's number, the direction (`request`, `response`, or `error`
+    /// when the proxy fails a request), the microseconds since the proxy started, the request's
+    /// API key, version, correlation id and client id, and the message body, with byte fields
+    /// written as their length and SHA-256, and secrets as their length only. The proxy creates
+    /// the file readable only by its owner, fails when it exists, and does not rotate it. A
+    /// client request waits while the file falls behind, so the recording keeps every line, and
+    /// the proxy stops when a write fails. The format is unstable.
+    pub fn record(self, record: Option<PathBuf>) -> Self {
+        Self { record, ..self }
+    }
+
+    /// Returns a proxy that stops accepting connections, and ends its open ones, when
+    /// `cancellation` is cancelled. A recording proxy then writes every queued line before
+    /// [`Proxy::serve`] returns.
+    pub fn cancellation(self, cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
             ..self
         }
     }
@@ -191,7 +223,12 @@ impl Proxy {
 
         let configuration = ResourceConfig::default();
 
-        let token = CancellationToken::new();
+        let (recorder, writer) = match &self.record {
+            Some(path) => Recorder::create(path)
+                .await
+                .map(|(recorder, writer)| (Some(recorder), Some(writer)))?,
+            None => (None, None),
+        };
 
         let pool = ConnectionManager::builder(self.origin.clone())
             .client_id(Some(env!("CARGO_PKG_NAME").into()))
@@ -310,25 +347,48 @@ impl Proxy {
         // We box the frame service, because its nested type is deep enough that the
         // compiler exceeds its query depth limit when it computes the layout of the
         // listener's accept loop.
-        let frame = (sasl::reject_layer(), meta, produce, find_coordinator)
+        let frame = (
+            recorder.clone().map(RecordLayer::new),
+            sasl::reject_layer(),
+            meta,
+            produce,
+            find_coordinator,
+        )
             .into_layer(frame_origin)
             .boxed();
 
         let s = (
-            TcpListenerLayer::new(token),
+            TcpListenerLayer::new(self.cancellation.clone()),
             TcpContextLayer::default(),
+            recorder.map(ConnectionLayer::new),
             TcpBytesLayer,
             BytesFrameLayer::default(),
         )
             .into_layer(frame);
 
-        s.serve(TcpListenerInput {
+        let mut serving = Box::pin(s.serve(TcpListenerInput {
             listener,
             extensions: Extensions::default(),
-        })
-        .await?;
+        }));
 
-        Ok(())
+        let Some(mut writer) = writer else {
+            return serving.await;
+        };
+
+        let served = tokio::select! {
+            served = &mut serving => served,
+            written = &mut writer => {
+                return Err(written?.err().unwrap_or_else(|| {
+                    Error::Message("recording: the writer stopped".into())
+                }));
+            }
+        };
+
+        // The writer ends after the last recorder is dropped: the accept loop dropped the
+        // recorders of the connections when it ended, and the listener holds the others.
+        drop(serving);
+        drop(s);
+        served.and(writer.await?)
     }
 
     pub async fn main(
@@ -336,23 +396,28 @@ impl Proxy {
         advertised_listener_url: Url,
         origin_url: Url,
         otlp_endpoint_url: Option<Url>,
+        record: Option<PathBuf>,
     ) -> Result<ErrorCode, Error> {
         let mut set = JoinSet::new();
+        let cancellation = CancellationToken::new();
+        let signals = tokio::spawn(cancel_on_signal(cancellation.clone()));
 
         let meter_provider = otlp_endpoint_url.map_or(Ok(None), |otlp_endpoint_url| {
             meter_provider(otlp_endpoint_url, env!("CARGO_PKG_NAME")).map(Some)
         })?;
 
         {
-            let proxy = Proxy::new(listener_url, advertised_listener_url, origin_url);
+            let proxy = Proxy::new(listener_url, advertised_listener_url, origin_url)
+                .record(record)
+                .cancellation(cancellation);
             _ = set.spawn(async move { proxy.listen().await });
         }
 
-        loop {
-            if set.join_next().await.is_none() {
-                break;
-            }
+        let mut outcome = Ok(());
+        while let Some(joined) = set.join_next().await {
+            outcome = outcome.and(joined?);
         }
+        signals.abort();
 
         if let Some(meter_provider) = meter_provider {
             meter_provider
@@ -364,8 +429,30 @@ impl Proxy {
                 .inspect(|shutdown| debug!(?shutdown))?;
         }
 
-        Ok(ErrorCode::None)
+        outcome.map(|()| ErrorCode::None)
     }
+}
+
+/// Cancels `cancellation` when the process receives an interrupt or, on Unix, a terminate
+/// signal, so that a recording proxy writes its queued lines before it exits.
+async fn cancel_on_signal(cancellation: CancellationToken) -> Result<(), Error> {
+    #[cfg(unix)]
+    let terminate = async {
+        _ = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
+            .recv()
+            .await;
+        Ok::<_, io::Error>(())
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<Result<(), io::Error>>();
+
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+        terminated = terminate => terminated?,
+    }
+    debug!("stopping on a signal");
+    cancellation.cancel();
+    Ok(())
 }
 
 #[cfg(test)]
