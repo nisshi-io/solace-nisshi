@@ -16,21 +16,11 @@ use std::{result, time::Duration};
 
 use clap::Parser;
 use dotenv::dotenv;
-#[allow(deprecated)]
-use nisshi_client::ConsumerGroupLayer;
-use nisshi_client::{
-    BytesConnectionService, Client, ConnectionManager, FrameConnectionLayer, FramePoolLayer,
-};
-use nisshi_sans_io::{
-    CoordinatorType, FindCoordinatorRequest, MetadataRequest, NULL_TOPIC_ID,
-    metadata_request::MetadataRequestTopic,
-};
-use rama::{Layer as _, Service};
-use tracing::debug;
+use nisshi_client::{Consumer, consumer::NoRebalanceListener};
+use tracing::info;
 use tracing_subscriber::{
     EnvFilter, fmt::format::FmtSpan, layer::SubscriberExt, util::SubscriberInitExt,
 };
-use url::Url;
 
 type Result<T> = result::Result<T, anyhow::Error>;
 
@@ -45,11 +35,11 @@ fn parse_duration(s: &str) -> Result<Duration> {
     long_about = None,
 )]
 struct Arg {
-    /// The URL of the broker
-    #[arg(long, default_value = "tcp://localhost:9092")]
-    broker: Url,
+    /// The brokers to bootstrap from, as host:port
+    #[arg(long, default_value = "localhost:9092")]
+    bootstrap_servers: String,
 
-    /// The topics within the group
+    /// The topics to subscribe to
     #[arg(long)]
     topics: Vec<String>,
 
@@ -62,7 +52,6 @@ struct Arg {
 }
 
 #[tokio::main]
-#[allow(deprecated)]
 async fn main() -> Result<()> {
     _ = dotenv().ok();
 
@@ -79,50 +68,27 @@ async fn main() -> Result<()> {
 
     let arg = Arg::parse();
 
-    let pool = ConnectionManager::builder(arg.broker)
-        .client_id(Some(env!("CARGO_PKG_NAME").into()))
-        .build()
-        .await
-        .inspect(|pool| debug!(?pool))?;
+    let consumer = Consumer::new([
+        ("bootstrap.servers", arg.bootstrap_servers),
+        ("group.id", arg.group),
+        ("client.id", env!("CARGO_PKG_NAME").into()),
+        (
+            "heartbeat.interval.ms",
+            arg.heartbeat_interval.as_millis().to_string(),
+        ),
+    ])?;
 
-    let origin = Client::new(pool.clone());
+    consumer.subscribe(arg.topics, NoRebalanceListener)?;
 
-    let _coordinator = origin
-        .call(
-            FindCoordinatorRequest::default()
-                .coordinator_keys(Some([arg.group.clone()].into()))
-                .key(Some(arg.group.clone()))
-                .key_type(Some(CoordinatorType::Group.into())),
-        )
-        .await
-        .inspect(|coordinator| debug!(?coordinator))?;
-
-    let metadata = origin
-        .call(
-            MetadataRequest::default()
-                .allow_auto_topic_creation(Some(false))
-                .include_cluster_authorized_operations(Some(false))
-                .include_topic_authorized_operations(Some(false))
-                .topics(Some(
-                    arg.topics
-                        .iter()
-                        .map(|topic| {
-                            MetadataRequestTopic::default()
-                                .name(Some(topic.to_owned()))
-                                .topic_id(Some(NULL_TOPIC_ID))
-                        })
-                        .collect(),
-                )),
-        )
-        .await?;
-
-    (
-        ConsumerGroupLayer::new(arg.group, arg.topics, metadata),
-        FramePoolLayer::new(pool.clone()),
-        FrameConnectionLayer,
-    )
-        .into_layer(BytesConnectionService)
-        .serve(())
-        .await
-        .map_err(Into::into)
+    loop {
+        for record in consumer.poll(Duration::from_secs(1)).await? {
+            info!(
+                record.topic,
+                record.partition,
+                record.offset,
+                key = ?record.key,
+                value = ?record.value
+            );
+        }
+    }
 }

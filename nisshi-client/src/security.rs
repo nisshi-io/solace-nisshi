@@ -642,7 +642,11 @@ impl Exchange<'_> {
             .await?;
 
         let response = BytesConnectionService
-            .read(self.stream, self.attributes)
+            .read(
+                self.stream,
+                crate::PRE_AUTHENTICATION_RESPONSE_BYTES,
+                self.attributes,
+            )
             .await?;
 
         Frame::response_from_bytes(response, api_key, api_version).map_err(Into::into)
