@@ -103,6 +103,20 @@ fn fetch_request_is_sessionless_with_the_configured_limits() -> Result<(), Error
     Ok(())
 }
 
+/// Kafka's generated `FetchRequestData` writes the tagged `ReplicaState` only when it differs
+/// from its default, and a consumer's replica id and epoch of -1 are the default, so Kafka's
+/// consumer sends a Fetch request of version 15 or later without the field.
+#[test]
+fn fetch_request_leaves_out_the_default_replica_state() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = positioned(manual(), &[0], 0, now)?;
+
+    let (_, fetch) = fetch_request(&mut consumer, now)?;
+
+    assert_eq!(None, fetch.replica_state);
+    Ok(())
+}
+
 /// Kafka's [`testFetchingPendingPartitions`]: consecutive fetches continue from the position.
 ///
 /// [`testFetchingPendingPartitions`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/internals/FetcherTest.java#L338-L360

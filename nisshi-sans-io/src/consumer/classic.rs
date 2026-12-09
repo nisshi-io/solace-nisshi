@@ -39,7 +39,7 @@ use crate::{
             Coordinator, Destination, OutboundRequest, RequestFailure, RequestId, RequestIds,
         },
     },
-    fetch_request::{FetchPartition, FetchTopic, ReplicaState},
+    fetch_request::{FetchPartition, FetchTopic},
     list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
     metadata_request::MetadataRequestTopic,
     offset_fetch_request::{
@@ -2724,13 +2724,11 @@ impl ClassicConsumer {
             }
         }
 
+        // Kafka writes the tagged `ReplicaState` of version 15 and later only when it differs
+        // from its default, and a consumer's replica id and epoch are the defaults, so the
+        // request leaves the field out.
         let request = FetchRequest::default()
             .replica_id(Some(CONSUMER_REPLICA_ID))
-            .replica_state(Some(
-                ReplicaState::default()
-                    .replica_id(CONSUMER_REPLICA_ID)
-                    .replica_epoch(-1),
-            ))
             .max_wait_ms(duration_millis(self.config.fetch_max_wait))
             .min_bytes(self.config.fetch_min_bytes)
             .max_bytes(Some(self.config.fetch_max_bytes))
