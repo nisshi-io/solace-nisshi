@@ -1,0 +1,198 @@
+# Client diff
+
+Compares `nisshi_client::Consumer` with Apache Kafka 3.9.1's Java `KafkaConsumer`. Each scenario
+in `scenarios/` runs once with Java consumers, once with Nisshi consumers and, for a group
+scenario, twice with a mixed group: once with a Java leader, once with a Nisshi leader. Every client connects through a recording `nisshi proxy`, so
+the comparison sees both what each application received and what each client sent. The runs go
+first against `apache/kafka:3.9.1`, then against a Nisshi broker.
+
+[`FINDINGS.md`](FINDINGS.md) records each difference: `Consumer` for the client, `Broker` for a
+Nisshi broker that answers otherwise than Kafka. `assignor/` holds the assignor oracle, which
+`FINDINGS.md` also covers.
+
+## Running
+
+```shell
+just compat-client-diff kafka     # against apache/kafka:3.9.1, about 2 minutes
+just compat-client-diff nisshi    # against a Nisshi broker on the memory engine
+```
+
+The recipe builds `nisshi` and the Rust driver, then runs `run.sh`. Run `kafka` first: the
+`nisshi` run also compares each of its runs with the same run against Kafka. To run some
+scenarios only, after a build:
+
+```shell
+./compat/client-diff/run.sh kafka compat/client-diff/scenarios/static-restart.txt
+```
+
+`run.sh` needs Docker, Python 3 and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from
+Maven Central into `target/compat/client-diff/` and checks them against pinned SHA-256s, pulls
+the `apache/kafka` and `eclipse-temurin` images by digest, compiles the Java driver in an
+`eclipse-temurin:17-jdk` container, and runs the Java driver there. Before the first run it
+checks that a container reaches the Java driver's proxy, and names the setting to change when it
+can't. Each worktree uses free ports and container names of its own, so two runs on one machine
+don't meet. Its environment variables:
+
+- `BROKER_HOST`: the address of this machine as the container sees it. On Linux the container
+  shares the host network and the default is `127.0.0.1`. Under colima the default is
+  192.168.5.2, and under Docker Desktop, set `BROKER_HOST=host.docker.internal`.
+- `PROXY_BIND`: the address that the Java driver's proxy listens on (default `127.0.0.1`, which
+  a container reaches through `BROKER_HOST` on Linux and under colima).
+- `STORAGE_ENGINE`: the Nisshi broker's storage engine URL (default `memory://`).
+- `RUN_SECONDS`: the time allowed for one run of one scenario (default 300).
+
+The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
+`report.txt`. `run.sh` exits with 1 when a difference is not in `expected-diffs.txt`, a line
+there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing.
+
+## Reading a failure
+
+`report.txt` names the folder of each run under its scenario, and gives each request of a
+difference with its recording, connection and correlation id. A run folder holds:
+
+| File | Holds |
+| --- | --- |
+| `events.jsonl` | what every actor printed, in the format of [Output](#output) |
+| `events-java.jsonl`, `events-rust.jsonl` | the same, from each driver |
+| `java.log`, `rust.log` | each driver's errors: an exception, a barrier that timed out, a poll that did not hold |
+| `status` | each driver's exit status |
+| `trace-java.jsonl`, `trace-host.jsonl` | the recordings of the Java side's and the Rust side's proxy |
+| `proxy-java.log`, `proxy-host.log` | the proxies' logs |
+| `barriers/` | a file for each actor that reached each barrier, and `failed` when an actor failed |
+| `suffix`, `consumers` | the run's name suffix, and its consumers |
+
+`broker.log` beside the scenario folders is the broker's log. To find a request, search a
+recording for its `connection` and `correlation_id`; its response has the same two. A
+recording's first line names its format and its id, which the report shows shortened.
+
+## How a run works
+
+- Two proxies record a run: one for the Java driver in its container, and one for the Rust
+  driver on this machine, because each proxy advertises an address that only its own side
+  reaches. `run.sh` stops them with SIGTERM, on which each writes its last lines.
+- `driver/ScenarioDriver.java` runs the producers of every run and the Java consumers.
+  `nisshi-client/examples/consumer_scenario.rs` runs the Nisshi consumers. Each consumer is
+  named by its `client.id`, which is its name in the scenario, so a recording tells the members
+  apart.
+- Every run uses topics and groups of its own: the drivers add a suffix to topic names,
+  `group.id`, `group.instance.id` and `transactional.id`, and print the names without it.
+- A warm-up run first creates the broker's offsets topic, so that no scenario waits for it.
+
+## Scenarios
+
+A scenario declares its actors, then lists the steps of each actor. The actors run at once, and
+wait for each other at barriers. `#` starts a comment, and `#!` a directive:
+
+- `#! mixed` also runs the scenario with mixed groups: in `mixed`, every other consumer,
+  starting with the first, which leads the group, is a Java consumer, and in `mixed-swapped`
+  every other consumer starting with the second.
+- `#! skip TARGET | SECTION: ROW` skips the scenario against `TARGET`, because of the row of
+  `FINDINGS.md`, which the report prints.
+- `#! group-records` compares the records of the whole group instead of each member's, for a
+  scenario in which timing decides which member reads a record.
+
+A key of a consumer's configuration that starts with `driver.` is for the driver:
+`driver.commit-on-revoke=true` makes the rebalance listener commit before the consumer gives up
+partitions.
+
+```text
+producer NAME [KEY=VALUE ...]     a Java producer with this configuration
+consumer NAME [KEY=VALUE ...]     a consumer with this configuration
+NAME STEP [ARGUMENT ...]          a step of the actor NAME
+```
+
+A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
+
+| Step | Actor | Does |
+| --- | --- | --- |
+| `topic T N` | producer | creates topic `T` with `N` partitions |
+| `produce T P N [commit\|abort]` | producer | sends `N` records to `T:P` as one batch, in a transaction that it commits or aborts when given |
+| `start` | consumer | creates the consumer (again after a `close`) |
+| `subscribe T[,T...]` | consumer | subscribes, with a listener that prints each callback |
+| `assign P[,P...]` | consumer | assigns partitions by hand |
+| `poll records=N\|assigned=N\|ms=N [timeout=MS]` | consumer | polls until the consumer received `N` records since `start`, owns `N` partitions, or `N` ms passed; 30 s by default |
+| `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
+| `commit-async` | consumer | commits the positions without waiting, and prints the outcome |
+| `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets |
+| `seek P OFFSET`, `seek-beginning P[,...]`, `seek-end P[,...]` | consumer | moves positions |
+| `pause P[,...]`, `resume P[,...]` | consumer | stops and starts fetching |
+| `enforce-rebalance`, `unsubscribe` | consumer | as the consumer methods of the same names |
+| `assignment [LABEL]` | consumer | prints the owned partitions; a mixed run compares the labelled ones |
+| `close` | consumer | closes the consumer |
+| `barrier NAME [poll]` | both | waits for every actor with this barrier; `poll` keeps polling meanwhile, so that a rebalance of another member ends |
+| `sleep MS` | both | waits |
+
+Kafka's consumer calls the callback of `commitAsync` only inside a later call, so the Java driver
+polls until the callback runs, and the Rust driver awaits the commit's future. A poll whose
+`records=` or `assigned=` condition does not hold, or a barrier that times out, fails its
+driver, and the other actors stop at their next barrier.
+
+### Adding a scenario
+
+1. Write `scenarios/<name>.txt`: declare the actors, create the topics and produce with a
+   producer, and order the actors with barriers. A member that waits while another joins or
+   leaves the group waits with `barrier NAME poll`, because a rebalance waits for every member
+   to poll.
+2. Make every outcome independent of timing: produce before the consumers poll for the records,
+   poll for an exact number of records, and give each `assignment` step that a mixed run
+   compares a label.
+3. Run it against Kafka alone, `./compat/client-diff/run.sh kafka compat/client-diff/scenarios/<name>.txt`,
+   then against Nisshi, and read each difference.
+
+### Adding an expected difference
+
+A difference is expected only when `FINDINGS.md` records it. Add the row to `Consumer` (a client
+difference) or `Broker` (a Nisshi broker difference) first, then a line to `expected-diffs.txt`
+that names the target, the scenarios and the key that the report printed, as narrow as the row:
+a key ends with the entry that differs, such as
+`trace:*:apis:only-java:OffsetForLeaderEpoch`. A failed run (`run:`) or a mixed group that
+consumed a record twice (`mixed:`) is never expected.
+
+## Output
+
+Each consumer prints one JSON object per line, with `member` and `event`: `started`,
+`assigned`, `revoked` and `lost` (the listener's callbacks), `record`, `poll` (the end of a
+`poll` step), `commit`, `position`, `committed`, `assignment`, `error` (the step and the simple
+name of the Java exception; the Rust driver maps each error to that name) and `closed`. A producer
+prints `produced` for each record: its partition, its offset and the outcome of its transaction.
+
+## What diff.py compares
+
+For each consumer, between the Java run and the Nisshi run:
+
+- **Outcomes**: the events other than records, in order, and the records of each partition in
+  order, for each member or, with `#! group-records`, for the group. The order of records across partitions, and of records against `poll` events, depends on
+  timing.
+- **Requests**: JoinGroup (with the subscription decoded), SyncGroup (with the assignments
+  decoded), LeaveGroup, OffsetCommit, OffsetFetch and ListOffsets in order, after a retry of the
+  same request collapses into one. Member ids, the run's suffix and the `reason`
+  fields are normalised, and topics and partitions sorted.
+- **Heartbeat, Metadata and FindCoordinator**: the distinct requests, because each client sends
+  the first two on a timer, and Kafka's consumer looks up its coordinator again whenever its
+  connection to the coordinator drops, which happens at times in a rebalance of three members.
+- **Fetch**: the distinct request settings, whether the client used fetch sessions, and each
+  partition and offset that returned records. The comparison rebuilds the fetch session of each
+  connection, because a Java fetch lists only the partitions that changed.
+- **The APIs and API versions** that each client used.
+
+A mixed run must consume each record that the producers committed exactly once, and at each
+labelled `assignment` step its members must own disjoint partitions that cover what the Java
+members owned. Against Nisshi, `diff.py` also compares each run with the same run against Kafka, under
+keys that start with `broker:`.
+
+Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
+and the entries on both sides. `expected-diffs.txt` lists the keys of the differences that are
+expected, each with the row of `FINDINGS.md` that records it.
+
+The proxy records byte fields as their length and SHA-256, so the comparison sees whether two
+batches hold the same records, and reads the records themselves from the consumers' output. It
+keeps the consumer protocol's JoinGroup and SyncGroup bytes whole, to decode the subscriptions
+and assignments.
+
+## Future work
+
+- A table of the fields to compare for each API, so that the comparison covers producers and the
+  admin client too.
+- A proxy mode that only forwards, without rewriting Metadata, FindCoordinator and Produce.
+- A `compat/lib.sh` that this script and `compat/kafka-java/run.sh` share, for the container
+  address, the broker start and the clean-up.
