@@ -930,7 +930,8 @@ impl<'de> Deserializer<'de> for &mut Decoder<'de> {
 
                 let mut buf = vec![0u8; size_in_bytes];
                 self.reader.read_exact(&mut buf)?;
-                let outcome = visitor.visit_seq(Batch::new(Bytes::from(buf)));
+                let in_response = self.kind.is_some_and(|kind| kind == Kind::Response);
+                let outcome = visitor.visit_seq(Batch::new(Bytes::from(buf), in_response));
                 self.in_seq_of_primitive = false;
                 self.in_records = false;
                 outcome
@@ -1106,11 +1107,31 @@ impl<'de> Deserializer<'de> for &mut Decoder<'de> {
 
 struct Batch {
     encoded: Bytes,
+    /// Set for the records of a response. Kafka's broker cuts the last batch of a fetch at its
+    /// size limit, and Kafka's consumer reads the complete batches before it, so a response
+    /// keeps the complete batches and drops an incomplete last one. A request, such as a
+    /// produce request, fails on an incomplete batch instead.
+    drops_incomplete_tail: bool,
 }
 
 impl Batch {
-    fn new(encoded: Bytes) -> Self {
-        Self { encoded }
+    fn new(encoded: Bytes, drops_incomplete_tail: bool) -> Self {
+        Self {
+            encoded,
+            drops_incomplete_tail,
+        }
+    }
+
+    /// Returns whether the bytes left hold less than the next batch, which needs its 12 byte
+    /// prefix of offset and length, and then `batch_length` bytes.
+    fn holds_an_incomplete_batch(&self) -> bool {
+        let mut prefix = &self.encoded[..];
+        match (prefix.try_get_i64(), prefix.try_get_i32()) {
+            (Ok(_), Ok(batch_length)) => {
+                usize::try_from(batch_length).is_ok_and(|length| length > prefix.len())
+            }
+            _ => true,
+        }
     }
 }
 
@@ -1128,6 +1149,15 @@ impl<'de> SeqAccess<'de> for Batch {
         );
 
         if self.encoded.has_remaining() {
+            if self.drops_incomplete_tail && self.holds_an_incomplete_batch() {
+                debug!(
+                    dropped = self.encoded.len(),
+                    "dropping an incomplete batch at the end of the records of a response"
+                );
+                self.encoded.clear();
+                return Ok(None);
+            }
+
             let base_offset = self.encoded.try_get_i64()?;
             let batch_length = self.encoded.try_get_i32()?;
             debug!(base_offset, batch_length);
@@ -1584,10 +1614,57 @@ mod tests {
         let mut encoded = BytesMut::new();
         encoded.put_i64(0); // base_offset
         encoded.put_i32(-1); // batch_length: a wire lie
-        let mut seq = Batch::new(encoded.freeze());
+        let mut seq = Batch::new(encoded.freeze(), false);
 
         let result = seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>);
         assert!(result.is_err());
+    }
+
+    /// Returns one complete batch followed by the first 20 bytes of another.
+    fn batch_and_a_cut_batch() -> crate::Result<Bytes> {
+        let batch = crate::record::inflated::Batch::builder()
+            .record(crate::record::Record::builder().value(Some(Bytes::from_static(b"v"))))
+            .build()
+            .and_then(crate::record::deflated::Batch::try_from)
+            .map(Bytes::from)?;
+
+        let mut encoded = BytesMut::new();
+        encoded.put(batch.clone());
+        encoded.put(batch.slice(..20));
+        Ok(encoded.freeze())
+    }
+
+    /// The records of a response keep their complete batches and drop an incomplete last one,
+    /// as Kafka's consumer reads a fetch that its broker cut at the size limit.
+    #[test]
+    fn response_drops_an_incomplete_last_batch() -> crate::Result<()> {
+        let mut seq = Batch::new(batch_and_a_cut_batch()?, true);
+
+        assert!(
+            seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>)?
+                .is_some()
+        );
+        assert!(
+            seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>)?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// The records of a request fail on an incomplete batch.
+    #[test]
+    fn request_refuses_an_incomplete_last_batch() -> crate::Result<()> {
+        let mut seq = Batch::new(batch_and_a_cut_batch()?, false);
+
+        assert!(
+            seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>)?
+                .is_some()
+        );
+        assert!(
+            seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>)
+                .is_err()
+        );
+        Ok(())
     }
 
     /// A [`Visitor`] that is never actually invoked: every test below expects
