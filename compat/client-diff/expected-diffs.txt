@@ -1,0 +1,22 @@
+# Differences that compat/client-diff/run.sh reports without failing, each with the row of
+# FINDINGS.md that records it.
+#
+# Format: TARGET SCENARIO KEY | SECTION: ROW
+
+# TARGET is kafka, nisshi or *, SCENARIO a scenario name, and KEY a key that diff.py prints; each
+# may use the wildcards * and ?. SECTION is a "## " heading of FINDINGS.md, and ROW the start of
+# a row under it, which diff.py checks.
+#
+# Name exactly the difference that the row describes: diff.py puts the differing entry in the
+# key, and with every scenario run it fails on a line for its target that matched nothing. A key
+# that starts with run: or mixed: can't be expected; skip a scenario on a target with a
+# `#! skip TARGET | SECTION: ROW` line in the scenario instead.
+
+* * trace:*:fetch:sessions | Consumer: The consumer fetches without a fetch session
+* * trace:*:versions:ApiVersions:java=4:rust=0 | Consumer: `nisshi_client::Consumer` asks each broker for its API versions with ApiVersions version 0
+kafka * trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: The consumer does not validate a position with OffsetsForLeaderEpoch
+* * trace:*:metadata:only-java:allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics= | Consumer: `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker
+
+nisshi * broker:java:trace:*:group:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | Broker: Nisshi returns each batch with the partition leader epoch that the producer wrote
+nisshi * broker:java:trace:*:apis:only-kafka:OffsetForLeaderEpoch | Broker: Nisshi does not offer OffsetForLeaderEpoch
+nisshi * broker:java:trace:*:versions:ListOffsets:kafka=9:nisshi=6 | Broker: Nisshi offers ListOffsets up to version 6
