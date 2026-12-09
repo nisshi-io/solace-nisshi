@@ -14,7 +14,8 @@
 
 use std::time::{Duration, Instant};
 
-use super::{backoff::ExponentialBackoff, later};
+use super::later;
+use crate::consumer::backoff::ExponentialBackoff;
 
 /// The three timers of a member's liveness: when to send the next heartbeat, when the session
 /// ends without a heartbeat response, and when the application has not polled for too long.
