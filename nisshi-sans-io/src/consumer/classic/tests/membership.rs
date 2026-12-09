@@ -17,24 +17,6 @@
 
 use super::*;
 
-/// Returns a consumer of `config` in the group with `partitions` of [`TOPIC`], each at its
-/// committed offset 0.
-fn consuming(config: ConsumerConfig, partitions: &[i32]) -> Result<ClassicConsumer, Error> {
-    let now = Instant::now();
-    let (mut consumer, request) = joined(config, partitions, now)?;
-    let request = request.ok_or_else(|| Error::Message("no OffsetFetch request".into()))?;
-    answer_committed(
-        &mut consumer,
-        &request,
-        now,
-        &partitions
-            .iter()
-            .map(|index| (*index, 0))
-            .collect::<Vec<_>>(),
-    )?;
-    Ok(consumer)
-}
-
 /// Kafka's [`testFetchDuringEagerRebalance`] and [`testInflightFetchOnPendingPartitions`]: the
 /// consumer returns no records of a fetch that completes after an eager rebalance revoked its
 /// partition, and keeps the position until the application acknowledges the revocation.
@@ -44,7 +26,7 @@ fn consuming(config: ConsumerConfig, partitions: &[i32]) -> Result<ClassicConsum
 #[test]
 fn fetch_that_completes_after_a_revocation_is_ignored() -> Result<(), Error> {
     let now = Instant::now();
-    let mut consumer = consuming(grouped(), &[0])?;
+    let mut consumer = consuming(grouped(), &[0], now)?;
     let (fetch, _) = fetch_request(&mut consumer, now)?;
 
     consumer.enforce_rebalance(None)?;
@@ -64,7 +46,7 @@ fn fetch_that_completes_after_a_revocation_is_ignored() -> Result<(), Error> {
     assert_eq!(Some(0), consumer.position(&tp(0))?);
     assert_eq!(BTreeSet::from([tp(0)]), consumer.assignment());
 
-    consumer.revocation_complete();
+    consumer.revocation_complete(now);
     assert!(consumer.assignment().is_empty());
     assert_matches!(
         consumer.position(&tp(0)),
@@ -83,7 +65,7 @@ fn cooperative_rebalance_keeps_the_retained_partitions() -> Result<(), Error> {
     let now = Instant::now();
     let mut config = grouped();
     config.member.assignors = vec![Assignor::CooperativeSticky];
-    let mut consumer = consuming(config, &[0, 1])?;
+    let mut consumer = consuming(config, &[0, 1], now)?;
 
     answer_fetch(
         &mut consumer,
@@ -114,7 +96,7 @@ fn cooperative_rebalance_keeps_the_retained_partitions() -> Result<(), Error> {
             .collect::<Vec<_>>()
     );
 
-    consumer.revocation_complete();
+    consumer.revocation_complete(now);
     assert_eq!(BTreeSet::from([tp(0)]), consumer.assignment());
     assert_eq!(Some(2), consumer.position(&tp(0))?);
     Ok(())
@@ -159,7 +141,7 @@ fn fatal_error_of_the_member_is_raised() -> Result<(), Error> {
 #[test]
 fn unsubscribe_revokes_and_leaves() -> Result<(), Error> {
     let now = Instant::now();
-    let mut consumer = consuming(grouped(), &[0])?;
+    let mut consumer = consuming(grouped(), &[0], now)?;
 
     consumer.unsubscribe(now)?;
     assert_matches!(
@@ -169,7 +151,7 @@ fn unsubscribe_revokes_and_leaves() -> Result<(), Error> {
     assert_eq!(Some(0), consumer.position(&tp(0))?);
     assert!(consumer.subscription().is_empty());
 
-    consumer.revocation_complete();
+    consumer.revocation_complete(now);
     assert!(consumer.assignment().is_empty());
     _ = body::<crate::LeaveGroupRequest>(&next_request(&mut consumer, now)?)?;
     assert_matches!(
@@ -184,7 +166,7 @@ fn unsubscribe_revokes_and_leaves() -> Result<(), Error> {
 #[test]
 fn close_revokes_and_leaves() -> Result<(), Error> {
     let now = Instant::now();
-    let mut consumer = consuming(grouped(), &[0])?;
+    let mut consumer = consuming(grouped(), &[0], now)?;
 
     consumer.close(now);
     consumer.close(now);
@@ -192,7 +174,7 @@ fn close_revokes_and_leaves() -> Result<(), Error> {
         events(&mut consumer).as_slice(),
         [ConsumerEvent::PartitionsRevoked(_)]
     );
-    consumer.revocation_complete();
+    consumer.revocation_complete(now);
 
     _ = body::<crate::LeaveGroupRequest>(&next_request(&mut consumer, now)?)?;
     assert_matches!(consumer.next_request(now), None);

@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::consumer::member::Partition;
+use crate::{
+    Error,
+    consumer::{
+        classic::{CommitHandle, CommittedHandle, OffsetAndMetadata},
+        member::Partition,
+    },
+};
 
 /// What a consumer tells its application, in the order in which it happens.
 ///
@@ -38,5 +44,18 @@ pub enum ConsumerEvent {
     PartitionsAssigned {
         added: BTreeSet<Partition>,
         assignment: BTreeSet<Partition>,
+    },
+    /// The commit `handle` of `offsets` ended. Kafka calls the `OffsetCommitCallback` of an
+    /// asynchronous commit, and returns from a synchronous one.
+    CommitCompleted {
+        handle: CommitHandle,
+        offsets: BTreeMap<Partition, OffsetAndMetadata>,
+        result: Result<(), Error>,
+    },
+    /// The lookup `handle` of committed offsets ended, with the committed offset of each
+    /// partition, or `None` for a partition without one.
+    Committed {
+        handle: CommittedHandle,
+        result: Result<BTreeMap<Partition, Option<OffsetAndMetadata>>, Error>,
     },
 }

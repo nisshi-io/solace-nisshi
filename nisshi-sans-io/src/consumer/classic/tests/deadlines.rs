@@ -162,3 +162,50 @@ fn backoff_of_a_broker_leaves_no_past_deadline() -> Result<(), Error> {
     _ = settle(&mut consumer, retry);
     Ok(())
 }
+
+/// A commit that retries after a backoff leaves no deadline in the past once it has sent its
+/// retry.
+#[test]
+fn commit_retry_leaves_no_past_deadline() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = consuming(grouped(), &[0], now)?;
+    consumer.pause([tp(0)])?;
+    _ = consumer.commit_sync(
+        Some(BTreeMap::from([(tp(0), OffsetAndMetadata::new(1))])),
+        None,
+        now,
+    )?;
+
+    let requests = settle(&mut consumer, now);
+    answer::<crate::OffsetCommitRequest>(
+        &mut consumer,
+        &requests,
+        now,
+        commit_response(&[(0, ErrorCode::CoordinatorLoadInProgress)]),
+    );
+    assert!(settle(&mut consumer, now).is_empty());
+
+    let retry = now + Duration::from_secs(1);
+    assert!(
+        settle(&mut consumer, retry)
+            .iter()
+            .any(|request| body::<crate::OffsetCommitRequest>(request).is_ok())
+    );
+    Ok(())
+}
+
+/// An auto-commit that is due waits for `poll`, so it leaves no deadline in the past for a
+/// driver that calls only `next_request`.
+#[test]
+fn due_auto_commit_leaves_no_past_deadline() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut config = grouped();
+    config.enable_auto_commit = true;
+    let mut consumer = consuming(config, &[0], now)?;
+    consumer.pause([tp(0)])?;
+
+    let due = now + Duration::from_secs(6);
+    _ = settle(&mut consumer, due);
+    assert!(consumer.next_auto_commit().is_some_and(|at| at <= due));
+    Ok(())
+}

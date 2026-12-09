@@ -286,6 +286,21 @@ impl Subscriptions {
             .collect()
     }
 
+    /// Returns the position of each partition that has one, which is what an application has
+    /// consumed: Kafka's `allConsumed`.
+    pub(super) fn all_consumed(&self) -> BTreeMap<Partition, FetchPosition> {
+        self.states
+            .iter()
+            .filter_map(|(partition, state)| {
+                state
+                    .has_valid_position()
+                    .then_some(state.position)
+                    .flatten()
+                    .map(|position| (partition.clone(), position))
+            })
+            .collect()
+    }
+
     /// Returns the lag of `partition`: the offsets between its position and its end, which is
     /// the last stable offset for `read_committed` and the high watermark otherwise.
     pub(super) fn lag(&self, partition: &Partition, isolation: IsolationLevel) -> Option<i64> {

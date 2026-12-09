@@ -30,11 +30,11 @@ use tracing::{debug, info, warn};
 
 use crate::{
     ApiName as _, Body, Error, ErrorCode, FetchRequest, FetchResponse, ListOffsetsRequest,
-    ListOffsetsResponse, MetadataRequest, MetadataResponse, NULL_TOPIC_ID, OffsetFetchRequest,
-    OffsetFetchResponse,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, NULL_TOPIC_ID, OffsetCommitResponse,
+    OffsetFetchRequest, OffsetFetchResponse,
     consumer::{
         backoff::ExponentialBackoff,
-        member::{ClassicGroupMember, MemberEvent, Partition},
+        member::{ClassicGroupMember, Generation, MemberEvent, MemberState, Partition},
         request::{
             Coordinator, Destination, OutboundRequest, RequestFailure, RequestId, RequestIds,
         },
@@ -47,6 +47,7 @@ use crate::{
     },
 };
 
+mod commit;
 mod completed_fetch;
 mod config;
 mod error;
@@ -56,11 +57,13 @@ mod metadata;
 mod record;
 mod subscription;
 
+pub use commit::{CommitHandle, CommittedHandle, OffsetAndMetadata};
 pub use config::{ConsumerConfig, OffsetResetStrategy};
 pub use error::ConsumerError;
 pub use event::ConsumerEvent;
 pub use record::ConsumerRecord;
 
+use commit::{CommitKind, PendingCommit, PendingLookup};
 use completed_fetch::CompletedFetch;
 use fetch_buffer::FetchBuffer;
 use metadata::{Leader, MetadataCache};
@@ -120,6 +123,20 @@ pub struct ClassicConsumer {
     reset_error: Option<Error>,
     /// The error of a Metadata response or of a driver, which `poll` raises.
     other_error: Option<Error>,
+    /// The commits that have not ended, in the order of the calls, which is the order of their
+    /// requests.
+    commits: VecDeque<PendingCommit>,
+    /// The lookups of committed offsets for the application that have not ended.
+    lookups: VecDeque<PendingLookup>,
+    next_handle: u64,
+    /// When `poll` sends the next auto-commit.
+    auto_commit_at: Option<Instant>,
+    /// Set once an asynchronous commit failed with `FENCED_INSTANCE_ID`. Kafka then fails every
+    /// later poll and commit.
+    fenced: bool,
+    /// Set while the consumer leaves its group. Kafka revokes the partitions of a consumer that
+    /// leaves without an auto-commit.
+    leaving: bool,
     closed: bool,
 }
 
@@ -167,6 +184,17 @@ enum Purpose {
         partitions: BTreeSet<Partition>,
         generation_id: i32,
     },
+    /// The OffsetCommit request of the commit `handle`, sent to `coordinator` in `generation`.
+    Commit {
+        handle: CommitHandle,
+        coordinator: Coordinator,
+        generation: Generation,
+    },
+    /// The OffsetFetch request of the lookup `handle`, sent to `coordinator`.
+    Lookup {
+        handle: CommittedHandle,
+        coordinator: Coordinator,
+    },
 }
 
 impl Purpose {
@@ -175,13 +203,16 @@ impl Purpose {
             Self::Metadata(_) => MetadataResponse::NAME,
             Self::Fetch { .. } => FetchResponse::NAME,
             Self::ResetOffsets { .. } | Self::EndOffsets { .. } => ListOffsetsResponse::NAME,
-            Self::CommittedPositions { .. } => OffsetFetchResponse::NAME,
+            Self::CommittedPositions { .. } | Self::Lookup { .. } => OffsetFetchResponse::NAME,
+            Self::Commit { .. } => OffsetCommitResponse::NAME,
         }
     }
 
     fn coordinator(&self) -> Option<&Coordinator> {
         match self {
-            Self::CommittedPositions { coordinator, .. } => Some(coordinator),
+            Self::CommittedPositions { coordinator, .. }
+            | Self::Commit { coordinator, .. }
+            | Self::Lookup { coordinator, .. } => Some(coordinator),
             _ => None,
         }
     }
@@ -197,20 +228,19 @@ impl Purpose {
     }
 }
 
-/// The committed offset of a partition from an OffsetFetch response.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Committed {
-    offset: i64,
-    leader_epoch: Option<i32>,
+/// Why a commit failed: with an error that Kafka retries, or with one that it raises.
+enum CommitFailure {
+    Retriable(ErrorCode),
+    Fatal(ConsumerError),
 }
 
 /// What an OffsetFetch response says about the committed offsets that the consumer asked for.
 enum OffsetFetchOutcome {
     /// The committed offset of each partition that has one, by partition. A partition without
     /// one maps to `None`.
-    Committed(BTreeMap<Partition, Option<Committed>>),
-    /// The consumer asks again after a backoff.
-    Retry,
+    Committed(BTreeMap<Partition, Option<OffsetAndMetadata>>),
+    /// The consumer asks again after a backoff, after this error.
+    Retry(ErrorCode),
     Failed(Error),
 }
 
@@ -260,6 +290,12 @@ impl ClassicConsumer {
             positions_error: None,
             reset_error: None,
             other_error: None,
+            commits: VecDeque::new(),
+            lookups: VecDeque::new(),
+            next_handle: 0,
+            auto_commit_at: None,
+            fenced: false,
+            leaving: false,
             closed: false,
         })
     }
@@ -302,7 +338,7 @@ impl ClassicConsumer {
         if let Some(member) = self.member.as_mut() {
             member.subscribe(topics, now);
         }
-        self.drain_member_events();
+        self.drain_member_events(now);
         Ok(())
     }
 
@@ -338,6 +374,7 @@ impl ClassicConsumer {
 
         self.buffer
             .retain(|partition| partitions.contains(partition));
+        self.maybe_auto_commit(now);
         _ = self.subscriptions.assign_from_user(&partitions);
         Ok(())
     }
@@ -351,10 +388,12 @@ impl ClassicConsumer {
         self.buffer.clear();
         self.end_offsets_wanted.clear();
 
+        self.leaving = true;
         if let Some(member) = self.member.as_mut() {
             member.unsubscribe(now);
         }
-        self.drain_member_events();
+        self.drain_member_events(now);
+        self.leaving = false;
 
         if self.revoking.is_empty() {
             self.subscriptions.unsubscribe();
@@ -384,7 +423,17 @@ impl ClassicConsumer {
         if let Some(member) = self.member.as_mut() {
             member.poll(now);
         }
-        self.drain_member_events();
+        self.drain_member_events(now);
+
+        if self.fenced {
+            return Err(ConsumerError::FencedInstanceId.into());
+        }
+
+        if let Some(error) = self.member_error.take() {
+            return Err(error);
+        }
+
+        self.maybe_auto_commit(now);
 
         if let Some(error) = self.take_deferred_error() {
             return Err(error);
@@ -536,6 +585,79 @@ impl ClassicConsumer {
         Ok(lag)
     }
 
+    /// Commits `offsets`, or the position of each partition that has one for `None`, and
+    /// retries a retriable error for at most `timeout`, or `default.api.timeout.ms` for
+    /// `None`, as Kafka's [`commitSync`] does.
+    ///
+    /// [`ConsumerEvent::CommitCompleted`] reports the outcome, after the outcome of each earlier
+    /// commit. An empty commit completes once every earlier commit has, without a request.
+    /// Returns an error at once for a consumer without a group, and after an asynchronous
+    /// commit failed with `FENCED_INSTANCE_ID`.
+    ///
+    /// [`commitSync`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1101-L1137
+    pub fn commit_sync(
+        &mut self,
+        offsets: Option<BTreeMap<Partition, OffsetAndMetadata>>,
+        timeout: Option<Duration>,
+        now: Instant,
+    ) -> Result<CommitHandle, Error> {
+        self.ensure_can_commit()?;
+        let offsets = offsets.unwrap_or_else(|| self.all_consumed_offsets());
+        let timeout = timeout.unwrap_or(self.config.default_api_timeout);
+        Ok(self.queue_commit(CommitKind::Sync, offsets, later(now, timeout)))
+    }
+
+    /// Commits `offsets`, or the position of each partition that has one for `None`, without
+    /// retries, as Kafka's [`commitAsync`] does.
+    ///
+    /// [`ConsumerEvent::CommitCompleted`] reports the outcome, in the order of the calls. A
+    /// commit that waits for the coordinator longer than the request timeout fails as
+    /// retriable.
+    ///
+    /// [`commitAsync`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1007-L1056
+    pub fn commit_async(
+        &mut self,
+        offsets: Option<BTreeMap<Partition, OffsetAndMetadata>>,
+        now: Instant,
+    ) -> Result<CommitHandle, Error> {
+        self.ensure_can_commit()?;
+        let offsets = offsets.unwrap_or_else(|| self.all_consumed_offsets());
+        let deadline = later(now, self.config.member.request_timeout);
+        Ok(self.queue_commit(CommitKind::Async, offsets, deadline))
+    }
+
+    /// Looks up the committed offsets of `partitions`, assigned or not, and retries a retriable
+    /// error for at most `timeout`, or `default.api.timeout.ms` for `None`, as Kafka's
+    /// [`committed`] does.
+    ///
+    /// [`ConsumerEvent::Committed`] reports the outcome. The lookup changes no position.
+    ///
+    /// [`committed`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L877-L896
+    pub fn committed(
+        &mut self,
+        partitions: impl IntoIterator<Item = Partition>,
+        timeout: Option<Duration>,
+        now: Instant,
+    ) -> Result<CommittedHandle, Error> {
+        self.ensure_open()?;
+        if self.member.is_none() {
+            return Err(ConsumerError::NoGroupId.into());
+        }
+
+        let handle = CommittedHandle(self.allocate_handle());
+        let timeout = timeout.unwrap_or(self.config.default_api_timeout);
+        self.lookups.push_back(PendingLookup {
+            handle,
+            partitions: partitions.into_iter().collect(),
+            deadline: later(now, timeout),
+            attempts: 0,
+            not_before: None,
+            in_flight: None,
+            last_error: None,
+        });
+        Ok(handle)
+    }
+
     /// Asks the group to rebalance, with `reason` as the reason that the consumer sends, as
     /// Kafka's [`enforceRebalance`] does.
     ///
@@ -552,7 +674,7 @@ impl ClassicConsumer {
     ///
     /// The consumer then forgets the positions of those partitions, and the group continues
     /// its rebalance.
-    pub fn revocation_complete(&mut self) {
+    pub fn revocation_complete(&mut self, now: Instant) {
         self.revoking.clear();
 
         let owned = self
@@ -574,14 +696,16 @@ impl ClassicConsumer {
         if let Some(member) = self.member.as_mut() {
             member.revocation_complete();
         }
-        self.drain_member_events();
+        self.drain_member_events(now);
     }
 
-    /// Closes the consumer: it gives up its partitions, and leaves its group, as Kafka's
-    /// [`close`] does.
+    /// Closes the consumer: it commits what the application consumed when auto-commit is on,
+    /// gives up its partitions, and leaves its group, as Kafka's [`close`] does.
     ///
-    /// After the call, [`ClassicConsumer::next_request`] returns only the requests of leaving
-    /// the group, and every other call fails.
+    /// The commit retries for at most the close timeout: the shorter of the member's close
+    /// timeout and the request timeout. A failed commit does not stop the close. After the
+    /// call, [`ClassicConsumer::next_request`] returns only the requests of the commits and of
+    /// leaving the group, and every other call fails.
     ///
     /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1128-L1171
     pub fn close(&mut self, now: Instant) {
@@ -591,11 +715,19 @@ impl ClassicConsumer {
 
         self.closed = true;
         self.buffer.clear();
+        self.end_offsets_wanted.clear();
 
-        if let Some(member) = self.member.as_mut() {
-            member.close(now);
+        let offsets = self.all_consumed_offsets();
+        if self.config.enable_auto_commit && self.member.is_some() && !offsets.is_empty() {
+            let close_timeout = self
+                .config
+                .member
+                .close_timeout
+                .min(self.config.member.request_timeout);
+            _ = self.queue_commit(CommitKind::Close, offsets, later(now, close_timeout));
+        } else {
+            self.close_member(now);
         }
-        self.drain_member_events();
     }
 
     /// Returns the next request to send at `now`, or `None` when the consumer has nothing to
@@ -607,12 +739,14 @@ impl ClassicConsumer {
         self.expire_requests(now);
         self.fail_requests_to_a_lost_coordinator(now);
         self.clear_elapsed_backoffs(now);
+        self.expire_commits(now);
+        self.expire_lookups(now);
 
-        let coordinator_needed = !self.closed && self.coordinator_needed();
+        let coordinator_needed = self.coordinator_needed();
         if let Some(member) = self.member.as_mut() {
             member.set_coordinator_needed(coordinator_needed);
             let request = member.next_request(now);
-            self.drain_member_events();
+            self.drain_member_events(now);
             if let Some(request) = request {
                 if let Body::MetadataRequest(metadata) = &request.body {
                     let topics = metadata
@@ -631,12 +765,14 @@ impl ClassicConsumer {
         }
 
         if self.closed {
-            return None;
+            return self.commit_step(now);
         }
 
         self.reset_without_committed_offsets();
 
         self.metadata_step(now)
+            .or_else(|| self.commit_step(now))
+            .or_else(|| self.lookup_step(now))
             .or_else(|| self.committed_positions_step(now))
             .or_else(|| self.reset_step(now))
             .or_else(|| self.end_offsets_step(now))
@@ -661,7 +797,7 @@ impl ClassicConsumer {
             if let Some(member) = self.member.as_mut() {
                 member.on_response(id, response, now);
             }
-            self.drain_member_events();
+            self.drain_member_events(now);
             return;
         };
 
@@ -702,6 +838,17 @@ impl ClassicConsumer {
                 Ok(Body::OffsetFetchResponse(response)),
             ) => self.on_committed_positions(&response, &partitions, generation_id, now),
 
+            (
+                Purpose::Commit {
+                    handle, generation, ..
+                },
+                Ok(Body::OffsetCommitResponse(response)),
+            ) => self.on_offset_commit(handle, &response, &generation, now),
+
+            (Purpose::Lookup { handle, .. }, Ok(Body::OffsetFetchResponse(response))) => {
+                self.on_lookup(handle, &response, now)
+            }
+
             (purpose, Ok(body)) => {
                 let error = ConsumerError::UnexpectedResponse {
                     expected: purpose.expected_response(),
@@ -726,7 +873,13 @@ impl ClassicConsumer {
             .and_then(ClassicGroupMember::next_deadline);
 
         if self.closed {
-            return member;
+            return self
+                .in_flight
+                .values()
+                .map(|in_flight| in_flight.deadline)
+                .chain(member)
+                .chain(self.commit_deadlines())
+                .min();
         }
 
         let resets = self
@@ -755,6 +908,7 @@ impl ClassicConsumer {
             .values()
             .map(|in_flight| in_flight.deadline)
             .chain(member)
+            .chain(self.commit_deadlines())
             .chain(metadata_refresh)
             .chain(self.offset_fetch_not_before)
             .chain(resets)
@@ -769,6 +923,26 @@ impl ClassicConsumer {
         self.events.pop_front()
     }
 
+    /// Returns when [`ClassicConsumer::poll`] sends the next auto-commit, as Kafka's `poll`
+    /// wakes for it. A driver that waits in `poll` for records calls `poll` again by then.
+    pub fn next_auto_commit(&self) -> Option<Instant> {
+        self.config
+            .enable_auto_commit
+            .then_some(self.auto_commit_at)
+            .flatten()
+    }
+
+    /// Returns whether the consumer has closed: its last commit has ended, and the driver has
+    /// the LeaveGroup request of its member, if any.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+            && self.commits.is_empty()
+            && self
+                .member
+                .as_ref()
+                .is_none_or(ClassicGroupMember::is_closed)
+    }
+
     /// Returns the membership of the consumer's group, or `None` for a consumer without a
     /// group.
     pub fn member(&self) -> Option<&ClassicGroupMember> {
@@ -777,6 +951,651 @@ impl ClassicConsumer {
 }
 
 impl ClassicConsumer {
+    fn ensure_can_commit(&self) -> Result<(), Error> {
+        self.ensure_open()?;
+
+        if self.member.is_none() {
+            Err(ConsumerError::NoGroupId.into())
+        } else if self.fenced {
+            Err(ConsumerError::FencedInstanceId.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn allocate_handle(&mut self) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1);
+        handle
+    }
+
+    /// Returns the position of each partition that has one, as the offset to commit: Kafka's
+    /// `allConsumed`.
+    fn all_consumed_offsets(&self) -> BTreeMap<Partition, OffsetAndMetadata> {
+        self.subscriptions
+            .all_consumed()
+            .into_iter()
+            .map(|(partition, position)| {
+                (
+                    partition,
+                    OffsetAndMetadata {
+                        offset: position.offset,
+                        leader_epoch: position.offset_epoch,
+                        metadata: String::new(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn queue_commit(
+        &mut self,
+        kind: CommitKind,
+        offsets: BTreeMap<Partition, OffsetAndMetadata>,
+        deadline: Instant,
+    ) -> CommitHandle {
+        let handle = CommitHandle(self.allocate_handle());
+        let generation = self.commit_generation();
+        self.commits.push_back(PendingCommit {
+            handle,
+            offsets,
+            kind,
+            generation,
+            deadline,
+            attempts: 0,
+            not_before: None,
+            in_flight: None,
+            last_error: None,
+            outcome: None,
+        });
+        handle
+    }
+
+    /// Returns the times at which the commits and the lookups can change without a response:
+    /// their deadlines, and the ends of their backoffs. A commit that has ended and waits for
+    /// an earlier one has none, and a commit without retries has a deadline only while it waits
+    /// to be sent. The consumer clears each backoff once it has ended.
+    fn commit_deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.commits
+            .iter()
+            .filter(|commit| commit.outcome.is_none())
+            .flat_map(|commit| {
+                let deadline = (commit.kind.retries() || commit.in_flight.is_none())
+                    .then_some(commit.deadline);
+                [deadline, commit.not_before]
+            })
+            .chain(
+                self.lookups
+                    .iter()
+                    .flat_map(|lookup| [Some(lookup.deadline), lookup.not_before]),
+            )
+            .flatten()
+    }
+
+    /// Commits what the application consumed once `auto.commit.interval.ms` has passed since
+    /// the last auto-commit, as Kafka's [`maybeAutoCommitOffsetsAsync`] does.
+    ///
+    /// [`maybeAutoCommitOffsetsAsync`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1157-L1165
+    fn maybe_auto_commit(&mut self, now: Instant) {
+        if !self.config.enable_auto_commit {
+            return;
+        }
+
+        let Some(member) = self.member.as_ref() else {
+            return;
+        };
+
+        let interval = self.config.auto_commit_interval;
+        if now
+            < *self
+                .auto_commit_at
+                .get_or_insert_with(|| later(now, interval))
+        {
+            return;
+        }
+
+        // Kafka's `poll` reaches the auto-commit of a group member only once the member has
+        // its coordinator and its assignment.
+        if self.subscriptions.is_auto_assigned()
+            && (member.coordinator().is_none() || member.generation_if_stable().is_none())
+        {
+            return;
+        }
+
+        self.auto_commit_at = Some(later(now, interval));
+
+        let offsets = self.all_consumed_offsets();
+        if !offsets.is_empty() {
+            debug!(?offsets, "sending an auto-commit");
+            let deadline = later(now, self.config.member.request_timeout);
+            _ = self.queue_commit(CommitKind::Auto, offsets, deadline);
+        }
+    }
+
+    fn close_member(&mut self, now: Instant) {
+        self.leaving = true;
+        if let Some(member) = self.member.as_mut() {
+            member.close(now);
+        }
+        self.drain_member_events(now);
+        self.leaving = false;
+    }
+
+    /// Forgets `coordinator` after a request to it failed, when the member still knows it.
+    fn coordinator_disconnected(&mut self, coordinator: &Coordinator, cause: &str, now: Instant) {
+        if let Some(member) = self.member.as_mut()
+            && member.coordinator() == Some(coordinator)
+        {
+            member.coordinator_disconnected(cause, now);
+        }
+    }
+
+    /// Fails each commit after its deadline: a commit that retries fails as timed out, and one
+    /// that waits for the coordinator fails as retriable.
+    fn expire_commits(&mut self, now: Instant) {
+        let expired = self
+            .commits
+            .iter()
+            .filter(|commit| commit.outcome.is_none() && now >= commit.deadline)
+            .filter(|commit| commit.kind.retries() || commit.in_flight.is_none())
+            .map(|commit| (commit.handle, commit.kind.retries(), commit.last_error))
+            .collect::<Vec<_>>();
+
+        for (handle, retries, last_error) in expired {
+            let error = if retries {
+                ConsumerError::TimedOut {
+                    operation: "commit",
+                    last_error,
+                }
+            } else {
+                ConsumerError::RetriableCommitFailed(Some(ErrorCode::CoordinatorNotAvailable))
+            };
+            self.finish_commit(handle, Err(error.into()), now);
+        }
+    }
+
+    /// Sends the OffsetCommit request of the first commit that is ready, in the order of the
+    /// calls, as Kafka's [`sendOffsetCommitRequest`] does.
+    ///
+    /// [`sendOffsetCommitRequest`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1231-L1303
+    fn commit_step(&mut self, now: Instant) -> Option<OutboundRequest> {
+        loop {
+            let earlier_ended = |index: usize| {
+                self.commits
+                    .iter()
+                    .take(index)
+                    .all(|commit| commit.outcome.is_some())
+            };
+
+            let commit = self
+                .commits
+                .iter()
+                .enumerate()
+                .find(|(index, commit)| {
+                    commit.outcome.is_none()
+                        && commit.in_flight.is_none()
+                        && commit.not_before.is_none_or(|not_before| now >= not_before)
+                        && (!commit.offsets.is_empty() || earlier_ended(*index))
+                })
+                .map(|(_, commit)| commit)?;
+            let handle = commit.handle;
+
+            // An empty commit has nothing to send, and completes after the commits before it.
+            if commit.offsets.is_empty() {
+                self.finish_commit(handle, Ok(()), now);
+                continue;
+            }
+
+            if let Some(offset) = commit.offsets.values().find(|offset| offset.offset < 0) {
+                let error = ConsumerError::NegativeOffset(offset.offset);
+                self.finish_commit(handle, Err(error.into()), now);
+                continue;
+            }
+
+            let generation = match self.generation_of(commit) {
+                Ok(generation) => generation,
+                Err(error) => {
+                    self.finish_commit(handle, Err(error.into()), now);
+                    continue;
+                }
+            };
+
+            let coordinator = self.member.as_ref()?.coordinator()?.clone();
+
+            let group_instance_id = self
+                .subscriptions
+                .is_auto_assigned()
+                .then(|| self.config.member.group_instance_id.clone())
+                .flatten();
+
+            let request = commit::offset_commit_request(
+                &self.config.member.group_id,
+                &generation,
+                group_instance_id,
+                &commit.offsets,
+            );
+
+            let outbound = self.send(
+                Destination::Coordinator(coordinator.clone()),
+                request.into(),
+                Purpose::Commit {
+                    handle,
+                    coordinator,
+                    generation,
+                },
+                now,
+            );
+
+            if let Some(commit) = self.commit_mut(handle) {
+                commit.in_flight = Some(outbound.id);
+            }
+            return Some(outbound);
+        }
+    }
+
+    /// Returns the generation that `commit` sends: the generation of the call that asked for
+    /// it. A commit whose generation ended while it waited fails with `CommitFailed` instead,
+    /// so that it does not overwrite a commit of the next owner of a partition. Kafka's commit
+    /// cannot wait across a rebalance, because it blocks the `poll` that rebalances.
+    fn generation_of(&self, commit: &PendingCommit) -> Result<Generation, ConsumerError> {
+        let called = commit.generation.clone()?;
+        match self.commit_generation()? {
+            current if current == called => Ok(called),
+            _ => Err(ConsumerError::CommitFailed),
+        }
+    }
+
+    fn commit_mut(&mut self, handle: CommitHandle) -> Option<&mut PendingCommit> {
+        self.commits
+            .iter_mut()
+            .find(|commit| commit.handle == handle)
+    }
+
+    /// Returns the generation that a commit sends: the stable generation of a group member, or
+    /// no generation under a manual assignment.
+    ///
+    /// Kafka fails a commit at once while a member is not stable: with
+    /// `RebalanceInProgressException` during a rebalance, and `CommitFailedException`
+    /// otherwise.
+    fn commit_generation(&self) -> Result<Generation, ConsumerError> {
+        if !self.subscriptions.is_auto_assigned() {
+            return Ok(Generation::NONE);
+        }
+
+        let member = self.member.as_ref().ok_or(ConsumerError::NoGroupId)?;
+        match member.generation_if_stable() {
+            Some(generation) => Ok(generation.clone()),
+            None if matches!(
+                member.state(),
+                MemberState::PreparingRebalance | MemberState::CompletingRebalance
+            ) =>
+            {
+                Err(ConsumerError::RebalanceInProgress)
+            }
+            None => Err(ConsumerError::CommitFailed),
+        }
+    }
+
+    fn on_offset_commit(
+        &mut self,
+        handle: CommitHandle,
+        response: &OffsetCommitResponse,
+        sent_generation: &Generation,
+        now: Instant,
+    ) {
+        let offsets = self
+            .commit_mut(handle)
+            .map(|commit| commit.offsets.clone())
+            .unwrap_or_default();
+
+        match self.offset_commit_outcome(response, &offsets, sent_generation, now) {
+            Ok(()) => self.finish_commit(handle, Ok(()), now),
+            Err(CommitFailure::Retriable(error)) => self.retry_commit(handle, Some(error), now),
+            Err(CommitFailure::Fatal(error)) => self.finish_commit(handle, Err(error.into()), now),
+        }
+    }
+
+    /// Reads an OffsetCommit response as Kafka's [`OffsetCommitResponseHandler`] does, and
+    /// applies its errors to the membership.
+    ///
+    /// [`OffsetCommitResponseHandler`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1305-L1425
+    fn offset_commit_outcome(
+        &mut self,
+        response: &OffsetCommitResponse,
+        offsets: &BTreeMap<Partition, OffsetAndMetadata>,
+        sent_generation: &Generation,
+        now: Instant,
+    ) -> Result<(), CommitFailure> {
+        let mut unauthorized = BTreeSet::new();
+
+        for topic in response.topics.as_deref().unwrap_or_default() {
+            for partition in topic.partitions.as_deref().unwrap_or_default() {
+                let error = error_code(partition.error_code);
+                if error != ErrorCode::None {
+                    let partition = Partition::new(topic.name.clone(), partition.partition_index);
+                    warn!(
+                        %partition,
+                        offset = offsets.get(&partition).map(|offset| offset.offset),
+                        retriable = is_retriable(error),
+                        ?error,
+                        "the offset commit failed for a partition"
+                    );
+                }
+
+                match error {
+                    ErrorCode::None => {}
+
+                    ErrorCode::TopicAuthorizationFailed => {
+                        _ = unauthorized.insert(topic.name.clone())
+                    }
+
+                    error @ (ErrorCode::GroupAuthorizationFailed
+                    | ErrorCode::OffsetMetadataTooLarge
+                    | ErrorCode::InvalidCommitOffsetSize) => {
+                        return Err(CommitFailure::Fatal(ConsumerError::Response {
+                            api: "OffsetCommit",
+                            error,
+                        }));
+                    }
+
+                    error @ (ErrorCode::CoordinatorLoadInProgress
+                    | ErrorCode::UnknownTopicOrPartition) => {
+                        return Err(CommitFailure::Retriable(error));
+                    }
+
+                    error @ (ErrorCode::CoordinatorNotAvailable
+                    | ErrorCode::NotCoordinator
+                    | ErrorCode::RequestTimedOut) => {
+                        self.on_offset_commit_error(error, now);
+                        return Err(CommitFailure::Retriable(error));
+                    }
+
+                    ErrorCode::FencedInstanceId => {
+                        return Err(CommitFailure::Fatal(
+                            if self.generation_unchanged(sent_generation) {
+                                ConsumerError::FencedInstanceId
+                            } else if self.member_is_preparing_rebalance() {
+                                ConsumerError::RebalanceInProgress
+                            } else {
+                                ConsumerError::CommitFailed
+                            },
+                        ));
+                    }
+
+                    error @ ErrorCode::RebalanceInProgress => {
+                        self.on_offset_commit_error(error, now);
+                        return Err(CommitFailure::Fatal(ConsumerError::RebalanceInProgress));
+                    }
+
+                    error @ (ErrorCode::UnknownMemberId | ErrorCode::IllegalGeneration) => {
+                        // Kafka keeps the state of a member that left the generation of the
+                        // commit and rejoins, and resets the state otherwise.
+                        if !self.generation_unchanged(sent_generation)
+                            && self.member_is_preparing_rebalance()
+                        {
+                            return Err(CommitFailure::Fatal(ConsumerError::RebalanceInProgress));
+                        }
+                        self.on_offset_commit_error(error, now);
+                        return Err(CommitFailure::Fatal(ConsumerError::CommitFailed));
+                    }
+
+                    error => {
+                        return Err(CommitFailure::Fatal(ConsumerError::Response {
+                            api: "OffsetCommit",
+                            error,
+                        }));
+                    }
+                }
+            }
+        }
+
+        if unauthorized.is_empty() {
+            Ok(())
+        } else {
+            Err(CommitFailure::Fatal(ConsumerError::TopicAuthorization(
+                unauthorized,
+            )))
+        }
+    }
+
+    /// Applies `error` of an OffsetCommit response to the membership.
+    fn on_offset_commit_error(&mut self, error: ErrorCode, now: Instant) {
+        if let Some(member) = self.member.as_mut() {
+            member.on_coordinator_error("OFFSET_COMMIT", error, now);
+        }
+        self.drain_member_events(now);
+    }
+
+    fn generation_unchanged(&self, sent_generation: &Generation) -> bool {
+        self.member
+            .as_ref()
+            .is_none_or(|member| member.generation() == sent_generation)
+    }
+
+    fn member_is_preparing_rebalance(&self) -> bool {
+        self.member
+            .as_ref()
+            .is_some_and(|member| member.state() == MemberState::PreparingRebalance)
+    }
+
+    /// Retries the commit `handle` after a retriable `error`, or after a failed request for
+    /// `None`, when the commit retries and its deadline has not passed. It fails otherwise.
+    fn retry_commit(&mut self, handle: CommitHandle, error: Option<ErrorCode>, now: Instant) {
+        let delay = self.retry_backoff.clone();
+        let Some(commit) = self.commit_mut(handle) else {
+            return;
+        };
+
+        commit.in_flight = None;
+        commit.last_error = error;
+
+        if !commit.kind.retries() {
+            let error = ConsumerError::RetriableCommitFailed(error);
+            self.finish_commit(handle, Err(error.into()), now);
+        } else if now < commit.deadline {
+            debug!(%handle, ?error, "the commit retries after a backoff");
+            commit.not_before = Some(later(now, delay.delay(commit.attempts)));
+            commit.attempts = commit.attempts.saturating_add(1);
+        } else {
+            let error = ConsumerError::TimedOut {
+                operation: "commit",
+                last_error: error,
+            };
+            self.finish_commit(handle, Err(error.into()), now);
+        }
+    }
+
+    /// Ends the commit `handle` with `result`.
+    ///
+    /// The consumer reports the outcome, and does what the caller of the commit asked for,
+    /// once every earlier commit has ended, so that the outcomes come in the order of the
+    /// calls, as Kafka runs its commit callbacks.
+    fn finish_commit(&mut self, handle: CommitHandle, result: Result<(), Error>, now: Instant) {
+        let Some(commit) = self
+            .commits
+            .iter_mut()
+            .find(|commit| commit.handle == handle && commit.outcome.is_none())
+        else {
+            return;
+        };
+
+        if let Some(id) = commit.in_flight.take() {
+            _ = self.in_flight.remove(&id);
+        }
+
+        if let Err(error) = &result {
+            warn!(
+                %handle,
+                kind = ?commit.kind,
+                %error,
+                offsets = ?commit.offsets,
+                "the commit failed"
+            );
+        }
+
+        let is_async = commit.kind.is_async();
+        let is_auto = matches!(commit.kind, CommitKind::Auto);
+        let retriable = matches!(
+            result,
+            Err(Error::Consumer(ConsumerError::RetriableCommitFailed(_)))
+        );
+
+        if is_async
+            && matches!(
+                result,
+                Err(Error::Consumer(ConsumerError::FencedInstanceId))
+            )
+        {
+            self.fenced = true;
+        }
+
+        // Kafka retries a retriable auto-commit after the backoff instead of the interval.
+        if is_auto && retriable {
+            self.auto_commit_at = Some(later(now, self.config.member.retry_backoff));
+        }
+
+        commit.outcome = Some(result);
+        self.report_ended_commits(now);
+    }
+
+    /// Reports each ended commit at the front of the queue, in the order of the calls.
+    fn report_ended_commits(&mut self, now: Instant) {
+        while let Some(commit) = self.commits.pop_front_if(|commit| commit.outcome.is_some()) {
+            let result = commit.outcome.unwrap_or(Ok(()));
+
+            match commit.kind {
+                CommitKind::Sync | CommitKind::Async => {
+                    self.events.push_back(ConsumerEvent::CommitCompleted {
+                        handle: commit.handle,
+                        offsets: commit.offsets,
+                        result,
+                    });
+                }
+
+                CommitKind::Auto => {}
+
+                CommitKind::Revocation(event) => self.events.push_back(event),
+
+                CommitKind::Close => self.close_member(now),
+            }
+        }
+    }
+
+    /// Fails each lookup of committed offsets after its deadline.
+    fn expire_lookups(&mut self, now: Instant) {
+        let expired = self
+            .lookups
+            .iter()
+            .filter(|lookup| now >= lookup.deadline)
+            .map(|lookup| (lookup.handle, lookup.last_error))
+            .collect::<Vec<_>>();
+
+        for (handle, last_error) in expired {
+            let error = ConsumerError::TimedOut {
+                operation: "committed",
+                last_error,
+            };
+            self.finish_lookup(handle, Err(error.into()));
+        }
+    }
+
+    /// Sends the OffsetFetch request of the first lookup that is ready.
+    fn lookup_step(&mut self, now: Instant) -> Option<OutboundRequest> {
+        loop {
+            let lookup = self.lookups.iter().find(|lookup| {
+                lookup.in_flight.is_none()
+                    && lookup.not_before.is_none_or(|not_before| now >= not_before)
+            })?;
+            let handle = lookup.handle;
+
+            if lookup.partitions.is_empty() {
+                self.finish_lookup(handle, Ok(BTreeMap::new()));
+                continue;
+            }
+
+            let coordinator = self.member.as_ref()?.coordinator()?.clone();
+            let request = offset_fetch_request(&self.config.member.group_id, &lookup.partitions);
+
+            let outbound = self.send(
+                Destination::Coordinator(coordinator.clone()),
+                request.into(),
+                Purpose::Lookup {
+                    handle,
+                    coordinator,
+                },
+                now,
+            );
+
+            if let Some(lookup) = self.lookup_mut(handle) {
+                lookup.in_flight = Some(outbound.id);
+            }
+            return Some(outbound);
+        }
+    }
+
+    fn lookup_mut(&mut self, handle: CommittedHandle) -> Option<&mut PendingLookup> {
+        self.lookups
+            .iter_mut()
+            .find(|lookup| lookup.handle == handle)
+    }
+
+    fn on_lookup(&mut self, handle: CommittedHandle, response: &OffsetFetchResponse, now: Instant) {
+        let Some(partitions) = self
+            .lookup_mut(handle)
+            .map(|lookup| lookup.partitions.clone())
+        else {
+            return;
+        };
+
+        match self.offset_fetch_outcome(response, &partitions, now) {
+            OffsetFetchOutcome::Committed(mut committed) => {
+                for partition in partitions {
+                    _ = committed.entry(partition).or_default();
+                }
+                self.finish_lookup(handle, Ok(committed));
+            }
+            OffsetFetchOutcome::Retry(error) => self.retry_lookup(handle, Some(error), now),
+            OffsetFetchOutcome::Failed(error) => self.finish_lookup(handle, Err(error)),
+        }
+    }
+
+    /// Retries the lookup `handle` after the backoff, after a retriable `error`, or after a
+    /// failed request for `None`.
+    fn retry_lookup(&mut self, handle: CommittedHandle, error: Option<ErrorCode>, now: Instant) {
+        let delay = self.retry_backoff.clone();
+        if let Some(lookup) = self.lookup_mut(handle) {
+            lookup.in_flight = None;
+            lookup.last_error = error;
+            lookup.not_before = Some(later(now, delay.delay(lookup.attempts)));
+            lookup.attempts = lookup.attempts.saturating_add(1);
+        }
+    }
+
+    fn finish_lookup(
+        &mut self,
+        handle: CommittedHandle,
+        result: Result<BTreeMap<Partition, Option<OffsetAndMetadata>>, Error>,
+    ) {
+        let Some(index) = self
+            .lookups
+            .iter()
+            .position(|lookup| lookup.handle == handle)
+        else {
+            return;
+        };
+
+        if let Some(id) = self
+            .lookups
+            .remove(index)
+            .and_then(|lookup| lookup.in_flight)
+        {
+            _ = self.in_flight.remove(&id);
+        }
+
+        self.events
+            .push_back(ConsumerEvent::Committed { handle, result });
+    }
+
     fn ensure_open(&self) -> Result<(), Error> {
         if self.closed {
             Err(ConsumerError::Closed.into())
@@ -863,6 +1682,17 @@ impl ClassicConsumer {
         }
 
         self.node_backoffs.retain(|_, backoff| now < backoff.until);
+
+        for not_before in self
+            .commits
+            .iter_mut()
+            .map(|commit| &mut commit.not_before)
+            .chain(self.lookups.iter_mut().map(|lookup| &mut lookup.not_before))
+        {
+            if not_before.is_some_and(|not_before| now >= not_before) {
+                *not_before = None;
+            }
+        }
         self.member_metadata
             .retain(|_, (_, deadline)| now < *deadline);
     }
@@ -920,7 +1750,7 @@ impl ClassicConsumer {
 
     /// Passes each event of the member on to the application, and follows the partitions that
     /// the member gives up and receives.
-    fn drain_member_events(&mut self) {
+    fn drain_member_events(&mut self, now: Instant) {
         while let Some(event) = self
             .member
             .as_mut()
@@ -929,8 +1759,22 @@ impl ClassicConsumer {
             match event {
                 MemberEvent::PartitionsRevoked(revoked) => {
                     self.start_revocation(&revoked);
-                    self.events
-                        .push_back(ConsumerEvent::PartitionsRevoked(revoked));
+                    let event = ConsumerEvent::PartitionsRevoked(revoked);
+                    let offsets = self.all_consumed_offsets();
+
+                    // Kafka commits what the application consumed before it revokes partitions
+                    // in a rebalance, and calls the rebalance listener after the commit.
+                    if self.config.enable_auto_commit && !self.leaving && !offsets.is_empty() {
+                        // The member waits for the revocation until the rebalance timeout,
+                        // `max.poll.interval.ms`, from the same time. The commit expires at
+                        // that time too, and the consumer expires commits before the member
+                        // steps, so the application sees the revocation before the member
+                        // goes on without it.
+                        let deadline = later(now, self.config.member.max_poll_interval);
+                        _ = self.queue_commit(CommitKind::Revocation(event), offsets, deadline);
+                    } else {
+                        self.events.push_back(event);
+                    }
                 }
 
                 MemberEvent::PartitionsLost(lost) => {
@@ -939,6 +1783,10 @@ impl ClassicConsumer {
                 }
 
                 MemberEvent::PartitionsAssigned { added, assignment } => {
+                    if self.config.enable_auto_commit {
+                        self.auto_commit_at = Some(later(now, self.config.auto_commit_interval));
+                    }
+
                     let owned = assignment
                         .union(&self.revoking)
                         .cloned()
@@ -1006,9 +1854,11 @@ impl ClassicConsumer {
         self.reset_error.take()
     }
 
-    /// Returns whether the consumer waits for the coordinator to look up committed offsets.
+    /// Returns whether the consumer waits for the coordinator to look up or commit offsets.
     fn coordinator_needed(&self) -> bool {
-        self.positions_error.is_none() && self.subscriptions.has_initializing()
+        let positions =
+            !self.closed && self.positions_error.is_none() && self.subscriptions.has_initializing();
+        positions || !self.commits.is_empty() || !self.lookups.is_empty()
     }
 
     /// Fails each request that has had no outcome before its deadline.
@@ -1091,13 +1941,26 @@ impl ClassicConsumer {
                 self.back_off_resets(partitions.keys(), now);
             }
 
+            Purpose::Commit {
+                handle,
+                coordinator,
+                ..
+            } => {
+                self.coordinator_disconnected(&coordinator, "the OffsetCommit request failed", now);
+                self.retry_commit(handle, None, now);
+            }
+
+            Purpose::Lookup {
+                handle,
+                coordinator,
+            } => {
+                self.coordinator_disconnected(&coordinator, "the OffsetFetch request failed", now);
+                self.retry_lookup(handle, None, now);
+            }
+
             Purpose::CommittedPositions { coordinator, .. } => {
-                if let Some(member) = self.member.as_mut()
-                    && member.coordinator() == Some(&coordinator)
-                {
-                    member.coordinator_disconnected("the OffsetFetch request failed", now);
-                }
-                self.drain_member_events();
+                self.coordinator_disconnected(&coordinator, "the OffsetFetch request failed", now);
+                self.drain_member_events(now);
                 self.back_off_committed_positions(now);
             }
         }
@@ -1330,7 +2193,7 @@ impl ClassicConsumer {
                 }
             }
 
-            OffsetFetchOutcome::Retry => self.back_off_committed_positions(now),
+            OffsetFetchOutcome::Retry(_) => self.back_off_committed_positions(now),
 
             OffsetFetchOutcome::Failed(error) => {
                 warn!(%error, ?partitions, "the lookup of committed offsets failed");
@@ -1373,11 +2236,11 @@ impl ClassicConsumer {
                 if let Some(member) = self.member.as_mut() {
                     member.on_coordinator_error("OFFSET_FETCH", error, now);
                 }
-                self.drain_member_events();
-                return OffsetFetchOutcome::Retry;
+                self.drain_member_events(now);
+                return OffsetFetchOutcome::Retry(error);
             }
 
-            error if is_retriable(error) => return OffsetFetchOutcome::Retry,
+            error if is_retriable(error) => return OffsetFetchOutcome::Retry(error),
 
             error => {
                 return OffsetFetchOutcome::Failed(
@@ -1405,9 +2268,12 @@ impl ClassicConsumer {
                         .map(|partition| {
                             (
                                 Partition::new(topic.name.clone(), partition.partition_index),
-                                partition.error_code,
-                                partition.committed_offset,
-                                Some(partition.committed_leader_epoch),
+                                error_code(partition.error_code),
+                                OffsetAndMetadata {
+                                    offset: partition.committed_offset,
+                                    leader_epoch: Some(partition.committed_leader_epoch),
+                                    metadata: partition.metadata.clone().unwrap_or_default(),
+                                },
                             )
                         })
                 })
@@ -1426,9 +2292,12 @@ impl ClassicConsumer {
                         .map(|partition| {
                             (
                                 Partition::new(topic.name.clone(), partition.partition_index),
-                                partition.error_code,
-                                partition.committed_offset,
-                                partition.committed_leader_epoch,
+                                error_code(partition.error_code),
+                                OffsetAndMetadata {
+                                    offset: partition.committed_offset,
+                                    leader_epoch: partition.committed_leader_epoch,
+                                    metadata: partition.metadata.clone().unwrap_or_default(),
+                                },
                             )
                         })
                 })
@@ -1439,16 +2308,16 @@ impl ClassicConsumer {
         let mut unauthorized = BTreeSet::new();
         let mut unstable = BTreeSet::new();
 
-        for (partition, error, offset, leader_epoch) in partitions {
+        for (partition, error, offset) in partitions {
             if !requested.contains(&partition) {
                 continue;
             }
 
-            match error_code(error) {
+            match error {
                 ErrorCode::None => {
-                    let offset = (offset >= 0).then(|| Committed {
-                        offset,
-                        leader_epoch: leader_epoch.filter(|epoch| *epoch >= 0),
+                    let offset = (offset.offset >= 0).then(|| OffsetAndMetadata {
+                        leader_epoch: offset.leader_epoch.filter(|epoch| *epoch >= 0),
+                        ..offset
                     });
                     _ = committed.insert(partition, offset);
                 }
@@ -1483,7 +2352,7 @@ impl ClassicConsumer {
                 partitions = ?unstable,
                 "some partitions have unstable offsets, which the consumer looks up again"
             );
-            OffsetFetchOutcome::Retry
+            OffsetFetchOutcome::Retry(ErrorCode::UnstableOffsetCommit)
         } else {
             OffsetFetchOutcome::Committed(committed)
         }

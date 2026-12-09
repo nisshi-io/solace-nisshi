@@ -102,6 +102,29 @@ pub enum ConsumerError {
     /// Kafka's `ConfigException` for `max.poll.records` of 0.
     #[error("max.poll.records must be at least 1")]
     NoPollRecords,
+    /// Kafka's `CommitFailedException`: the member is no longer in the generation of the
+    /// commit, so another member may own the partitions.
+    #[error("commit cannot be completed since the consumer is not part of an active group")]
+    CommitFailed,
+    /// Kafka's `RebalanceInProgressException`: the group rebalances, and a commit after the
+    /// rebalance may succeed.
+    #[error("commit cannot be completed since the group is rebalancing")]
+    RebalanceInProgress,
+    /// Kafka's `FencedInstanceIdException`: another consumer with the same group instance id
+    /// joined the group.
+    #[error("the group instance id of this consumer is fenced by another consumer")]
+    FencedInstanceId,
+    /// Kafka's `RetriableCommitFailedException`: an asynchronous commit failed with a
+    /// retriable error, or, for `None`, without a response.
+    #[error("asynchronous commit failed with a retriable error: {}", cause(.0))]
+    RetriableCommitFailed(Option<ErrorCode>),
+    /// Kafka's `TimeoutException`: `operation` did not end before its timeout. `last_error` is
+    /// the error of its last attempt, or `None` for an attempt without a response.
+    #[error("{operation} timed out, after {}", cause(.last_error))]
+    TimedOut {
+        operation: &'static str,
+        last_error: Option<ErrorCode>,
+    },
     /// The driver answered a request with the response of another API.
     #[error("expected a response to {expected}, received {received}")]
     UnexpectedResponse {
@@ -111,4 +134,12 @@ pub enum ConsumerError {
     /// Kafka's `IllegalStateException` for a call after `close`.
     #[error("this consumer has already been closed")]
     Closed,
+}
+
+/// Returns the cause of a failed attempt: its error, or that it had no response.
+fn cause(error: &Option<ErrorCode>) -> String {
+    match error {
+        Some(error) => format!("{error:?} ({})", i16::from(*error)),
+        None => "no response".into(),
+    }
 }

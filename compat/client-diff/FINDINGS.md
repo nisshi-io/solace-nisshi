@@ -57,6 +57,12 @@ compares it with Kafka's classic `KafkaConsumer` directly.
 | A fetch response whose records hold no complete batch for a partition decodes without records for it, and the consumer fetches the same offset again. Kafka raises `Failed to make progress reading messages` from `poll` (its `testFetchRequestInternalError`). Kafka's broker returns at least one complete batch from Fetch version 3, so only a broker that misbehaves sends such a response. A cut last batch after complete ones decodes as Kafka reads it: the consumer keeps the complete batches. | Looser |
 | The consumer decodes a whole batch at once, within a budget of 16 times `max.partition.fetch.bytes`, and at least 16 times the encoded size of the batch. It fails on a batch that decodes to more, as on a corrupt batch. Kafka decompresses a batch as a stream, and reads any batch. | Stricter |
 | The consumer treats a broker of a Metadata response whose port is not a TCP port as unknown. | Stricter |
+| With auto-commit on, Kafka commits what the application consumed before every JoinGroup request, and waits for the commit. The consumer commits only when the member gives up partitions in a rebalance, and passes on the revocation after the commit. A cooperative member that gives up no partition therefore rejoins without a commit. It keeps its partitions, so the next auto-commit covers them. | Looser |
+| With auto-commit on, when a cooperative rebalance ends and moves a partition away, the consumer commits before the revocation, and Kafka does not commit. The member rejoins only after the revocation, so the next owner of the partition commits after it. | Looser |
+| An asynchronous commit that waits for the coordinator fails as retriable after the request timeout. Kafka fails it when one lookup of the coordinator fails. | Looser |
+| The auto-commit timer starts at the first poll. Kafka starts it when it builds the consumer. | Looser |
+| The consumer reports the outcome of a commit, and of `committed`, as an event, and reports the outcomes of commits in the order of the calls. Kafka calls the callback of an asynchronous commit inside the next call of the application, and blocks in `commitSync` and `committed`. | Not applicable by design |
+| A commit that waits across a rebalance, for a backoff or for the coordinator, fails with `CommitFailed` instead of committing with the next generation. Kafka's commit cannot wait across a rebalance, because it blocks the `poll` that rebalances. | Not applicable by design |
 
 ## Open, for the group membership step
 

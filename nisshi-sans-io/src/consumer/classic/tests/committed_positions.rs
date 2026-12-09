@@ -402,7 +402,7 @@ fn committed_offsets_of_an_earlier_generation_are_dropped() -> Result<(), Error>
     consumer.enforce_rebalance(None)?;
     _ = consumer.poll(now)?;
     assert_matches!(join_group(&mut consumer, now, 2, &[0])?, None);
-    consumer.revocation_complete();
+    consumer.revocation_complete(now);
     assert_matches!(join_group(&mut consumer, now, 2, &[0])?, None);
     assert_eq!(
         Some(2),
