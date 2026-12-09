@@ -24,6 +24,7 @@ pub mod authentication_storage;
 pub mod auto_create_topics;
 pub mod cg;
 pub mod cg_latency;
+pub mod classic_group_member;
 pub mod connection_drain;
 pub mod create_topics;
 pub mod create_topics_validate_only;

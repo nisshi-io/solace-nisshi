@@ -14,12 +14,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytes::Buf as _;
+use bytes::{Buf as _, Bytes};
 use tracing::{info, instrument};
 
 use crate::{
-    Error, MetadataResponse, consumer::ConsumerAssignor,
-    join_group_response::JoinGroupResponseMember, sync_group_request::SyncGroupRequestAssignment,
+    Error, MetadataResponse,
+    consumer::{ConsumerAssignor, RebalanceProtocol, TopicPartition},
+    join_group_response::JoinGroupResponseMember,
+    sync_group_request::SyncGroupRequestAssignment,
 };
 
 use super::{
@@ -94,6 +96,26 @@ impl ConsumerAssignor for CooperativeStickyAssignor {
 
         super::sync_group_assignments(assignment)
     }
+
+    fn rebalance_protocols(&self) -> &'static [RebalanceProtocol] {
+        &[RebalanceProtocol::Cooperative, RebalanceProtocol::Eager]
+    }
+
+    /// Returns the generation of the last assignment as a big-endian `i32`, as Kafka's
+    /// [`subscriptionUserData`] does, also before the first assignment.
+    ///
+    /// A subscription of version 2 or later also carries the generation in a field of its own.
+    /// Kafka still sends it in the user data, for a leader that reads an older version.
+    ///
+    /// [`subscriptionUserData`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java#L76-L85
+    fn subscription_user_data(
+        &self,
+        last_assignment: Option<&[TopicPartition]>,
+        generation: i32,
+    ) -> Result<Option<Bytes>, Error> {
+        _ = last_assignment;
+        Ok(Some(Bytes::copy_from_slice(&generation.to_be_bytes())))
+    }
 }
 
 /// Returns each partition that `assignment` gives to a member that did not own it, while
@@ -133,4 +155,35 @@ fn partitions_changing_owner(
 
     added.retain(|partition, _| revoked.contains(partition));
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_data_is_the_generation_in_big_endian() -> Result<(), Error> {
+        assert_eq!(
+            Some(Bytes::from_static(&[0, 0, 1, 2])),
+            CooperativeStickyAssignor.subscription_user_data(Some(&[]), 258)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn user_data_before_the_first_assignment_is_the_default_generation() -> Result<(), Error> {
+        assert_eq!(
+            Some(Bytes::copy_from_slice(&DEFAULT_GENERATION.to_be_bytes())),
+            CooperativeStickyAssignor.subscription_user_data(None, DEFAULT_GENERATION)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn supports_cooperative_before_eager() {
+        assert_eq!(
+            &[RebalanceProtocol::Cooperative, RebalanceProtocol::Eager],
+            CooperativeStickyAssignor.rebalance_protocols()
+        );
+    }
 }

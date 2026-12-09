@@ -34,6 +34,7 @@ use crate::{
 
 mod assignor;
 mod codec;
+pub mod member;
 
 pub use assignor::{
     CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, StickyAssignor, UniformAssignor,
@@ -41,15 +42,61 @@ pub use assignor::{
 
 pub const CONSUMER: &str = "consumer";
 
+/// A rebalance protocol of the classic consumer group: how a member gives up its partitions in a
+/// rebalance.
+///
+/// This is Kafka's [`RebalanceProtocol`]. The order is Kafka's order of the protocol ids, and a
+/// group uses the highest protocol that each of its assignors supports.
+///
+/// [`RebalanceProtocol`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerPartitionAssignor.java#L260-L283
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum RebalanceProtocol {
+    /// The member revokes all its partitions before it joins.
+    Eager,
+    /// The member keeps its partitions while it joins, and revokes only each partition that the
+    /// new assignment moves away from it.
+    Cooperative,
+}
+
 pub trait ConsumerAssignor {
     fn assign(
         &self,
         members: &[JoinGroupResponseMember],
         metadata: &MetadataResponse,
     ) -> Result<Vec<SyncGroupRequestAssignment>, Error>;
+
+    /// Returns the rebalance protocols that this assignor supports.
+    ///
+    /// This is Kafka's [`supportedProtocols`].
+    ///
+    /// [`supportedProtocols`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerPartitionAssignor.java#L81-L88
+    fn rebalance_protocols(&self) -> &'static [RebalanceProtocol] {
+        &[RebalanceProtocol::Eager]
+    }
+
+    /// Returns the user data that a member sends in its subscription to this assignor.
+    ///
+    /// `last_assignment` holds the partitions of the last assignment that the member received,
+    /// or `None` before its first assignment. `generation` is the generation of that assignment,
+    /// or -1 before the first. Kafka's assignors keep both from their [`onAssignment`], so they
+    /// do not change when the member loses its partitions.
+    ///
+    /// This is Kafka's [`subscriptionUserData`].
+    ///
+    /// [`onAssignment`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerPartitionAssignor.java#L73-L80
+    /// [`subscriptionUserData`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerPartitionAssignor.java#L52-L63
+    fn subscription_user_data(
+        &self,
+        last_assignment: Option<&[TopicPartition]>,
+        generation: i32,
+    ) -> Result<Option<Bytes>, Error> {
+        _ = (last_assignment, generation);
+        Ok(None)
+    }
 }
 
 #[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Assignor {
     Uniform,
     Range,
@@ -105,6 +152,34 @@ impl ConsumerAssignor for Assignor {
             Self::RoundRobin => RoundRobinAssignor.assign(members, metadata),
             Self::Sticky => StickyAssignor.assign(members, metadata),
             Self::Uniform => UniformAssignor.assign(members, metadata),
+        }
+    }
+
+    fn rebalance_protocols(&self) -> &'static [RebalanceProtocol] {
+        match self {
+            Self::CooperativeSticky => CooperativeStickyAssignor.rebalance_protocols(),
+            Self::Range => RangeAssignor.rebalance_protocols(),
+            Self::RoundRobin => RoundRobinAssignor.rebalance_protocols(),
+            Self::Sticky => StickyAssignor.rebalance_protocols(),
+            Self::Uniform => UniformAssignor.rebalance_protocols(),
+        }
+    }
+
+    fn subscription_user_data(
+        &self,
+        last_assignment: Option<&[TopicPartition]>,
+        generation: i32,
+    ) -> Result<Option<Bytes>, Error> {
+        match self {
+            Self::CooperativeSticky => {
+                CooperativeStickyAssignor.subscription_user_data(last_assignment, generation)
+            }
+            Self::Range => RangeAssignor.subscription_user_data(last_assignment, generation),
+            Self::RoundRobin => {
+                RoundRobinAssignor.subscription_user_data(last_assignment, generation)
+            }
+            Self::Sticky => StickyAssignor.subscription_user_data(last_assignment, generation),
+            Self::Uniform => UniformAssignor.subscription_user_data(last_assignment, generation),
         }
     }
 }
@@ -370,6 +445,7 @@ impl ConsumerProtocolAssignment {
 
 pub type DynConsumerAssignment = dyn Fn(String, MemberAssignment) + Send + Sync + 'static;
 
+#[deprecated(note = "use `ClassicGroupMember`, which behaves as Kafka's consumer")]
 pub struct Builder<M, T> {
     group_id: String,
     topics: T,
@@ -379,6 +455,7 @@ pub struct Builder<M, T> {
     session_timeout: Option<Duration>,
 }
 
+#[allow(deprecated)]
 impl Builder<PhantomData<MetadataResponse>, PhantomData<Vec<String>>> {
     fn new(group_id: impl Into<String>) -> Self {
         Self {
@@ -392,6 +469,7 @@ impl Builder<PhantomData<MetadataResponse>, PhantomData<Vec<String>>> {
     }
 }
 
+#[allow(deprecated)]
 impl<M, T> Builder<M, T> {
     pub fn topics(
         self,
@@ -444,6 +522,7 @@ impl<M, T> Builder<M, T> {
     }
 }
 
+#[allow(deprecated)]
 impl Builder<MetadataResponse, Vec<String>> {
     const REBALANCE_TIMEOUT_MS_DEFAULT: u64 = 60_000;
     const SESSION_TIMEOUT_MS_DEFAULT: u64 = 10_000;
@@ -533,6 +612,7 @@ impl MemberState {
     }
 }
 
+#[deprecated(note = "use `ClassicGroupMember`, which behaves as Kafka's consumer")]
 pub struct GroupConsumer {
     pub group_id: String,
     pub topics: Vec<String>,
@@ -544,6 +624,7 @@ pub struct GroupConsumer {
     errors: Arc<Mutex<BTreeMap<ErrorCode, u64>>>,
 }
 
+#[allow(deprecated)]
 impl GroupConsumer {
     pub fn builder(
         group_id: impl Into<String>,
@@ -591,6 +672,7 @@ impl GroupConsumer {
     }
 }
 
+#[allow(deprecated)]
 impl GroupConsumer {
     const ASSIGNORS: &[Assignor] = &[
         Assignor::Range,

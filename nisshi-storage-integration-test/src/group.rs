@@ -29,7 +29,9 @@ use nisshi_sans_io::{
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
     sync_group_request::SyncGroupRequestAssignment,
 };
-use nisshi_service::{BytesFrameLayer, ConsumerGroupLayer, FrameBytesLayer, FrameRouteService};
+#[allow(deprecated)]
+use nisshi_service::ConsumerGroupLayer;
+use nisshi_service::{BytesFrameLayer, FrameBytesLayer, FrameRouteService};
 use nisshi_storage::Storage;
 use rama::{Layer as _, Service};
 
@@ -336,6 +338,7 @@ pub struct Formed {
 
 /// Forms a group with a random ID and one member, through the coordinator's request routes, as a
 /// consumer client does.
+#[allow(deprecated)]
 pub async fn form_group<S>(coordinator: &Controller<S>) -> anyhow::Result<Formed>
 where
     S: Storage + Clone,

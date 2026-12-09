@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bytes::{Buf as _, Bytes};
+use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
 use tracing::instrument;
 
 use crate::{
@@ -55,6 +55,26 @@ impl ConsumerAssignor for StickyAssignor {
 
         super::sync_group_assignments(StickyAssignment::build(&group)?.assignment)
     }
+
+    /// Returns the last assignment and its generation as version 1 of `StickyUserData`, or
+    /// `None` before the first assignment, as Kafka's [`subscriptionUserData`] does.
+    ///
+    /// [`subscriptionUserData`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/StickyAssignor.java#L210-L216
+    fn subscription_user_data(
+        &self,
+        last_assignment: Option<&[TopicPartition]>,
+        generation: i32,
+    ) -> Result<Option<Bytes>, Error> {
+        last_assignment
+            .map(|partitions| {
+                StickyUserData {
+                    partitions: partitions.to_vec(),
+                    generation: Some(generation),
+                }
+                .encode()
+            })
+            .transpose()
+    }
 }
 
 /// The user data that a member of a `sticky` group sends in its subscription: the partitions it
@@ -87,6 +107,33 @@ impl StickyUserData {
                 partitions: Vec::new(),
                 generation: Some(DEFAULT_GENERATION),
             })
+    }
+
+    /// Encodes the user data as version 1, or as version 0 without a generation, as Kafka's
+    /// [`serializeTopicPartitionAssignment`] does.
+    ///
+    /// Returns [`Error::TryFromInt`] for a topic name longer than an `i16` length allows, or for
+    /// more topics or partitions than an `i32` count allows.
+    ///
+    /// [`serializeTopicPartitionAssignment`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/StickyAssignor.java#L229-L245
+    fn encode(&self) -> Result<Bytes, Error> {
+        let mut encoded = BytesMut::new();
+        encoded.put_i32(i32::try_from(self.partitions.len())?);
+
+        for topic in &self.partitions {
+            encoded.put_i16(i16::try_from(topic.topic.len())?);
+            encoded.put_slice(topic.topic.as_bytes());
+            encoded.put_i32(i32::try_from(topic.partitions.len())?);
+            for partition in &topic.partitions {
+                encoded.put_i32(*partition);
+            }
+        }
+
+        if let Some(generation) = self.generation {
+            encoded.put_i32(generation);
+        }
+
+        Ok(encoded.freeze())
     }
 
     fn decode_version(mut encoded: Bytes, has_generation: bool) -> Option<Self> {
@@ -135,7 +182,7 @@ fn read_i16(encoded: &mut Bytes) -> Option<i16> {
 
 #[cfg(test)]
 mod tests {
-    use bytes::{BufMut as _, BytesMut};
+    use std::assert_matches;
 
     use super::*;
 
@@ -169,6 +216,71 @@ mod tests {
             },
             StickyUserData::decode(Bytes::from_static(&[0xff, 0xff, 0xff, 0xff, 0x00]))
         );
+    }
+
+    #[test]
+    fn encoded_user_data_decodes_to_itself() -> Result<(), Error> {
+        let user_data = StickyUserData {
+            partitions: vec![
+                TopicPartition {
+                    topic: "t0".into(),
+                    partitions: vec![0, 2],
+                },
+                TopicPartition {
+                    topic: "t1".into(),
+                    partitions: vec![1],
+                },
+            ],
+            generation: Some(7),
+        };
+
+        assert_eq!(user_data, StickyUserData::decode(user_data.encode()?));
+        Ok(())
+    }
+
+    /// The bytes of Kafka's `serializeTopicPartitionAssignment` for `[t0-3]` in generation 5:
+    /// a topic count, the topic as an `i16` length and its bytes, a partition count, the
+    /// partition, and the generation.
+    #[test]
+    fn version_1_user_data_has_kafkas_layout() -> Result<(), Error> {
+        let mut expected = BytesMut::new();
+        expected.put_i32(1);
+        expected.put_i16(2);
+        expected.put_slice(b"t0");
+        expected.put_i32(1);
+        expected.put_i32(3);
+        expected.put_i32(5);
+
+        assert_eq!(
+            Some(expected.freeze()),
+            StickyAssignor.subscription_user_data(
+                Some(&[TopicPartition {
+                    topic: "t0".into(),
+                    partitions: vec![3],
+                }]),
+                5
+            )?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_user_data_before_the_first_assignment() -> Result<(), Error> {
+        assert_eq!(None, StickyAssignor.subscription_user_data(None, -1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn topic_name_longer_than_an_i16_length_does_not_encode() {
+        let user_data = StickyUserData {
+            partitions: vec![TopicPartition {
+                topic: "t".repeat(usize::from(u16::MAX)),
+                partitions: vec![0],
+            }],
+            generation: Some(1),
+        };
+
+        assert_matches!(user_data.encode(), Err(Error::TryFromInt(_)));
     }
 
     #[test]

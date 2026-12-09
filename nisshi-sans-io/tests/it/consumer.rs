@@ -21,12 +21,15 @@ use nisshi_sans_io::{
     MetadataResponse, Result, SyncGroupResponse,
     consumer::{
         Assignor, CONSUMER, ConsumerProtocolAssignment, ConsumerProtocolSubscription,
-        GroupConsumer, MemberAssignment, MemberMetadata, TopicPartition,
+        MemberAssignment, MemberMetadata, TopicPartition,
     },
     join_group_response::JoinGroupResponseMember,
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
 };
 use tracing::debug;
+
+#[allow(deprecated)]
+use nisshi_sans_io::consumer::GroupConsumer;
 
 #[test]
 fn decode_range_metadata_001() -> Result<()> {
@@ -373,6 +376,7 @@ fn member_meta(topics: &[&str]) -> Result<Bytes, Error> {
     )
 }
 
+#[allow(deprecated)]
 #[test]
 fn initial_state() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -394,6 +398,7 @@ fn initial_state() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_sends_join_request() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -430,6 +435,7 @@ fn outsider_sends_join_request() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_member_id_required_rejoins_with_assigned_id() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -456,6 +462,7 @@ fn outsider_member_id_required_rejoins_with_assigned_id() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_becomes_follower() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -489,6 +496,7 @@ fn outsider_becomes_follower() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_becomes_leader_range() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -565,6 +573,7 @@ fn outsider_becomes_leader_range() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn leader_uses_protocol_from_join_response() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -624,6 +633,7 @@ fn leader_uses_protocol_from_join_response() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn leader_sync_response_yields_heartbeat() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -679,6 +689,7 @@ fn leader_sync_response_yields_heartbeat() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn follower_heartbeat_ok_yields_heartbeat() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -714,6 +725,7 @@ fn follower_heartbeat_ok_yields_heartbeat() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn follower_rebalance_in_progress_yields_join() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -807,6 +819,7 @@ const LEADER_IDS: [&str; 2] = [MEMBER_ID, OTHER_MEMBER_ID];
 
 /// Returns a consumer that joined generation [`GENERATION_ID`] as [`MEMBER_ID`], in a group
 /// that `leader_id` leads, and that waits for its SyncGroup response.
+#[allow(deprecated)]
 fn awaiting_sync(leader_id: &str) -> Result<GroupConsumer, Error> {
     let mut consumer = GroupConsumer::builder(GROUP_ID)
         .topics([TOPIC])
@@ -833,6 +846,7 @@ fn awaiting_sync(leader_id: &str) -> Result<GroupConsumer, Error> {
 
 /// Returns a consumer like [`awaiting_sync`] that also received partition 0 of [`TOPIC`] in its
 /// SyncGroup response, and that waits for its Heartbeat response.
+#[allow(deprecated)]
 fn assigned(leader_id: &str) -> Result<GroupConsumer, Error> {
     let mut consumer = awaiting_sync(leader_id)?;
 

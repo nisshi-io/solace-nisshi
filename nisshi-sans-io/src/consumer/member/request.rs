@@ -1,0 +1,72 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::{fmt, time::Duration};
+
+use crate::Body;
+
+/// The id that a member gives a request, so that the driver can return the request's outcome.
+///
+/// The member gives each request a new id, in increasing order.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RequestId(pub(super) u64);
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A request that a member asks its driver to send.
+///
+/// The driver chooses the API version and the request header. It reports the outcome with the
+/// request's `id`, with a response or a [`RequestFailure`].
+#[derive(Clone, Debug)]
+pub struct OutboundRequest {
+    pub id: RequestId,
+    pub destination: Destination,
+    pub body: Body,
+    /// How long the member waits for the response. The member treats a request without a
+    /// response after this time as [`RequestFailure::TimedOut`].
+    pub timeout: Duration,
+}
+
+/// The broker that a request goes to.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+pub enum Destination {
+    /// Any broker of the cluster. Kafka sends such a request to its least loaded broker.
+    AnyBroker,
+    /// The coordinator of the member's group.
+    Coordinator(Coordinator),
+}
+
+/// The broker that coordinates a group, from a FindCoordinator response.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Coordinator {
+    pub node_id: i32,
+    pub host: String,
+    pub port: i32,
+}
+
+/// Why a request ended without a response.
+///
+/// Kafka's client closes the connection when a request times out, so the member treats both
+/// failures as a disconnection.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+pub enum RequestFailure {
+    Disconnected,
+    TimedOut,
+}
