@@ -17,6 +17,7 @@ WORKFLOWS = pathlib.Path(__file__).resolve().parents[1] / "workflows"
 DEPENDENCIES = (WORKFLOWS / "dependencies.yml").read_text()
 RELEASE = (WORKFLOWS / "release.yml").read_text()
 STRICT = (WORKFLOWS / "cargo-deny-advisories.yml").read_text()
+LINT = (WORKFLOWS / "workflow-lint.yml").read_text()
 
 NOT_CANCELLED = "if: ${{ !cancelled() }}"
 ADVISORIES_SUCCESS = "needs.advisories.result == 'success'"
@@ -68,6 +69,10 @@ class DependenciesCargoDenyJob(unittest.TestCase):
         commands = [run_command(step) for step in blocking if run_command(step).startswith("cargo-deny ")]
         self.assertEqual(commands, ["cargo-deny --all-features --locked check bans licenses sources"])
 
+    def test_a_failed_blocking_step_fails_the_job(self):
+        header = self.job.split("\n    steps:\n", 1)[0]
+        self.assertNotIn("continue-on-error", header)
+
     def test_the_advisories_steps_only_warn_for_both_lockfiles(self):
         commands = [run_command(step) for step in cargo_deny_steps(self.job)]
         self.assertIn(".github/scripts/cargo-deny-advisories.sh warn Cargo.toml --warn unmaintained", commands)
@@ -105,6 +110,9 @@ class StrictAdvisoriesWorkflow(unittest.TestCase):
         )
         self.assertIn(NOT_CANCELLED, job_steps[1])
 
+    def test_a_finding_fails_the_job(self):
+        self.assertNotIn("continue-on-error", self.by_name["strict"])
+
     def test_the_job_checks_out_the_commit_that_the_caller_names(self):
         # A release that is a dispatch checks a commit that is not the run's own.
         checkout = [step for step in steps(self.by_name["strict"]) if (uses(step) or "").startswith("actions/checkout@")]
@@ -141,6 +149,15 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_the_advisories_job_holds_no_permission_of_its_own(self):
         self.assertNotIn("permissions:", self.by_name["advisories"])
+
+
+class WorkflowLint(unittest.TestCase):
+    def test_every_pull_request_runs_both_tests(self):
+        # A pull request rarely has a finding, and only a release runs strict mode, so these tests
+        # are the only run of either failure path before a release depends on it.
+        commands = [run_command(step) for step in steps(jobs(LINT)["actionlint"])]
+        self.assertIn("bash .github/scripts/cargo-deny-advisories.test.sh", commands)
+        self.assertIn("python3 -I .github/scripts/cargo-deny-workflows.test.py", commands)
 
 
 if __name__ == "__main__":

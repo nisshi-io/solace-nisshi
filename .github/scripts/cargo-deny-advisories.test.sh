@@ -79,6 +79,14 @@ check "warn, yanked: no error annotation" '! grep -q "^::error" "$WORK/out"'
 check "warn, yanked: the summary lists the finding" 'grep -qF "error[yanked]: detected yanked crate" "$WORK/summary"'
 check "warn, yanked: the summary says a release stops on it" 'grep -qF "a release tag runs the same check and stops on it" "$WORK/summary"'
 
+# cargo-deny prints each crate's inclusion graph after the finding, so the
+# finding is often far above the last line of the output.
+INCLUSION_GRAPH=$(for crate in $(seq 1 30); do printf '   ├── crate-%s v1.0.0\n' "$crate"; done)
+FAKE_STATUS=1 FAKE_OUTPUT="${YANKED}${INCLUSION_GRAPH}
+" run warn Cargo.toml
+check "warn, finding above a long graph: the summary lists the finding" 'grep -qF "error[yanked]: detected yanked crate" "$WORK/summary"'
+check "warn, finding above a long graph: the summary leaves out the graph" '! grep -qF "crate-30 v1.0.0" "$WORK/summary"'
+
 FAKE_STATUS=1 FAKE_OUTPUT=$YANKED run strict Cargo.toml
 check "strict, yanked: exits 1" '[ "$status" -eq 1 ]'
 check "strict, yanked: an error annotation names the lockfile" 'grep -qF "::error title=cargo-deny advisories::Cargo.toml: cargo-deny exited 1." "$WORK/out"'
