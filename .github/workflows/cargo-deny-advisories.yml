@@ -1,0 +1,43 @@
+---
+name: cargo-deny advisories
+
+# The advisories check in strict mode, on Cargo.lock and on fuzz/Cargo.lock: a
+# security advisory or a yanked version fails the job. A release calls this
+# workflow before it creates a tag or publishes, so that it does not ship a
+# finding. It is a workflow of its own, so that a release that is a tag push
+# and a release that is a dispatch call the same job. dependencies.yml runs the
+# same script in warn mode, so that an advisory against a crate that main
+# already holds does not fail every pull request. `--warn unmaintained` keeps an
+# unmaintained crate a warning in both.
+on:
+  workflow_call:
+    inputs:
+      # The commit to check, as a SHA or a qualified ref. Empty checks the
+      # caller's own commit.
+      ref:
+        required: false
+        type: string
+        default: ""
+permissions:
+  contents: read
+jobs:
+  strict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+      # The same revision as dependencies.yml's `cargo-deny` job, so a release
+      # checks with the cargo-deny that the pull requests warned with.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-deny
+      - run: .github/scripts/cargo-deny-advisories.sh strict Cargo.toml --warn unmaintained
+      # Runs after a failed root step too, so one run reports both lockfiles.
+      - if: ${{ !cancelled() }}
+        run: .github/scripts/cargo-deny-advisories.sh strict fuzz/Cargo.toml --warn unmaintained

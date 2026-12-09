@@ -64,6 +64,13 @@ jobs:
       # release.yml runs check-release-tag.sh only on a `v*` tag, so a PR's
       # edit to it is only tested here, before a release depends on it.
       - run: bash .github/scripts/check-release-tag.test.sh
+      # A release runs cargo-deny-advisories.sh in strict mode, and a pull request
+      # runs it in warn mode on a lockfile that rarely has a finding, so both
+      # modes' failure paths are tested here.
+      - run: bash .github/scripts/cargo-deny-advisories.test.sh
+      # A pull request cannot run release.yml or cargo-deny-advisories.yml, so
+      # the shape that makes a release fail on an advisory is tested here.
+      - run: python3 -I .github/scripts/cargo-deny-workflows.test.py
       # ci.yml runs check-ca-bundle.sh only on the image's real certificates,
       # so its failure paths are tested here.
       - run: bash .github/scripts/check-ca-bundle.test.sh
