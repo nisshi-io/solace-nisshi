@@ -78,6 +78,7 @@ uuid.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 crc-fast.workspace = true
+nisshi-client.workspace = true
 nisshi-schema.workspace = true
 nisshi-storage-dynostore = { workspace = true, features = ["test-support"] }
 # Path only, so that `cargo publish` leaves it out: the crate is not published.

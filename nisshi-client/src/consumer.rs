@@ -12,139 +12,896 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! A consumer that behaves as Kafka 3.9.1's Java `KafkaConsumer` with the classic group
+//! protocol: [`Consumer`].
+//!
+//! [`Consumer`] drives a sans-io [`ClassicConsumer`], which holds every rule of Kafka's
+//! consumer. A task of its own sends the requests of that consumer and passes their outcomes
+//! back, and the application's calls change the consumer under a mutex that the task shares.
+//!
+//! Kafka's classic consumer does its network work inside the application's calls, and sends
+//! heartbeats from a thread of its own. A sans-io consumer has one state for both, so the
+//! driver is one task that sends every request, heartbeats included, also between two polls.
+//! The alternative, a driver run inside each call, would stop the heartbeats while the
+//! application processes records, and the coordinator would then remove the member after its
+//! session timeout. The rebalance listener runs inside [`Consumer::poll`], [`Consumer::close`]
+//! and [`Consumer::unsubscribe`], on the application's task, as Kafka's runs on the application's
+//! thread, so a listener can commit offsets with [`Consumer::commit_sync`] before the consumer
+//! gives up its partitions.
+//!
+//! [`Consumer`] owns its task: dropping the consumer or closing it stops the task, and a call
+//! after the task stopped returns [`Error::ConsumerStopped`], with the panic message when the
+//! task panicked.
+//!
+//! A caller on a thread of its own, outside a Tokio task, polls with [`Consumer::try_poll`] and
+//! [`Consumer::wait_blocking`], and passes each [`PollStep::Rebalance`] to a listener of its
+//! own. [`Consumer::poll`] is built on the same steps.
+//!
+//! ```no_run
+//! use std::time::Duration;
+//!
+//! use nisshi_client::{Consumer, Error, consumer::NoRebalanceListener};
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Error> {
+//! let consumer = Consumer::new([
+//!     ("bootstrap.servers", "localhost:9092"),
+//!     ("group.id", "example"),
+//!     ("auto.offset.reset", "earliest"),
+//! ])?;
+//!
+//! consumer.subscribe(["orders"], NoRebalanceListener)?;
+//!
+//! for record in consumer.poll(Duration::from_secs(1)).await? {
+//!     println!("{}-{}@{}: {:?}", record.topic, record.partition, record.offset, record.value);
+//! }
+//!
+//! consumer.close(Duration::from_secs(30)).await
+//! # }
+//! ```
+
 use std::{
-    fmt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
 };
 
-#[allow(deprecated)]
-use nisshi_sans_io::{
-    Frame, FrameInput, Header, MetadataResponse,
-    consumer::{GroupConsumer, MemberAssignment},
+use async_trait::async_trait;
+use nisshi_sans_io::consumer::classic::{ClassicConsumer, ConsumerError, ConsumerEvent};
+pub use nisshi_sans_io::consumer::{
+    classic::{ConsumerRecord, OffsetAndMetadata},
+    member::Partition,
 };
-use nisshi_service::routable_max_version;
-use rama::{Layer, Service, extensions::Extensions};
-use tracing::debug;
+use tokio::{
+    sync::oneshot,
+    task::JoinHandle,
+    time::{Instant, sleep_until},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument as _, info, info_span};
 
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[deprecated(
-    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
-)]
-pub struct ConsumerGroupLayer {
-    group_id: String,
-    topics: Vec<String>,
-    metadata: MetadataResponse,
+pub use config::ConfigError;
+use config::Settings;
+use connection::ConnectionSettings;
+use driver::{CommittedOffsets, Shared, later};
+
+use crate::Error;
+
+mod config;
+mod connection;
+mod driver;
+
+/// The bytes that a response frame may take beyond the larger of `fetch.max.bytes` and
+/// `max.partition.fetch.bytes`. A broker returns the first batch of a partition whole, also
+/// when it is larger than those limits, up to the topic's `max.message.bytes`.
+const RESPONSE_HEADROOM: usize = 100 * 1024 * 1024;
+
+/// Kafka's rebalance listener, `ConsumerRebalanceListener`: the consumer calls it when it gives
+/// up or receives partitions.
+///
+/// The consumer calls it inside [`Consumer::poll`], [`Consumer::unsubscribe`] and
+/// [`Consumer::close`], with the consumer itself, so that it can commit offsets, seek or ask
+/// for positions. The consumer gives up revoked partitions only after
+/// [`RebalanceListener::on_partitions_revoked`] returns.
+///
+/// When the application drops a [`Consumer::poll`] while the listener runs, the next poll
+/// calls the listener again with the same partitions, so that the rebalance does not wait for
+/// a callback that never ends.
+#[async_trait]
+pub trait RebalanceListener: Send + Sync {
+    /// The consumer gives up `partitions`, which it still owns in its generation, so a commit
+    /// of their offsets succeeds.
+    async fn on_partitions_revoked(&self, consumer: &Consumer, partitions: &BTreeSet<Partition>) {
+        _ = (consumer, partitions);
+    }
+
+    /// The consumer received `partitions`, which it did not own before.
+    async fn on_partitions_assigned(&self, consumer: &Consumer, partitions: &BTreeSet<Partition>) {
+        _ = (consumer, partitions);
+    }
+
+    /// The consumer gave up `partitions` after it left its generation, so another consumer may
+    /// own them already, and a commit of their offsets fails. By default this calls
+    /// [`RebalanceListener::on_partitions_revoked`], as Kafka's [`onPartitionsLost`] does.
+    ///
+    /// [`onPartitionsLost`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.java#L197-L199
+    async fn on_partitions_lost(&self, consumer: &Consumer, partitions: &BTreeSet<Partition>) {
+        self.on_partitions_revoked(consumer, partitions).await;
+    }
 }
 
-#[allow(deprecated)]
-impl ConsumerGroupLayer {
-    pub fn new(
-        group_id: impl Into<String>,
-        topics: impl IntoIterator<Item = impl Into<String>>,
-        metadata: MetadataResponse,
-    ) -> Self {
-        Self {
-            group_id: group_id.into(),
-            topics: topics.into_iter().map(Into::into).collect(),
-            metadata,
+/// A [`RebalanceListener`] that does nothing, for [`Consumer::subscribe`] without a listener.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoRebalanceListener;
+
+impl RebalanceListener for NoRebalanceListener {}
+
+/// A change of the partitions that the consumer owns, which a rebalance listener hears of.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RebalanceEvent {
+    /// [`RebalanceListener::on_partitions_revoked`].
+    Revoked(BTreeSet<Partition>),
+    /// [`RebalanceListener::on_partitions_assigned`], with the partitions that are new.
+    Assigned(BTreeSet<Partition>),
+    /// [`RebalanceListener::on_partitions_lost`].
+    Lost(BTreeSet<Partition>),
+}
+
+impl RebalanceEvent {
+    fn of(event: &ConsumerEvent) -> Option<Self> {
+        match event {
+            ConsumerEvent::PartitionsRevoked(partitions) => Some(Self::Revoked(partitions.clone())),
+            ConsumerEvent::PartitionsLost(partitions) => Some(Self::Lost(partitions.clone())),
+            ConsumerEvent::PartitionsAssigned { added, .. } => Some(Self::Assigned(added.clone())),
+            _ => None,
         }
     }
 }
 
-#[allow(deprecated)]
-impl<S> Layer<S> for ConsumerGroupLayer {
-    type Service = ConsumerGroupService<S>;
+/// What one step of a poll, [`Consumer::try_poll`], returns.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PollStep {
+    /// Records that the consumer fetched, and moved its positions past.
+    Records(Vec<ConsumerRecord>),
+    /// A change of the partitions, which the caller passes to its rebalance listener before it
+    /// calls [`Consumer::complete_rebalance`]. Until then, each step returns the same event.
+    Rebalance(RebalanceEvent),
+    /// Nothing yet: the caller waits with [`Consumer::wait_blocking`], or polls again.
+    WouldBlock(Wait),
+}
 
-    fn layer(&self, inner: S) -> Self::Service {
-        let consumer = Arc::new(Mutex::new(
-            GroupConsumer::builder(self.group_id.clone())
-                .topics(self.topics.clone())
-                .metadata(self.metadata.clone())
-                .on_assignment(Some(Arc::new(
-                    |group: String, assignment: MemberAssignment| debug!(group, %assignment),
-                )))
-                .build(),
-        ));
+/// A step that found nothing, and the time at which the next step must run.
+#[derive(Clone, Copy, Debug)]
+pub struct Wait {
+    seen: u64,
+    wake_at: Option<std::time::Instant>,
+}
 
-        Self::Service {
-            inner,
-            consumer,
-            extensions: Extensions::default(),
-        }
+impl Wait {
+    /// Returns when the next step must run even without a change, for the next auto-commit.
+    pub fn wake_at(&self) -> Option<std::time::Instant> {
+        self.wake_at
     }
 }
 
-#[derive(Clone)]
-#[deprecated(
-    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
-)]
-#[allow(deprecated)]
-pub struct ConsumerGroupService<S> {
-    inner: S,
-    consumer: Arc<Mutex<GroupConsumer>>,
-    extensions: Extensions,
+/// A consumer that behaves as Kafka 3.9.1's Java `KafkaConsumer` with the classic group
+/// protocol. See the [module][self] for how it runs.
+///
+/// Every method takes `&self`, and any task or thread may call one. As in Kafka, one caller at
+/// a time polls: a second [`Consumer::poll`], [`Consumer::try_poll`], [`Consumer::unsubscribe`]
+/// or [`Consumer::close`] while one runs fails with [`Error::ConcurrentPoll`], as Kafka throws
+/// `ConcurrentModificationException`.
+pub struct Consumer {
+    shared: Arc<Shared>,
+    driver: Mutex<Option<JoinHandle<Result<(), Error>>>>,
+    cancel: CancellationToken,
+    listener: Mutex<Option<Arc<dyn RebalanceListener>>>,
+    polling: AtomicBool,
+    closing: AtomicBool,
+    closed: AtomicBool,
+    request_timeout: Duration,
+    default_api_timeout: Duration,
 }
 
-#[allow(deprecated)]
-impl<S> fmt::Debug for ConsumerGroupService<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(stringify!(ConsumerGroupService)).finish()
+impl std::fmt::Debug for Consumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(Consumer))
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
     }
 }
 
-#[allow(deprecated)]
-impl<S> Service<()> for ConsumerGroupService<S>
-where
-    S: Service<FrameInput, Output = Frame>,
-    S::Error:
-        From<nisshi_sans_io::Error> + for<'a> From<PoisonError<MutexGuard<'a, GroupConsumer>>>,
-{
-    type Output = ();
+/// Marks the consumer as polled until it is dropped.
+struct Polling<'a>(&'a AtomicBool);
 
-    type Error = S::Error;
+impl Drop for Polling<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
-    async fn serve(&self, _: ()) -> Result<Self::Output, Self::Error> {
-        let mut input = None;
+impl Consumer {
+    /// Returns a consumer with the configuration `config`, keyed by Kafka's consumer
+    /// configuration keys, such as `bootstrap.servers` and `group.id`. The consumer connects
+    /// when it first has a request to send.
+    ///
+    /// Returns [`Error::Config`] for a value that Kafka's consumer refuses, and logs and ignores
+    /// each key that it does not use, as Kafka does.
+    ///
+    /// With `sasl.mechanism` `PLAIN`, the client sends the password itself, so set a private
+    /// `ssl.truststore` with `SASL_SSL`: with the system's certificates, a broker that a
+    /// Metadata response names, and that holds any public certificate for its name, receives
+    /// the password. Kafka's client behaves the same. Returns an error outside a Tokio runtime,
+    /// because the consumer spawns its driver on the current runtime: a caller without one
+    /// runs a runtime of its own and builds the consumer inside it.
+    pub fn new<K, V>(config: impl IntoIterator<Item = (K, V)>) -> Result<Self, Error>
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+            Error::Message(format!("a consumer needs a Tokio runtime: {error}"))
+        })?;
+
+        let settings = Settings::parse(
+            config
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        )?;
+
+        let span = info_span!(
+            "consumer",
+            client_id = settings.client_id,
+            group_id = settings.consumer.group_id().unwrap_or_default()
+        );
+        span.in_scope(|| {
+            info!(
+                bootstrap = ?settings.bootstrap,
+                consumer = ?settings.consumer,
+                security = ?settings.security,
+                "consumer configuration"
+            );
+        });
+
+        let max_response_bytes = usize::try_from(
+            settings
+                .consumer
+                .fetch_max_bytes
+                .max(settings.consumer.max_partition_fetch_bytes),
+        )
+        .unwrap_or_default()
+        .saturating_add(RESPONSE_HEADROOM);
+
+        let request_timeout = settings.consumer.member.request_timeout;
+        let default_api_timeout = settings.consumer.default_api_timeout;
+        let consumer = ClassicConsumer::new(settings.consumer)?;
+        let shared = Arc::new(Shared::new(consumer));
+        let cancel = CancellationToken::new();
+
+        let driver = runtime.spawn(
+            driver::run(
+                Arc::clone(&shared),
+                ConnectionSettings {
+                    bootstrap: settings.bootstrap,
+                    client_id: settings.client_id,
+                    security: settings.security,
+                    max_response_bytes,
+                    setup_timeout: settings.setup_timeout,
+                    setup_timeout_max: settings.setup_timeout_max,
+                },
+                cancel.clone(),
+            )
+            .instrument(span),
+        );
+
+        Ok(Self {
+            shared,
+            driver: Mutex::new(Some(driver)),
+            cancel,
+            listener: Mutex::new(None),
+            polling: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            request_timeout,
+            default_api_timeout,
+        })
+    }
+
+    /// Subscribes to `topics`, in place of the previous subscription, with `listener` as the
+    /// rebalance listener, as Kafka's [`subscribe`] does. An empty list unsubscribes.
+    ///
+    /// The consumer joins the group at once, and the group assigns the partitions in a
+    /// rebalance. The listener hears of them inside [`Consumer::poll`].
+    ///
+    /// [`subscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L454-L488
+    pub fn subscribe<T>(
+        &self,
+        topics: impl IntoIterator<Item = T>,
+        listener: impl RebalanceListener + 'static,
+    ) -> Result<(), Error>
+    where
+        T: Into<String>,
+    {
+        let topics = topics.into_iter().map(Into::into).collect::<Vec<_>>();
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.subscribe(topics, Instant::now().into_std()))??;
+        *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(listener));
+        Ok(())
+    }
+
+    /// Assigns `partitions` by hand, as Kafka's [`assign`] does. An empty set unsubscribes.
+    ///
+    /// [`assign`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L559-L586
+    pub fn assign(&self, partitions: impl IntoIterator<Item = Partition>) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.assign(partitions, Instant::now().into_std()))?
+            .map_err(Into::into)
+    }
+
+    /// Gives up the subscription or the assignment, and leaves the group, as Kafka's
+    /// [`unsubscribe`] does. The rebalance listener runs for the partitions that the consumer
+    /// gives up. The consumer does not commit offsets first.
+    ///
+    /// [`unsubscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L543-L556
+    pub async fn unsubscribe(&self) -> Result<(), Error> {
+        let _polling = self.enter()?;
+        self.ensure_running().await?;
+        self.shared
+            .call(|state| state.consumer.unsubscribe(Instant::now().into_std()))??;
+        self.run_rebalances().await?;
+        *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(())
+    }
+
+    /// Returns the records that the consumer fetched, up to `max.poll.records`, and waits up
+    /// to `timeout` for one, as Kafka's [`poll`] does. Returns an empty list after the timeout.
+    ///
+    /// The rebalance listener runs inside the call, so the call can last longer than
+    /// `timeout`. The call is cancel safe: it collects records only where it returns them, and
+    /// a listener that it drops runs again in the next poll.
+    ///
+    /// [`poll`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L602-L649
+    pub async fn poll(&self, timeout: Duration) -> Result<Vec<ConsumerRecord>, Error> {
+        let _polling = self.enter()?;
+        self.ensure_running().await?;
+        let deadline = later(Instant::now(), timeout);
 
         loop {
-            debug!(?input);
-
-            let next_action = self
-                .consumer
-                .lock()
-                .map_err(Self::Error::from)
-                .and_then(|mut consumer| {
-                    consumer
-                        .next_action(input)
-                        .inspect(|next_action| debug!(?next_action))
-                        .map_err(Into::into)
-                })
-                .map(|next_action| {
-                    let api_key = next_action.api_key();
-                    let api_version = routable_max_version(api_key).unwrap_or_default();
-
-                    FrameInput {
-                        frame: Frame {
-                            size: 0,
-                            header: Header::Request {
-                                api_key,
-                                api_version,
-                                correlation_id: 0,
-                                client_id: Some(env!("CARGO_PKG_NAME").into()),
-                            },
-                            body: next_action,
-                        },
-                        extensions: self.extensions.clone(),
+            match self.step()? {
+                PollStep::Records(records) => return Ok(records),
+                PollStep::Rebalance(event) => {
+                    self.run_listener(&event).await;
+                    self.finish_rebalance()?;
+                }
+                PollStep::WouldBlock(wait) => {
+                    if Instant::now() >= deadline {
+                        return Ok(Vec::new());
                     }
-                })?;
 
-            input = self
-                .inner
-                .serve(next_action)
-                .await
-                .map(|frame| frame.body)
-                .inspect(|input| debug!(input.api_name = input.api_name()))
-                .map(Some)?;
+                    // Kafka's poll wakes for the next auto-commit, which only a poll sends.
+                    let wake_at = wait
+                        .wake_at
+                        .map(Instant::from_std)
+                        .map_or(deadline, |auto_commit| auto_commit.min(deadline));
+                    self.wait(wait.seen, wake_at).await?;
+                }
+            }
         }
+    }
+
+    /// Runs one step of a poll without waiting, for a caller that does not run in a Tokio task
+    /// and so can't await [`Consumer::poll`].
+    ///
+    /// A [`PollStep::Rebalance`] is for the caller's own listener: the consumer does not call
+    /// the listener of [`Consumer::subscribe`] here.
+    pub fn try_poll(&self) -> Result<PollStep, Error> {
+        let _polling = self.enter()?;
+        self.step()
+    }
+
+    /// Records that the caller passed the [`PollStep::Rebalance`] of the last step to its
+    /// listener, so that the consumer gives up the revoked partitions and the next step goes
+    /// on.
+    pub fn complete_rebalance(&self) -> Result<(), Error> {
+        let _polling = self.enter()?;
+        self.finish_rebalance()
+    }
+
+    /// Blocks the thread until the driver changes the consumer after the step that returned
+    /// `wait`, until the time of [`Wait::wake_at`], or for at most `timeout`. A thread of the
+    /// Tokio runtime must not call it, because it blocks the thread.
+    pub fn wait_blocking(&self, wait: &Wait, timeout: Duration) {
+        let timeout = wait.wake_at.map_or(timeout, |wake_at| {
+            timeout.min(wake_at.saturating_duration_since(std::time::Instant::now()))
+        });
+        self.shared.changes.wait_blocking(wait.seen, timeout);
+    }
+
+    /// Commits `offsets`, or the position of each assigned partition for `None`, and retries a
+    /// retriable error for at most `timeout`, or `default.api.timeout.ms` for `None`, as
+    /// Kafka's [`commitSync`] does.
+    ///
+    /// [`commitSync`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L703-L732
+    pub async fn commit_sync(
+        &self,
+        offsets: Option<BTreeMap<Partition, OffsetAndMetadata>>,
+        timeout: Option<Duration>,
+    ) -> Result<(), Error> {
+        self.ensure_running().await?;
+        let (sender, receiver) = oneshot::channel();
+
+        self.shared.call(|state| {
+            state
+                .consumer
+                .commit_sync(offsets, timeout, Instant::now().into_std())
+                .map(|handle| state.wait_for_commit(handle, sender))
+        })??;
+
+        self.outcome(receiver).await?
+    }
+
+    /// Commits `offsets`, or the position of each assigned partition for `None`, without
+    /// retries, as Kafka's [`commitAsync`] does. The commit is sent whether or not the
+    /// application awaits the returned future, which resolves to its outcome.
+    ///
+    /// The outcomes of commits resolve in the order of the calls. Kafka passes them to a
+    /// callback inside a later call of the application instead.
+    ///
+    /// [`commitAsync`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L735-L755
+    pub fn commit_async(
+        &self,
+        offsets: Option<BTreeMap<Partition, OffsetAndMetadata>>,
+    ) -> Result<CommitFuture, Error> {
+        self.ensure_open()?;
+        let (sender, receiver) = oneshot::channel();
+
+        self.shared.call(|state| {
+            state
+                .consumer
+                .commit_async(offsets, Instant::now().into_std())
+                .map(|handle| state.wait_for_commit(handle, sender))
+        })??;
+
+        Ok(CommitFuture { receiver })
+    }
+
+    /// Moves the position of `partition` to `offset`, as Kafka's [`seek`] does.
+    ///
+    /// [`seek`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L758-L773
+    pub fn seek(&self, partition: &Partition, offset: i64) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.seek(partition, offset))?
+            .map_err(Into::into)
+    }
+
+    /// Moves the position of each of `partitions`, or of every assigned partition for none,
+    /// to the first offset of the partition, as Kafka's [`seekToBeginning`] does.
+    ///
+    /// [`seekToBeginning`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L803-L815
+    pub fn seek_to_beginning(
+        &self,
+        partitions: impl IntoIterator<Item = Partition>,
+    ) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.seek_to_beginning(partitions))?
+            .map_err(Into::into)
+    }
+
+    /// Moves the position of each of `partitions`, or of every assigned partition for none,
+    /// to the offset after the last record of the partition, as Kafka's [`seekToEnd`] does.
+    ///
+    /// [`seekToEnd`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L817-L828
+    pub fn seek_to_end(
+        &self,
+        partitions: impl IntoIterator<Item = Partition>,
+    ) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.seek_to_end(partitions))?
+            .map_err(Into::into)
+    }
+
+    /// Returns the position of `partition`: the offset of the next record that the consumer
+    /// returns. Waits up to `timeout`, or `default.api.timeout.ms` for `None`, while the
+    /// consumer looks it up, as Kafka's [`position`] does.
+    ///
+    /// [`position`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L831-L857
+    pub async fn position(
+        &self,
+        partition: &Partition,
+        timeout: Option<Duration>,
+    ) -> Result<i64, Error> {
+        self.ensure_running().await?;
+        let deadline = later(Instant::now(), timeout.unwrap_or(self.default_api_timeout));
+
+        loop {
+            let seen = self.shared.changes.seen();
+            let (position, refusal) = self
+                .shared
+                .call(|state| (state.consumer.position(partition), state.refusal()))?;
+
+            if let Some(position) = position? {
+                return Ok(position);
+            }
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+
+            if Instant::now() >= deadline {
+                return Err(nisshi_sans_io::Error::from(ConsumerError::TimedOut {
+                    operation: "position",
+                    last_error: None,
+                })
+                .into());
+            }
+
+            self.wait(seen, deadline).await?;
+        }
+    }
+
+    /// Returns the committed offset of each of `partitions`, assigned or not, or `None` for a
+    /// partition without one. Retries a retriable error for at most `timeout`, or
+    /// `default.api.timeout.ms` for `None`, as Kafka's [`committed`] does.
+    ///
+    /// [`committed`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L877-L896
+    pub async fn committed(
+        &self,
+        partitions: impl IntoIterator<Item = Partition>,
+        timeout: Option<Duration>,
+    ) -> Result<CommittedOffsets, Error> {
+        self.ensure_running().await?;
+        let (sender, receiver) = oneshot::channel();
+
+        self.shared.call(|state| {
+            state
+                .consumer
+                .committed(partitions, timeout, Instant::now().into_std())
+                .map(|handle| state.wait_for_lookup(handle, sender))
+        })??;
+
+        self.outcome(receiver).await?
+    }
+
+    /// Stops fetching from `partitions`, as Kafka's [`pause`] does.
+    ///
+    /// [`pause`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L951-L961
+    pub fn pause(&self, partitions: impl IntoIterator<Item = Partition>) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.pause(partitions))?
+            .map_err(Into::into)
+    }
+
+    /// Fetches from `partitions` again, as Kafka's [`resume`] does.
+    ///
+    /// [`resume`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L964-L974
+    pub fn resume(&self, partitions: impl IntoIterator<Item = Partition>) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.resume(partitions))?
+            .map_err(Into::into)
+    }
+
+    /// Returns the assigned partitions that the application paused.
+    pub fn paused(&self) -> Result<BTreeSet<Partition>, Error> {
+        self.ensure_open()?;
+        self.shared.update(|state| state.consumer.paused())
+    }
+
+    /// Returns the partitions that the consumer owns.
+    pub fn assignment(&self) -> Result<BTreeSet<Partition>, Error> {
+        self.ensure_open()?;
+        self.shared.update(|state| state.consumer.assignment())
+    }
+
+    /// Returns the topics of the subscription, and none under a manual assignment.
+    pub fn subscription(&self) -> Result<BTreeSet<String>, Error> {
+        self.ensure_open()?;
+        self.shared.update(|state| state.consumer.subscription())
+    }
+
+    /// Asks the group to rebalance, with `reason` as the reason that the consumer sends, as
+    /// Kafka's [`enforceRebalance`] does. The consumer rejoins at once, and the listener runs
+    /// inside [`Consumer::poll`].
+    ///
+    /// [`enforceRebalance`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1078-L1093
+    pub fn enforce_rebalance(&self, reason: Option<String>) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.shared
+            .call(|state| state.consumer.enforce_rebalance(reason))?
+            .map_err(Into::into)
+    }
+
+    /// Closes the consumer, as Kafka's [`close`] does: it commits what the application
+    /// consumed when auto-commit is on, runs the rebalance listener for the partitions that it
+    /// gives up, and leaves its group. A listener can still commit, as in Kafka.
+    ///
+    /// The close waits at most the shorter of `timeout` and `request.timeout.ms`, and then
+    /// stops the driver, whatever is still in flight. A second call does nothing.
+    ///
+    /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1101-L1171
+    pub async fn close(&self, timeout: Duration) -> Result<(), Error> {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+
+        let deadline = later(Instant::now(), timeout.min(self.request_timeout));
+        let closing = self.close_within(deadline).await;
+
+        // Kafka marks the consumer closed also when its close fails.
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+
+        let driver = self
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let stopped = match driver {
+            Some(driver) => match driver.await {
+                Ok(Ok(())) => Ok(()),
+                outcome => Err(self.stop_error(outcome)),
+            },
+            None => Ok(()),
+        };
+
+        closing.and(stopped)
+    }
+
+    async fn close_within(&self, deadline: Instant) -> Result<(), Error> {
+        let _polling = self.enter()?;
+        self.ensure_running().await?;
+        self.shared
+            .call(|state| state.consumer.close(Instant::now().into_std()))?;
+
+        loop {
+            self.run_rebalances().await?;
+
+            let seen = self.shared.changes.seen();
+            let closed = self
+                .shared
+                .update(|state| state.consumer.is_closed() && state.in_flight == 0)?;
+            if closed || Instant::now() >= deadline {
+                return Ok(());
+            }
+
+            self.wait(seen, deadline).await?;
+        }
+    }
+
+    /// Returns the next step of a poll: an error that the consumer raises, the first rebalance
+    /// event that the application has not completed, the records that the consumer fetched,
+    /// or nothing yet.
+    fn step(&self) -> Result<PollStep, Error> {
+        self.ensure_open()?;
+        let seen = self.shared.changes.seen();
+        let now = Instant::now().into_std();
+
+        self.shared.call(|state| {
+            if let Some(refusal) = state.refusal() {
+                return Err(refusal);
+            }
+
+            if let Some(event) = state.rebalance.front().and_then(RebalanceEvent::of) {
+                return Ok(PollStep::Rebalance(event));
+            }
+
+            if let Some(deferred) = state.deferred.take() {
+                return Err(deferred);
+            }
+
+            let records = state.consumer.poll(now)?;
+            if !records.is_empty() {
+                return Ok(PollStep::Records(records));
+            }
+
+            Ok(match state.rebalance.front().and_then(RebalanceEvent::of) {
+                Some(event) => PollStep::Rebalance(event),
+                None => PollStep::WouldBlock(Wait {
+                    seen,
+                    wake_at: state.consumer.next_auto_commit(),
+                }),
+            })
+        })?
+    }
+
+    /// Takes the first rebalance event, which the listener has handled, and tells the consumer
+    /// when it gave up partitions.
+    fn finish_rebalance(&self) -> Result<(), Error> {
+        self.shared.call(|state| {
+            let revoked = matches!(
+                state.rebalance.pop_front(),
+                Some(ConsumerEvent::PartitionsRevoked(_) | ConsumerEvent::PartitionsLost(_))
+            );
+            if revoked {
+                state
+                    .consumer
+                    .revocation_complete(Instant::now().into_std());
+            }
+        })
+    }
+
+    /// Passes each rebalance event to the listener, in order, and completes it.
+    async fn run_rebalances(&self) -> Result<(), Error> {
+        while let Some(event) = self
+            .shared
+            .update(|state| state.rebalance.front().and_then(RebalanceEvent::of))?
+        {
+            self.run_listener(&event).await;
+            self.finish_rebalance()?;
+        }
+        Ok(())
+    }
+
+    async fn run_listener(&self, event: &RebalanceEvent) {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(listener) = listener else {
+            return;
+        };
+
+        match event {
+            RebalanceEvent::Revoked(partitions) => {
+                listener.on_partitions_revoked(self, partitions).await
+            }
+            RebalanceEvent::Assigned(partitions) => {
+                listener.on_partitions_assigned(self, partitions).await
+            }
+            RebalanceEvent::Lost(partitions) => listener.on_partitions_lost(self, partitions).await,
+        }
+    }
+
+    /// Marks the consumer as polled, or fails when another call polls it.
+    fn enter(&self) -> Result<Polling<'_>, Error> {
+        if self.polling.swap(true, Ordering::AcqRel) {
+            Err(Error::ConcurrentPoll)
+        } else {
+            Ok(Polling(&self.polling))
+        }
+    }
+
+    /// Waits until the driver changes the consumer after the change `seen`, or until
+    /// `wake_at`.
+    async fn wait(&self, seen: u64, wake_at: Instant) -> Result<(), Error> {
+        tokio::select! {
+            () = self.shared.changes.changed_after(seen) => Ok(()),
+            () = sleep_until(wake_at) => Ok(()),
+            () = self.shared.stopped.cancelled() => self.ensure_running().await,
+        }
+    }
+
+    /// Returns the outcome that `receiver` gets, or an error when the driver stopped first or
+    /// a connection refused its TLS handshake or login.
+    async fn outcome<T>(&self, mut receiver: oneshot::Receiver<T>) -> Result<T, Error> {
+        loop {
+            let seen = self.shared.changes.seen();
+            if let Some(refusal) = self.shared.update(|state| state.refusal())? {
+                return Err(refusal);
+            }
+
+            tokio::select! {
+                outcome = &mut receiver => {
+                    return match outcome {
+                        Ok(outcome) => Ok(outcome),
+                        Err(_) => Err(self.ensure_running().await.err().unwrap_or_else(|| {
+                            Error::ConsumerStopped("the driver stopped".into())
+                        })),
+                    };
+                }
+                () = self.shared.changes.changed_after(seen) => {}
+            }
+        }
+    }
+
+    fn ensure_open(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            Err(closed())
+        } else if self.shared.stopped.is_cancelled() {
+            Err(Error::ConsumerStopped(self.stop_reason()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn stop_reason(&self) -> String {
+        self.shared
+            .update(|state| state.stop_reason.clone())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "the driver stopped".into())
+    }
+
+    /// Returns `Ok` while the consumer is open and its driver runs, and otherwise why the
+    /// driver stopped, with its panic message when it panicked.
+    async fn ensure_running(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+
+        if !self.shared.stopped.is_cancelled() {
+            return Ok(());
+        }
+
+        let driver = self
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match driver {
+            Some(driver) => Err(self.stop_error(driver.await)),
+            None => Err(Error::ConsumerStopped(self.stop_reason())),
+        }
+    }
+
+    /// Returns the error for a driver that stopped with `outcome`.
+    fn stop_error(&self, outcome: Result<Result<(), Error>, tokio::task::JoinError>) -> Error {
+        match outcome {
+            Ok(Ok(())) => Error::ConsumerStopped(self.stop_reason()),
+            Ok(Err(error)) => Error::ConsumerStopped(format!("the driver stopped: {error}")),
+            Err(error) if error.is_panic() => {
+                let panic = error.into_panic();
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|message| (*message).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic without a message".into());
+                Error::ConsumerStopped(format!("the driver panicked: {message}"))
+            }
+            Err(error) => Error::ConsumerStopped(format!("the driver stopped: {error}")),
+        }
+    }
+}
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(driver) = self
+            .driver
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            driver.abort();
+        }
+    }
+}
+
+/// Returns Kafka's `IllegalStateException` for a call after `close`.
+fn closed() -> Error {
+    nisshi_sans_io::Error::from(ConsumerError::Closed).into()
+}
+
+/// The outcome of a commit of [`Consumer::commit_async`].
+#[derive(Debug)]
+pub struct CommitFuture {
+    receiver: oneshot::Receiver<Result<(), Error>>,
+}
+
+impl Future for CommitFuture {
+    type Output = Result<(), Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.receiver).poll(cx).map(|outcome| {
+            outcome.unwrap_or_else(|_| {
+                Err(Error::ConsumerStopped(
+                    "the driver stopped before the commit ended".into(),
+                ))
+            })
+        })
     }
 }

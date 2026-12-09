@@ -25,6 +25,8 @@ pub mod auto_create_topics;
 pub mod cg;
 pub mod cg_latency;
 pub mod classic_group_member;
+pub mod client_consumer;
+pub mod client_consumer_listener;
 pub mod connection_drain;
 pub mod create_topics;
 pub mod create_topics_validate_only;

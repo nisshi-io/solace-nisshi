@@ -72,7 +72,7 @@ pub struct OutboundRequest {
 /// The driver connects to a broker that a response named with the security protocol and the
 /// SASL settings of the bootstrap brokers, and checks the TLS host name against `host`. A
 /// Metadata response can name any number of brokers, so the driver caps its connections, and
-/// caps the size of a response frame at about `fetch.max.bytes`.
+/// caps the size of a response frame.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Destination {

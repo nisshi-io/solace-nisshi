@@ -199,6 +199,8 @@ const FAULTY_ENGINE: &[&str] = &[
 const NO_SHARED_CASE: &[&str] = &[
     "cg_latency",
     "classic_group_member",
+    "client_consumer",
+    "client_consumer_listener",
     "produce_acks_zero",
     "storage_create_acls",
     "storage_delete_acls",

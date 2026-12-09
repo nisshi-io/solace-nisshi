@@ -89,6 +89,14 @@ know about the connection, such as whether the client has authenticated. The bag
 the connection, not just one request. Handlers get their dependencies, such as the storage handle
 or the group coordinator, as struct fields rather than through the bag.
 
+`nisshi_client::Consumer` is the exception on the client side. It drives the sans-io
+`ClassicConsumer` from a task of its own, and keeps one connection per broker, and one per group
+coordinator, that sends its requests in order. The pooled `Client` shares its connections
+between callers and picks the highest API version for each request, which a consumer can't use:
+the consumer must cap the version of some requests, keep a coordinator's requests apart from a
+long fetch, and report each failure to the sans-io consumer. Both open a connection, log in and
+read a response frame through the same code.
+
 ## Storage
 
 `Storage` (in `nisshi-storage`) is the trait every engine implements: produce, fetch, offsets,

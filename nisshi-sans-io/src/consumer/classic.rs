@@ -705,7 +705,8 @@ impl ClassicConsumer {
     /// The commit retries for at most the close timeout: the shorter of the member's close
     /// timeout and the request timeout. A failed commit does not stop the close. After the
     /// call, [`ClassicConsumer::next_request`] returns only the requests of the commits and of
-    /// leaving the group, and every other call fails.
+    /// leaving the group, and every other call fails, except a commit before the application
+    /// completes the revocation of the close, as Kafka's listener commits in `close`.
     ///
     /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1128-L1171
     pub fn close(&mut self, now: Instant) {
@@ -952,7 +953,12 @@ impl ClassicConsumer {
 
 impl ClassicConsumer {
     fn ensure_can_commit(&self) -> Result<(), Error> {
-        self.ensure_open()?;
+        // Kafka's close calls the rebalance listener before it marks the consumer closed, so a
+        // listener can commit the partitions that the close gives up. The consumer accepts a
+        // commit after `close` until the application completes that revocation.
+        if !(self.closed && !self.revoking.is_empty()) {
+            self.ensure_open()?;
+        }
 
         if self.member.is_none() {
             Err(ConsumerError::NoGroupId.into())
