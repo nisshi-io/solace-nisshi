@@ -27,7 +27,7 @@ use crate::{
     sync_group_request::SyncGroupRequestAssignment,
 };
 
-use super::Topition;
+use super::{MemberOrder, Topition};
 
 #[derive(Clone, Default, Eq, Hash, Debug, Ord, PartialEq, PartialOrd)]
 pub struct RoundRobinAssignor;
@@ -40,7 +40,7 @@ impl ConsumerAssignor for RoundRobinAssignor {
         metadata: &MetadataResponse,
     ) -> Result<Vec<SyncGroupRequestAssignment>, Error> {
         let mut sorted: Vec<&JoinGroupResponseMember> = members.iter().collect();
-        sorted.sort_by_key(|m| m.member_id.as_str());
+        sorted.sort_by_key(|member| MemberOrder::of(member));
 
         let member_subs: Vec<BTreeSet<String>> = sorted
             .iter()

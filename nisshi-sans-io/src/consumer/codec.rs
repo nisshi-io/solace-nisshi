@@ -45,9 +45,16 @@ impl From<MemberMetadata> for super::MemberMetadata {
     }
 }
 
-impl From<super::MemberMetadata> for MemberMetadata {
-    fn from(value: super::MemberMetadata) -> Self {
-        Self(match value.version {
+/// Kafka writes a subscription of a version above the highest one it knows as that highest
+/// version, and rejects a negative version, as [`ConsumerProtocol.checkSubscriptionVersion`]
+/// does.
+///
+/// [`ConsumerProtocol.checkSubscriptionVersion`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerProtocol.java#L215-L222
+impl TryFrom<super::MemberMetadata> for MemberMetadata {
+    type Error = crate::Error;
+
+    fn try_from(value: super::MemberMetadata) -> Result<Self, Self::Error> {
+        Ok(Self(match value.version {
             0 => ConsumerProtocolSubscription::V0(ConsumerProtocolSubscriptionV0 {
                 topics: value.subscription.topics.into(),
                 user_data: value.subscription.user_data.into(),
@@ -74,7 +81,7 @@ impl From<super::MemberMetadata> for MemberMetadata {
                 generation_id: value.subscription.generation_id.unwrap_or(-1),
             }),
 
-            3 => ConsumerProtocolSubscription::V3(ConsumerProtocolSubscriptionV3 {
+            3.. => ConsumerProtocolSubscription::V3(ConsumerProtocolSubscriptionV3 {
                 topics: value.subscription.topics.into(),
                 user_data: value.subscription.user_data.into(),
                 owned_partitions: value
@@ -86,8 +93,12 @@ impl From<super::MemberMetadata> for MemberMetadata {
                 rack_id: value.subscription.rack_id.into(),
             }),
 
-            version => todo!("{version}"),
-        })
+            version => {
+                return Err(crate::Error::Message(format!(
+                    "unsupported consumer protocol subscription version: {version}"
+                )));
+            }
+        }))
     }
 }
 
@@ -128,7 +139,9 @@ impl<'de> Deserialize<'de> for MemberMetadata {
                                 .and_then(|version| version.ok_or_else(|| de::Error::custom("v2")))
                                 .map(ConsumerProtocolSubscription::V2),
 
-                            3 => seq
+                            // Kafka reads a version above the highest one it knows as
+                            // that version, and ignores the fields that a later version adds.
+                            3.. => seq
                                 .next_element::<ConsumerProtocolSubscriptionV3>()
                                 .and_then(|version| version.ok_or_else(|| de::Error::custom("v3")))
                                 .map(ConsumerProtocolSubscription::V3),
@@ -438,28 +451,29 @@ where
                     .ok_or_else(|| <A::Error as de::Error>::custom("length"))
                     .inspect(|length| debug!("length: {length}"))
                     .and_then(|length| {
-                        if length > 1024 {
-                            Err(<A::Error as de::Error>::custom(format!(
-                                "consumer maximum array length: {}",
-                                length
-                            )))
-                        } else {
-                            (0..length).try_fold(
-                                Vec::with_capacity(length.try_into().map_err(|e| {
-                                    <A::Error as de::Error>::custom(format!(
-                                        "length: {length}, caused: {e:?}"
-                                    ))
-                                })?),
-                                |mut acc, _| {
-                                    seq.next_element::<T>()?
-                                        .ok_or_else(|| <A::Error as de::Error>::custom("item"))
-                                        .map(|t| {
-                                            acc.push(t);
-                                            acc
-                                        })
-                                },
-                            )
-                        }
+                        let length = usize::try_from(length).map_err(|e| {
+                            <A::Error as de::Error>::custom(format!(
+                                "length: {length}, caused: {e:?}"
+                            ))
+                        })?;
+
+                        // The sender chooses the length, so the vector starts at most this
+                        // large and grows as elements arrive. Each element takes at least one
+                        // byte, so a length beyond the message fails at its end, and the
+                        // message size bounds the vector. Kafka limits only the message size.
+                        const INITIAL_CAPACITY: usize = 1024;
+
+                        (0..length).try_fold(
+                            Vec::with_capacity(length.min(INITIAL_CAPACITY)),
+                            |mut acc, _| {
+                                seq.next_element::<T>()?
+                                    .ok_or_else(|| <A::Error as de::Error>::custom("item"))
+                                    .map(|t| {
+                                        acc.push(t);
+                                        acc
+                                    })
+                            },
+                        )
                     })
                     .map(Sequence)
             }
