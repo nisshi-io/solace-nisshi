@@ -38,12 +38,12 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 /// The API key of each request that reached the origin, in arrival order.
-type Received = Arc<Mutex<Vec<i16>>>;
+pub(crate) type Received = Arc<Mutex<Vec<i16>>>;
 
 /// Runs an origin that records the API key of each request it receives. It answers
 /// SaslHandshake and SaslAuthenticate with success, so a forwarded SASL request also
 /// shows up as a wrong error code at the client.
-async fn origin(
+pub(crate) async fn origin(
     listener: TcpListener,
     received: Received,
     cancellation: CancellationToken,
@@ -140,7 +140,7 @@ async fn proxy_with_origin(
 }
 
 /// Sends one request to the proxy on a new connection, and returns the response.
-async fn send(
+pub(crate) async fn send(
     proxy_addr: SocketAddr,
     api_key: i16,
     api_version: i16,
