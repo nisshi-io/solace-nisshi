@@ -35,13 +35,13 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  # A security advisory or a yanked version in a lockfile stops the release. In
-  # dependencies.yml the same check only warns on pull requests, in the merge
-  # queue and on main, so this job is where a finding blocks. It needs no other
-  # job, and `ci` and `release-readiness` wait for it, so a tag with a finding
-  # builds nothing and is not scanned.
+  # A security advisory or a yanked version in a lockfile of the tagged commit
+  # stops the release. It needs no other job, and `ci` and `release-readiness`
+  # wait for it, so a tag with a finding builds nothing and is not scanned.
   advisories:
     uses: ./.github/workflows/cargo-deny-advisories.yml
+    with:
+      ref: ${{ github.sha }}
 
   ci:
     needs: [advisories]

@@ -31,6 +31,15 @@ chmod +x "$WORK/bin/cargo-deny"
 YANKED='error[yanked]: detected yanked crate (try `cargo update -p serde`)
    ┌─ Cargo.lock:1:1
 '
+VULNERABILITY='error[vulnerability]: Parsing Value from untrusted input can overflow stack
+   ┌─ Cargo.lock:2:1
+   │
+ 2 │ serde_json 1.0.140 registry+https://github.com/rust-lang/crates.io-index
+   │ ━━━━━━━━━━━━━━━━━━ security vulnerability detected
+   │
+   ├ ID: RUSTSEC-2026-0659
+   ├ Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0659
+'
 NO_DATABASE='2026-12-09 20:40:13 [ERROR] failed to fetch advisory database https://github.com/RustSec/advisory-db
 fatal: unable to access the advisory database
 '
@@ -69,7 +78,7 @@ FAKE_STATUS=0 FAKE_OUTPUT='advisories ok
 ' run warn Cargo.toml
 check "warn, clean: exits 0" '[ "$status" -eq 0 ]'
 check "warn, clean: no annotation" '! grep -q "^::" "$WORK/out"'
-check "warn, clean: the summary names the lockfile" 'grep -qF "\`Cargo.toml\`: no advisory, yanked version or unmaintained crate." "$WORK/summary"'
+check "warn, clean: the summary names the lockfile" 'grep -qF "\`Cargo.toml\`: cargo-deny reported no finding." "$WORK/summary"'
 check "warn, clean: the log keeps cargo-deny's output" 'grep -qF "advisories ok" "$WORK/out"'
 
 FAKE_STATUS=1 FAKE_OUTPUT=$YANKED run warn fuzz/Cargo.toml
@@ -77,7 +86,7 @@ check "warn, yanked: exits 0" '[ "$status" -eq 0 ]'
 check "warn, yanked: a warning annotation names the lockfile" 'grep -qF "::warning title=cargo-deny advisories::fuzz/Cargo.toml: cargo-deny exited 1." "$WORK/out"'
 check "warn, yanked: no error annotation" '! grep -q "^::error" "$WORK/out"'
 check "warn, yanked: the summary lists the finding" 'grep -qF "error[yanked]: detected yanked crate" "$WORK/summary"'
-check "warn, yanked: the summary says a release stops on it" 'grep -qF "a release tag runs the same check and stops on it" "$WORK/summary"'
+check "warn, yanked: the summary says a release stops on it" 'grep -qF "a release runs the same check and stops on it" "$WORK/summary"'
 
 # cargo-deny prints each crate's inclusion graph after the finding, so the
 # finding is often far above the last line of the output.
@@ -91,7 +100,14 @@ FAKE_STATUS=1 FAKE_OUTPUT=$YANKED run strict Cargo.toml
 check "strict, yanked: exits 1" '[ "$status" -eq 1 ]'
 check "strict, yanked: an error annotation names the lockfile" 'grep -qF "::error title=cargo-deny advisories::Cargo.toml: cargo-deny exited 1." "$WORK/out"'
 check "strict, yanked: the summary lists the finding" 'grep -qF "error[yanked]: detected yanked crate" "$WORK/summary"'
-check "strict, yanked: the summary says the release stops" 'grep -qF "so the release stops here" "$WORK/summary"'
+check "strict, yanked: the summary says the run fails" 'grep -qF "so this run fails" "$WORK/summary"'
+
+# `ignore` in deny.toml takes the advisory ID, which cargo-deny prints below the
+# finding's first line.
+FAKE_STATUS=1 FAKE_OUTPUT=$VULNERABILITY run warn Cargo.toml
+check "warn, vulnerability: the summary lists the finding" 'grep -qF "error[vulnerability]: Parsing Value" "$WORK/summary"'
+check "warn, vulnerability: the summary gives the advisory ID" 'grep -qF "ID: RUSTSEC-2026-0659" "$WORK/summary"'
+check "warn, vulnerability: the summary leaves out the lockfile lines" '! grep -qF "serde_json 1.0.140" "$WORK/summary"'
 
 FAKE_STATUS=0 FAKE_OUTPUT='advisories ok
 ' run strict Cargo.toml
@@ -129,14 +145,18 @@ fuzz/Cargo.toml
 --locked
 check
 advisories
+--deny
+index-failure
 --warn
 unmaintained'
 check "warn mode passes the check's arguments" '[ "$warn_args" = "$want_args" ]'
 check "strict mode passes the same arguments" '[ "$strict_args" = "$want_args" ]'
 
 FAKE_STATUS=0 run warn Cargo.toml
-check "no extra argument: the check runs only advisories" '[ "$(tail -n 2 "$WORK/args")" = "check
-advisories" ]'
+check "no extra argument: the check runs only advisories, with a failed index query as a finding" '[ "$(tail -n 4 "$WORK/args")" = "check
+advisories
+--deny
+index-failure" ]'
 
 run warning Cargo.toml
 check "an unknown mode exits 2" '[ "$status" -eq 2 ]'

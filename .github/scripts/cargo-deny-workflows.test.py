@@ -11,6 +11,8 @@ Usage: python3 -I .github/scripts/cargo-deny-workflows.test.py
 
 import pathlib
 import re
+import subprocess
+import textwrap
 import unittest
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[1] / "workflows"
@@ -19,8 +21,10 @@ RELEASE = (WORKFLOWS / "release.yml").read_text()
 STRICT = (WORKFLOWS / "cargo-deny-advisories.yml").read_text()
 LINT = (WORKFLOWS / "workflow-lint.yml").read_text()
 
+BLOCKING_COMMAND = "cargo-deny --all-features --locked check bans licenses sources"
 NOT_CANCELLED = "if: ${{ !cancelled() }}"
 ADVISORIES_SUCCESS = "needs.advisories.result == 'success'"
+STATUS_FUNCTION = re.compile(r"\b(always|cancelled|failure|success)\(")
 
 
 def jobs(workflow):
@@ -30,6 +34,11 @@ def jobs(workflow):
     return dict(zip(parts[1::2], parts[2::2]))
 
 
+def job_keys(job):
+    """Returns the job's own lines, before its steps."""
+    return job.split("\n    steps:\n", 1)[0]
+
+
 def steps(job):
     """Returns each step's text, from the `- ` items under the job's `steps:`, without the comment lines."""
     body = job.split("\n    steps:\n", 1)[1]
@@ -37,9 +46,24 @@ def steps(job):
     return re.split(r"^      - ", body, flags=re.MULTILINE)[1:]
 
 
-def run_command(step):
-    found = re.search(r"^(?:        )?run: (.+)$", step, flags=re.MULTILINE)
-    return found.group(1) if found else None
+def run_block(step):
+    """Returns the step's `run:` value. A literal block keeps its lines, and a folded block becomes one line."""
+    lines = step.splitlines()
+    for index, line in enumerate(lines):
+        found = re.match(r"^(?:        )?run: (.*)$", line)
+        if not found:
+            continue
+        value = found.group(1)
+        if value not in (">", ">-", "|", "|-"):
+            return value
+        block = []
+        for following in lines[index + 1 :]:
+            if following.strip() and not following.startswith("          "):
+                break
+            block.append(following)
+        text = textwrap.dedent("\n".join(block)).strip("\n")
+        return " ".join(text.split()) if value.startswith(">") else text
+    return None
 
 
 def uses(step):
@@ -48,33 +72,52 @@ def uses(step):
 
 
 def needs(job):
-    found = re.search(r"^    needs: \[([^\]]*)\]$", job, flags=re.MULTILINE)
-    return {name.strip() for name in found.group(1).split(",")} if found else set()
+    """Returns the jobs that `needs` names, in its inline list, block list or single-name form."""
+    inline = re.search(r"^    needs: \[([^\]]*)\]$", job, flags=re.MULTILINE)
+    if inline:
+        return {name.strip() for name in inline.group(1).split(",")}
+    single = re.search(r"^    needs: ([a-z][a-z0-9-]*)$", job, flags=re.MULTILINE)
+    if single:
+        return {single.group(1)}
+    block = re.search(r"^    needs:\n((?:      - [a-z][a-z0-9-]*\n)+)", job, flags=re.MULTILINE)
+    if block:
+        return {line.strip()[2:] for line in block.group(1).splitlines()}
+    return set()
+
+
+def job_condition(job):
+    """Returns the job's own `if:`, with a folded block joined into one line, or an empty string."""
+    found = re.search(r"^    if: (.*)$((?:\n      .*)*)", job_keys(job), flags=re.MULTILINE)
+    return " ".join((found.group(1) + found.group(2)).split()) if found else ""
 
 
 def cargo_deny_steps(job):
     """Returns the steps that run cargo-deny, directly or through cargo-deny-advisories.sh, in order."""
-    return [step for step in steps(job) if "cargo-deny" in (run_command(step) or "")]
+    return [step for step in steps(job) if "cargo-deny" in (run_block(step) or "")]
 
 
 def install_action(job):
     return [uses(step) for step in steps(job) if (uses(step) or "").startswith("taiki-e/install-action@")]
 
 
+def continues_on_error(step):
+    return re.search(r"^(?:        )?continue-on-error:", step, flags=re.MULTILINE) is not None
+
+
 class DependenciesCargoDenyJob(unittest.TestCase):
     job = jobs(DEPENDENCIES)["cargo-deny"]
 
     def test_bans_licenses_sources_and_the_lockfile_fail_the_job(self):
-        blocking = [step for step in cargo_deny_steps(self.job) if "continue-on-error: true" not in step]
-        commands = [run_command(step) for step in blocking if run_command(step).startswith("cargo-deny ")]
-        self.assertEqual(commands, ["cargo-deny --all-features --locked check bans licenses sources"])
+        commands = [run_block(step) for step in cargo_deny_steps(self.job)]
+        self.assertEqual([command for command in commands if command.startswith("cargo-deny ")], [BLOCKING_COMMAND])
 
-    def test_a_failed_blocking_step_fails_the_job(self):
-        header = self.job.split("\n    steps:\n", 1)[0]
-        self.assertNotIn("continue-on-error", header)
+    def test_no_cargo_deny_step_continues_on_error(self):
+        self.assertNotIn("continue-on-error", job_keys(self.job))
+        for step in cargo_deny_steps(self.job):
+            self.assertFalse(continues_on_error(step), run_block(step))
 
     def test_the_advisories_steps_only_warn_for_both_lockfiles(self):
-        commands = [run_command(step) for step in cargo_deny_steps(self.job)]
+        commands = [run_block(step) for step in cargo_deny_steps(self.job)]
         self.assertIn(".github/scripts/cargo-deny-advisories.sh warn Cargo.toml --warn unmaintained", commands)
         self.assertIn(".github/scripts/cargo-deny-advisories.sh warn fuzz/Cargo.toml --warn unmaintained", commands)
         self.assertNotIn("strict", " ".join(commands))
@@ -83,7 +126,7 @@ class DependenciesCargoDenyJob(unittest.TestCase):
         # `check` with no check name runs the advisories check too, and that step would then fail
         # on an advisory again.
         for step in cargo_deny_steps(self.job):
-            self.assertNotRegex(run_command(step), r"\bcheck( --warn unmaintained)?$")
+            self.assertNotRegex(run_block(step), r"\bcheck( --warn unmaintained)?$")
 
     def test_each_step_after_the_first_runs_after_a_failed_step(self):
         # So that one run reports the findings of every check on both lockfiles.
@@ -94,15 +137,16 @@ class DependenciesCargoDenyJob(unittest.TestCase):
 class StrictAdvisoriesWorkflow(unittest.TestCase):
     by_name = jobs(STRICT)
 
-    def test_only_another_workflow_runs_it(self):
+    def test_only_another_workflow_runs_it_and_it_names_the_commit(self):
         triggers = STRICT.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"^  ([a-z_]+):", triggers, flags=re.MULTILINE), ["workflow_call"])
+        self.assertRegex(triggers, r"\n      ref:\n(?:        #.*\n)*        required: true\n")
 
     def test_one_job_runs_the_script_in_strict_mode_for_both_lockfiles(self):
         self.assertEqual(list(self.by_name), ["strict"])
         job_steps = cargo_deny_steps(self.by_name["strict"])
         self.assertEqual(
-            [run_command(step) for step in job_steps],
+            [run_block(step) for step in job_steps],
             [
                 ".github/scripts/cargo-deny-advisories.sh strict Cargo.toml --warn unmaintained",
                 ".github/scripts/cargo-deny-advisories.sh strict fuzz/Cargo.toml --warn unmaintained",
@@ -113,8 +157,22 @@ class StrictAdvisoriesWorkflow(unittest.TestCase):
     def test_a_finding_fails_the_job(self):
         self.assertNotIn("continue-on-error", self.by_name["strict"])
 
+    def test_the_job_refuses_a_ref_that_can_move_before_it_checks_out(self):
+        job_steps = steps(self.by_name["strict"])
+        self.assertTrue((uses(job_steps[1]) or "").startswith("actions/checkout@"))
+        check = run_block(job_steps[0])
+        for ref, want in [
+            ("0123456789abcdef0123456789abcdef01234567", 0),
+            ("refs/tags/v1.2.3", 0),
+            ("main", 1),
+            ("refs/heads/main", 1),
+            ("0123456", 1),
+            ("", 1),
+        ]:
+            result = subprocess.run(["bash", "-c", check], env={"REF": ref}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, want, ref)
+
     def test_the_job_checks_out_the_commit_that_the_caller_names(self):
-        # A release that is a dispatch checks a commit that is not the run's own.
         checkout = [step for step in steps(self.by_name["strict"]) if (uses(step) or "").startswith("actions/checkout@")]
         self.assertEqual(len(checkout), 1)
         self.assertIn("ref: ${{ inputs.ref }}", checkout[0])
@@ -133,19 +191,23 @@ class StrictAdvisoriesWorkflow(unittest.TestCase):
 class ReleaseWorkflow(unittest.TestCase):
     by_name = jobs(RELEASE)
 
-    def test_the_advisories_job_calls_the_strict_workflow(self):
-        self.assertRegex(self.by_name["advisories"], r"(?m)^    uses: \./\.github/workflows/cargo-deny-advisories\.yml$")
+    def test_the_advisories_job_calls_the_strict_workflow_on_the_tagged_commit(self):
+        advisories = self.by_name["advisories"]
+        self.assertRegex(advisories, r"(?m)^    uses: \./\.github/workflows/cargo-deny-advisories\.yml$")
+        self.assertIn("\n    with:\n      ref: ${{ github.sha }}\n", advisories)
 
     def test_the_advisories_job_starts_at_once_and_the_build_the_scan_and_the_publish_wait_for_it(self):
         self.assertEqual(needs(self.by_name["advisories"]), set())
         for name in ("ci", "release-readiness", "override", "publish-image"):
             self.assertIn("advisories", needs(self.by_name[name]), name)
 
-    def test_neither_the_override_nor_the_publish_runs_after_a_finding(self):
-        # Both jobs run on `!cancelled()`, so a failed job in `needs` stops them only through
-        # their `if`.
+    def test_no_job_that_waits_for_advisories_runs_after_it_fails(self):
+        # A status function in a job's `if` replaces the rule that every job in `needs` passed. The
+        # override and the publish use one, so their `if` must check advisories itself.
+        for name in ("ci", "release-readiness"):
+            self.assertNotRegex(job_condition(self.by_name[name]), STATUS_FUNCTION, name)
         for name in ("override", "publish-image"):
-            self.assertIn(ADVISORIES_SUCCESS, self.by_name[name], name)
+            self.assertIn(ADVISORIES_SUCCESS, job_condition(self.by_name[name]), name)
 
     def test_the_advisories_job_holds_no_permission_of_its_own(self):
         self.assertNotIn("permissions:", self.by_name["advisories"])
@@ -155,7 +217,7 @@ class WorkflowLint(unittest.TestCase):
     def test_every_pull_request_runs_both_tests(self):
         # A pull request rarely has a finding, and only a release runs strict mode, so these tests
         # are the only run of either failure path before a release depends on it.
-        commands = [run_command(step) for step in steps(jobs(LINT)["actionlint"])]
+        commands = [run_block(step) for step in steps(jobs(LINT)["actionlint"])]
         self.assertIn("bash .github/scripts/cargo-deny-advisories.test.sh", commands)
         self.assertIn("python3 -I .github/scripts/cargo-deny-workflows.test.py", commands)
 

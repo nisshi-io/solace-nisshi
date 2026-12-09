@@ -10,11 +10,6 @@ all-features = true
 no-default-features = false
 
 [advisories]
-# The advisories check warns on pull requests, in the merge queue and on main,
-# and fails a release. The RustSec database and crates.io yanks change
-# upstream, so a failure in every CI run would block every pull request at
-# once.
-#
 # A yanked version in Cargo.lock is a finding, like an advisory, because its
 # author pulled it, often for a bug or a security fix. To release while the
 # replacement lands, add the version to `ignore` below as

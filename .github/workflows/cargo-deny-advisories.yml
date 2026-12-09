@@ -1,23 +1,22 @@
 ---
 name: cargo-deny advisories
 
-# The advisories check in strict mode, on Cargo.lock and on fuzz/Cargo.lock: a
-# security advisory or a yanked version fails the job. A release calls this
-# workflow before it creates a tag or publishes, so that it does not ship a
-# finding. It is a workflow of its own, so that a release that is a tag push
-# and a release that is a dispatch call the same job. dependencies.yml runs the
-# same script in warn mode, so that an advisory against a crate that main
-# already holds does not fail every pull request. `--warn unmaintained` keeps an
-# unmaintained crate a warning in both.
+# The advisories check in strict mode, on Cargo.lock and on fuzz/Cargo.lock of
+# one commit: a security advisory or a yanked version fails the job, and
+# `--warn unmaintained` keeps an unmaintained crate a warning. A release calls
+# this workflow before it creates a tag or publishes. It is a workflow of its
+# own, so that every release path calls the same job.
 on:
   workflow_call:
     inputs:
-      # The commit to check, as a SHA or a qualified ref. Empty checks the
-      # caller's own commit.
+      # The commit to check: a 40-character commit SHA, or a refs/tags/ ref.
+      # A branch is refused, because it can move between this check and the
+      # release. The script, deny.toml and rust-toolchain.toml come from this
+      # commit, so it must contain the script. The cargo-deny version comes
+      # from this file at the caller's commit.
       ref:
-        required: false
+        required: true
         type: string
-        default: ""
 permissions:
   contents: read
 jobs:
@@ -25,10 +24,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$REF" =~ ^[0-9a-f]{40}$ || "$REF" =~ ^refs/tags/. ]]; then
+            echo "::error::ref '$REF' is neither a 40-character commit SHA nor a refs/tags/ ref"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - run: echo "Checked commit $(git rev-parse HEAD)." | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
