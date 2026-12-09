@@ -760,7 +760,9 @@ impl ClassicConsumer {
     /// [`ConsumerError::Closed`].
     ///
     /// After the call, [`ClassicConsumer::next_request`] returns only the requests of the
-    /// commits and of leaving the group, and every other call fails. Once
+    /// commits and of leaving the group, and every other call fails, except a commit before
+    /// the application completes the revocation of the close, as Kafka's listener commits in
+    /// `close`. Once
     /// [`ClassicConsumer::is_closed`] holds, the application reads the events left, the
     /// outcomes of its commits and lookups, until [`ClassicConsumer::next_event`] returns
     /// `None`.
@@ -1031,7 +1033,12 @@ impl ClassicConsumer {
 
 impl ClassicConsumer {
     fn ensure_can_commit(&self) -> Result<(), Error> {
-        self.ensure_open()?;
+        // Kafka's close calls the rebalance listener before it marks the consumer closed, so a
+        // listener can commit the partitions that the close gives up. The consumer accepts a
+        // commit after `close` until the application completes that revocation.
+        if !(self.closed && !self.revoking.is_empty()) {
+            self.ensure_open()?;
+        }
 
         if self.member.is_none() {
             Err(ConsumerError::NoGroupId.into())
