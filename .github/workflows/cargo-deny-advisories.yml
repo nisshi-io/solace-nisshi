@@ -4,14 +4,15 @@ name: cargo-deny advisories
 # The advisories check in strict mode, on Cargo.lock and on fuzz/Cargo.lock of
 # one commit: a security advisory or a yanked version fails the job, and
 # `--warn unmaintained` keeps an unmaintained crate a warning. A release calls
-# this workflow before it creates a tag or publishes. It is a workflow of its
-# own, so that every release path calls the same job.
+# this workflow before it publishes. It is a workflow of its own, so that every
+# release path calls the same job.
 on:
   workflow_call:
     inputs:
       # The commit to check: a 40-character commit SHA, or a refs/tags/ ref.
-      # A branch is refused, because it can move between this check and the
-      # release. The script, deny.toml and rust-toolchain.toml come from this
+      # A branch is refused, because every merge moves it, so it can name
+      # another commit by the time of the release. A ruleset controls who can
+      # create or move a `v*` tag. The script, deny.toml and rust-toolchain.toml come from this
       # commit, so it must contain the script. The cargo-deny version comes
       # from this file at the caller's commit.
       ref:

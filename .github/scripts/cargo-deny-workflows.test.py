@@ -23,6 +23,9 @@ LINT = (WORKFLOWS / "workflow-lint.yml").read_text()
 
 BLOCKING_COMMAND = "cargo-deny --all-features --locked check bans licenses sources"
 NOT_CANCELLED = "if: ${{ !cancelled() }}"
+# The only `if` that a cargo-deny step may have: it runs the step after a failed step. Any other
+# condition can skip a check that must block, or skip a lockfile.
+ALLOWED_STEP_CONDITIONS = ("", "${{ !cancelled() }}")
 ADVISORIES_SUCCESS = "needs.advisories.result == 'success'"
 STATUS_FUNCTION = re.compile(r"\b(always|cancelled|failure|success)\(")
 
@@ -100,6 +103,11 @@ def install_action(job):
     return [uses(step) for step in steps(job) if (uses(step) or "").startswith("taiki-e/install-action@")]
 
 
+def step_condition(step):
+    found = re.search(r"^(?:        )?if: (.*)$", step, flags=re.MULTILINE)
+    return found.group(1) if found else ""
+
+
 def continues_on_error(step):
     return re.search(r"^(?:        )?continue-on-error:", step, flags=re.MULTILINE) is not None
 
@@ -133,6 +141,10 @@ class DependenciesCargoDenyJob(unittest.TestCase):
         for step in cargo_deny_steps(self.job)[1:]:
             self.assertIn(NOT_CANCELLED, step)
 
+    def test_no_cargo_deny_step_skips_on_another_condition(self):
+        for step in cargo_deny_steps(self.job):
+            self.assertIn(step_condition(step), ALLOWED_STEP_CONDITIONS, run_block(step))
+
 
 class StrictAdvisoriesWorkflow(unittest.TestCase):
     by_name = jobs(STRICT)
@@ -156,6 +168,12 @@ class StrictAdvisoriesWorkflow(unittest.TestCase):
 
     def test_a_finding_fails_the_job(self):
         self.assertNotIn("continue-on-error", self.by_name["strict"])
+
+    def test_no_step_and_not_the_job_skips_on_a_condition(self):
+        strict = self.by_name["strict"]
+        self.assertEqual(job_condition(strict), "")
+        for step in steps(strict):
+            self.assertIn(step_condition(step), ALLOWED_STEP_CONDITIONS, run_block(step) or uses(step))
 
     def test_the_job_refuses_a_ref_that_can_move_before_it_checks_out(self):
         job_steps = steps(self.by_name["strict"])
@@ -209,8 +227,9 @@ class ReleaseWorkflow(unittest.TestCase):
         for name in ("override", "publish-image"):
             self.assertIn(ADVISORIES_SUCCESS, job_condition(self.by_name[name]), name)
 
-    def test_the_advisories_job_holds_no_permission_of_its_own(self):
+    def test_the_advisories_job_holds_no_permission_of_its_own_and_always_runs(self):
         self.assertNotIn("permissions:", self.by_name["advisories"])
+        self.assertEqual(job_condition(self.by_name["advisories"]), "")
 
 
 class WorkflowLint(unittest.TestCase):

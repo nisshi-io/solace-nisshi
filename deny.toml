@@ -1,6 +1,9 @@
 # cargo-deny configuration: RustSec advisories, license compatibility, banned
 # crates, and trusted sources for the full dependency graph.
 # Run locally with: cargo deny --all-features --locked check --warn unmaintained
+# A release checks advisories with .github/scripts/cargo-deny-advisories.sh
+# strict, on Cargo.toml and fuzz/Cargo.toml with --warn unmaintained, which
+# also fails on a failed query of the registry index.
 # https://embarkstudios.github.io/cargo-deny/
 
 # Matches the `--all-features` flag CI passes, so a local `cargo deny check`

@@ -20,6 +20,7 @@
 #
 # Run the self-test:  .github/scripts/cargo-deny-advisories.test.sh
 #
+# shellcheck disable=SC2016 # the backticks are Markdown, not commands
 set -euo pipefail
 
 usage() {

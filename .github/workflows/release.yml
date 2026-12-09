@@ -4,10 +4,13 @@ name: release
 # test, then publishes in order: the version tags on the image, the archives
 # on the GitHub release, then the crates. Each step needs the one before, and
 # the first needs `advisories`, `ci`, `on-main`, `release-tag` and
-# `release-readiness` (the Guardian scan of the tag), so a known advisory or a
-# yanked version in a lockfile, a red run or a Guardian block publishes
-# nothing. A check that must also pass before a release goes in
-# publish-image's `needs`. This workflow creates the GitHub release without a
+# `release-readiness` (the Guardian scan of the tag), so a known advisory, a
+# yanked version or a stale lockfile, a red run or a Guardian block publishes
+# nothing. A check that must also pass before a release goes in the `needs` of
+# `override` and `publish-image`, and in their `if`, because both run on
+# `!cancelled()`. `advisories` checks once, when the run starts, so a re-run of
+# the failed jobs, or an override approved days later, keeps its verdict. This
+# workflow creates the GitHub release without a
 # body. The /cut-release skill drafts the body from CHANGELOG.md after the run
 # and sets it with `gh release edit`.
 #
