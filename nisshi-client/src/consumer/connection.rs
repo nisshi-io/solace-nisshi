@@ -24,9 +24,12 @@
 
 use std::{collections::BTreeMap, fmt, ops::RangeInclusive, time::Duration};
 
+use bytes::Bytes;
+
 use deadpool::managed::Manager as _;
 use nisshi_sans_io::{
-    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, Frame, Header, RootMessageMeta,
+    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, ErrorCode, Frame, Header,
+    RootMessageMeta,
     consumer::request::{Destination, RequestFailure},
 };
 use tokio::{
@@ -505,33 +508,79 @@ fn request_version(
     (highest >= lowest).then_some(highest)
 }
 
-/// Asks the broker of `connection` for the versions of its APIs, with version 0 of
-/// ApiVersions, which every broker answers.
+/// Asks the broker of `connection` for the versions of its APIs, as Kafka's
+/// [`NetworkClient`] does: with the newest version of ApiVersions that the client knows, and
+/// again with the broker's newest version when the broker answers `UNSUPPORTED_VERSION`.
+///
+/// [`NetworkClient`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/NetworkClient.java#L974-L996
 async fn api_versions(
     connection: &mut Connection,
     client_id: &str,
 ) -> Result<BTreeMap<i16, RangeInclusive<i16>>, Error> {
-    let request = ApiVersionsRequest::default()
-        .client_software_name(Some(env!("CARGO_PKG_NAME").into()))
-        .client_software_version(Some(env!("CARGO_PKG_VERSION").into()));
+    let newest = RootMessageMeta::messages()
+        .requests()
+        .get(&ApiVersionsRequest::KEY)
+        .map_or(0, |meta| meta.version.valid.end);
 
-    let body = exchange(
-        connection,
-        client_id,
-        ApiVersionsRequest::KEY,
-        0,
-        request.into(),
-        PRE_AUTHENTICATION_RESPONSE_BYTES,
-    )
-    .await?;
+    let mut response = api_versions_at(connection, client_id, newest).await?;
 
-    let response = ApiVersionsResponse::try_from(body)?;
+    if response.error_code == i16::from(ErrorCode::UnsupportedVersion) {
+        let broker_newest = response
+            .api_keys
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|api| api.api_key == ApiVersionsRequest::KEY)
+            .map_or(0, |api| api.max_version)
+            .clamp(0, newest);
+        response = api_versions_at(connection, client_id, broker_newest).await?;
+    }
+
+    if response.error_code != i16::from(ErrorCode::None) {
+        return Err(Error::Message(format!(
+            "ApiVersions failed with error code {}",
+            response.error_code
+        )));
+    }
+
     Ok(response
         .api_keys
         .unwrap_or_default()
         .into_iter()
         .map(|api| (api.api_key, api.min_version..=api.max_version))
         .collect())
+}
+
+/// Sends ApiVersions at `api_version`, with the client's software name and version, and returns
+/// the response.
+///
+/// A broker answers a version that it does not support with a response of version 0, so a
+/// response that does not decode at `api_version` is read at version 0, as Kafka's
+/// [`ApiVersionsResponse.parse`] does.
+///
+/// [`ApiVersionsResponse.parse`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/requests/ApiVersionsResponse.java#L156-L172
+async fn api_versions_at(
+    connection: &mut Connection,
+    client_id: &str,
+    api_version: i16,
+) -> Result<ApiVersionsResponse, Error> {
+    let request = ApiVersionsRequest::default()
+        .client_software_name(Some(env!("CARGO_PKG_NAME").into()))
+        .client_software_version(Some(env!("CARGO_PKG_VERSION").into()));
+
+    let (correlation_id, response) = send_and_read(
+        connection,
+        client_id,
+        ApiVersionsRequest::KEY,
+        api_version,
+        request.into(),
+        PRE_AUTHENTICATION_RESPONSE_BYTES,
+    )
+    .await?;
+
+    let frame = Frame::response_from_bytes(response.clone(), ApiVersionsRequest::KEY, api_version)
+        .or_else(|_| Frame::response_from_bytes(response, ApiVersionsRequest::KEY, 0))?;
+    ApiVersionsResponse::try_from(body_of(frame, correlation_id)?).map_err(Into::into)
 }
 
 /// Sends `body` at `api_version` on `connection`, and returns the body of its response, which
@@ -544,6 +593,31 @@ async fn exchange(
     body: Body,
     max_response_bytes: usize,
 ) -> Result<Body, Error> {
+    let (correlation_id, response) = send_and_read(
+        connection,
+        client_id,
+        api_key,
+        api_version,
+        body,
+        max_response_bytes,
+    )
+    .await?;
+    body_of(
+        Frame::response_from_bytes(response, api_key, api_version)?,
+        correlation_id,
+    )
+}
+
+/// Sends `body` at `api_version` on `connection`, and returns the request's correlation id and
+/// the bytes of the response frame, which must not be larger than `max_response_bytes`.
+async fn send_and_read(
+    connection: &mut Connection,
+    client_id: &str,
+    api_key: i16,
+    api_version: i16,
+    body: Body,
+    max_response_bytes: usize,
+) -> Result<(i32, Bytes), Error> {
     let correlation_id = connection.correlation_id;
     connection.correlation_id = correlation_id.wrapping_add(1);
 
@@ -564,8 +638,11 @@ async fn exchange(
     let response = BytesConnectionService
         .read(&mut connection.stream, max_response_bytes, &[])
         .await?;
-    let frame = Frame::response_from_bytes(response, api_key, api_version)?;
+    Ok((correlation_id, response))
+}
 
+/// Returns the body of `frame`, the response to the request of `correlation_id`.
+fn body_of(frame: Frame, correlation_id: i32) -> Result<Body, Error> {
     match frame.header {
         Header::Response {
             correlation_id: received,
