@@ -808,6 +808,11 @@ where
         Ok(Self::new(storage, GroupCoordinatorConfig::default()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> GroupCoordinatorConfig {
+        self.config
+    }
+
     /// Returns a hold on the group's notifier, for a request that waits for a change of the group.
     fn subscribe(&self, group_id: &str) -> Result<Subscription> {
         self.changes

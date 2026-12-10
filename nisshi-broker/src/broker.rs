@@ -51,6 +51,7 @@ use rsasl::config::SASLConfig;
 use rustls::ServerConfig;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
+    fmt,
     future::Future,
     io::{self, ErrorKind},
     marker::PhantomData,
@@ -390,6 +391,9 @@ where
         Self { schemas, ..self }
     }
 
+    /// Returns a [`Builder`] whose broker has a [`Controller`] as its group coordinator, whatever
+    /// the coordinator type that the call names. [`Broker::builder_with_coordinator`] starts a
+    /// builder with another coordinator.
     pub fn builder() -> PhantomBuilder {
         Builder::default()
     }
@@ -1019,7 +1023,77 @@ where
     }
 }
 
+impl<G> Broker<G, ArcDynStorage>
+where
+    G: Coordinator,
+{
+    /// Returns a [`Builder`] whose broker has the group coordinator that `coordinator` makes.
+    ///
+    /// [`Builder::build`] calls `coordinator` once, with the storage that it has just built, the
+    /// storage that the broker serves. The storage is an [`ArcDynStorage`], which does not give
+    /// back the engine's own type, so a coordinator that needs more than the [`Storage`] trait
+    /// gives takes it from the closure: the closure captures the handles that the program holds.
+    ///
+    /// The coordinator is set before any other setting, so that each setting whose type names the
+    /// coordinator, such as [`Builder::extend_routes`], is typed for it.
+    ///
+    /// [`Builder::group_coordinator`] configures only the [`Controller`] that [`Broker::builder`]
+    /// makes. A `Controller` that `coordinator` makes, as in the example below, takes its
+    /// configuration in the closure, and `group_coordinator` has no effect on it.
+    ///
+    /// ```
+    /// use nisshi_broker::{
+    ///     NODE_ID,
+    ///     broker::Broker,
+    ///     coordinator::group::administrator::{Controller, GroupCoordinatorConfig},
+    /// };
+    /// use url::Url;
+    /// use uuid::Uuid;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> anyhow::Result<()> {
+    /// let listener = Url::parse("tcp://127.0.0.1:9092")?;
+    ///
+    /// // A value that the program holds, which the closure captures. This example makes a
+    /// // `Controller` in place of a coordinator of the program's own.
+    /// let config = GroupCoordinatorConfig::default();
+    ///
+    /// let broker = Broker::builder_with_coordinator(move |storage| Controller::new(storage, config))
+    ///     .node_id(NODE_ID)
+    ///     .cluster_id("embedded")
+    ///     .incarnation_id(Uuid::now_v7())
+    ///     .advertised_listener(listener.clone())
+    ///     .storage(Url::parse("null://")?)
+    ///     .listener(listener)
+    ///     .silent(true)
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn builder_with_coordinator<F>(coordinator: F) -> PhantomBuilder<G>
+    where
+        F: Fn(ArcDynStorage) -> G + Send + Sync + 'static,
+    {
+        Builder {
+            node_id: PhantomData,
+            cluster_id: PhantomData,
+            incarnation_id: PhantomData,
+            advertised_listener: PhantomData,
+            storage: PhantomData,
+            listener: PhantomData,
+            settings: Settings::default(),
+            coordinator: CoordinatorFactory(Arc::new(move |storage, _| coordinator(storage))),
+            extend_routes: None,
+        }
+    }
+}
+
 /// Builds a [`Broker`] from its settings.
+///
+/// [`Broker::builder`] starts a builder whose broker has a [`Controller`] as its group
+/// coordinator. [`Broker::builder_with_coordinator`] starts one with a coordinator that the caller
+/// makes from the broker's storage.
 ///
 /// The broker builds its storage engine with the first factory whose scheme matches the scheme
 /// of the storage URL, from [`builtin_storage_factories`] or from the list that
@@ -1086,8 +1160,8 @@ where
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Debug, Default)]
-pub struct Builder<N, C, I, A, S, L> {
+#[derive(Clone, Debug)]
+pub struct Builder<N, C, I, A, S, L, G = Controller<ArcDynStorage>> {
     node_id: N,
     cluster_id: C,
     incarnation_id: I,
@@ -1095,6 +1169,51 @@ pub struct Builder<N, C, I, A, S, L> {
     storage: S,
     listener: L,
     settings: Settings,
+    coordinator: CoordinatorFactory<G>,
+    extend_routes: Option<ExtendRoutes<G, ArcDynStorage>>,
+}
+
+impl<N, C, I, A, S, L> Default for Builder<N, C, I, A, S, L>
+where
+    N: Default,
+    C: Default,
+    I: Default,
+    A: Default,
+    S: Default,
+    L: Default,
+{
+    fn default() -> Self {
+        Self {
+            node_id: N::default(),
+            cluster_id: C::default(),
+            incarnation_id: I::default(),
+            advertised_listener: A::default(),
+            storage: S::default(),
+            listener: L::default(),
+            settings: Settings::default(),
+            coordinator: CoordinatorFactory(Arc::new(Controller::new)),
+            extend_routes: None,
+        }
+    }
+}
+
+/// Makes the group coordinator of the broker from the storage that [`Builder::build`] makes.
+///
+/// The configuration from [`Builder::group_coordinator`] reaches only the default factory, which
+/// makes a [`Controller`]. A factory from [`Broker::builder_with_coordinator`] ignores it, also
+/// when that factory makes a `Controller`.
+struct CoordinatorFactory<G>(Arc<dyn Fn(ArcDynStorage, GroupCoordinatorConfig) -> G + Send + Sync>);
+
+impl<G> Clone for CoordinatorFactory<G> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<G> fmt::Debug for CoordinatorFactory<G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoordinatorFactory").finish_non_exhaustive()
+    }
 }
 
 /// The settings of a [`Builder`] whose types do not change with the builder's type. A setter
@@ -1110,23 +1229,23 @@ struct Settings {
     banner: Option<String>,
     group_coordinator: GroupCoordinatorConfig,
     topic_creation: TopicCreationConfig,
-    extend_routes: Option<ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>>,
     storage_factories: Option<Vec<ArcDynStorageFactory>>,
     cancellation: CancellationToken,
     shutdown_grace: Option<Duration>,
 }
 
-type PhantomBuilder = Builder<
+type PhantomBuilder<G = Controller<ArcDynStorage>> = Builder<
     PhantomData<i32>,
     PhantomData<String>,
     PhantomData<Uuid>,
     PhantomData<Url>,
     PhantomData<Url>,
     PhantomData<Url>,
+    G,
 >;
 
-impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
-    pub fn node_id(self, node_id: i32) -> Builder<i32, C, I, A, S, L> {
+impl<N, C, I, A, S, L, G> Builder<N, C, I, A, S, L, G> {
+    pub fn node_id(self, node_id: i32) -> Builder<i32, C, I, A, S, L, G> {
         Builder {
             node_id,
             cluster_id: self.cluster_id,
@@ -1135,10 +1254,12 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             storage: self.storage,
             listener: self.listener,
             settings: self.settings,
+            coordinator: self.coordinator,
+            extend_routes: self.extend_routes,
         }
     }
 
-    pub fn cluster_id(self, cluster_id: impl Into<String>) -> Builder<N, String, I, A, S, L> {
+    pub fn cluster_id(self, cluster_id: impl Into<String>) -> Builder<N, String, I, A, S, L, G> {
         Builder {
             node_id: self.node_id,
             cluster_id: cluster_id.into(),
@@ -1147,10 +1268,15 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             storage: self.storage,
             listener: self.listener,
             settings: self.settings,
+            coordinator: self.coordinator,
+            extend_routes: self.extend_routes,
         }
     }
 
-    pub fn incarnation_id(self, incarnation_id: impl Into<Uuid>) -> Builder<N, C, Uuid, A, S, L> {
+    pub fn incarnation_id(
+        self,
+        incarnation_id: impl Into<Uuid>,
+    ) -> Builder<N, C, Uuid, A, S, L, G> {
         Builder {
             node_id: self.node_id,
             cluster_id: self.cluster_id,
@@ -1159,13 +1285,15 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             storage: self.storage,
             listener: self.listener,
             settings: self.settings,
+            coordinator: self.coordinator,
+            extend_routes: self.extend_routes,
         }
     }
 
     pub fn advertised_listener(
         self,
         advertised_listener: impl Into<Url>,
-    ) -> Builder<N, C, I, Url, S, L> {
+    ) -> Builder<N, C, I, Url, S, L, G> {
         Builder {
             node_id: self.node_id,
             cluster_id: self.cluster_id,
@@ -1174,10 +1302,12 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             storage: self.storage,
             listener: self.listener,
             settings: self.settings,
+            coordinator: self.coordinator,
+            extend_routes: self.extend_routes,
         }
     }
 
-    pub fn storage(self, storage: Url) -> Builder<N, C, I, A, Url, L> {
+    pub fn storage(self, storage: Url) -> Builder<N, C, I, A, Url, L, G> {
         debug!(storage = %redact_url(&storage));
 
         Builder {
@@ -1188,10 +1318,12 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             storage,
             listener: self.listener,
             settings: self.settings,
+            coordinator: self.coordinator,
+            extend_routes: self.extend_routes,
         }
     }
 
-    pub fn listener(self, listener: Url) -> Builder<N, C, I, A, S, Url> {
+    pub fn listener(self, listener: Url) -> Builder<N, C, I, A, S, Url, G> {
         debug!(%listener);
 
         Builder {
@@ -1202,6 +1334,8 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
             storage: self.storage,
             listener,
             settings: self.settings,
+            coordinator: self.coordinator,
+            extend_routes: self.extend_routes,
         }
     }
 
@@ -1245,11 +1379,6 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
         self
     }
 
-    pub fn group_coordinator(mut self, group_coordinator: GroupCoordinatorConfig) -> Self {
-        self.settings.group_coordinator = group_coordinator;
-        self
-    }
-
     pub fn topic_creation(mut self, topic_creation: TopicCreationConfig) -> Self {
         self.settings.topic_creation = topic_creation;
         self
@@ -1257,11 +1386,8 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
 
     /// Returns this builder with the given [`ExtendRoutes`], which changes the routes of the
     /// service that the broker builds for each connection.
-    pub fn extend_routes(
-        mut self,
-        extend_routes: ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>,
-    ) -> Self {
-        self.settings.extend_routes = Some(extend_routes);
+    pub fn extend_routes(mut self, extend_routes: ExtendRoutes<G, ArcDynStorage>) -> Self {
+        self.extend_routes = Some(extend_routes);
         self
     }
 
@@ -1311,8 +1437,18 @@ impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
     }
 }
 
-impl Builder<i32, String, Uuid, Url, Url, Url> {
-    pub async fn build(self) -> Result<Broker<Controller<ArcDynStorage>, ArcDynStorage>> {
+impl<N, C, I, A, S, L> Builder<N, C, I, A, S, L> {
+    pub fn group_coordinator(mut self, group_coordinator: GroupCoordinatorConfig) -> Self {
+        self.settings.group_coordinator = group_coordinator;
+        self
+    }
+}
+
+impl<G> Builder<i32, String, Uuid, Url, Url, Url, G>
+where
+    G: Coordinator,
+{
+    pub async fn build(self) -> Result<Broker<G, ArcDynStorage>> {
         let meter_provider = self
             .settings
             .otlp_endpoint_url
@@ -1357,7 +1493,7 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             .await
             .map(|storage| Arc::new(storage) as ArcDynStorage)?;
 
-        let groups = Controller::new(storage.clone(), self.settings.group_coordinator);
+        let groups = (self.coordinator.0)(storage.clone(), self.settings.group_coordinator);
 
         let sasl_config = if self.settings.authentication {
             nisshi_auth::configuration(storage.clone()).map(Some)?
@@ -1379,7 +1515,7 @@ impl Builder<i32, String, Uuid, Url, Url, Url> {
             topic_creation: self.settings.topic_creation,
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),
-            extend_routes: self.settings.extend_routes,
+            extend_routes: self.extend_routes,
             sasl_config,
             tls_server_config: self.settings.tls_server_config.map(Arc::new),
 
@@ -1465,17 +1601,51 @@ fn engine_label(scheme: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        address_family_unsupported_os_error, arm, bind, configure_listener, engine_label,
+        Broker, address_family_unsupported_os_error, arm, bind, configure_listener, engine_label,
         ipv4_fallback, listener_addr, preferred_listener_addr,
     };
-    use crate::Error;
+    use crate::{
+        Error,
+        coordinator::group::administrator::{Controller, GroupCoordinatorConfig},
+    };
+    use nisshi_storage::ArcDynStorage;
     use socket2::{Domain, Protocol, Socket, Type};
+    use std::time::Duration;
     use std::{
         assert_matches, io,
         net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     };
     use tokio::net::{TcpListener, TcpStream};
     use url::Url;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn group_coordinator_configures_the_controller_that_the_builder_makes()
+    -> anyhow::Result<()> {
+        let config = GroupCoordinatorConfig {
+            initial_rebalance_delay: Duration::from_millis(1_234),
+            poll_interval: Duration::from_millis(567),
+        };
+        assert_ne!(GroupCoordinatorConfig::default(), config);
+
+        let listener = Url::parse("tcp://127.0.0.1:9092")?;
+
+        let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+            .node_id(crate::NODE_ID)
+            .cluster_id("group-coordinator-config")
+            .incarnation_id(Uuid::now_v7())
+            .advertised_listener(listener.clone())
+            .storage(Url::parse("null://")?)
+            .listener(listener)
+            .silent(true)
+            .group_coordinator(config)
+            .build()
+            .await?;
+
+        assert_eq!(config, broker.groups.config());
+
+        Ok(())
+    }
 
     #[test]
     fn engine_label_reports_one_label_per_engine() {

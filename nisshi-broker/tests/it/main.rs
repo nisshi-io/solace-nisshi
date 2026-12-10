@@ -23,6 +23,7 @@ pub mod auth;
 pub mod authentication_storage;
 pub mod auto_create_topics;
 pub mod builder;
+pub mod builder_coordinator;
 pub mod cg;
 pub mod cg_latency;
 pub mod connection_drain;
