@@ -113,6 +113,7 @@ Cargo workspace (members, including `nisshi-fuzz-harness`, are listed in the roo
 | `nisshi-otel` | OpenTelemetry common configuration |
 | `nisshi-perf` | CLI: performance producer/consumer |
 | `nisshi-proxy` | Apache Kafka®-compatible proxy |
+| `nisshi-rdkafka` | rust-rdkafka 0.38's consumer API (`StreamConsumer`, `BaseConsumer`, `ClientConfig`, ...) over `nisshi_client::Consumer`, with Kafka's Java consumer semantics; its crate docs list each difference from rust-rdkafka |
 | `nisshi-topic` | CLI: create, list, delete topics |
 
 ### Sans-I/O Code Generation (`nisshi-sans-io`)
