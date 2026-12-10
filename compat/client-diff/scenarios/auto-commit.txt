@@ -17,6 +17,8 @@ m1 start
 m1 committed t:0,t:1
 m1 subscribe t
 m1 poll assigned=2
+# Polls until the consumer knows its positions, so that it commits them on close.
+m1 poll positioned=t:0,t:1 timeout=10000
 m1 position t:0
 m1 position t:1
 m1 close

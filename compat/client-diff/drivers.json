@@ -1,0 +1,50 @@
+{
+  "drivers": {
+    "java": {
+      "place": "container",
+      "binary": null,
+      "key_prefix": null,
+      "ordered_requests": true,
+      "ordered_events": true,
+      "own_assignors": false,
+      "broker_traced": true
+    },
+    "rust": {
+      "place": "host",
+      "binary": "target/debug/examples/consumer_scenario",
+      "key_prefix": "",
+      "ordered_requests": true,
+      "ordered_events": true,
+      "own_assignors": false,
+      "broker_traced": false
+    },
+    "nisshi-rdkafka": {
+      "place": "host",
+      "binary": "target/debug/examples/rdkafka_scenario",
+      "key_prefix": "nisshi-rdkafka:",
+      "ordered_requests": true,
+      "ordered_events": false,
+      "own_assignors": false,
+      "broker_traced": false
+    },
+    "librdkafka": {
+      "place": "container",
+      "binary": "target/compat/client-diff/driver-rdkafka/debug/rdkafka-scenario",
+      "key_prefix": "librdkafka:",
+      "ordered_requests": false,
+      "ordered_events": false,
+      "own_assignors": true,
+      "broker_traced": true
+    }
+  },
+  "runs": {
+    "java": {"driver": "java", "mixed": null},
+    "rust": {"driver": "rust", "mixed": null},
+    "librdkafka": {"driver": "librdkafka", "mixed": null},
+    "nisshi-rdkafka": {"driver": "nisshi-rdkafka", "mixed": null},
+    "mixed": {"driver": "rust", "mixed": "java-leads"},
+    "mixed-swapped": {"driver": "rust", "mixed": "other-leads"},
+    "mixed-librdkafka": {"driver": "librdkafka", "mixed": "java-leads"},
+    "mixed-librdkafka-swapped": {"driver": "librdkafka", "mixed": "other-leads"}
+  }
+}
