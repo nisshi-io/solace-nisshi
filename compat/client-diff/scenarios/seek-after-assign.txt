@@ -1,0 +1,35 @@
+#! skip-run rust | Consumer: The consumer looks up committed offsets and resets positions as soon as a partition needs it
+#! skip-run nisshi-rdkafka | Consumer: The consumer looks up committed offsets and resets positions as soon as a partition needs it
+# A consumer of a group assigns one partition by hand and seeks it at once, before it polls;
+# pauses it while new records arrive, resumes it and seeks again. librdkafka needs the group.id to
+# assign. nisshi_client's consumers look up the committed offset as soon as they are assigned, and
+# whether that lookup ends before the seek depends on timing, so their runs are skipped:
+# assign-seek-pause covers them without a group.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false
+
+p topic t 1
+p produce t 0 4
+p barrier produced
+
+m1 barrier produced
+m1 start
+m1 assign t:0
+m1 seek t:0 2
+m1 poll records=2
+m1 pause t:0
+m1 position t:0
+m1 barrier paused
+
+p barrier paused
+p produce t 0 2
+p barrier produced-again
+
+m1 barrier produced-again
+m1 poll ms=1000
+m1 resume t:0
+m1 poll records=4
+m1 position t:0
+m1 seek t:0 1
+m1 poll records=7
+m1 close

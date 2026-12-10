@@ -16,10 +16,13 @@
 
 Usage: python3 -I diff.py [--complete] RESULTS EXPECTED FINDINGS [BASELINE]
 
-RESULTS holds one folder per scenario, with one folder per run (java, rust, mixed,
-mixed-swapped) that run.sh wrote, or a file `skipped` that names the FINDINGS row for which
-run.sh skipped the scenario. Each difference has a key, such as
-`trace:m1:apis:only-java:OffsetForLeaderEpoch`. A difference whose key matches a line of
+RESULTS holds one folder per scenario, with one folder per run (java, rust, librdkafka,
+nisshi-rdkafka, and the mixed runs) that run.sh wrote, or a file `skipped` that names the FINDINGS
+row for which run.sh skipped the scenario. A file RUN.skipped names the row for which run.sh
+skipped one run of the scenario. Each difference has a key, such as
+`trace:m1:apis:only-java:OffsetForLeaderEpoch`. The key of a difference between the Java run and
+the run of another client than nisshi_client::Consumer starts with that run's name, such as
+`librdkafka:trace:m1:apis:only-java:OffsetForLeaderEpoch`. A difference whose key matches a line of
 EXPECTED is reported as expected; any other fails the comparison. A key that starts with `run:`
 or `mixed:` is never expected: it means that a run failed, or that a mixed group did not consume
 each record once. BASELINE is the RESULTS folder of a run against Kafka: given one, the script
@@ -58,8 +61,28 @@ SEQUENCED = {"JoinGroup", "SyncGroup", "LeaveGroup", "OffsetCommit", "OffsetFetc
 # Free text that each client words in its own way.
 IGNORED_FIELDS = {"tag_buffer", "reason"}
 
+# The drivers and the runs, with each driver's traits, which run.sh reads too. README.md
+# describes each trait.
+TABLE = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "drivers.json"),
+                       encoding="utf-8"))
+DRIVERS, RUNS = TABLE["drivers"], TABLE["runs"]
+
+# The tolerance of the comparison of how many requests of each API a member of a run of a driver
+# without `ordered_requests` sent: librdkafka retries and repeats some on its own timers.
+REQUEST_COUNT_TOLERANCE = {}
+
+# The steps during which a client polls, the only ones in which a rebalance callback may run.
+POLLING_STEPS = {"poll", "barrier", "close", "commit-async", "unsubscribe"}
+
 # The keys of differences that no line of the expected-differences file may accept.
-NEVER_EXPECTED = ("run:", "mixed:")
+NEVER_EXPECTED = ("run:", "mixed:", "group:")
+
+# What a driver's exit status means, beyond a failure of its own.
+EXIT_CAUSES = {124: "it timed out after RUN_SECONDS", 125: "docker could not start its container"}
+
+
+def driver_of(run_name):
+    return DRIVERS[RUNS[run_name]["driver"]]
 
 
 class FormatError(Exception):
@@ -144,7 +167,7 @@ class Run:
         for line in read_lines(os.path.join(folder, "status")):
             driver, status = line.split()
             if status != "0":
-                self.failed.append(driver)
+                self.failed.append((driver, int(status)))
         self.suffix = read_text(os.path.join(folder, "suffix")).strip()
         self.members = read_text(os.path.join(folder, "consumers")).split()
         self.events = [json.loads(line) for line in read_lines(os.path.join(folder, "events.jsonl"))
@@ -184,11 +207,13 @@ class Run:
                            or str(topic["topic_id"]))
 
     def member_events(self, member):
-        return [{key: value for key, value in event.items() if key != "member"}
+        """Returns the events of `member`, without the member and the step that a callback ran
+        during, which only some drivers print."""
+        return [{key: value for key, value in event.items() if key not in ("member", "during")}
                 for event in self.events if event.get("member") == member]
 
     def requests(self, member):
-        """Yields each request of `member`: its API, version, where it went, its body and the
+        """Yields each request of `member`: its API, version, where it went, its body, the
         body of its response."""
         responses = {(line["recording"], line["connection"], line["correlation_id"]): line
                      for line in self.trace if line["direction"] != "request"}
@@ -359,6 +384,8 @@ class Trace:
         self.versions = {}
         self.apis = {}
 
+        self.received = {(event["partition"], event["offset"])
+                          for event in run.member_events(member) if event["event"] == "record"}
         for api, version, where, body, response in run.requests(member):
             self.apis.setdefault(api, where)
             self.versions.setdefault(api, set()).add(version)
@@ -406,14 +433,20 @@ class Trace:
                 fields["partition"] = f"{run.topic_name(topic)}-{partition['partition']}"
                 session[(topic_key(topic), partition["partition"])] = fields
 
-        # A fetch that returned no records, or that a close cut off, depends on timing: Kafka
-        # sends the next fetch before its poll returns, and a consumer that closes at once never
-        # reads the response. So the comparison keeps the partitions that returned records.
+        # A fetch that returned no records, or records that the application never received,
+        # depends on timing: Kafka sends the next fetch before its poll returns, a consumer that
+        # closes or gives up the partition drops the records of a fetch that was still waiting,
+        # and one that closes at once never reads the response. So the comparison keeps the
+        # partitions that returned a record that the member received.
         for topic in (response or {"responses": None})["responses"] or []:
             for partition in topic["partitions"] or []:
                 records = partition["records"]
                 fields = session.get((topic_key(topic), partition["partition_index"]))
-                if fields and isinstance(records, dict) and records["batches"]:
+                if fields and isinstance(records, dict) and any(
+                        (fields["partition"], offset) in self.received
+                        for batch in records["batches"] or []
+                        for offset in range(batch["base_offset"],
+                                            batch["base_offset"] + batch["last_offset_delta"] + 1)):
                     self.fetch_partitions.setdefault(label_of(fields), where)
 
 
@@ -464,11 +497,67 @@ def compare_sets(differences, key, left_name, left, right_name, right):
                                 f"{located(name, 0, only[entry])} {entry}"))
 
 
-def compare_traces(differences, prefix, member, left_name, left_run, right_name, right_run):
+def field_values(entries):
+    """Returns each field of the requests in `entries`, named API.PATH without indexes, with the
+    distinct values that it held."""
+    values = {}
+
+    def walk(path, value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(f"{path}.{key}", item)
+        elif isinstance(value, list) and value:
+            for item in value:
+                walk(f"{path}[]", item)
+        else:
+            values.setdefault(path, set()).add(json.dumps(value, sort_keys=True))
+
+    for entry in entries:
+        walk(entry["api"], {key: item for key, item in entry.items() if key != "api"})
+    return values
+
+
+def compare_fields(differences, key, left_name, left, right_name, right):
+    """Reports each field of an API that both sides sent with other values. The key names the
+    field, as a key of `compare_sequences` does, and the detail both sets of values."""
+    apis = {entry["api"] for entry in left} & {entry["api"] for entry in right}
+    left_values = field_values(entry for entry in left if entry["api"] in apis)
+    right_values = field_values(entry for entry in right if entry["api"] in apis)
+    for path in sorted(left_values.keys() | right_values.keys()):
+        one, other = left_values.get(path, {"absent"}), right_values.get(path, {"absent"})
+        if one != other:
+            differences.append((f"{key}:{path}",
+                                f"{left_name} {brief(sorted(one))}\n    {right_name} {brief(sorted(other))}"))
+
+
+def compare_counts(differences, key, left_name, left, right_name, right):
+    """Reports each API of which the two sides sent a number of requests that differs by more
+    than its REQUEST_COUNT_TOLERANCE, after a retry of the same request collapses into one, with
+    both numbers in the key."""
+    counts = {}
+    for side, entries in ((0, left), (1, right)):
+        for entry in entries:
+            counts.setdefault(entry["api"], [0, 0])[side] += 1
+    for api, (one, other) in sorted(counts.items()):
+        if abs(one - other) > REQUEST_COUNT_TOLERANCE.get(api, 0):
+            differences.append((f"{key}:{api}:{left_name}={one}:{right_name}={other}",
+                                f"{left_name} sent {one} {api} requests, {right_name} {other}"))
+
+
+def compare_traces(differences, prefix, member, left_name, left_run, right_name, right_run,
+                   in_order=True):
+    """Compares the requests of `member` in two runs. With `in_order` false, the group requests
+    are compared field by field and by their number for each API, without their order:
+    librdkafka sends them from threads of its own, so their order depends on timing."""
     left, right = Trace(left_run, member), Trace(right_run, member)
     key = f"{prefix}trace:{member}"
-    compare_sequences(differences, f"{key}:group", left_name, left.group, right_name, right.group,
-                      lambda entry: entry["api"], left.group_wheres, right.group_wheres)
+    if in_order:
+        compare_sequences(differences, f"{key}:group", left_name, left.group, right_name,
+                          right.group, lambda entry: entry["api"], left.group_wheres,
+                          right.group_wheres)
+    else:
+        compare_fields(differences, f"{key}:fields", left_name, left.group, right_name, right.group)
+        compare_counts(differences, f"{key}:counts", left_name, left.group, right_name, right.group)
     compare_sets(differences, f"{key}:heartbeat", left_name, left.heartbeats, right_name, right.heartbeats)
     compare_sets(differences, f"{key}:metadata", left_name, left.metadata, right_name, right.metadata)
     compare_sets(differences, f"{key}:coordinator", left_name, left.coordinators, right_name,
@@ -488,18 +577,23 @@ def compare_traces(differences, prefix, member, left_name, left_run, right_name,
                                 f"{left_name} {one}, {right_name} {other}"))
 
 
-def records_by_partition(events):
+def records_by_partition(events, in_order=True):
+    """Returns the records of `events` by partition, in the order of `events`, or by offset."""
     partitions = {}
     for event in events:
         if event["event"] == "record":
             partitions.setdefault(event["partition"], []).append(
                 {key: value for key, value in event.items()
                  if key not in ("event", "partition", "member")})
+    if not in_order:
+        for records in partitions.values():
+            records.sort(key=lambda record: record["offset"])
     return partitions
 
 
-def compare_records(differences, key, left_name, left, right_name, right):
-    left_records, right_records = records_by_partition(left), records_by_partition(right)
+def compare_records(differences, key, left_name, left, right_name, right, in_order=True):
+    left_records = records_by_partition(left, in_order)
+    right_records = records_by_partition(right, in_order)
     for partition in sorted(left_records.keys() | right_records.keys()):
         one, other = left_records.get(partition, []), right_records.get(partition, [])
         if one != other:
@@ -510,74 +604,167 @@ def compare_records(differences, key, left_name, left, right_name, right):
                                    else f": {brief(one)} vs {brief(other)}")))
 
 
+CALLBACK_EVENTS = ("assigned", "revoked", "lost")
+
+
+def is_callback(event):
+    """Returns whether `event` comes from the rebalance listener: a callback, or its commit."""
+    return event["event"] in CALLBACK_EVENTS or event.get("mode") == "on-revoke"
+
+
+def event_kind(event):
+    """Returns which sequence of a member's outcome `event` belongs to, for a driver without
+    `ordered_events`: `callbacks` for the rebalance listener's, `polls` for the end of a `poll`
+    step, `events` for the other steps', or None for a record."""
+    if is_callback(event):
+        return "callbacks"
+    if event["event"] == "poll":
+        return "polls"
+    return None if event["event"] == "record" else "events"
+
+
+def counted_partitions(event):
+    """Returns `event` with the number of its partitions in place of their names."""
+    if "partitions" not in event:
+        return event
+    return dict(event, partitions=len(event["partitions"]))
+
+
 def compare_outcomes(differences, prefix, member, left_name, left_run, right_name, right_run,
-                     records_by_group):
+                     records_by_group, driver):
+    """Compares the outcomes of `member` in two runs, the right one of a run of `driver`.
+
+    For a driver without `ordered_events`, the callbacks, the `poll` events and the other events
+    are compared each in their own order: its poll returns after each callback, so a `poll` step
+    can end between the callbacks of one cooperative rebalance, and the second rebalance of one
+    can end after the scenario's next steps. `check_callbacks` checks where its callbacks ran.
+    For a driver with `own_assignors`, the events name how many partitions they have, not which,
+    and the records are compared for the group, by offset: the records and the requests still
+    show which member read which partition."""
     left, right = left_run.member_events(member), right_run.member_events(member)
+    if driver["own_assignors"]:
+        left = [counted_partitions(event) for event in left]
+        right = [counted_partitions(event) for event in right]
     key = f"{prefix}outcome:{member}"
-    compare_sequences(differences, f"{key}:events", left_name,
-                      [event for event in left if event["event"] != "record"], right_name,
-                      [event for event in right if event["event"] != "record"],
-                      lambda event: event["event"])
-    if not records_by_group:
+    if driver["ordered_events"]:
+        kinds = (("events", lambda event: event["event"] != "record"),)
+    else:
+        kinds = tuple((kind, lambda event, kind=kind: event_kind(event) == kind)
+                      for kind in ("callbacks", "polls", "events"))
+    for name, selected in kinds:
+        compare_sequences(differences, f"{key}:{name}", left_name,
+                          [event for event in left if selected(event)], right_name,
+                          [event for event in right if selected(event)],
+                          lambda event: event["event"])
+    if not records_by_group and not driver["own_assignors"]:
         compare_records(differences, key, left_name, left, right_name, right)
+
+
+def check_callbacks(differences, run):
+    """Checks, for a run of a driver without `ordered_events`, that each callback ran inside a
+    session of its member (after `started`, before `closed`) and during a step that polls."""
+    open_members = set()
+    for event in run.events:
+        member = event.get("member")
+        if event.get("event") == "started":
+            open_members.add(member)
+        elif event.get("event") == "closed":
+            open_members.discard(member)
+        elif event.get("event") in CALLBACK_EVENTS or event.get("mode") == "on-revoke":
+            if member not in open_members:
+                differences.append((f"run:{run.name}:{member}:callback-outside-session",
+                                    f"{member} printed {brief(event)} outside a session"))
+            if "during" in event and event["during"] not in POLLING_STEPS:
+                differences.append((f"run:{run.name}:{member}:callback-during-{event['during']}",
+                                    f"{member} printed {brief(event)} during a step that does "
+                                    "not poll"))
 
 
 def check_run(differences, run):
     """Reports a driver that failed, and a poll whose condition the run did not meet."""
-    for driver in run.failed:
-        differences.append((f"run:{run.name}:{driver}:failed", f"see {run.folder}"))
+    for driver, status in run.failed:
+        cause = EXIT_CAUSES.get(status, f"it exited with {status}")
+        differences.append((f"run:{run.name}:{driver}:failed",
+                            f"{cause}; see {run.folder}/{driver}.log"))
     for event in run.events:
         if event.get("event") == "poll" and not event.get("met"):
             differences.append((f"run:{run.name}:{event['member']}:unmet",
                                 f"{event['member']} poll {event['until']} did not hold"))
 
 
-def produced(run):
-    """Returns the records that the producers committed, by partition and offset."""
+def produced(run, topics):
+    """Returns the records of `topics` that the producers committed, by partition and offset."""
     return {(event["partition"], event["offset"]) for event in run.events
-            if event.get("event") == "produced" and event["transaction"] != "abort"}
+            if event.get("event") == "produced" and event["transaction"] != "abort"
+            and event["partition"].rsplit("-", 1)[0] in topics}
 
 
-def consumed(run):
+def consumed(run, members):
     counts = {}
     for event in run.events:
-        if event.get("event") == "record":
+        if event.get("event") == "record" and event.get("member") in members:
             entry = (event["partition"], event["offset"])
             counts[entry] = counts.get(entry, 0) + 1
     return counts
 
 
-def labelled_assignments(run):
-    """Returns the assignment that each member printed at each label."""
+def labelled_assignments(run, members):
+    """Returns the assignment that each of `members` printed at each label."""
     labelled = {}
     for event in run.events:
-        if event.get("event") == "assignment" and event.get("label"):
+        if (event.get("event") == "assignment" and event.get("label")
+                and event.get("member") in members):
             labelled.setdefault(event["label"], {})[event["member"]] = set(event["partitions"])
     return labelled
 
 
-def check_group(differences, run, java):
-    """Checks that the members of a mixed run consume each committed record exactly once, and
-    at each labelled `assignment` step own disjoint partitions that cover the partitions of the
-    Java members in the same step."""
-    expected, found = produced(run), consumed(run)
-    missing = sorted(expected - set(found))
-    duplicated = sorted(entry for entry, count in found.items() if count > 1)
-    unknown = sorted(set(found) - expected)
-    if missing or duplicated or unknown:
-        differences.append((f"mixed:{run.name}:records",
-                            f"not consumed {missing[:20]}, consumed more than once "
-                            f"{duplicated[:20]}, never produced {unknown[:20]}"))
-    java_labelled = labelled_assignments(java)
-    for label, assignments in sorted(labelled_assignments(run).items()):
-        owned = [partition for partitions in assignments.values() for partition in partitions]
-        if len(owned) != len(set(owned)):
-            differences.append((f"mixed:{run.name}:assignment:{label}", f"not disjoint: {assignments}"))
-        java_owned = set().union(*java_labelled.get(label, {}).values())
-        if set(owned) != java_owned:
-            differences.append((f"mixed:{run.name}:assignment:{label}",
-                                f"the members own {sorted(owned)}, Java members own "
-                                f"{sorted(java_owned)}"))
+def scenario_groups(folder):
+    """Returns each group of the scenario that run.sh copied into `folder` that has more than one
+    consumer: its group id, its members, and the topics that they subscribe to."""
+    groups, topics = {}, {}
+    for line in read_lines(os.path.join(folder, "scenario.txt")):
+        words = line.split()
+        if line.startswith("#") or len(words) < 2:
+            continue
+        if words[0] == "consumer":
+            config = dict(word.split("=", 1) for word in words[2:] if "=" in word)
+            if "group.id" in config:
+                groups.setdefault(config["group.id"], []).append(words[1])
+        elif len(words) > 2 and words[1] == "subscribe":
+            topics.setdefault(words[0], set()).update(words[2].split(","))
+    return [(group, members, set().union(*(topics.get(member, set()) for member in members)))
+            for group, members in sorted(groups.items()) if len(members) > 1]
+
+
+def check_group(differences, run, java, groups, driver):
+    """Checks that the members of each group of the run consume each committed record of the
+    group's topics exactly once, and at each labelled `assignment` step own disjoint partitions
+    that cover the partitions of the Java run's members, or as many partitions for a driver with
+    `own_assignors`."""
+    key = f"{'mixed' if RUNS[run.name]['mixed'] else 'group'}:{run.name}"
+    for group, members, topics in groups:
+        expected, found = produced(run, topics), consumed(run, members)
+        missing = sorted(expected - set(found))
+        duplicated = sorted(entry for entry, count in found.items() if count > 1)
+        unknown = sorted(set(found) - expected)
+        if missing or duplicated or unknown:
+            differences.append((f"{key}:records",
+                                f"group {group}: not consumed {missing[:20]}, consumed more than "
+                                f"once {duplicated[:20]}, never produced {unknown[:20]}"))
+        java_labelled = labelled_assignments(java, members) if java else {}
+        for label, assignments in sorted(labelled_assignments(run, members).items()):
+            owned = [partition for partitions in assignments.values() for partition in partitions]
+            if len(owned) != len(set(owned)):
+                differences.append((f"{key}:assignment:{label}", f"not disjoint: {assignments}"))
+            if run.name == "java" or label not in java_labelled:
+                continue
+            java_owned = set().union(*java_labelled[label].values())
+            covered = (len(set(owned)) == len(java_owned) if driver["own_assignors"]
+                       else set(owned) == java_owned)
+            if not covered:
+                differences.append((f"{key}:assignment:{label}",
+                                    f"the members own {sorted(owned)}, Java members own "
+                                    f"{sorted(java_owned)}"))
 
 
 def directives(folder):
@@ -592,24 +779,37 @@ def compare_scenario(scenario_folder, baseline_folder):
     differences, unbased = [], []
     runs = {name: Run(os.path.join(scenario_folder, name)) for name in sorted(os.listdir(scenario_folder))
             if os.path.isdir(os.path.join(scenario_folder, name))}
+    unknown = sorted(set(runs) - set(RUNS))
+    if unknown:
+        raise FormatError(f"runs that drivers.json does not name: {unknown}")
     records_by_group = ["group-records"] in directives(scenario_folder)
+    groups = scenario_groups(scenario_folder)
     for run in runs.values():
         check_run(differences, run)
+        if not driver_of(run.name)["ordered_events"]:
+            check_callbacks(differences, run)
 
-    java, rust = runs.get("java"), runs.get("rust")
-    if java and rust:
+    java = runs.get("java")
+    for run in runs.values():
+        check_group(differences, run, java, groups, driver_of(run.name))
+    for name, other in runs.items():
+        driver = driver_of(name)
+        if not java or RUNS[name]["mixed"] or driver["key_prefix"] is None:
+            continue
+        prefix = driver["key_prefix"]
         for member in java.members:
-            compare_outcomes(differences, "", member, "java", java, "rust", rust, records_by_group)
-            compare_traces(differences, "", member, "java", java, "rust", rust)
-        if records_by_group:
-            compare_records(differences, "outcome:group", "java", java.events, "rust", rust.events)
-    for name in ("mixed", "mixed-swapped"):
-        if java and name in runs:
-            check_group(differences, runs[name], java)
+            compare_outcomes(differences, prefix, member, "java", java, name, other,
+                             records_by_group, driver)
+            compare_traces(differences, prefix, member, "java", java, name, other,
+                           in_order=driver["ordered_requests"])
+        if records_by_group or driver["own_assignors"]:
+            compare_records(differences, f"{prefix}outcome:group", "java", java.events, name,
+                            other.events, in_order=not driver["own_assignors"])
 
     if baseline_folder:
-        for name in ("java", "rust"):
-            if name not in runs:
+        for name in runs:
+            driver = driver_of(name)
+            if RUNS[name]["mixed"]:
                 continue
             folder = os.path.join(baseline_folder, name)
             if not os.path.isdir(folder):
@@ -617,15 +817,17 @@ def compare_scenario(scenario_folder, baseline_folder):
                 continue
             kafka = Run(folder)
             if kafka.failed:
-                unbased.append(f"{name}: the Kafka run failed ({', '.join(kafka.failed)}),"
-                               f" see {folder}")
+                drivers = ", ".join(failed for failed, _ in kafka.failed)
+                unbased.append(f"{name}: the Kafka run failed ({drivers}), see {folder}")
                 continue
+            # Both runs are of one client, so only the order of its events may differ.
+            same_client = dict(driver, own_assignors=False)
             for member in kafka.members:
                 compare_outcomes(differences, f"broker:{name}:", member, "kafka", kafka,
-                                 "nisshi", runs[name], records_by_group)
-                if name == "java":
+                                 "nisshi", runs[name], records_by_group, same_client)
+                if driver["broker_traced"]:
                     compare_traces(differences, f"broker:{name}:", member, "kafka", kafka,
-                                   "nisshi", runs[name])
+                                   "nisshi", runs[name], in_order=driver["ordered_requests"])
     return runs, differences, unbased
 
 
@@ -670,6 +872,17 @@ def read_expected(path, sections):
     return expected, broken
 
 
+def run_of_key(key):
+    """Returns the run whose comparison makes a difference with `key`."""
+    if key.startswith("broker:"):
+        return key.split(":")[1]
+    for name, run in RUNS.items():
+        prefix = DRIVERS[run["driver"]]["key_prefix"]
+        if not run["mixed"] and prefix and key.startswith(prefix):
+            return name
+    return "rust"
+
+
 def main():
     arguments = sys.argv[1:]
     complete = "--complete" in arguments
@@ -682,7 +895,7 @@ def main():
     sections = findings_sections(findings_path)
     expected, broken = read_expected(expected_path, sections)
 
-    report, unexpected, unbased_runs = [], 0, 0
+    report, unexpected, unbased_runs, compared_runs = [], 0, 0, set()
     if target == "nisshi" and not baseline:
         report.append("no Kafka baseline: no run is compared with a run against Kafka")
     for scenario in sorted(os.listdir(results)):
@@ -704,8 +917,17 @@ def main():
             broken.append(f"{scenario}: a recording or an output lacks a field: {error!r}")
             continue
         report.append(f"== {scenario}: {len(differences)} differences")
+        compared_runs.update(runs)
         for run in runs.values():
             report.append(f"   run {run.name}: {run.folder}")
+        # run.sh writes RUN.skipped for a run that a `#! skip-run RUN | SECTION: ROW` skips.
+        for name in sorted(os.listdir(folder)):
+            if name.endswith(".skipped"):
+                citation = read_text(os.path.join(folder, name)).strip()
+                report.append(f"   run {name[:-len('.skipped')]}: skipped: {citation}")
+                problem = check_citation(sections, citation)
+                if problem:
+                    broken.append(f"{scenario}: the skip of {name} cites a row that is wrong: {problem}")
         unbased_runs += len(unbased)
         for reason in unbased:
             report.append(f"  no Kafka baseline for {reason}")
@@ -726,8 +948,11 @@ def main():
     for entry in expected:
         if entry["used"] or not fnmatch.fnmatchcase(target, entry["target"]):
             continue
-        # Without a baseline no `broker:` difference can occur, so its lines are not stale.
+        # Without a baseline no `broker:` difference can occur, and without the run that a key
+        # names none of its, so their lines are not stale.
         if not baseline and entry["key"].startswith("broker:"):
+            continue
+        if run_of_key(entry["key"]) not in compared_runs:
             continue
         note = (f"expected-diffs.txt:{entry['line']} matched no difference "
                 f"({entry['scenario']} {entry['key']})")

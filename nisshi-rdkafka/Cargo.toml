@@ -4,7 +4,9 @@ description = "The consumer API of rust-rdkafka over nisshi-client, with Kafka's
 authors.workspace = true
 edition.workspace = true
 homepage.workspace = true
-include.workspace = true
+# The workspace's list, without examples/: rdkafka_scenario.rs builds the client-diff driver
+# from compat/client-diff/, which the published crate does not hold.
+include = ["Cargo.toml", "LICENSE", "src/**/*.rs"]
 keywords.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,3 +25,6 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -495,8 +495,9 @@ impl ConsumerActor {
         Ok(())
     }
 
-    /// Polls until the condition of `poll records=N|assigned=N|ms=N [timeout=MS]` holds: N
-    /// records received since start, N partitions assigned, or N milliseconds passed.
+    /// Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,... [timeout=MS]`
+    /// holds: N records received since start, N partitions assigned, N milliseconds passed, or the
+    /// position of each partition P known.
     async fn poll(&mut self, step: &[String]) -> Result<()> {
         let until = step
             .get(1)
@@ -504,7 +505,11 @@ impl ConsumerActor {
         let (condition, target) = until
             .split_once('=')
             .ok_or_else(|| anyhow!("not condition=N: {until}"))?;
-        let target = target.parse::<u64>()?;
+        let target = if condition == "positioned" {
+            0
+        } else {
+            target.parse::<u64>()?
+        };
         let mut timeout = if condition == "ms" {
             Duration::from_millis(target)
         } else {
@@ -520,6 +525,10 @@ impl ConsumerActor {
                 "records" => self.received >= target,
                 "assigned" => u64::try_from(self.consumer()?.assignment()?.len())? == target,
                 "ms" => false,
+                "positioned" => {
+                    self.positioned(until.trim_start_matches("positioned="))
+                        .await?
+                }
                 unknown => bail!("unknown poll condition {unknown}"),
             };
             let now = Instant::now();
@@ -538,6 +547,21 @@ impl ConsumerActor {
             bail!("{}: poll {until} did not hold", self.actor.name);
         }
         Ok(())
+    }
+
+    /// Returns whether the consumer knows the position of each partition of `names`.
+    async fn positioned(&self, names: &str) -> Result<bool> {
+        for partition in self.run.partitions(names)? {
+            if self
+                .consumer()?
+                .position(&partition, Some(Duration::ZERO))
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn poll_once(&mut self, timeout: Duration) -> Result<()> {

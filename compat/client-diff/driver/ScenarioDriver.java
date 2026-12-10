@@ -500,12 +500,13 @@ public class ScenarioDriver {
         }
 
         /**
-         * Polls until the condition of `poll records=N|assigned=N|ms=N [timeout=MS]` holds:
-         * N records received since start, N partitions assigned, or N milliseconds passed.
+         * Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,... [timeout=MS]`
+         * holds: N records received since start, N partitions assigned, N milliseconds passed, or
+         * the position of each partition P known.
          */
         void poll(List<String> step) throws ScenarioFailure {
             String[] condition = step.get(1).split("=");
-            long target = Long.parseLong(condition[1]);
+            long target = condition[0].equals("positioned") ? 0 : Long.parseLong(condition[1]);
             Duration timeout = condition[0].equals("ms") ? Duration.ofMillis(target) : DEFAULT_TIMEOUT;
             if (step.size() > 2 && step.get(2).startsWith("timeout=")) {
                 timeout = Duration.ofMillis(Long.parseLong(step.get(2).substring("timeout=".length())));
@@ -516,6 +517,7 @@ public class ScenarioDriver {
                 met = switch (condition[0]) {
                     case "records" -> received >= target;
                     case "assigned" -> consumer.assignment().size() == target;
+                    case "positioned" -> positioned(condition[1]);
                     case "ms" -> false;
                     default -> throw new IllegalArgumentException("unknown poll condition " + step);
                 };
@@ -529,6 +531,18 @@ public class ScenarioDriver {
             if (!condition[0].equals("ms") && !met) {
                 throw new ScenarioFailure(actor.name + ": poll " + step.get(1) + " did not hold");
             }
+        }
+
+        /** Returns whether the consumer knows the position of each partition of `names`. */
+        boolean positioned(String names) {
+            for (TopicPartition partition : partitions(names)) {
+                try {
+                    consumer.position(partition, Duration.ZERO);
+                } catch (org.apache.kafka.common.errors.TimeoutException e) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         void pollOnce(Duration timeout) {

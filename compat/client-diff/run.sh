@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Runs each client-diff scenario with Apache Kafka 3.9.1's Java consumer and with
-# nisshi_client::Consumer, each behind a recording `nisshi proxy`, against a target broker, and
-# compares the runs with diff.py. README.md describes the scenarios, the runs and the output.
+# Runs each client-diff scenario with Apache Kafka 3.9.1's Java consumer, with
+# nisshi_client::Consumer, with rust-rdkafka over librdkafka and with nisshi-rdkafka, each behind a
+# recording `nisshi proxy`, against a target broker, and compares the runs with diff.py. README.md
+# describes the scenarios, the runs and the output.
 #
 # Usage: run.sh kafka|nisshi [SCENARIO.txt ...]   (default: every file in scenarios/)
+#        run.sh build-librdkafka                   (only builds the librdkafka driver)
 #
-# Needs: docker, python3, curl, and a built ./target/debug/nisshi and
-#        ./target/debug/examples/consumer_scenario (`just compat-client-diff` builds both).
-# Env:   BROKER_HOST    address of this machine as a docker container sees it (default 127.0.0.1
+# Needs: docker, python3, curl, and a built ./target/debug/nisshi and the host drivers that
+#        drivers.json names (`just compat-client-diff` builds them).
+# Env:   RUNS           comma-separated runs of drivers.json to run (default: every run), such as
+#                       java,rust,mixed,mixed-swapped
+#        BROKER_HOST    address of this machine as a docker container sees it (default 127.0.0.1
 #                       on Linux, where the container shares the host network; 192.168.5.2
 #                       elsewhere, colima; on Docker Desktop use host.docker.internal)
 #        PROXY_BIND     address that the Java driver's proxy listens on (default 127.0.0.1; a
@@ -23,9 +27,15 @@ kafka_version=3.9.1
 slf4j_version=1.7.36
 kafka_image="apache/kafka:$kafka_version@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed"
 java_image="eclipse-temurin:17-jdk@sha256:7a0b2bc7e1372bb05ee361fb79e8a9e822df47343b8716253b3bbaa75060653e"
+# Builds rust-rdkafka's bundled librdkafka with its configure script and make, and runs the
+# driver that links it.
+rust_image="rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546"
+# The toolchain that the image holds. Without it, rustup reads the worktree's rust-toolchain.toml
+# and downloads another toolchain into the container on every build.
+rust_image_toolchain=1.98.1
 target=${1:-}
-if [[ "$target" != kafka && "$target" != nisshi ]]; then
-    echo "usage: run.sh kafka|nisshi [SCENARIO.txt ...]" >&2
+if [[ "$target" != kafka && "$target" != nisshi && "$target" != build-librdkafka ]]; then
+    echo "usage: run.sh kafka|nisshi [SCENARIO.txt ...] | run.sh build-librdkafka" >&2
     exit 2
 fi
 shift
@@ -42,6 +52,7 @@ proxy_bind=${PROXY_BIND:-127.0.0.1}
 instance=$(printf '%s' "$root" | cksum | cut -d' ' -f1)
 kafka_container="nisshi-client-diff-kafka-$instance"
 java_container="nisshi-client-diff-java-$instance"
+other_container="nisshi-client-diff-other-$instance"
 read -r broker_port java_proxy_port host_proxy_port < <(python3 -I -c '
 import socket
 sockets = [socket.socket() for _ in range(3)]
@@ -50,6 +61,9 @@ for s in sockets:
 print(*(s.getsockname()[1] for s in sockets))
 ')
 
+# The rust containers run as this user on every platform, so that this script can remove the files
+# that they write into the worktree.
+container_user=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
 docker_network=()
 if [[ "$(uname)" == Linux ]]; then
     broker_host=${BROKER_HOST:-127.0.0.1}
@@ -66,12 +80,71 @@ for tool in docker python3 curl; do
         exit 1
     fi
 done
-for binary in "$root/target/debug/nisshi" "$root/target/debug/examples/consumer_scenario"; do
-    if [[ ! -x "$binary" ]]; then
-        echo "run.sh: needs $binary; run \`just compat-client-diff $target\`" >&2
-        exit 1
+
+# drivers.json names each run's driver and whether a run mixes it with Java consumers, and each
+# driver's place (a container, or this machine) and binary. diff.py reads the drivers' traits
+# from the same table.
+run_names=() run_drivers=() run_mixes=()
+driver_names=() driver_places=() driver_binaries=()
+while read -r kind name driver mix place binary; do
+    if [[ "$kind" == run ]]; then
+        run_names+=("$name") run_drivers+=("$driver") run_mixes+=("$mix")
+    else
+        driver_names+=("$name") driver_places+=("$place") driver_binaries+=("$binary")
     fi
-done
+done < <(python3 -I - "$here/drivers.json" "${RUNS:-}" <<'PYTHON'
+import json, sys
+table = json.load(open(sys.argv[1], encoding="utf-8"))
+wanted = [name for name in sys.argv[2].split(",") if name] or list(table["runs"])
+unknown = [name for name in wanted if name not in table["runs"]]
+if unknown:
+    sys.exit(f"run.sh: RUNS names no run {', '.join(unknown)}; the runs: {', '.join(table['runs'])}")
+for name, run in table["runs"].items():
+    if name in wanted:
+        print("run", name, run["driver"], run["mixed"] or "-", "-", "-")
+for name, driver in table["drivers"].items():
+    print("driver", name, "-", "-", driver["place"], driver["binary"] or "-")
+PYTHON
+)
+if ((${#run_names[@]} == 0)) && [[ "$target" != build-librdkafka ]]; then
+    echo "run.sh: RUNS selects no run" >&2
+    exit 2
+fi
+
+# Prints field $2 (place or binary) of driver $1.
+driver_field() {
+    local i
+    for ((i = 0; i < ${#driver_names[@]}; i++)); do
+        if [[ "${driver_names[$i]}" == "$1" ]]; then
+            [[ "$2" == place ]] && echo "${driver_places[$i]}" || echo "${driver_binaries[$i]}"
+            return 0
+        fi
+    done
+    echo "run.sh: drivers.json has no driver $1" >&2
+    return 1
+}
+
+# Returns whether a selected run uses driver $1.
+uses_driver() {
+    local driver
+    for driver in ${run_drivers[@]+"${run_drivers[@]}"}; do
+        [[ "$driver" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+if [[ "$target" != build-librdkafka ]]; then
+    needed=("$root/target/debug/nisshi")
+    for driver in rust nisshi-rdkafka; do
+        uses_driver "$driver" && needed+=("$root/$(driver_field "$driver" binary)")
+    done
+    for binary in "${needed[@]}"; do
+        if [[ ! -x "$binary" ]]; then
+            echo "run.sh: needs $binary; run \`just compat-client-diff $target\`" >&2
+            exit 1
+        fi
+    done
+fi
 
 complete=(--complete)
 if (($# > 0)); then
@@ -98,6 +171,35 @@ sys.exit(digest != sys.argv[2])' "$jars/$jar" "$sha256"; then
     fi
 }
 
+# Builds the librdkafka driver in the rust image: a Cargo workspace of its own, so that rdkafka and
+# the C toolchain stay out of Nisshi's. The container sees only the driver's source, read-only,
+# and the target folder and Cargo downloads, which stay between runs, so only the first build
+# compiles librdkafka.
+librdkafka_target="$jars/driver-rdkafka"
+build_librdkafka() {
+    local source="$here/driver-rdkafka"
+    mkdir -p "$librdkafka_target" "$jars/cargo-home"
+    local cargo=(docker run --rm ${docker_network[@]+"${docker_network[@]}"} "${container_user[@]}"
+        -v "$source:$source:ro" -v "$librdkafka_target:$librdkafka_target"
+        -v "$jars/cargo-home:$jars/cargo-home" -w "$source"
+        -e CARGO_HOME="$jars/cargo-home" -e CARGO_TARGET_DIR="$librdkafka_target"
+        -e RUSTUP_TOOLCHAIN="$rust_image_toolchain" "$rust_image" cargo)
+    if ! timeout 600 "${cargo[@]}" fetch --locked || ! timeout 900 "${cargo[@]}" build --locked; then
+        echo "run.sh: librdkafka driver build failed (not a client difference). To build it alone:" \
+            "./compat/client-diff/run.sh build-librdkafka; to start over, remove" \
+            "$librdkafka_target and $jars/cargo-home" >&2
+        exit 1
+    fi
+}
+
+if [[ "$target" == build-librdkafka ]]; then
+    if ! docker image inspect "$rust_image" >/dev/null 2>&1; then
+        timeout 600 docker pull --quiet "$rust_image" >/dev/null
+    fi
+    build_librdkafka
+    exit 0
+fi
+
 fetch "org/apache/kafka/kafka-clients/$kafka_version" "kafka-clients-$kafka_version.jar" \
     7568b998572d256f0b7bc0afdc1b7a2588b8b08415c62ce314c864a6851ae9d9
 fetch "org/slf4j/slf4j-api/$slf4j_version" "slf4j-api-$slf4j_version.jar" \
@@ -106,6 +208,7 @@ classpath="$classes:$jars/kafka-clients-$kafka_version.jar:$jars/slf4j-api-$slf4
 
 # A pull that hangs would otherwise look like a broker that never starts.
 images=("$java_image")
+uses_driver librdkafka && images+=("$rust_image")
 [[ "$target" == kafka ]] && images+=("$kafka_image")
 for image in "${images[@]}"; do
     if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -117,6 +220,7 @@ rm -rf "$classes"
 mkdir -p "$classes"
 docker run --rm ${docker_network[@]+"${docker_network[@]}"} -v "$root:$root" -w "$root" "$java_image" \
     javac -nowarn -cp "$classpath" -d "$classes" "$here/driver/ScenarioDriver.java"
+uses_driver librdkafka && build_librdkafka
 
 # Waits until something listens on 127.0.0.1:$1, for at most $2 seconds.
 wait_for_port() {
@@ -143,7 +247,7 @@ stop_proxies() {
 }
 stop_all() {
     stop_proxies
-    docker rm -f "$java_container" >/dev/null 2>&1 || true
+    docker rm -f "$java_container" "$other_container" >/dev/null 2>&1 || true
     if [[ -n "$broker_pid" ]]; then
         kill "$broker_pid" 2>/dev/null || true
         wait "$broker_pid" 2>/dev/null || true
@@ -228,8 +332,10 @@ if ! docker run --rm ${docker_network[@]+"${docker_network[@]}"} "$java_image" \
 fi
 stop_proxies
 
-# Runs one scenario once: the actors in $java_actors with the Java driver, those in $rust_actors
-# with the Rust driver, both at once.
+# Runs one scenario once: the actors in $java_actors with the Java driver, and those in
+# $other_actors with $other_driver, at once. A driver in a container connects to the containers'
+# proxy, and one on this machine to the other, because each proxy advertises an address that only
+# its own side reaches.
 run_once() {
     local scenario=$1 out=$2
     local suffix="r$RANDOM$RANDOM"
@@ -239,7 +345,7 @@ run_once() {
     echo "${consumers[*]}" >"$out/consumers"
     start_proxies "$out"
 
-    local java_pid='' rust_pid=''
+    local java_pid='' other_pid=''
     if ((${#java_actors[@]} > 0)); then
         # `timeout` stops the docker client and not the container, so the container is removed by
         # name.
@@ -249,25 +355,43 @@ run_once() {
             "$out/barriers" "${java_actors[@]}" >"$out/events-java.jsonl" 2>"$out/java.log" &
         java_pid=$!
     fi
-    if ((${#rust_actors[@]} > 0)); then
-        timeout "$run_seconds" "$root/target/debug/examples/consumer_scenario" "$scenario" \
-            "127.0.0.1:$host_proxy_port" "$suffix" "$out/barriers" "${rust_actors[@]}" \
-            >"$out/events-rust.jsonl" 2>"$out/rust.log" &
-        rust_pid=$!
+    if ((${#other_actors[@]} > 0)); then
+        local binary place
+        binary="$root/$(driver_field "$other_driver" binary)"
+        place=$(driver_field "$other_driver" place)
+        if [[ "$place" == host ]]; then
+            timeout "$run_seconds" "$binary" "$scenario" \
+                "127.0.0.1:$host_proxy_port" "$suffix" "$out/barriers" "${other_actors[@]}" \
+                >"$out/events-$other_driver.jsonl" 2>"$out/$other_driver.log" &
+        else
+            # The driver is a Linux binary, so it runs in the image that built it. The container
+            # sees this script's results and the scenario's folder.
+            local scenarios_dir
+            scenarios_dir=$(dirname "$scenario")
+            timeout "$run_seconds" docker run --rm --name "$other_container" \
+                ${docker_network[@]+"${docker_network[@]}"} "${container_user[@]}" \
+                -v "$jars:$jars" -v "$scenarios_dir:$scenarios_dir:ro" "$rust_image" \
+                "$binary" "$scenario" "$broker_host:$java_proxy_port" "$suffix" \
+                "$out/barriers" "${other_actors[@]}" \
+                >"$out/events-$other_driver.jsonl" 2>"$out/$other_driver.log" &
+        fi
+        other_pid=$!
     fi
 
+    # Each driver's exit status: diff.py names 124 a timeout and 125 a container that did not
+    # start.
     : >"$out/status"
     if [[ -n "$java_pid" ]]; then
         local status=0
         wait "$java_pid" || status=$?
         echo "java $status" >>"$out/status"
     fi
-    if [[ -n "$rust_pid" ]]; then
+    if [[ -n "$other_pid" ]]; then
         local status=0
-        wait "$rust_pid" || status=$?
-        echo "rust $status" >>"$out/status"
+        wait "$other_pid" || status=$?
+        echo "$other_driver $status" >>"$out/status"
     fi
-    docker rm -f "$java_container" >/dev/null 2>&1 || true
+    docker rm -f "$java_container" "$other_container" >/dev/null 2>&1 || true
     stop_proxies
     cat "$out"/events-*.jsonl >"$out/events.jsonl"
 }
@@ -290,7 +414,8 @@ m1 close
 EOF
 consumers=(m1)
 java_actors=(p m1)
-rust_actors=()
+other_actors=()
+other_driver=rust
 run_once "$warm_up" "$jars/$target-warm-up"
 if grep -qv ' 0$' "$jars/$target-warm-up/status"; then
     echo "run.sh: the warm-up run failed; see $jars/$target-warm-up/java.log and" \
@@ -299,6 +424,8 @@ if grep -qv ' 0$' "$jars/$target-warm-up/status"; then
 fi
 
 for scenario in "${scenarios[@]}"; do
+    # A driver in a container reads the scenario at the same absolute path.
+    scenario="$(cd "$(dirname "$scenario")" && pwd)/$(basename "$scenario")"
     name=$(basename "$scenario" .txt)
     mkdir -p "$results/$name"
     cp "$scenario" "$results/$name/scenario.txt"
@@ -321,20 +448,30 @@ for scenario in "${scenarios[@]}"; do
         fi
     done <"$scenario"
 
-    runs=(java rust)
-    grep -q '^#! mixed' "$scenario" && runs+=(mixed mixed-swapped)
-    for run in "${runs[@]}"; do
+    mixed_scenario=
+    grep -q '^#! mixed' "$scenario" && mixed_scenario=1
+    for ((r = 0; r < ${#run_names[@]}; r++)); do
+        run=${run_names[$r]} mix=${run_mixes[$r]}
+        [[ "$mix" != - && -z "$mixed_scenario" ]] && continue
+        # `#! skip-run RUN | SECTION: ROW` skips the run RUN, for the FINDINGS row.
+        skip=$(sed -n "s/^#! skip-run $run | //p" "$scenario")
+        if [[ -n "$skip" ]]; then
+            echo "run.sh: $target $name $run skipped: $skip"
+            echo "$skip" >"$results/$name/$run.skipped"
+            continue
+        fi
         echo "run.sh: $target $name $run"
         java_actors=(${producers[@]+"${producers[@]}"})
-        rust_actors=()
+        other_actors=()
+        other_driver=${run_drivers[$r]}
         for ((i = 0; i < ${#consumers[@]}; i++)); do
-            # In `mixed` the first consumer, which leads the group, is a Java consumer, and in
-            # `mixed-swapped` a Nisshi consumer.
-            if [[ "$run" == java || ("$run" == mixed && $((i % 2)) == 0) ||
-                ("$run" == mixed-swapped && $((i % 2)) == 1) ]]; then
+            # In a `java-leads` run the first consumer, which leads the group, and every other one
+            # after it are Java consumers; in an `other-leads` run, the second and every other one.
+            if [[ "$other_driver" == java || ("$mix" == java-leads && $((i % 2)) == 0) ||
+                ("$mix" == other-leads && $((i % 2)) == 1) ]]; then
                 java_actors+=("${consumers[$i]}")
             else
-                rust_actors+=("${consumers[$i]}")
+                other_actors+=("${consumers[$i]}")
             fi
         done
         run_once "$scenario" "$results/$name/$run"

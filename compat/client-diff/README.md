@@ -1,34 +1,55 @@
 # Client diff
 
-Compares `nisshi_client::Consumer` with Apache Kafka 3.9.1's Java `KafkaConsumer`. Each scenario
-in `scenarios/` runs once with Java consumers, once with Nisshi consumers and, for a group
-scenario, twice with a mixed group: once with a Java leader, once with a Nisshi leader. Every client connects through a recording `nisshi proxy`, so
-the comparison sees both what each application received and what each client sent. The runs go
-first against `apache/kafka:3.9.1`, then against a Nisshi broker.
+Compares `nisshi_client::Consumer`, rust-rdkafka 0.38 over librdkafka, and `nisshi-rdkafka` with
+Apache Kafka 3.9.1's Java `KafkaConsumer`. Each scenario in `scenarios/` runs once with each
+client's consumers (the runs `java`, `rust`, `librdkafka` and `nisshi-rdkafka`) and, for a group
+scenario, four times with a mixed group: `mixed` and `mixed-swapped` with Java and Nisshi
+consumers, `mixed-librdkafka` and `mixed-librdkafka-swapped` with Java and librdkafka consumers,
+each once with a Java leader and once with the other client's. Every client connects through a
+recording `nisshi proxy`, so the comparison sees both what each application received and what
+each client sent. The runs go first against `apache/kafka:3.9.1`, then against a Nisshi broker.
 
-[`FINDINGS.md`](FINDINGS.md) records each difference: `Consumer` for the client, `Broker` for a
-Nisshi broker that answers otherwise than Kafka. `assignor/` holds the assignor oracle, which
-`FINDINGS.md` also covers.
+[`FINDINGS.md`](FINDINGS.md) records each difference: `Consumer` for the client, `librdkafka` for
+librdkafka, `Facade` for `nisshi-rdkafka`, `Broker` for a Nisshi broker that answers otherwise
+than Kafka. `assignor/` holds the assignor oracle, which `FINDINGS.md` also covers.
 
 ## Running
 
 ```shell
-just compat-client-diff kafka     # against apache/kafka:3.9.1, about 2 minutes
+just compat-client-diff kafka     # against apache/kafka:3.9.1, about 6 minutes
 just compat-client-diff nisshi    # against a Nisshi broker on the memory engine
 ```
 
-The recipe builds `nisshi` and the Rust driver, then runs `run.sh`. Run `kafka` first: the
-`nisshi` run also compares each of its runs with the same run against Kafka. To run some
-scenarios only, after a build:
+The recipe builds `nisshi` and the two drivers that run on this machine, then runs `run.sh`. Run
+`kafka` first: the `nisshi` run also compares each of its runs with the same run against Kafka.
+To run some scenarios only, after a build:
 
 ```shell
 ./compat/client-diff/run.sh kafka compat/client-diff/scenarios/static-restart.txt
 ```
 
+`RUNS` selects runs by their names in [`drivers.json`](drivers.json); the comparison needs the
+`java` run. To run only the librdkafka runs, or to build only the librdkafka driver:
+
+```shell
+RUNS=java,librdkafka,mixed-librdkafka,mixed-librdkafka-swapped just compat-client-diff kafka
+./compat/client-diff/run.sh build-librdkafka
+```
+
+When the librdkafka driver's build breaks for a reason outside its source (a cache from another
+toolchain, an interrupted download), remove `target/compat/client-diff/driver-rdkafka/` and
+`target/compat/client-diff/cargo-home/`, and build again. A build failure says "librdkafka
+driver build failed (not a client difference)".
+
+To read a report without the expected differences: `grep -v '^  expected' report.txt`, which
+keeps each unexpected difference and the line after it.
+
 `run.sh` needs Docker, Python 3 and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from
 Maven Central into `target/compat/client-diff/` and checks them against pinned SHA-256s, pulls
-the `apache/kafka` and `eclipse-temurin` images by digest, compiles the Java driver in an
-`eclipse-temurin:17-jdk` container, and runs the Java driver there. Before the first run it
+the `apache/kafka`, `eclipse-temurin` and `rust` images by digest, compiles the Java driver in an
+`eclipse-temurin:17-jdk` container and runs it there, and builds and runs the librdkafka driver
+in the `rust` container. The librdkafka build keeps its target folder and Cargo's downloads in
+`target/compat/client-diff/`, so only the first build compiles librdkafka (about 30 s). Before the first run it
 checks that a container reaches the Java driver's proxy, and names the setting to change when it
 can't. Each worktree uses free ports and container names of its own, so two runs on one machine
 don't meet. Its environment variables:
@@ -40,6 +61,7 @@ don't meet. Its environment variables:
   a container reaches through `BROKER_HOST` on Linux and under colima).
 - `STORAGE_ENGINE`: the Nisshi broker's storage engine URL (default `memory://`).
 - `RUN_SECONDS`: the time allowed for one run of one scenario (default 300).
+- `RUNS`: the runs to run, comma-separated (default: every run of `drivers.json`).
 
 The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
 `report.txt`. `run.sh` exits with 1 when a difference is not in `expected-diffs.txt`, a line
@@ -47,7 +69,8 @@ there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, ma
 
 ## CI
 
-The `compat-client-diff` job in `ci.yml` runs both recipes on every pull request, `kafka` first,
+The `compat-client-diff` job in `ci.yml` runs the `java`, `rust`, `mixed` and `mixed-swapped`
+runs (`RUNS`) of both recipes on every pull request, `kafka` first,
 then `nisshi`, in one job so that the `nisshi` run compares itself with the `kafka` run. The job is
 experimental: it has `continue-on-error`, so it does not fail `ci-gate` and shows green in the
 checks list, and it becomes a required check after 10 green runs in a row. Read its verdict in
@@ -55,11 +78,25 @@ the job's step summary: a PASS or FAIL heading for each target, the last line of
 `report.txt`, and each unexpected difference and each run without a Kafka baseline under its
 scenario. When the `kafka` step fails, the `nisshi` heading says "no Kafka comparison". The job
 sets `RUN_SECONDS=45`, three times its longest run, so that a run that hangs fails under its
-scenario before the step's timeout. The
-`compat-client-diff-results` artifact holds `target/compat/client-diff/` without the jars and the
-compiled driver: both targets' `report.txt` and run folders, which [Reading a
-failure](#reading-a-failure) describes. To reproduce a failure, run the two recipes on a machine
-with Docker.
+scenario before the step's timeout. The `compat-client-diff-results` artifact holds
+`target/compat/client-diff/` without the jars, the compiled drivers and Cargo's downloads: both
+targets' `report.txt` and run folders, which [Reading a failure](#reading-a-failure) describes.
+To reproduce a failure, run the two recipes on a machine with Docker, with the job's `RUNS`.
+
+The `compat-client-diff-librdkafka` job runs the `java`, `librdkafka`, `nisshi-rdkafka` and
+`mixed-librdkafka` runs, experimental in the same way, with its own step summary and its
+`compat-client-diff-librdkafka-results` artifact. It builds librdkafka, so it runs in the merge
+queue, and on a pull request only when the pull request changes `compat/client-diff/`,
+`nisshi-client/`, `nisshi-rdkafka/` or `nisshi-sans-io/src/consumer/`. Its first step builds the
+librdkafka driver alone (`run.sh build-librdkafka`), so that a change to the driver's source that
+breaks its build against rust-rdkafka fails there, apart from the runs. The build is not cached:
+the job does not run on `main`, and GitHub does not share a cache that a pull request or a merge
+queue entry saves with the next one.
+
+`driver-rdkafka/Cargo.lock` is a test-only lockfile: nothing from it ships, so `cargo-deny`,
+`third-party-license` and `lock-downgrade` deliberately don't read it. Dependabot proposes its
+updates; each needs a run of both jobs, because it changes the librdkafka that `FINDINGS.md`
+describes.
 
 ## Reading a failure
 
@@ -69,10 +106,10 @@ difference with its recording, connection and correlation id. A run folder holds
 | File | Holds |
 | --- | --- |
 | `events.jsonl` | what every actor printed, in the format of [Output](#output) |
-| `events-java.jsonl`, `events-rust.jsonl` | the same, from each driver |
-| `java.log`, `rust.log` | each driver's errors: an exception, a barrier that timed out, a poll that did not hold |
-| `status` | each driver's exit status |
-| `trace-java.jsonl`, `trace-host.jsonl` | the recordings of the Java side's and the Rust side's proxy |
+| `events-DRIVER.jsonl` | the same, from each driver: `java`, `rust`, `librdkafka` or `nisshi-rdkafka` |
+| `DRIVER.log` | each driver's errors: an exception, a barrier that timed out, a poll that did not hold; the librdkafka driver adds librdkafka's log and each commit callback |
+| `status` | each driver's exit status; the report names 124 a timeout after `RUN_SECONDS` and 125 a container that did not start |
+| `trace-java.jsonl`, `trace-host.jsonl` | the recordings of the containers' proxy (the Java and librdkafka drivers) and of this machine's proxy (the Rust drivers) |
 | `proxy-java.log`, `proxy-host.log` | the proxies' logs |
 | `barriers/` | a file for each actor that reached each barrier, and `failed` when an actor failed |
 | `suffix`, `consumers` | the run's name suffix, and its consumers |
@@ -83,13 +120,36 @@ recording's first line names its format and its id, which the report shows short
 
 ## How a run works
 
-- Two proxies record a run: one for the Java driver in its container, and one for the Rust
-  driver on this machine, because each proxy advertises an address that only its own side
-  reaches. `run.sh` stops them with SIGTERM, on which each writes its last lines.
+- Two proxies record a run: one for the drivers in containers (Java and librdkafka), and one
+  for the drivers on this machine (`nisshi_client` and `nisshi-rdkafka`), because each proxy
+  advertises an address that only its own side reaches. `run.sh` stops them with SIGTERM, on
+  which each writes its last lines.
 - `driver/ScenarioDriver.java` runs the producers of every run and the Java consumers.
   `nisshi-client/examples/consumer_scenario.rs` runs the Nisshi consumers. Each consumer is
   named by its `client.id`, which is its name in the scenario, so a recording tells the members
   apart.
+- `driver-rdkafka/src/scenario.rs` runs the consumers with rust-rdkafka's `BaseConsumer`. It
+  builds twice from one source: in `driver-rdkafka/`, a Cargo workspace of its own with a
+  `Cargo.lock` that pins rdkafka 0.38.0 and `rdkafka-sys` 4.11.1, which bundles librdkafka
+  2.16.0, built in the `rust` container so that neither reaches Nisshi's workspace; and as the
+  `rdkafka_scenario` example of `nisshi-rdkafka`, which names itself `rdkafka`. For librdkafka
+  the driver writes the two Java values that librdkafka spells otherwise: an assignor's class
+  name in `partition.assignment.strategy` becomes its protocol name, and `auto.offset.reset=none`
+  becomes `error`. It sets no other key, so each default that differs from Java's shows as a
+  difference. librdkafka has no `enforceRebalance`, so the driver prints an `error` event with
+  `Unsupported` for that step. librdkafka also returns errors from a poll that it recovers from
+  by itself, such as a dropped connection, where Kafka's `poll` throws only errors that the
+  application must handle: the driver prints those as `poll-error` events and polls on. Each
+  callback event of this driver names the step that it ran `during`, which the comparison checks
+  and otherwise ignores.
+- [`drivers.json`](drivers.json) names each driver and each run. A run has a `driver` and, for a
+  mixed group, `mixed`: `java-leads` or `other-leads`. A driver has a `place` (`container` or
+  `host`), a `binary`, the `key_prefix` of its differences from the Java run (null for Java), and
+  three traits of the comparison: `ordered_requests` (its group requests compare in order, or
+  field by field and by number), `ordered_events` (its events compare in one order, or as three
+  sequences: callbacks, `poll` events, the others), `own_assignors` (its assignors may give a
+  member other partitions than Kafka's, so its events count partitions and its records compare
+  for the group), and `broker_traced` (the comparison against Kafka holds its requests too).
 - Every run uses topics and groups of its own: the drivers add a suffix to topic names,
   `group.id`, `group.instance.id` and `transactional.id`, and print the names without it.
 - A warm-up run first creates the broker's offsets topic, so that no scenario waits for it.
@@ -99,9 +159,12 @@ recording's first line names its format and its id, which the report shows short
 A scenario declares its actors, then lists the steps of each actor. The actors run at once, and
 wait for each other at barriers. `#` starts a comment, and `#!` a directive:
 
-- `#! mixed` also runs the scenario with mixed groups: in `mixed`, every other consumer,
-  starting with the first, which leads the group, is a Java consumer, and in `mixed-swapped`
-  every other consumer starting with the second.
+- `#! mixed` also runs the scenario with mixed groups: in `mixed` and `mixed-librdkafka`,
+  every other consumer, starting with the first, which leads the group, is a Java consumer, and
+  in the `-swapped` runs every other consumer starting with the second. The other consumers are
+  Nisshi consumers in `mixed` and `mixed-swapped`, and librdkafka consumers in the others.
+- `#! skip-run RUN | SECTION: ROW` skips the run `RUN` of the scenario, against both targets,
+  because the client of that run can't express the scenario.
 - `#! skip TARGET | SECTION: ROW` skips the scenario against `TARGET`, because of the row of
   `FINDINGS.md`, which the report prints.
 - `#! group-records` compares the records of the whole group instead of each member's, for a
@@ -126,7 +189,7 @@ A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 | `start` | consumer | creates the consumer (again after a `close`) |
 | `subscribe T[,T...]` | consumer | subscribes, with a listener that prints each callback |
 | `assign P[,P...]` | consumer | assigns partitions by hand |
-| `poll records=N\|assigned=N\|ms=N [timeout=MS]` | consumer | polls until the consumer received `N` records since `start`, owns `N` partitions, or `N` ms passed; 30 s by default |
+| `poll records=N\|assigned=N\|ms=N\|positioned=P[,P...] [timeout=MS]` | consumer | polls until the consumer received `N` records since `start`, owns `N` partitions, `N` ms passed, or knows the position of each `P` (over librdkafka, which knows a position only after it returned a message: owns each `P`); 30 s by default |
 | `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
 | `commit-async` | consumer | commits the positions without waiting, and prints the outcome |
 | `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets |
@@ -174,32 +237,53 @@ prints `produced` for each record: its partition, its offset and the outcome of 
 
 ## What diff.py compares
 
-For each consumer, between the Java run and the Nisshi run:
+For each consumer, between the Java run and each run of one other driver (`rust`, `librdkafka`,
+`nisshi-rdkafka`):
 
 - **Outcomes**: the events other than records, in order, and the records of each partition in
-  order, for each member or, with `#! group-records`, for the group. The order of records across partitions, and of records against `poll` events, depends on
-  timing.
+  order, for each member or, with `#! group-records`, for the group. The order of records across
+  partitions, and of records against `poll` events, depends on timing. For a driver without
+  `ordered_events` (`librdkafka`, `nisshi-rdkafka`), whose poll returns after each rebalance
+  callback, three sequences instead, each in order: the callbacks, with the commits that the
+  listener makes (keys `outcome:M:callbacks`); the `poll` events (`outcome:M:polls`); and the
+  other events (`outcome:M:events`): a `poll assigned=N` step can end between the two rebalances
+  of a cooperative one, and the second can end after the scenario's next steps. For a driver with
+  `own_assignors` (`librdkafka`), an event names how many partitions it has, not which, and the
+  records are compared for the group, by offset (`outcome:group:records`); the requests show
+  which member read which partition.
 - **Requests**: JoinGroup (with the subscription decoded), SyncGroup (with the assignments
   decoded), LeaveGroup, OffsetCommit, OffsetFetch and ListOffsets in order, after a retry of the
-  same request collapses into one. Member ids, the run's suffix and the `reason`
-  fields are normalised, and topics and partitions sorted.
+  same request collapses into one. Member ids, the run's suffix and the `reason` fields are
+  normalised, and topics and partitions sorted. For a driver without `ordered_requests`
+  (`librdkafka`), which sends these requests from threads of its own in an order that depends on
+  timing, the comparison holds each field of each API instead, the distinct values that each
+  client sent in it (keys such as `librdkafka:trace:m1:fields:JoinGroup.protocols[].name`), and
+  the number of requests of each API, with both numbers in the key (such as
+  `librdkafka:trace:m1:counts:OffsetCommit:java=2:librdkafka=1`).
 - **Heartbeat, Metadata and FindCoordinator**: the distinct requests, because each client sends
   the first two on a timer, and Kafka's consumer looks up its coordinator again whenever its
   connection to the coordinator drops, which happens at times in a rebalance of three members.
 - **Fetch**: the distinct request settings, whether the client used fetch sessions, and each
-  partition and offset that returned records. The comparison rebuilds the fetch session of each
+  partition and offset that returned a record that the member received. The comparison rebuilds the fetch session of each
   connection, because a Java fetch lists only the partitions that changed.
 - **The APIs and API versions** that each client used.
 
-A mixed run must consume each record that the producers committed exactly once, and at each
-labelled `assignment` step its members must own disjoint partitions that cover what the Java
-members owned. Against Nisshi, `diff.py` also compares each run with the same run against Kafka, under
-keys that start with `broker:`. `run.sh` passes the Kafka results only when the `kafka` run
+In every run, each group of more than one consumer must consume each record that the producers
+committed to its topics exactly once, and at each labelled `assignment` step its members must
+own disjoint partitions that cover what the Java run's members owned, or, for a driver with
+`own_assignors`, as many partitions. These keys start with `mixed:` for a mixed run and `group:`
+for another, and no line of `expected-diffs.txt` can accept them. For a driver without
+`ordered_events`, each callback must run inside its member's session and during a step that
+polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, `diff.py` also compares each run with the
+same run against Kafka, under keys that start with `broker:` and the run's name: the outcomes of
+every run, and the requests of the runs of a `broker_traced` driver. `run.sh` passes the Kafka
+results only when the `kafka` run
 finished and wrote its `report.txt`. The report lists under "no Kafka baseline" each run whose
 Kafka run is missing or has a driver that failed, and its last line counts them.
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
-and the entries on both sides. `expected-diffs.txt` lists the keys of the differences that are
+and the entries on both sides. A difference of the `librdkafka` or `nisshi-rdkafka` run has a key
+that starts with the run's name, such as `librdkafka:trace:m1:group:JoinGroup.protocols`. `expected-diffs.txt` lists the keys of the differences that are
 expected, each with the row of `FINDINGS.md` that records it.
 
 The proxy records byte fields as their length and SHA-256, so the comparison sees whether two
