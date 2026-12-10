@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-auth"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "nisshi-sans-io",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-fuzz-harness"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "nisshi-sans-io",
  "nisshi-service",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-model"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "convert_case",
  "lazy_static",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-sans-io"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-schema"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-service"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-storage"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "nisshi-storage-dynostore"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
