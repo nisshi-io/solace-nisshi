@@ -23,7 +23,9 @@ run.sh skipped the scenario. Each difference has a key, such as
 EXPECTED is reported as expected; any other fails the comparison. A key that starts with `run:`
 or `mixed:` is never expected: it means that a run failed, or that a mixed group did not consume
 each record once. BASELINE is the RESULTS folder of a run against Kafka: given one, the script
-also compares each run with the same run against Kafka, under keys that start with `broker:`.
+also compares each run with the same run against Kafka, under keys that start with `broker:`,
+and lists each run that it can't compare, because the Kafka run is missing or one of its drivers
+failed, under "no Kafka baseline".
 With --complete, which run.sh passes when it ran every scenario, a line of EXPECTED for this
 target that matched no difference fails the comparison too.
 
@@ -585,7 +587,9 @@ def directives(folder):
 
 
 def compare_scenario(scenario_folder, baseline_folder):
-    differences = []
+    """Returns the runs of a scenario, their differences, and why each run that has no Kafka run
+    to compare with has none."""
+    differences, unbased = [], []
     runs = {name: Run(os.path.join(scenario_folder, name)) for name in sorted(os.listdir(scenario_folder))
             if os.path.isdir(os.path.join(scenario_folder, name))}
     records_by_group = ["group-records"] in directives(scenario_folder)
@@ -603,18 +607,26 @@ def compare_scenario(scenario_folder, baseline_folder):
         if java and name in runs:
             check_group(differences, runs[name], java)
 
-    if baseline_folder and os.path.isdir(baseline_folder):
+    if baseline_folder:
         for name in ("java", "rust"):
+            if name not in runs:
+                continue
             folder = os.path.join(baseline_folder, name)
-            if name in runs and os.path.isdir(folder):
-                kafka = Run(folder)
-                for member in kafka.members:
-                    compare_outcomes(differences, f"broker:{name}:", member, "kafka", kafka,
-                                     "nisshi", runs[name], records_by_group)
-                    if name == "java":
-                        compare_traces(differences, f"broker:{name}:", member, "kafka", kafka,
-                                       "nisshi", runs[name])
-    return runs, differences
+            if not os.path.isdir(folder):
+                unbased.append(f"{name}: the Kafka run has no folder {folder}")
+                continue
+            kafka = Run(folder)
+            if kafka.failed:
+                unbased.append(f"{name}: the Kafka run failed ({', '.join(kafka.failed)}),"
+                               f" see {folder}")
+                continue
+            for member in kafka.members:
+                compare_outcomes(differences, f"broker:{name}:", member, "kafka", kafka,
+                                 "nisshi", runs[name], records_by_group)
+                if name == "java":
+                    compare_traces(differences, f"broker:{name}:", member, "kafka", kafka,
+                                   "nisshi", runs[name])
+    return runs, differences, unbased
 
 
 def findings_sections(findings_path):
@@ -670,7 +682,9 @@ def main():
     sections = findings_sections(findings_path)
     expected, broken = read_expected(expected_path, sections)
 
-    report, unexpected = [], 0
+    report, unexpected, unbased_runs = [], 0, 0
+    if target == "nisshi" and not baseline:
+        report.append("no Kafka baseline: no run is compared with a run against Kafka")
     for scenario in sorted(os.listdir(results)):
         folder = os.path.join(results, scenario)
         if not os.path.isdir(folder):
@@ -684,7 +698,7 @@ def main():
                 broken.append(f"{scenario}: the skip cites a row that is wrong: {problem}")
             continue
         try:
-            runs, differences = compare_scenario(
+            runs, differences, unbased = compare_scenario(
                 folder, os.path.join(baseline, scenario) if baseline else None)
         except (FormatError, KeyError, TypeError) as error:
             broken.append(f"{scenario}: a recording or an output lacks a field: {error!r}")
@@ -692,6 +706,9 @@ def main():
         report.append(f"== {scenario}: {len(differences)} differences")
         for run in runs.values():
             report.append(f"   run {run.name}: {run.folder}")
+        unbased_runs += len(unbased)
+        for reason in unbased:
+            report.append(f"  no Kafka baseline for {reason}")
         for key, detail in differences:
             match = None
             if not key.startswith(NEVER_EXPECTED):
@@ -709,6 +726,9 @@ def main():
     for entry in expected:
         if entry["used"] or not fnmatch.fnmatchcase(target, entry["target"]):
             continue
+        # Without a baseline no `broker:` difference can occur, so its lines are not stale.
+        if not baseline and entry["key"].startswith("broker:"):
+            continue
         note = (f"expected-diffs.txt:{entry['line']} matched no difference "
                 f"({entry['scenario']} {entry['key']})")
         if complete:
@@ -716,7 +736,11 @@ def main():
         else:
             report.append(f"note: {note}")
     report += broken
-    report.append(f"{target}: {unexpected} unexpected differences, {len(broken)} other problems")
+    last = f"{target}: {unexpected} unexpected differences, {len(broken)} other problems"
+    if target == "nisshi":
+        last += (f", {unbased_runs} runs without a Kafka baseline" if baseline
+                 else ", no Kafka baseline")
+    report.append(last)
     print("\n".join(report))
     with open(os.path.join(results, "report.txt"), "w", encoding="utf-8") as file:
         file.write("\n".join(report) + "\n")

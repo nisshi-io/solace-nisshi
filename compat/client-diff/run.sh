@@ -341,9 +341,15 @@ for scenario in "${scenarios[@]}"; do
     done
 done
 
+# A run against Kafka writes report.txt only after its last scenario, so a run that stopped part
+# way is no baseline.
 baseline=()
-if [[ "$target" == nisshi && -d "$jars/kafka" ]]; then
-    baseline=("$jars/kafka")
+if [[ "$target" == nisshi ]]; then
+    if [[ -f "$jars/kafka/report.txt" ]]; then
+        baseline=("$jars/kafka")
+    else
+        echo "run.sh: no Kafka baseline in $jars/kafka; run \`just compat-client-diff kafka\` first" >&2
+    fi
 fi
 python3 -I "$here/diff.py" ${complete[@]+"${complete[@]}"} "$results" "$here/expected-diffs.txt" \
     "$here/FINDINGS.md" ${baseline[@]+"${baseline[@]}"}
