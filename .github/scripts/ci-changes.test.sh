@@ -52,5 +52,29 @@ expect "deny config" true deny.toml
 expect "mixed" true .github/dependabot.yml nisshi/src/main.rs
 expect "empty list" true ""
 
+# expect_client_diff <case> <want> <path>... - assert client_diff=<want>.
+expect_client_diff() {
+  local case="$1" want="$2" got
+  shift 2
+  : > "$WORK/out"
+  printf '%s\n' "$@" | GITHUB_OUTPUT="$WORK/out" bash "$RESOLVE" > /dev/null
+  got=$(sed -n 's/^client_diff=//p' "$WORK/out")
+  if [ "$got" = "$want" ]; then
+    pass_count=$((pass_count + 1)); printf 'ok   - %s: client_diff=%s\n' "$case" "$want"
+  else
+    fail_count=$((fail_count + 1)); printf 'FAIL - %s: want [%s] got [%s]\n' "$case" "$want" "$got"
+  fi
+}
+
+expect_client_diff "client diff harness" true compat/client-diff/diff.py
+expect_client_diff "consumer client" true nisshi-client/src/lib.rs
+expect_client_diff "rdkafka facade" true nisshi-rdkafka/src/lib.rs
+expect_client_diff "consumer protocol" true nisshi-sans-io/src/consumer/classic.rs
+expect_client_diff "after a Rust path" true nisshi-broker/src/lib.rs compat/client-diff/run.sh
+expect_client_diff "other sans-io code" false nisshi-sans-io/src/lib.rs
+expect_client_diff "broker only" false nisshi-broker/src/lib.rs
+expect_client_diff "docs only" false README.md
+expect_client_diff "empty list" true ""
+
 printf '\n%d passed, %d failed\n' "$pass_count" "$fail_count"
 [ "$fail_count" -eq 0 ]
