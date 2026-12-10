@@ -45,8 +45,12 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
   - package-ecosystem: "cargo"
+    # compat/client-diff/driver-rdkafka is a workspace of its own, the librdkafka driver of the
+    # client trace diff, with exact pins of rdkafka and rdkafka-sys: a bump changes the librdkafka
+    # that compat/client-diff/FINDINGS.md describes, so it needs a run of the diff.
     directories:
       - "/"
+      - "/compat/client-diff/driver-rdkafka"
     schedule:
       interval: "weekly"
       day: "sunday"

@@ -3,7 +3,9 @@
 # Decides whether a pull request needs the Rust jobs in ci.yml,
 # dependencies.yml, codeql.yml and fuzz.yml. Reads the PR's changed paths,
 # one per line, on stdin and writes `rust=true` or `rust=false` to
-# $GITHUB_OUTPUT (stdout when unset).
+# $GITHUB_OUTPUT (stdout when unset). Also writes `client_diff=true` when a
+# path is the client trace diff's or the consumer code that it compares, for
+# ci.yml's compat-client-diff-librdkafka, and `client_diff=false` otherwise.
 #
 # `rust=false` only when every path is on the skip list below: CI config
 # that none of those four workflows reads, and prose. Anything else,
@@ -29,17 +31,28 @@ skippable() {
   esac
 }
 
+client_diff_path() {
+  case "$1" in
+    compat/client-diff/* | nisshi-client/* | nisshi-rdkafka/* | nisshi-sans-io/src/consumer/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 rust=false
+client_diff=false
 seen=0
 while IFS= read -r path || [ -n "$path" ]; do
   [ -n "$path" ] || continue
   seen=$((seen + 1))
-  if ! skippable "$path"; then
+  if [ "$rust" = false ] && ! skippable "$path"; then
     rust=true
     echo "runs Rust jobs: $path"
-    break
+  fi
+  if [ "$client_diff" = false ] && client_diff_path "$path"; then
+    client_diff=true
+    echo "runs the librdkafka client diff: $path"
   fi
 done
-[ "$seen" -gt 0 ] || { rust=true; echo "no changed paths listed, running everything"; }
+[ "$seen" -gt 0 ] || { rust=true; client_diff=true; echo "no changed paths listed, running everything"; }
 
-echo "rust=$rust" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+printf 'rust=%s\nclient_diff=%s\n' "$rust" "$client_diff" >> "${GITHUB_OUTPUT:-/dev/stdout}"

@@ -146,6 +146,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
+      client_diff: ${{ steps.classify.outputs.client_diff }}
     steps:
       - if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -161,7 +162,7 @@ jobs:
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
           set -euo pipefail
-          run_all() { echo "$1, running everything"; echo "rust=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          run_all() { echo "$1, running everything"; printf 'rust=true\nclient_diff=true\n' >> "$GITHUB_OUTPUT"; exit 0; }
           [ "$EVENT_NAME" = pull_request ] || run_all "$EVENT_NAME run"
           [ -f .github/scripts/ci-changes.sh ] || run_all "base has no ci-changes.sh"
           bash .github/scripts/ci-changes.test.sh
@@ -663,6 +664,9 @@ jobs:
       # with the warm-up, about 17 minutes) inside its step's timeout, so that a hang is recorded
       # as a failed run under its scenario.
       RUN_SECONDS: 45
+      # The runs of Kafka's Java consumer and nisshi_client::Consumer. compat-client-diff-librdkafka
+      # runs the others.
+      RUNS: java,rust,mixed,mixed-swapped
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -745,6 +749,116 @@ jobs:
             target/compat/client-diff/
             !target/compat/client-diff/*.jar
             !target/compat/client-diff/driver-classes/
+          if-no-files-found: warn
+  # The client diff's runs of rust-rdkafka over librdkafka and of nisshi-rdkafka, each compared
+  # with the Java run, and the mixed Java and librdkafka groups. Experimental like
+  # compat-client-diff. It builds librdkafka in a container, so it runs in the merge queue, and on
+  # a pull request only when `changes` finds a change to the client diff or the consumer code.
+  compat-client-diff-librdkafka:
+    if: needs.changes.outputs.rust == 'true' && github.ref != 'refs/heads/main' && (github.event_name != 'pull_request' || needs.changes.outputs.client_diff == 'true')
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    continue-on-error: true
+    env:
+      # The longest run took 14 s on a laptop. 45 s is above the drivers' 30 s poll timeout and
+      # static-restart's 30 s session timeout, and keeps a target whose every run hangs (34 runs
+      # with the warm-up against Kafka, about 26 minutes) inside its step's timeout, so that a
+      # hang is recorded as a failed run under its scenario.
+      RUN_SECONDS: 45
+      RUNS: java,librdkafka,nisshi-rdkafka,mixed-librdkafka,mixed-librdkafka-swapped
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No ECR fallback: run.sh pulls each image by digest, which a retagged ECR copy doesn't
+      # carry.
+      - uses: ./.github/actions/docker-hub-mirror
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: 1.58.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-shared-key: dev
+          cache-save-if: false
+      # A change to the driver's source that breaks its build against rust-rdkafka fails here,
+      # apart from the runs. The cold build, librdkafka included, takes about 30 s on a laptop.
+      # It is not cached: this job doesn't run on main, and a cache saved on a pull request or in
+      # the merge queue is not read by the next one.
+      - name: Build the librdkafka driver
+        timeout-minutes: 20
+        run: ./compat/client-diff/run.sh build-librdkafka
+      # RUST_* on the step, not the job, for the cache key (see `test`). The kafka step also
+      # builds nisshi and the nisshi-rdkafka driver. Each target took under 4 minutes on a
+      # laptop.
+      - id: kafka
+        timeout-minutes: 35
+        run: just compat-client-diff kafka
+        env:
+          RUST_BACKTRACE: 1
+          RUST_LOG: warn
+      - id: nisshi
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: just compat-client-diff nisshi
+        env:
+          RUST_BACKTRACE: 1
+          RUST_LOG: warn
+      # The last line of a target's report.txt counts its unexpected differences. The summary
+      # adds each unexpected difference and each run without a Kafka baseline under its scenario,
+      # and each other problem. The nisshi run has no Kafka baseline when the kafka step failed.
+      - name: Summary
+        if: always()
+        env:
+          KAFKA_OUTCOME: ${{ steps.kafka.outcome }}
+          NISSHI_OUTCOME: ${{ steps.nisshi.outcome }}
+        run: |
+          summary="$RUNNER_TEMP/client-diff-summary.md"
+          for target_outcome in "kafka $KAFKA_OUTCOME" "nisshi $NISSHI_OUTCOME"; do
+            read -r target outcome <<<"$target_outcome"
+            report="target/compat/client-diff/$target/report.txt"
+            verdict=FAIL
+            [ "$outcome" = success ] && verdict=PASS
+            if [ "$target" = nisshi ] && [ "$KAFKA_OUTCOME" != success ]; then
+              verdict="$verdict, no Kafka comparison"
+            fi
+            {
+              echo "## Client diff against $target: $verdict"
+              echo
+              echo '```'
+              if [ -f "$report" ]; then
+                tail -n 1 "$report"
+                awk '/^== /{scenario=$0; shown=0; inside=0; next}
+                  /^  UNEXPECTED /{if (!shown) print scenario; shown=1; inside=1; print; next}
+                  /^  no Kafka baseline /{if (!shown) print scenario; shown=1; inside=0; print; next}
+                  /^    /{if (inside) print; next}
+                  {inside=0}' "$report"
+                # The other problems: the lines outside every scenario, but the last.
+                grep -vE '^(==| |note: )' "$report" | sed '$d' || true
+              else
+                echo "no report.txt (step outcome: $outcome): run.sh did not reach the comparison; read the step's log"
+              fi
+            } >"$summary"
+            # A summary over 1 MiB fails the step, so each target shows at most 300 lines.
+            {
+              head -n 300 "$summary"
+              if [ "$(wc -l <"$summary")" -gt 300 ]; then
+                echo "truncated, see the compat-client-diff-results artifact"
+              fi
+              echo '```'
+              echo
+            } >>"$GITHUB_STEP_SUMMARY"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-client-diff-librdkafka-results
+          path: |
+            target/compat/client-diff/
+            !target/compat/client-diff/*.jar
+            !target/compat/client-diff/driver-classes/
+            !target/compat/client-diff/driver-rdkafka/
+            !target/compat/client-diff/cargo-home/
           if-no-files-found: warn
   cargo-publish-dry-run:
     if: &tier_b needs.changes.outputs.rust == 'true' && (github.event_name != 'pull_request' || (vars.MERGE_QUEUE != 'on' && github.event.pull_request.head.repo.full_name == github.repository))
@@ -1376,6 +1490,7 @@ jobs:
       - compat-franz-go
       - compat-kafka-java
       - compat-client-diff
+      - compat-client-diff-librdkafka
       - cargo-publish-dry-run
       - typos
       - shellcheck
@@ -1421,14 +1536,16 @@ jobs:
       # And on pull_request only Tier B may skip. A Tier A job is marked
       # `skipped` if it gains a `needs` on a Tier B job, and without this the
       # PR gate would stay green with no Tier A signal at all. The list names
-      # the Tier B exemptions, so a newly added job defaults to must-not-skip.
+      # the Tier B exemptions, and compat-client-diff-librdkafka, which a pull
+      # request runs only when it changes the client diff or the consumer code,
+      # so a newly added job defaults to must-not-skip.
       # Skipped when `changes` found no Rust-relevant path, since then
       # every Tier A job but typos, shellcheck and image-ca-certificates skips
       # by design.
       - name: Tier A ran on pull_request
         if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
         env:
-          TIER_B: build-storage build-storage-lake cargo-publish-dry-run src smoke smoke-oldest-client release macos windows
+          TIER_B: build-storage build-storage-lake cargo-publish-dry-run src smoke smoke-oldest-client release macos windows compat-client-diff-librdkafka
         run: |
           skipped=$(jq -r --arg tier_b "$TIER_B" '($tier_b | split(" ")) as $exempt | to_entries[] | select(.value.result == "skipped") | select(.key as $k | $exempt | index($k) | not) | .key' <<<"$NEEDS")
           [ -z "$skipped" ] || { echo "::error::Tier A job skipped on a pull_request run, check for a needs edge onto a Tier B job: $(tr '\n' ' ' <<<"$skipped")"; exit 1; }
@@ -1438,7 +1555,7 @@ jobs:
       - name: Only trimmed jobs skipped on main
         if: github.ref == 'refs/heads/main'
         env:
-          MAY_SKIP: build-storage build-storage-lake compat-librdkafka compat-franz-go compat-kafka-java compat-client-diff src smoke smoke-oldest-client
+          MAY_SKIP: build-storage build-storage-lake compat-librdkafka compat-franz-go compat-kafka-java compat-client-diff compat-client-diff-librdkafka src smoke smoke-oldest-client
         run: |
           skipped=$(jq -r --arg may_skip "$MAY_SKIP" '($may_skip | split(" ")) as $exempt | to_entries[] | select(.value.result == "skipped") | select(.key as $k | $exempt | index($k) | not) | .key' <<<"$NEEDS")
           [ -z "$skipped" ] || { echo "::error::skipped on a push to main, only the trimmed jobs may skip here: $(tr '\n' ' ' <<<"$skipped")"; exit 1; }
