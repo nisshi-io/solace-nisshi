@@ -1,10 +1,11 @@
-"""Tests of where cargo-deny blocks: which steps of dependencies.yml's `cargo-deny` job fail the job, and
-which job stops a release on an advisory.
+"""Tests of where cargo-deny blocks: which steps of dependencies.yml's `cargo-deny` job fail the job, which
+job stops a release on an advisory, and which scheduled job reports one before a release.
 
-A pull request cannot run release.yml or cargo-deny-advisories.yml, and a pull request with no finding cannot
-show that a finding only warns. These tests keep a change from making an advisory fail every pull request
-again, from letting a release pass one, and from turning a ban, a license, a source or a stale lockfile into a
-warning. cargo-deny-advisories.test.sh tests the script that both workflows call.
+A pull request cannot run release.yml, tier-c.yml or cargo-deny-advisories.yml, and a pull request with no
+finding cannot show that a finding only warns. These tests keep a change from making an advisory fail every
+pull request again, from letting a release pass one, from hiding one until the release, and from turning a
+ban, a license, a source or a stale lockfile into a warning. cargo-deny-advisories.test.sh tests the script
+that the workflows call.
 
 Usage: python3 -I .github/scripts/cargo-deny-workflows.test.py
 """
@@ -20,6 +21,7 @@ DEPENDENCIES = (WORKFLOWS / "dependencies.yml").read_text()
 RELEASE = (WORKFLOWS / "release.yml").read_text()
 STRICT = (WORKFLOWS / "cargo-deny-advisories.yml").read_text()
 LINT = (WORKFLOWS / "workflow-lint.yml").read_text()
+TIER_C = (WORKFLOWS / "tier-c.yml").read_text()
 RUNBOOK = (WORKFLOWS.parents[1] / ".claude" / "skills" / "cut-release" / "SKILL.md").read_text()
 
 BLOCKING_COMMAND = "cargo-deny --all-features --locked check bans licenses sources"
@@ -231,6 +233,32 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_the_advisories_job_holds_no_permission_of_its_own_and_always_runs(self):
         self.assertNotIn("permissions:", self.by_name["advisories"])
         self.assertEqual(job_condition(self.by_name["advisories"]), "")
+
+
+class TierCWorkflow(unittest.TestCase):
+    # A pull request only warns on an advisory, so without this job a new one shows first when a release
+    # fails on it. Tier C runs the release's check on main twice a day, and its alert opens an issue.
+    by_name = jobs(TIER_C)
+
+    def test_the_workflow_runs_on_a_schedule(self):
+        triggers = TIER_C.split("\non:\n", 1)[1].split("\nconcurrency:", 1)[0]
+        self.assertRegex(triggers, r"(?m)^  schedule:\n(?:    #.*\n)*    - cron: ")
+
+    def test_the_advisories_job_calls_the_strict_workflow_on_the_tip_of_main(self):
+        advisories = self.by_name["advisories"]
+        self.assertRegex(advisories, r"(?m)^    uses: \./\.github/workflows/cargo-deny-advisories\.yml$")
+        self.assertIn("\n    with:\n      ref: ${{ github.sha }}\n", advisories)
+        self.assertEqual(job_condition(advisories), "github.ref == 'refs/heads/main'")
+        self.assertNotIn("permissions:", advisories)
+
+    def test_a_finding_opens_or_updates_the_nightly_failure_issue(self):
+        alert = self.by_name["alert"]
+        self.assertIn("advisories", needs(alert))
+        self.assertIn("!cancelled()", job_condition(alert))
+
+    def test_the_edge_image_does_not_wait_for_the_advisories_job(self):
+        for name in ("edge-gate", "edge-publish"):
+            self.assertNotIn("advisories", needs(self.by_name[name]), name)
 
 
 def runbook_phase(number):

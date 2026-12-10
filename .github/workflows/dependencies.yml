@@ -11,8 +11,10 @@ name: Dependencies
 # summary, because the RustSec advisory database changes every day and
 # crates.io yanks happen upstream. As a failure, a finding against a crate that
 # main already holds would fail every open pull request at once.
-# cargo-deny-advisories.yml, which a release calls, runs the same check in
-# strict mode, so a release fails on it. `deny.toml` ignores a fixed, dated
+# cargo-deny-advisories.yml runs the same check in strict mode. A release
+# calls it, so a release fails on a finding. tier-c.yml calls it twice a day
+# on main, so a finding opens the `nightly-failure` issue before a release
+# fails on it. `deny.toml` ignores a fixed, dated
 # list of pre-existing advisories with no upstream fix (see its own comment),
 # and `--warn unmaintained` keeps an unmaintained crate a warning in both.
 permissions:

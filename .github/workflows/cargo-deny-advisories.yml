@@ -4,8 +4,9 @@ name: cargo-deny advisories
 # The advisories check in strict mode, on Cargo.lock and on fuzz/Cargo.lock of
 # one commit: a security advisory or a yanked version fails the job, and
 # `--warn unmaintained` keeps an unmaintained crate a warning. A release calls
-# this workflow before it publishes. It is a workflow of its own, so that every
-# release path calls the same job.
+# this workflow before it publishes, and tier-c.yml calls it twice a day on
+# main's tip. It is a workflow of its own, so that every release path and the
+# scheduled run use the same job.
 on:
   workflow_call:
     inputs:
