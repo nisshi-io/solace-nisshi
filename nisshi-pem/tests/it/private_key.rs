@@ -1,0 +1,222 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::assert_matches;
+
+use nisshi_pem::{KeyEncryption, PrivateKeyError, private_key};
+use rustls_pki_types::{PrivateKeyDer, pem::Error as PemError};
+
+use crate::common::{
+    EC_CERT, EC_KEY_ENCRYPTED, EC_KEY_LEGACY_ENCRYPTED, ENCRYPTED_KEY_WITH_A_CUT_BODY,
+    FIXTURE_PASSPHRASE, RSA_CERT, RSA_KEY_ENCRYPTED_3DES, RSA_KEY_ENCRYPTED_AES,
+    RSA_KEY_ENCRYPTED_SCRYPT, RSA_KEY_ENCRYPTED_SHA1_PRF, unencrypted_key,
+};
+
+/// Returns the key of `pem`, which the fixture passphrase decrypts.
+fn decrypted(pem: &str) -> PrivateKeyDer<'static> {
+    let (key, encryption) = private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)).unwrap();
+    assert_eq!(KeyEncryption::Pkcs8, encryption);
+    key
+}
+
+#[test]
+fn an_unencrypted_key_is_returned() {
+    let (key, encryption) = private_key(unencrypted_key().as_bytes(), None).unwrap();
+
+    assert_matches!(key, PrivateKeyDer::Pkcs8(_));
+    assert_eq!(KeyEncryption::Unencrypted, encryption);
+}
+
+#[test]
+fn a_passphrase_for_an_unencrypted_key_is_reported_as_unused() {
+    let pem = unencrypted_key();
+    let (without_passphrase, _) = private_key(pem.as_bytes(), None).unwrap();
+
+    let (key, encryption) = private_key(pem.as_bytes(), Some(b"unused")).unwrap();
+
+    assert_eq!(without_passphrase, key);
+    assert_eq!(KeyEncryption::Unencrypted, encryption);
+}
+
+#[test]
+fn an_encrypted_ec_key_is_decrypted_with_its_passphrase() {
+    assert_matches!(decrypted(EC_KEY_ENCRYPTED), PrivateKeyDer::Pkcs8(_));
+}
+
+/// The three fixtures hold one RSA key, so each must decrypt to the same key.
+#[test]
+fn an_rsa_key_is_decrypted_from_each_supported_encryption() {
+    let from_aes = decrypted(RSA_KEY_ENCRYPTED_AES);
+
+    assert_eq!(from_aes, decrypted(RSA_KEY_ENCRYPTED_3DES));
+    assert_eq!(from_aes, decrypted(RSA_KEY_ENCRYPTED_SCRYPT));
+}
+
+#[test]
+fn a_wrong_passphrase_fails_to_decrypt() {
+    assert_matches!(
+        private_key(EC_KEY_ENCRYPTED.as_bytes(), Some(b"not-the-passphrase")),
+        Err(PrivateKeyError::Decrypt(_))
+    );
+}
+
+#[test]
+fn an_encrypted_key_without_a_passphrase_requires_one() {
+    assert_matches!(
+        private_key(EC_KEY_ENCRYPTED.as_bytes(), None),
+        Err(PrivateKeyError::PassphraseRequired)
+    );
+}
+
+/// The passphrase is asked for before the encrypted section is parsed.
+#[test]
+fn a_malformed_encrypted_key_without_a_passphrase_requires_one() {
+    assert_matches!(
+        private_key(ENCRYPTED_KEY_WITH_A_CUT_BODY.as_bytes(), None),
+        Err(PrivateKeyError::PassphraseRequired)
+    );
+}
+
+#[test]
+fn a_malformed_encrypted_key_fails_to_decrypt() {
+    assert_matches!(
+        private_key(
+            ENCRYPTED_KEY_WITH_A_CUT_BODY.as_bytes(),
+            Some(FIXTURE_PASSPHRASE)
+        ),
+        Err(PrivateKeyError::Decrypt(_))
+    );
+}
+
+/// An encrypted section that is not UTF-8 is a malformed encrypted key.
+#[test]
+fn an_encrypted_key_that_is_not_utf8_fails_to_decrypt() {
+    let pem = [
+        &b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n\xFF\n"[..],
+        b"-----END ENCRYPTED PRIVATE KEY-----\n",
+    ]
+    .concat();
+
+    assert_matches!(
+        private_key(&pem, Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::Decrypt(_))
+    );
+}
+
+/// The passphrase is right, so the error must name the algorithm and not blame the passphrase.
+#[test]
+fn an_unsupported_encryption_is_named() {
+    assert_matches!(
+        private_key(RSA_KEY_ENCRYPTED_SHA1_PRF.as_bytes(), Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::UnsupportedEncryption { algorithm })
+            if algorithm == "PBKDF2 with HMAC-SHA1"
+    );
+}
+
+#[test]
+fn a_legacy_encrypted_key_is_refused_with_or_without_its_passphrase() {
+    assert_matches!(
+        private_key(EC_KEY_LEGACY_ENCRYPTED.as_bytes(), Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::LegacyEncryption)
+    );
+    assert_matches!(
+        private_key(EC_KEY_LEGACY_ENCRYPTED.as_bytes(), None),
+        Err(PrivateKeyError::LegacyEncryption)
+    );
+}
+
+/// The check for legacy encryption comes before every other rule, so one legacy key refuses a
+/// PEM that also holds a key the crate can read.
+#[test]
+fn a_legacy_encrypted_key_refuses_a_pem_that_also_holds_a_readable_key() {
+    for readable in [EC_KEY_ENCRYPTED.to_owned(), unencrypted_key()] {
+        assert_matches!(
+            private_key(
+                format!("{readable}{EC_KEY_LEGACY_ENCRYPTED}").as_bytes(),
+                Some(FIXTURE_PASSPHRASE)
+            ),
+            Err(PrivateKeyError::LegacyEncryption)
+        );
+    }
+}
+
+#[test]
+fn an_encrypted_key_wins_over_an_unencrypted_key_before_it() {
+    let pem = format!("{}{EC_KEY_ENCRYPTED}", unencrypted_key());
+
+    let (key, encryption) = private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)).unwrap();
+
+    assert_eq!(decrypted(EC_KEY_ENCRYPTED), key);
+    assert_eq!(KeyEncryption::Pkcs8, encryption);
+    // The unencrypted key does not stand in for the encrypted one.
+    assert_matches!(
+        private_key(pem.as_bytes(), None),
+        Err(PrivateKeyError::PassphraseRequired)
+    );
+}
+
+#[test]
+fn the_first_of_two_encrypted_keys_wins() {
+    let pem = format!("{EC_KEY_ENCRYPTED}{RSA_KEY_ENCRYPTED_AES}");
+
+    assert_eq!(decrypted(EC_KEY_ENCRYPTED), decrypted(&pem));
+}
+
+#[test]
+fn the_first_of_two_unencrypted_keys_wins() {
+    let first = unencrypted_key();
+    let (expected, _) = private_key(first.as_bytes(), None).unwrap();
+
+    let (key, _) = private_key(format!("{first}{}", unencrypted_key()).as_bytes(), None).unwrap();
+
+    assert_eq!(expected, key);
+}
+
+#[test]
+fn a_certificate_beside_the_key_is_skipped() {
+    let bundle = format!("{RSA_CERT}{RSA_KEY_ENCRYPTED_AES}");
+
+    assert_eq!(decrypted(RSA_KEY_ENCRYPTED_AES), decrypted(&bundle));
+}
+
+#[test]
+fn a_certificate_in_place_of_the_key_is_no_private_key() {
+    assert_matches!(
+        private_key(EC_CERT.as_bytes(), None),
+        Err(PrivateKeyError::NoPrivateKey)
+    );
+}
+
+#[test]
+fn text_that_is_not_pem_is_no_private_key() {
+    assert_matches!(
+        private_key(b"not a pem file", Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::NoPrivateKey)
+    );
+}
+
+/// An encrypted section counts only when it has both its BEGIN line and its END line. Without
+/// the END line, the PEM is read as an unencrypted key, so no passphrase is asked for.
+#[test]
+fn an_encrypted_key_without_its_end_line_is_malformed() {
+    let cut = EC_KEY_ENCRYPTED
+        .split_once("-----END ENCRYPTED PRIVATE KEY-----")
+        .map(|(before_end_line, _)| before_end_line)
+        .unwrap();
+
+    assert_matches!(
+        private_key(cut.as_bytes(), None),
+        Err(PrivateKeyError::Pem(PemError::MissingSectionEnd { .. }))
+    );
+}

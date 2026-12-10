@@ -111,6 +111,7 @@ Cargo workspace (members, including `nisshi-fuzz-harness`, are listed in the roo
 | `nisshi-fuzz-harness` | The encode, decode and byte-compare checks that the fuzz targets and their tests share |
 | `nisshi-generator` | CLI: generate fake data for schema-backed topics |
 | `nisshi-otel` | OpenTelemetry common configuration |
+| `nisshi-pem` | Reads a PEM certificate chain and private key from bytes, with no file access: the rules for encrypted keys that the commands' TLS options follow |
 | `nisshi-perf` | CLI: performance producer/consumer |
 | `nisshi-proxy` | Apache Kafka®-compatible proxy |
 | `nisshi-topic` | CLI: create, list, delete topics |

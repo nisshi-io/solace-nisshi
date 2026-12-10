@@ -45,6 +45,7 @@ writes it to the socket.
 |---|---|---|
 | Binary | `nisshi` | Entry point and subcommand dispatch |
 | | `nisshi-cli` | Command line parsing (clap) |
+| | `nisshi-pem` | Reads a PEM certificate chain and private key, for the commands and for a program that embeds Nisshi |
 | Protocol | `nisshi-sans-io` | Kafka wire protocol types and codec, generated from the Kafka message descriptors; no I/O |
 | | `nisshi-model` | Reads the Kafka JSON message descriptors, for `nisshi-sans-io`'s build script |
 | | `nisshi-auth` | SASL: mechanism handshake and SCRAM credential checks |

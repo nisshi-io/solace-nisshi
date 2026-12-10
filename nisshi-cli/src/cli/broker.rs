@@ -18,7 +18,6 @@
 use std::{
     env,
     fmt::Write as _,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -26,7 +25,10 @@ use std::{
 
 use crate::{EnvVarExp, Error, Result, cli::storage_engines, insecure_tls};
 
-use super::DEFAULT_BROKER;
+use super::{
+    DEFAULT_BROKER,
+    pem_files::{self, KeyOptions},
+};
 use clap::{ArgAction, Parser};
 use nisshi_broker::{
     NODE_ID,
@@ -37,18 +39,11 @@ use nisshi_sans_io::ErrorCode;
 use nisshi_schema::{Registry, redact_url};
 use nisshi_storage::{ArcDynStorage, DEFAULT_NUM_PARTITIONS, TopicCreationConfig};
 use owo_colors::{OwoColorize as _, Stream, Style};
-use rustls::{
-    ServerConfig,
-    pki_types::{
-        CertificateDer, PrivateKeyDer,
-        pem::{Error as TlsPkiPemError, PemObject as _},
-    },
-};
+use rustls::ServerConfig;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 use clap::Subcommand;
@@ -173,192 +168,17 @@ pub(super) struct Arg {
     silent: bool,
 }
 
-/// The options that name a private key and its passphrase file, so that an error names the flag
-/// the user gave: the broker's or a client command's.
-#[derive(Clone, Copy)]
-pub(super) struct KeyOptions {
-    pub(super) key: &'static str,
-    pub(super) passphrase_file: &'static str,
-}
-
 const BROKER_KEY_OPTIONS: KeyOptions = KeyOptions {
     key: "--key",
     passphrase_file: "--key-passphrase-file",
 };
-
-/// Reads PEM certificates from `filename`, which the user gave as `option`.
-pub(super) fn load_certs(
-    filename: &Path,
-    option: &'static str,
-) -> Result<Vec<CertificateDer<'static>>> {
-    CertificateDer::pem_file_iter(filename)
-        .and_then(|der| der.collect::<Result<Vec<_>, TlsPkiPemError>>())
-        .and_then(|certs| {
-            // A file with no certificate blocks (garbage, or the key file by
-            // mistake) iterates to an empty chain rather than an error.
-            if certs.is_empty() {
-                Err(TlsPkiPemError::NoItemsFound)
-            } else {
-                Ok(certs)
-            }
-        })
-        .map_err(|cause| Error::TlsCertificate {
-            option,
-            path: filename.to_path_buf(),
-            cause,
-        })
-}
-
-/// Reads the passphrase file, if any. A trailing newline (as left by most
-/// editors and `echo`) is not part of the passphrase. An empty file means
-/// "no passphrase", matching how OpenSSL reads a `file:` password source and
-/// how mounted secrets behave.
-pub(super) fn load_passphrase(
-    filename: Option<&Path>,
-    option: &'static str,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    let Some(filename) = filename else {
-        return Ok(None);
-    };
-
-    let mut passphrase =
-        fs::read(filename)
-            .map(Zeroizing::new)
-            .map_err(|cause| Error::TlsKeyPassphraseFile {
-                option,
-                path: filename.to_path_buf(),
-                cause,
-            })?;
-
-    while passphrase
-        .last()
-        .is_some_and(|b| *b == b'\n' || *b == b'\r')
-    {
-        _ = passphrase.pop();
-    }
-
-    Ok((!passphrase.is_empty()).then_some(passphrase))
-}
-
-const ENCRYPTED_PKCS8_BEGIN: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
-const ENCRYPTED_PKCS8_END: &str = "-----END ENCRYPTED PRIVATE KEY-----";
-
-/// The encrypted PKCS#8 section of `pem`, which may be a certificate and key
-/// bundle, from its BEGIN line through its END line.
-fn encrypted_pkcs8_section(pem: &str) -> Option<&str> {
-    let start = pem.find(ENCRYPTED_PKCS8_BEGIN)?;
-    let end = pem[start..].find(ENCRYPTED_PKCS8_END)? + start + ENCRYPTED_PKCS8_END.len();
-    Some(&pem[start..end])
-}
-
-fn decrypt_pkcs8(section: &str, passphrase: &[u8]) -> pkcs8::Result<PrivateKeyDer<'static>> {
-    use pkcs8::{EncryptedPrivateKeyInfoRef, SecretDocument, der::pem::PemLabel as _};
-
-    let (label, encrypted) = SecretDocument::from_pem(section)?;
-    EncryptedPrivateKeyInfoRef::validate_pem_label(label)?;
-
-    let decrypted =
-        EncryptedPrivateKeyInfoRef::try_from(encrypted.as_bytes())?.decrypt(passphrase)?;
-
-    // `decrypted` is zeroized on drop; the copy handed to rustls is not,
-    // because `PrivatePkcs8KeyDer` has no zeroize-on-drop. The unencrypted
-    // path (`from_pem_slice`) has the same property.
-    Ok(PrivateKeyDer::Pkcs8(decrypted.as_bytes().to_vec().into()))
-}
-
-/// The name of the encryption algorithm a decrypt error says this build does
-/// not support, if that is what it says. A wrong passphrase is reported
-/// differently, so the operator is not sent to retype a passphrase when the
-/// key needs re-encrypting.
-fn unsupported_encryption(error: &pkcs8::Error) -> Option<String> {
-    use pkcs8::pkcs5::Error as Pkcs5Error;
-
-    const HMAC_WITH_SHA1: &str = "1.2.840.113549.2.7";
-    const DES_CBC: &str = "1.3.14.3.2.7";
-
-    match error {
-        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::UnsupportedAlgorithm { oid }) => {
-            Some(match oid.to_string().as_str() {
-                HMAC_WITH_SHA1 => "PBKDF2 with HMAC-SHA1".to_owned(),
-                DES_CBC => "DES-CBC".to_owned(),
-                other => format!("algorithm {other}"),
-            })
-        }
-        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::NoPbes1CryptSupport) => {
-            Some("PBES1".to_owned())
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn load_private_key(
-    filename: &Path,
-    passphrase: Option<&[u8]>,
-    options: KeyOptions,
-) -> Result<PrivateKeyDer<'static>> {
-    let key_error = |cause| Error::TlsPrivateKey {
-        option: options.key,
-        path: filename.to_path_buf(),
-        cause,
-    };
-
-    let pem = fs::read_to_string(filename)
-        .map(Zeroizing::new)
-        .map_err(TlsPkiPemError::Io)
-        .map_err(key_error)?;
-
-    // Legacy OpenSSL PEM encryption (`Proc-Type: 4,ENCRYPTED` on an RSA/EC
-    // key) derives its key with a single round of MD5: not supported, and
-    // `openssl pkcs8 -topk8` converts it in place, so say so rather than
-    // letting rustls report "no private key found".
-    if pem.contains("Proc-Type: 4,ENCRYPTED") {
-        return Err(Error::TlsKeyLegacyEncrypted {
-            path: filename.to_path_buf(),
-        });
-    }
-
-    if let Some(section) = encrypted_pkcs8_section(&pem) {
-        let Some(passphrase) = passphrase else {
-            return Err(Error::TlsKeyPassphraseRequired {
-                option: options.passphrase_file,
-                path: filename.to_path_buf(),
-            });
-        };
-
-        // A wrong passphrase may still decrypt to well-padded garbage; the
-        // certificate and key are compared by `with_single_cert` afterwards.
-        return decrypt_pkcs8(section, passphrase).map_err(|cause| {
-            unsupported_encryption(&cause).map_or_else(
-                || Error::TlsKeyDecrypt {
-                    option: options.passphrase_file,
-                    path: filename.to_path_buf(),
-                    cause,
-                },
-                |algorithm| Error::TlsKeyUnsupportedEncryption {
-                    path: filename.to_path_buf(),
-                    algorithm,
-                },
-            )
-        });
-    }
-
-    if passphrase.is_some() {
-        warn!(
-            "TLS private key {} is not encrypted; {} ignored",
-            filename.display(),
-            options.passphrase_file
-        );
-    }
-
-    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(key_error)
-}
 
 fn server_config(
     certs: &Path,
     private_key: &Path,
     passphrase_file: Option<&Path>,
 ) -> Result<ServerConfig> {
-    let passphrase = load_passphrase(passphrase_file, BROKER_KEY_OPTIONS.passphrase_file)?;
+    let passphrase = pem_files::passphrase(passphrase_file, BROKER_KEY_OPTIONS.passphrase_file)?;
 
     // Both `ring` and `aws-lc-rs` are compiled into this binary (via other
     // dependencies), so the provider must be chosen explicitly: rustls panics
@@ -367,8 +187,8 @@ fn server_config(
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(
-            load_certs(certs, "--cert")?,
-            load_private_key(
+            pem_files::certificate_chain(certs, "--cert")?,
+            pem_files::private_key(
                 private_key,
                 passphrase.as_deref().map(Vec::as_slice),
                 BROKER_KEY_OPTIONS,
@@ -720,6 +540,7 @@ impl Default for Sheet {
 mod tests {
     use std::{fs, path::PathBuf};
 
+    use rustls::pki_types::pem::Error as TlsPkiPemError;
     use tempfile::TempDir;
 
     use super::*;
@@ -1006,7 +827,7 @@ mod tests {
         );
     }
 
-    // OpenSSL-generated fixtures (`tests/fixtures/tls/`): interop guards so
+    // OpenSSL-generated fixtures (`nisshi-pem/tests/fixtures/`): interop guards so
     // the in-process encryption used by `encrypted_key_with_passphrase_builds`
     // cannot mask a mismatch with what `openssl pkcs8 -topk8` actually emits.
     // Every encrypted key uses the passphrase `correct-horse`. Neither key
@@ -1016,40 +837,40 @@ mod tests {
 
     /// Self-signed P-256 certificate:
     /// `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -days 1`
-    const EC_CERT: &str = include_str!("../../tests/fixtures/tls/ec-cert.pem");
+    const EC_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/ec-cert.pem");
 
     /// The P-256 key as PBES2 / PBKDF2-HMAC-SHA256 (100 000 iterations) / AES-256-CBC:
     /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 100000`
     const EC_KEY_ENCRYPTED: &str =
-        include_str!("../../tests/fixtures/tls/ec-key-pkcs8-encrypted.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-pkcs8-encrypted.pem");
 
     /// The P-256 key with legacy OpenSSL PEM encryption: `openssl ec -aes256`
     const EC_KEY_LEGACY_ENCRYPTED: &str =
-        include_str!("../../tests/fixtures/tls/ec-key-legacy-encrypted.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-legacy-encrypted.pem");
 
     /// Self-signed RSA-2048 certificate:
     /// `openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 397`
-    const RSA_CERT: &str = include_str!("../../tests/fixtures/tls/rsa-cert.pem");
+    const RSA_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/rsa-cert.pem");
 
     /// The RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / AES-256-CBC:
     /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 2048`
     const RSA_KEY_ENCRYPTED_AES: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-aes.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-aes.pem");
 
     /// The same RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / Triple DES CBC:
     /// `openssl pkcs8 -topk8 -v2 des3 -v2prf hmacWithSHA256 -iter 2048`
     const RSA_KEY_ENCRYPTED_3DES: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-3des.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-3des.pem");
 
     /// The same RSA key as PBES2 / scrypt / AES-256-CBC: `openssl pkcs8 -topk8 -scrypt`
     const RSA_KEY_ENCRYPTED_SCRYPT: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-scrypt.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-scrypt.pem");
 
     /// The same RSA key as PBES2 / PBKDF2-HMAC-SHA1 (2048 iterations) / AES-256-CBC,
     /// older OpenSSL releases' default PRF, which this build does not support:
     /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA1 -iter 2048`
     const RSA_KEY_ENCRYPTED_SHA1_PRF: &str =
-        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-sha1-prf.pem");
+        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-sha1-prf.pem");
 
     /// Writes `contents` next to the generated PEM files and returns its path.
     fn write(pem: &Pem, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
