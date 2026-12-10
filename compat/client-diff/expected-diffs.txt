@@ -13,7 +13,6 @@
 # `#! skip TARGET | SECTION: ROW` line in the scenario instead.
 
 * * trace:*:fetch:sessions | Consumer: The consumer fetches without a fetch session
-* * trace:*:versions:ApiVersions:java=4:rust=0 | Consumer: `nisshi_client::Consumer` asks each broker for its API versions with ApiVersions version 0
 kafka * trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: The consumer does not validate a position with OffsetsForLeaderEpoch
 * * trace:*:metadata:only-java:allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics= | Consumer: `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker
 
