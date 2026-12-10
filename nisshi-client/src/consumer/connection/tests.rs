@@ -24,7 +24,7 @@ use std::{
 
 use bytes::Bytes;
 use nisshi_sans_io::{
-    MetadataRequest, MetadataResponse, api_versions_response::ApiVersion,
+    ErrorCode, MetadataRequest, MetadataResponse, api_versions_response::ApiVersion,
     consumer::request::Destination,
 };
 use tokio::{
@@ -59,6 +59,9 @@ enum Behaviour {
     ApiVersionsError,
     /// Answers ApiVersions after [`SLOW_API_VERSIONS`], and then answers as [`Behaviour::Answer`].
     SlowApiVersions,
+    /// Supports only version 0 of ApiVersions, as a broker older than Kafka 2.4 does, and
+    /// answers every other request as `Answer` does.
+    OldApiVersions,
 }
 
 /// How long a broker with [`Behaviour::SlowApiVersions`] waits before it answers ApiVersions.
@@ -69,6 +72,8 @@ struct FakeBroker {
     port: u16,
     /// The version of each request after ApiVersions.
     versions: mpsc::UnboundedReceiver<i16>,
+    /// The version and the client software name of each ApiVersions request.
+    api_versions: mpsc::UnboundedReceiver<(i16, Option<String>)>,
     /// The connections that the broker accepted.
     connections: Arc<AtomicUsize>,
 }
@@ -77,6 +82,7 @@ async fn fake_broker(behaviour: Behaviour) -> FakeBroker {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (versions, received) = mpsc::unbounded_channel();
+    let (api_versions, api_versions_received) = mpsc::unbounded_channel();
     let connections = Arc::new(AtomicUsize::new(0));
     let accepted = Arc::clone(&connections);
 
@@ -88,18 +94,29 @@ async fn fake_broker(behaviour: Behaviour) -> FakeBroker {
                 Behaviour::CloseFirst => Behaviour::Answer,
                 behaviour => behaviour,
             };
-            _ = tokio::spawn(serve(stream, behaviour, versions.clone()));
+            _ = tokio::spawn(serve(
+                stream,
+                behaviour,
+                versions.clone(),
+                api_versions.clone(),
+            ));
         }
     });
 
     FakeBroker {
         port,
         versions: received,
+        api_versions: api_versions_received,
         connections,
     }
 }
 
-async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::UnboundedSender<i16>) {
+async fn serve(
+    mut stream: TcpStream,
+    behaviour: Behaviour,
+    versions: mpsc::UnboundedSender<i16>,
+    api_versions: mpsc::UnboundedSender<(i16, Option<String>)>,
+) {
     match behaviour {
         Behaviour::Hang => std::future::pending::<()>().await,
         Behaviour::NotTls => {
@@ -132,26 +149,46 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
             panic!("not a request: {frame:?}");
         };
 
-        let body: Body = if api_key == ApiVersionsRequest::KEY
-            && matches!(behaviour, Behaviour::ApiVersionsError)
-        {
-            ApiVersionsResponse::default()
-                .error_code(ErrorCode::UnsupportedVersion.into())
-                .api_keys(Some(Vec::new()))
-                .into()
-        } else if api_key == ApiVersionsRequest::KEY {
-            if matches!(behaviour, Behaviour::SlowApiVersions) {
-                tokio::time::sleep(SLOW_API_VERSIONS).await;
+        // A broker that does not support the version of ApiVersions answers with version 0.
+        let mut response_version = api_version;
+
+        let body: Body = if api_key == ApiVersionsRequest::KEY {
+            let request = ApiVersionsRequest::try_from(frame.body).unwrap();
+            api_versions
+                .send((api_version, request.client_software_name))
+                .unwrap();
+
+            if matches!(behaviour, Behaviour::ApiVersionsError) {
+                ApiVersionsResponse::default()
+                    .error_code(ErrorCode::UnsupportedVersion.into())
+                    .api_keys(Some(Vec::new()))
+                    .into()
+            } else if matches!(behaviour, Behaviour::OldApiVersions) && api_version > 0 {
+                response_version = 0;
+                ApiVersionsResponse::default()
+                    .error_code(ErrorCode::UnsupportedVersion.into())
+                    .api_keys(Some(vec![
+                        ApiVersion::default()
+                            .api_key(ApiVersionsRequest::KEY)
+                            .min_version(0)
+                            .max_version(0),
+                    ]))
+                    .into()
+            } else {
+                if matches!(behaviour, Behaviour::SlowApiVersions) {
+                    tokio::time::sleep(SLOW_API_VERSIONS).await;
+                }
+                ApiVersionsResponse::default()
+                    .throttle_time_ms(Some(0))
+                    .error_code(0)
+                    .api_keys(Some(vec![
+                        ApiVersion::default()
+                            .api_key(MetadataRequest::KEY)
+                            .min_version(0)
+                            .max_version(BROKER_METADATA_MAX),
+                    ]))
+                    .into()
             }
-            ApiVersionsResponse::default()
-                .error_code(0)
-                .api_keys(Some(vec![
-                    ApiVersion::default()
-                        .api_key(MetadataRequest::KEY)
-                        .min_version(0)
-                        .max_version(BROKER_METADATA_MAX),
-                ]))
-                .into()
         } else {
             versions.send(api_version).unwrap();
             match behaviour {
@@ -160,7 +197,8 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
                 | Behaviour::Hang
                 | Behaviour::NotTls
                 | Behaviour::ApiVersionsError
-                | Behaviour::SlowApiVersions => MetadataResponse::default()
+                | Behaviour::SlowApiVersions
+                | Behaviour::OldApiVersions => MetadataResponse::default()
                     .throttle_time_ms(Some(0))
                     .brokers(Some(Vec::new()))
                     .cluster_id(Some("cluster".into()))
@@ -185,7 +223,7 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
             Header::Response { correlation_id },
             body,
             api_key,
-            api_version,
+            response_version,
         )
         .unwrap();
         stream.write_all(&response).await.unwrap();
@@ -332,6 +370,52 @@ async fn request_goes_at_the_capped_version() {
     );
     assert_eq!(Some(4), broker.versions.recv().await);
     assert_eq!(Some(BROKER_METADATA_MAX), broker.versions.recv().await);
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
+/// Kafka's `NetworkClient` asks for API versions with the newest version of ApiVersions that
+/// it knows, and names its software.
+#[tokio::test]
+async fn api_versions_goes_at_the_newest_version_with_the_client_software() {
+    let mut broker = fake_broker(Behaviour::Answer).await;
+
+    let outcomes = outcomes(
+        broker.port,
+        1024 * 1024,
+        vec![job(1, None, Duration::from_secs(5))],
+    )
+    .await;
+
+    assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    let newest = RootMessageMeta::messages()
+        .requests()
+        .get(&ApiVersionsRequest::KEY)
+        .unwrap()
+        .version
+        .valid
+        .end;
+    assert_eq!(
+        Some((newest, Some(env!("CARGO_PKG_NAME").to_owned()))),
+        broker.api_versions.recv().await
+    );
+}
+
+/// Kafka's `NetworkClient` sends ApiVersions again, at the newest version that the broker
+/// names, when the broker answers `UNSUPPORTED_VERSION` with a response of version 0.
+#[tokio::test]
+async fn api_versions_falls_back_to_the_version_that_the_broker_supports() {
+    let mut broker = fake_broker(Behaviour::OldApiVersions).await;
+
+    let outcomes = outcomes(
+        broker.port,
+        1024 * 1024,
+        vec![job(1, None, Duration::from_secs(5))],
+    )
+    .await;
+
+    assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    assert_matches!(broker.api_versions.recv().await, Some((version, _)) if version > 0);
+    assert_matches!(broker.api_versions.recv().await, Some((0, _)));
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
 }
 
