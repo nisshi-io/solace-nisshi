@@ -285,8 +285,8 @@ class CutReleaseRunbook(unittest.TestCase):
 
 class WorkflowLint(unittest.TestCase):
     def test_every_pull_request_runs_both_tests(self):
-        # A pull request rarely has a finding, and only a release runs strict mode, so these tests
-        # are the only run of either failure path before a release depends on it.
+        # A pull request rarely has a finding, and it never runs strict mode. So these tests are the
+        # only run of either failure path before a change to them merges.
         commands = [run_block(step) for step in steps(jobs(LINT)["actionlint"])]
         self.assertIn("bash .github/scripts/cargo-deny-advisories.test.sh", commands)
         self.assertIn("python3 -I .github/scripts/cargo-deny-workflows.test.py", commands)
