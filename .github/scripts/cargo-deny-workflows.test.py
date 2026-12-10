@@ -20,6 +20,7 @@ DEPENDENCIES = (WORKFLOWS / "dependencies.yml").read_text()
 RELEASE = (WORKFLOWS / "release.yml").read_text()
 STRICT = (WORKFLOWS / "cargo-deny-advisories.yml").read_text()
 LINT = (WORKFLOWS / "workflow-lint.yml").read_text()
+RUNBOOK = (WORKFLOWS.parents[1] / ".claude" / "skills" / "cut-release" / "SKILL.md").read_text()
 
 BLOCKING_COMMAND = "cargo-deny --all-features --locked check bans licenses sources"
 NOT_CANCELLED = "if: ${{ !cancelled() }}"
@@ -230,6 +231,28 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_the_advisories_job_holds_no_permission_of_its_own_and_always_runs(self):
         self.assertNotIn("permissions:", self.by_name["advisories"])
         self.assertEqual(job_condition(self.by_name["advisories"]), "")
+
+
+def runbook_phase(number):
+    """The text of one `## <number>.` section of the release runbook."""
+    return RUNBOOK.split(f"\n## {number}. ", 1)[1].split("\n## ", 1)[0]
+
+
+class CutReleaseRunbook(unittest.TestCase):
+    # release.yml's advisories job fails after the tag exists, and a tag is never moved, so a finding
+    # there costs the version. The runbook runs the same commands before the tag, and says what to do
+    # when the job fails.
+
+    def test_the_runbook_runs_the_commands_of_the_release_check(self):
+        commands = [run_block(step) for step in cargo_deny_steps(jobs(STRICT)["strict"])]
+        fenced = re.findall(r"```bash\n(.*?)```", RUNBOOK, flags=re.DOTALL)
+        lines = {line.strip() for block in fenced for line in block.splitlines()}
+        for command in commands:
+            self.assertIn(command, lines)
+
+    def test_the_tag_check_the_watch_and_the_report_name_the_advisories_job(self):
+        for number in (7, 8, 9):
+            self.assertIn("`advisories`", runbook_phase(number), f"phase {number}")
 
 
 class WorkflowLint(unittest.TestCase):
