@@ -85,7 +85,7 @@ jobs:
       # database, which is not pinned either. An older cargo-deny can fail to
       # parse a newer database format and turn this check red on an unrelated
       # pull request.
-      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny
       - run: cargo-deny --all-features --locked check bans licenses sources
