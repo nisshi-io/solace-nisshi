@@ -1,6 +1,9 @@
 # cargo-deny configuration: RustSec advisories, license compatibility, banned
 # crates, and trusted sources for the full dependency graph.
 # Run locally with: cargo deny --all-features --locked check --warn unmaintained
+# A release checks advisories with .github/scripts/cargo-deny-advisories.sh
+# strict, on Cargo.toml and fuzz/Cargo.toml with --warn unmaintained, which
+# also fails on a failed query of the registry index.
 # https://embarkstudios.github.io/cargo-deny/
 
 # Matches the `--all-features` flag CI passes, so a local `cargo deny check`
@@ -10,20 +13,20 @@ all-features = true
 no-default-features = false
 
 [advisories]
-# A yanked version in Cargo.lock fails CI, like an advisory, because its author
-# pulled it, often for a bug or a security fix. The cost is that an upstream
-# yank turns every PR red until Cargo.lock moves off it. To unblock PRs while
-# the replacement lands, add the version to `ignore` below as
+# A yanked version in Cargo.lock is a finding, like an advisory, because its
+# author pulled it, often for a bug or a security fix. To release while the
+# replacement lands, add the version to `ignore` below as
 # `{ crate = "name@version", reason = "..." }`.
 yanked = "deny"
 # Each entry is an advisory, or a yanked version, whose fix we can't take yet,
 # because a dependency still requires the affected version. Remove each entry
-# once the fix lands. Every advisory and yanked version not on this list fails
-# CI.
+# once the fix lands. Every advisory and yanked version not on this list is a
+# finding.
 # `unmaintained` findings are downgraded to non-blocking separately, via
 # `--warn unmaintained` on the command line (see .github/workflows/
-# dependencies.yml) - being unmaintained isn't the same as being vulnerable,
-# and they stay visible in the job log rather than being silenced outright.
+# dependencies.yml and cargo-deny-advisories.yml) - being unmaintained isn't the
+# same as being vulnerable, and they stay visible in the job log rather than
+# being silenced outright.
 ignore = [
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.39.4 quadratic start-tag check; fixed in quick-xml 0.41. Two paths pull in 0.39.4: object_store 0.13.2 (datafusion, parquet and deltalake) and opendal 0.57 (iceberg-storage-opendal). Blocked until datafusion, deltalake and iceberg have releases on arrow and parquet 60 (the first to use object_store 0.14) and the workspace's own `arrow` and `parquet` requirements move to 60 with them, and iceberg-storage-opendal moves to opendal 0.58 or later" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.39.4 unbounded namespace-declaration allocation; same paths and blocker as RUSTSEC-2026-0194" },

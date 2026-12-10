@@ -3,15 +3,19 @@ name: release
 # The only workflow a `v*` tag runs. It calls ci.yml for the build and every
 # test, then publishes in order: the version tags on the image, the archives
 # on the GitHub release, then the crates. Each step needs the one before, and
-# the first needs `ci`, `on-main`, `release-tag` and `release-readiness` (the
-# Guardian scan of the tag), so a red run or a Guardian block publishes
-# nothing. A check that must also pass before a release goes in
-# publish-image's `needs`. This workflow creates the GitHub release without a
+# the first needs `advisories`, `ci`, `on-main`, `release-tag` and
+# `release-readiness` (the Guardian scan of the tag), so a known advisory, a
+# yanked version or a stale lockfile, a red run or a Guardian block publishes
+# nothing. A check that must also pass before a release goes in the `needs` of
+# `override` and `publish-image`, and in their `if`, because both run on
+# `!cancelled()`. `advisories` checks once, when the run starts, so a re-run of
+# the failed jobs, or an override approved days later, keeps its verdict. This
+# workflow creates the GitHub release without a
 # body. The /cut-release skill drafts the body from CHANGELOG.md after the run
 # and sets it with `gh release edit`.
 #
 # Publishing over a failed release-readiness check: when it fails and the
-# other three pass, the `override` job waits in the `release-override`
+# other four pass, the `override` job waits in the `release-override`
 # environment, whose required reviewers are repo admins. Approving it
 # publishes from this run, over a Guardian block or a scanner or Guardian
 # outage alike; rejecting it ends the run with nothing published. The
@@ -34,7 +38,16 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  # A security advisory or a yanked version in a lockfile of the tagged commit
+  # stops the release. It needs no other job, and `ci` and `release-readiness`
+  # wait for it, so a tag with a finding builds nothing and is not scanned.
+  advisories:
+    uses: ./.github/workflows/cargo-deny-advisories.yml
+    with:
+      ref: ${{ github.sha }}
+
   ci:
+    needs: [advisories]
     # A called workflow's jobs can't hold more than this job grants, so this
     # lists every permission a ci.yml job declares: `changes` reads the PR
     # files, and ci-gate lists the run's jobs for its timings.
@@ -81,10 +94,10 @@ jobs:
 
   # The Guardian scan of the tag, in trunk mode: FOSSA and Prisma upload under
   # the tag's version, then the Guardian gate blocks on its verdict. It waits
-  # for on-main and release-tag, which take seconds, so a tag that can never
-  # publish is never filed in FOSSA or Guardian as trunk.
+  # for advisories, on-main and release-tag, which take a minute or less, so a
+  # tag that can never publish is never filed in FOSSA or Guardian as trunk.
   release-readiness:
-    needs: [on-main, release-tag]
+    needs: [advisories, on-main, release-tag]
     permissions:
       contents: read
       packages: read        # ceiling for guardian-scan's FOSSA job (private scan container)
@@ -115,10 +128,11 @@ jobs:
   # waits for a repo admin to approve it in the `release-override`
   # environment. See the header.
   override:
-    needs: [ci, on-main, release-tag, release-readiness]
+    needs: [advisories, ci, on-main, release-tag, release-readiness]
     if: >-
-      ${{ !cancelled() && needs.ci.result == 'success' && needs.on-main.result == 'success'
-      && needs.release-tag.result == 'success' && needs.release-readiness.result == 'failure' }}
+      ${{ !cancelled() && needs.advisories.result == 'success' && needs.ci.result == 'success'
+      && needs.on-main.result == 'success' && needs.release-tag.result == 'success'
+      && needs.release-readiness.result == 'failure' }}
     environment: release-override
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -168,10 +182,10 @@ jobs:
   # action as tier-c.yml's `edge-publish`, tagged with the version. `latest` comes with the
   # semver tags, for a tag that isn't a prerelease.
   publish-image:
-    needs: [ci, on-main, release-tag, release-readiness, override]
+    needs: [advisories, ci, on-main, release-tag, release-readiness, override]
     if: >-
-      ${{ !cancelled() && needs.ci.result == 'success' && needs.on-main.result == 'success'
-      && needs.release-tag.result == 'success'
+      ${{ !cancelled() && needs.advisories.result == 'success' && needs.ci.result == 'success'
+      && needs.on-main.result == 'success' && needs.release-tag.result == 'success'
       && (needs.release-readiness.result == 'success' || needs.override.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

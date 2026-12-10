@@ -7,6 +7,10 @@ name: tier-c
 # and the full Windows and macOS release builds (ci.yml only checks Windows
 # and macOS, except on a `v*` tag). It also publishes the `edge` image, see below.
 #
+# The `advisories` job runs the release's advisories check on main's tip. A
+# pull request only warns on a security advisory or a yanked version. With
+# this job, a new finding opens the issue below before a release fails on it.
+#
 # Tier C does not gate anything. It is not in the `needs` of ci-gate and it is
 # not a required check. A red run opens or updates one GitHub issue with the
 # `nightly-failure` label. The next green run closes that issue.
@@ -468,11 +472,21 @@ jobs:
           tags: |
             type=raw,value=edge
             type=raw,value=main
+
+  # The cargo-deny advisories check in strict mode, the job that release.yml
+  # runs on a tag, here on main's tip. A finding fails the job, and `alert`
+  # then opens or updates the issue. The `edge` image does not wait for it.
+  advisories:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/cargo-deny-advisories.yml
+    with:
+      ref: ${{ github.sha }}
+
   alert:
     # This job reads the result of each job above. A beta leg that fails does
     # not change the result of `test`, so it does not raise an alert.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    needs: [test, compat-librdkafka, compat-franz-go, windows-release, macos-release, edge-gate, edge-publish]
+    needs: [test, compat-librdkafka, compat-franz-go, windows-release, macos-release, edge-gate, edge-publish, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # The job writes to issues and nothing else. It has no checkout, so

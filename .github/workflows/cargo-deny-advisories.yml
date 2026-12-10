@@ -1,0 +1,53 @@
+---
+name: cargo-deny advisories
+
+# The advisories check in strict mode, on Cargo.lock and on fuzz/Cargo.lock of
+# one commit: a security advisory or a yanked version fails the job, and
+# `--warn unmaintained` keeps an unmaintained crate a warning. A release calls
+# this workflow before it publishes, and tier-c.yml calls it twice a day on
+# main's tip. It is a workflow of its own, so that every release path and the
+# scheduled run use the same job.
+on:
+  workflow_call:
+    inputs:
+      # The commit to check: a 40-character commit SHA, or a refs/tags/ ref.
+      # A branch is refused, because every merge moves it, so it can name
+      # another commit by the time of the release. A ruleset controls who can
+      # create or move a `v*` tag. The script, deny.toml and rust-toolchain.toml come from this
+      # commit, so it must contain the script. The cargo-deny version comes
+      # from this file at the caller's commit.
+      ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  strict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$REF" =~ ^[0-9a-f]{40}$ || "$REF" =~ ^refs/tags/. ]]; then
+            echo "::error::ref '$REF' is neither a 40-character commit SHA nor a refs/tags/ ref"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: echo "Checked commit $(git rev-parse HEAD)." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+      # The same revision as dependencies.yml's `cargo-deny` job, so a release
+      # checks with the cargo-deny that the pull requests warned with.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-deny
+      - run: .github/scripts/cargo-deny-advisories.sh strict Cargo.toml --warn unmaintained
+      # Runs after a failed root step too, so one run reports both lockfiles.
+      - if: ${{ !cancelled() }}
+        run: .github/scripts/cargo-deny-advisories.sh strict fuzz/Cargo.toml --warn unmaintained
