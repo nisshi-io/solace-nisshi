@@ -98,6 +98,8 @@ pub mod produce_post_write_advance_failed;
 pub mod produce_row_locks;
 pub mod produce_schema_validation;
 pub mod produce_unknown_partition_order;
+pub mod rdkafka_consumer;
+pub mod rdkafka_consumer_throughput;
 pub mod replication_factor;
 pub mod retention_bytes;
 pub mod retention_ms;

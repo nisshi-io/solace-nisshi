@@ -16,6 +16,7 @@ members = [
     "nisshi-otel",
     "nisshi-perf",
     "nisshi-proxy",
+    "nisshi-rdkafka",
     "nisshi-sans-io",
     "nisshi-schema",
     "nisshi-service",
@@ -144,6 +145,7 @@ nisshi-model = { version = "0.8.2", path = "nisshi-model", default-features = fa
 nisshi-otel = { version = "0.8.2", path = "nisshi-otel", default-features = false }
 nisshi-perf = { version = "0.8.2", path = "nisshi-perf", default-features = false }
 nisshi-proxy = { version = "0.8.2", path = "nisshi-proxy", default-features = false }
+nisshi-rdkafka = { version = "0.8.2", path = "nisshi-rdkafka", default-features = false }
 nisshi-sans-io = { version = "0.8.2", path = "nisshi-sans-io", default-features = false }
 nisshi-schema = { version = "0.8.2", path = "nisshi-schema", default-features = false }
 nisshi-service = { version = "0.8.2", path = "nisshi-service", default-features = false }

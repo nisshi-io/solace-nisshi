@@ -35,7 +35,8 @@
 //!
 //! A caller on a thread of its own, outside a Tokio task, polls with [`Consumer::try_poll`] and
 //! [`Consumer::wait_blocking`], and passes each [`PollStep::Rebalance`] to a listener of its
-//! own. [`Consumer::poll`] is built on the same steps.
+//! own. A task steps the same way with [`Consumer::wait`]. [`Consumer::poll`] is built on the
+//! same steps.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -393,7 +394,7 @@ impl Consumer {
                         .wake_at
                         .map(Instant::from_std)
                         .map_or(deadline, |auto_commit| auto_commit.min(deadline));
-                    self.wait(wait.seen, wake_at).await?;
+                    self.wait_for_change(wait.seen, wake_at).await?;
                 }
             }
         }
@@ -425,6 +426,21 @@ impl Consumer {
             timeout.min(wake_at.saturating_duration_since(std::time::Instant::now()))
         });
         self.shared.changes.wait_blocking(wait.seen, timeout);
+    }
+
+    /// Waits in a task until the driver changes the consumer after the step that returned
+    /// `wait`, until the time of [`Wait::wake_at`], or for at most `timeout`: the form of
+    /// [`Consumer::wait_blocking`] for a caller that steps with [`Consumer::try_poll`] inside a
+    /// task.
+    ///
+    /// The wait is cancel safe. Returns [`Error::ConsumerStopped`] when the driver stopped.
+    pub async fn wait(&self, wait: &Wait, timeout: Duration) -> Result<(), Error> {
+        let deadline = later(Instant::now(), timeout);
+        let wake_at = wait
+            .wake_at
+            .map(Instant::from_std)
+            .map_or(deadline, |wake_at| wake_at.min(deadline));
+        self.wait_for_change(wait.seen, wake_at).await
     }
 
     /// Commits `offsets`, or the position of each assigned partition for `None`, and retries a
@@ -547,7 +563,7 @@ impl Consumer {
                 .into());
             }
 
-            self.wait(seen, deadline).await?;
+            self.wait_for_change(seen, deadline).await?;
         }
     }
 
@@ -677,7 +693,7 @@ impl Consumer {
                 return Ok(());
             }
 
-            self.wait(seen, deadline).await?;
+            self.wait_for_change(seen, deadline).await?;
         }
     }
 
@@ -777,7 +793,7 @@ impl Consumer {
 
     /// Waits until the driver changes the consumer after the change `seen`, or until
     /// `wake_at`.
-    async fn wait(&self, seen: u64, wake_at: Instant) -> Result<(), Error> {
+    async fn wait_for_change(&self, seen: u64, wake_at: Instant) -> Result<(), Error> {
         tokio::select! {
             () = self.shared.changes.changed_after(seen) => Ok(()),
             () = sleep_until(wake_at) => Ok(()),

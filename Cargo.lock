@@ -6005,6 +6005,7 @@ dependencies = [
  "nisshi-client",
  "nisshi-model",
  "nisshi-otel",
+ "nisshi-rdkafka",
  "nisshi-sans-io",
  "nisshi-schema",
  "nisshi-service",
@@ -6276,6 +6277,20 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "nisshi-rdkafka"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-core",
+ "nisshi-client",
+ "nisshi-sans-io",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

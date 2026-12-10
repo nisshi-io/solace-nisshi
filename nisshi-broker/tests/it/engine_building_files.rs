@@ -202,6 +202,8 @@ const NO_SHARED_CASE: &[&str] = &[
     "client_consumer",
     "client_consumer_listener",
     "produce_acks_zero",
+    "rdkafka_consumer",
+    "rdkafka_consumer_throughput",
     "storage_create_acls",
     "storage_delete_acls",
     "storage_describe_acls",

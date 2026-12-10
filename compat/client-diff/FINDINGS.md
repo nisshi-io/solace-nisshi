@@ -104,6 +104,33 @@ about the broker, not the client.
 | Nisshi does not offer OffsetForLeaderEpoch, so a Java consumer does not validate a position against the log after it starts from a committed offset (KIP-320). Kafka offers versions 0 to 4, and a Java consumer that starts from a committed offset sends it. | Missing |
 | Nisshi offers ListOffsets up to version 6, and Kafka up to version 9. Versions 7 to 9 add timestamps that Nisshi's storage does not look up. A Java consumer sends version 6 to Nisshi and version 9 to Kafka, with the same partitions and timestamps. | Missing |
 
+## Facade
+
+`nisshi-rdkafka` offers rust-rdkafka 0.38's consumer API over `nisshi_client::Consumer`. Where
+librdkafka and Kafka's Java consumer differ, it follows Java. Each difference below is
+deliberate, and the crate documentation of `nisshi-rdkafka` lists them with the configuration
+and error mappings.
+
+| rust-rdkafka | `nisshi-rdkafka` | Classification |
+| --- | --- | --- |
+| `fetch_metadata`, `fetch_watermarks`, `offsets_for_timestamp`, `offsets_for_times`: the first methods that an import swap fails to find. Also `fetch_group_list`, `group_metadata`, partition queues. | Left out. | Missing in `nisshi_client::Consumer`; `offsetsForTimes` and `listTopics` are outside the plan's scope |
+| A poll serves librdkafka's message and event queue. | A poll is one step of Kafka's `poll` with `max.poll.records` 1, so positions, `commit_consumer_state` and auto-commits cover exactly the messages that the application received. `max.poll.records` is refused. | Java semantics |
+| Rebalance callbacks run from librdkafka's rebalance event. | They run inside a poll, `unsubscribe` or the drop, on the calling thread (a drop on a current-thread runtime closes in the background, and runs them on the consumer runtime's thread), as Kafka's `ConsumerRebalanceListener` runs. `pre_rebalance(Revoke)` runs before the consumer gives up the partitions, so a synchronous commit in it succeeds. `pre_rebalance(Assign)` runs after the consumer owns the partitions, because Kafka assigns them before `onPartitionsAssigned`. Lost partitions arrive as `Revoke`, with `assignment_lost()` set. | Java semantics |
+| `ConsumerContext::rebalance` can be overridden; `Rebalance::Error` reports a failed rebalance. | Left out; never passed, because a poll returns the error. | Not applicable: librdkafka's assign calls |
+| `enable.auto.offset.store`, `store_offset*`. | Left out; `enable.auto.offset.store=false` is refused. | Not applicable: Kafka has no offset store |
+| `position()` returns librdkafka's stored position. | Returns Kafka's position, or `Offset::Invalid` while the consumer does not know it, without waiting for a lookup. | Shape: the method has no timeout |
+| `seek` to `Stored`, `Invalid` or `OffsetTail`; an assignment with `OffsetTail`. | Refused. An assignment with `Stored` or `Invalid` starts at the committed offset. | Java can't express them |
+| `Timeout::Never` on a commit or a lookup waits forever. | Waits `default.api.timeout.ms`. | Java semantics |
+| `commit_callback` runs for auto-commits too. | Runs only for the facade's commits. | Java reports no auto-commit |
+| `subscribe` with `^pattern`. | Refused. | Missing in `nisshi_client::Consumer` |
+| `unassign` while subscribed clears only the assignment. | Gives up the subscription too, as Kafka's `assign` with an empty set. | Java semantics |
+| librdkafka configuration keys. | Five renamed (`metadata.broker.list`, `fetch.wait.max.ms`, `fetch.message.max.bytes`, `sasl.mechanisms`, `auto.commit.enable`), `sasl.username`/`sasl.password` built into `sasl.jaas.config`, the PEM keys `ssl.ca.location` (a file), `ssl.ca.pem`, `ssl.certificate.*` and `ssl.key.*` turned into PEM trust and key stores, `ssl.endpoint.identification.algorithm=none` turned into the empty value, `enable.partition.eof=false`, `enable.auto.offset.store=true` and `enable.ssl.certificate.verification=true` dropped, every other librdkafka-only key refused by name, with a replacement key where one exists. Values follow Java (`auto.offset.reset` has no `smallest`/`largest`). | Java semantics |
+| `group.protocol=consumer` (KIP-848). | Refused. | Out of scope |
+| `TopicPartitionListElem` from `elements()` can change; `Message::payload_mut`; any `AsyncRuntime`; a context that borrows. | Read-only elements; `payload_mut` left out (unsafe); Tokio only; `'static` contexts. | Shape: safe Rust and `nisshi-client`'s runtime |
+| Blocking calls block the calling thread. | The same: on a current-thread Tokio runtime a synchronous commit or a lookup stops the runtime for up to `default.api.timeout.ms`, and a rebalance callback for as long as it runs. Only the drop avoids it, by closing in the background. | Shape: rust-rdkafka's methods are synchronous |
+| A `KafkaError` holds only its code. | The same; the cause is logged once where the error is made. Errors and `Debug` hide secret values. | Shape: rust-rdkafka's variants |
+| A dropped `MessageStream` or `recv` future. | Safe: each step and its rebalance callbacks run without an await, so a drop can't leave a rebalance half done. | Matches |
+
 ## Open, for the group membership step
 
 - `GroupConsumer` offers `uniform`, which Kafka's classic protocol does not know, and offers it
