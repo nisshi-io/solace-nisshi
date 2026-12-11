@@ -66,7 +66,7 @@ expect_client_diff() {
   fi
 }
 
-expect_client_diff "client diff harness" true compat/client-diff/diff.py
+expect_client_diff "client diff harness" true compat/client-diff/tool/src/report.rs
 expect_client_diff "consumer client" true nisshi-client/src/lib.rs
 expect_client_diff "rdkafka facade" true nisshi-rdkafka/src/lib.rs
 expect_client_diff "consumer protocol" true nisshi-sans-io/src/consumer/classic.rs

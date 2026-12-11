@@ -1,0 +1,222 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The differences that `expected-diffs.txt` expects, and the rows of `FINDINGS.md` that each
+//! one cites.
+
+use std::{collections::HashMap, path::Path};
+
+use crate::{Error, files, glob};
+
+/// The starts of the keys of the differences that no line of `expected-diffs.txt` may accept:
+/// a run that failed, and a group that did not consume each record once.
+pub(crate) const NEVER_EXPECTED: [&str; 3] = ["run:", "mixed:", "group:"];
+
+/// The text of each `## ` section of `FINDINGS.md`, by its heading.
+#[derive(Debug)]
+pub(crate) struct Findings {
+    sections: HashMap<String, String>,
+}
+
+impl Findings {
+    pub(crate) fn read(path: &Path) -> Result<Self, Error> {
+        let mut sections: HashMap<String, String> = HashMap::new();
+        let mut section = None;
+        for line in files::read_text(path)?.lines() {
+            if let Some(heading) = line.strip_prefix("## ") {
+                section = Some(heading.trim().to_owned());
+            } else if let Some(section) = &section {
+                let text = sections.entry(section.clone()).or_default();
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        Ok(Self { sections })
+    }
+
+    /// Returns why `citation`, written `SECTION: ROW`, names no row of `FINDINGS.md`, or none
+    /// when the section holds the row's text.
+    pub(crate) fn problem_with(&self, citation: &str) -> Option<String> {
+        let citation = citation.trim();
+        let (section, row) = citation.split_once(':').unwrap_or((citation, ""));
+        let (section, row) = (section.trim(), row.trim());
+        let found = !row.is_empty()
+            && self
+                .sections
+                .get(section)
+                .is_some_and(|text| text.contains(row));
+        (!found).then(|| format!("FINDINGS.md has no row \"{row}\" in \"{section}\""))
+    }
+}
+
+/// A line of `expected-diffs.txt`: `TARGET SCENARIO KEY | SECTION: ROW`, each of the first
+/// three a shell pattern.
+#[derive(Debug)]
+pub(crate) struct ExpectedDifference {
+    pub(crate) target: String,
+    pub(crate) scenario: String,
+    pub(crate) key: String,
+    pub(crate) citation: String,
+    /// The number of the line in the file, from 1.
+    pub(crate) line: usize,
+    /// Whether a difference of this comparison matched the line.
+    pub(crate) used: bool,
+}
+
+impl ExpectedDifference {
+    /// Reads `expected-diffs.txt`, and returns its lines and a problem for each line that is
+    /// wrong. A line that cites a row that `findings` lacks still expects its difference.
+    pub(crate) fn read_all(
+        path: &Path,
+        findings: &Findings,
+    ) -> Result<(Vec<Self>, Vec<String>), Error> {
+        let mut expected = Vec::new();
+        let mut problems = Vec::new();
+        for (index, line) in files::read_lines(path)?.iter().enumerate() {
+            let number = index + 1;
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (patterns, citation) = line.split_once('|').unwrap_or((line, ""));
+            let fields: Vec<&str> = patterns.split_whitespace().collect();
+            let [target, scenario, key] = fields[..] else {
+                problems.push(format!(
+                    "{}:{number}: needs TARGET SCENARIO KEY | SECTION: ROW",
+                    path.display()
+                ));
+                continue;
+            };
+            if !citation.contains(':') {
+                problems.push(format!(
+                    "{}:{number}: needs TARGET SCENARIO KEY | SECTION: ROW",
+                    path.display()
+                ));
+                continue;
+            }
+            if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
+                problems.push(format!(
+                    "{}:{number}: a key that starts with ('run:', 'mixed:', 'group:') can't be expected",
+                    path.display()
+                ));
+                continue;
+            }
+            if let Some(problem) = findings.problem_with(citation) {
+                problems.push(format!("{}:{number}: {problem}", path.display()));
+            }
+            expected.push(Self {
+                target: target.to_owned(),
+                scenario: scenario.to_owned(),
+                key: key.to_owned(),
+                citation: citation.trim().to_owned(),
+                line: number,
+                used: false,
+            });
+        }
+        Ok((expected, problems))
+    }
+
+    /// Returns whether the line matches a difference with `key` in `scenario` against `target`.
+    pub(crate) fn matches(&self, target: &str, scenario: &str, key: &str) -> bool {
+        glob::matches(target, &self.target)
+            && glob::matches(scenario, &self.scenario)
+            && glob::matches(key, &self.key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn findings() -> Findings {
+        Findings {
+            sections: HashMap::from([(
+                "Consumer".to_owned(),
+                "| The consumer fetches without a fetch session | ... |\n".to_owned(),
+            )]),
+        }
+    }
+
+    #[test]
+    fn a_citation_names_a_row_of_its_section() {
+        let findings = findings();
+        assert_eq!(
+            findings.problem_with(" Consumer: The consumer fetches without a fetch session "),
+            None
+        );
+        assert_eq!(
+            findings.problem_with("Broker: The consumer fetches"),
+            Some("FINDINGS.md has no row \"The consumer fetches\" in \"Broker\"".to_owned())
+        );
+        assert_eq!(
+            findings.problem_with("Consumer:"),
+            Some("FINDINGS.md has no row \"\" in \"Consumer\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn findings_sections_hold_the_lines_under_each_heading() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("FINDINGS.md");
+        fs::write(&path, "# Title\nintro\n## Consumer \n| row one |\n### Sub\n| row two |\n## Broker\n| row three |\n").unwrap();
+        let findings = Findings::read(&path).unwrap();
+        assert_eq!(
+            findings.sections["Consumer"],
+            "| row one |\n### Sub\n| row two |\n"
+        );
+        assert_eq!(findings.sections["Broker"], "| row three |\n");
+        assert_eq!(findings.sections.len(), 2);
+    }
+
+    #[test]
+    fn wrong_lines_are_problems() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("expected-diffs.txt");
+        fs::write(
+            &path,
+            concat!(
+                "# comment\n",
+                "\n",
+                "* * trace:*:fetch:sessions | Consumer: The consumer fetches without a fetch session\n",
+                "kafka offset-reset | Consumer: x\n",
+                "kafka offset-reset run:java:m1:failed | Consumer: The consumer fetches\n",
+                "kafka * outcome:* | Broker: missing\n",
+                "kafka * outcome:* no citation\n",
+            ),
+        )
+        .unwrap();
+        let (expected, problems) = ExpectedDifference::read_all(&path, &findings()).unwrap();
+        let display = path.display();
+        assert_eq!(
+            problems,
+            [
+                format!("{display}:4: needs TARGET SCENARIO KEY | SECTION: ROW"),
+                format!(
+                    "{display}:5: a key that starts with ('run:', 'mixed:', 'group:') can't be expected"
+                ),
+                format!("{display}:6: FINDINGS.md has no row \"missing\" in \"Broker\""),
+                format!("{display}:7: needs TARGET SCENARIO KEY | SECTION: ROW"),
+            ]
+        );
+        let lines: Vec<usize> = expected.iter().map(|entry| entry.line).collect();
+        assert_eq!(lines, [3, 6]);
+        assert!(expected[0].matches("nisshi", "cooperative-join", "trace:m2:fetch:sessions"));
+        assert!(!expected[0].matches(
+            "nisshi",
+            "cooperative-join",
+            "librdkafka:trace:m2:fetch:sessions"
+        ));
+    }
+}

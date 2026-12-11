@@ -3,12 +3,12 @@
 #
 # Format: TARGET SCENARIO KEY | SECTION: ROW
 
-# TARGET is kafka, nisshi or *, SCENARIO a scenario name, and KEY a key that diff.py prints; each
-# may use the wildcards * and ?. SECTION is a "## " heading of FINDINGS.md, and ROW the start of
-# a row under it, which diff.py checks.
+# TARGET is kafka, nisshi or *, SCENARIO a scenario name, and KEY a key that `client-diff diff`
+# prints; each may use the wildcards * and ?. SECTION is a "## " heading of FINDINGS.md, and ROW
+# the start of a row under it, which `client-diff diff` checks.
 #
-# Name exactly the difference that the row describes: diff.py puts the differing entry in the
-# key, and with every scenario run it fails on a line for its target that matched nothing. A key
+# Name exactly the difference that the row describes: `client-diff diff` puts the differing entry
+# in the key, and with every scenario run it fails on a line for its target that matched nothing. A key
 # that starts with run: or mixed: can't be expected; skip a scenario on a target with a
 # `#! skip TARGET | SECTION: ROW` line in the scenario instead.
 
@@ -94,7 +94,7 @@ kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: T
 
 * cooperative-join librdkafka:outcome:*:callbacks:commit.error | librdkafka: librdkafka commits stored offsets
 
-# How many requests of each API librdkafka sent, against Java (REQUEST_COUNT_TOLERANCE in diff.py).
+# How many requests of each API librdkafka sent, against Java.
 * auto-commit librdkafka:trace:*:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * commit-restart librdkafka:trace:*:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * eager-takeover librdkafka:trace:m2:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets

@@ -150,7 +150,7 @@ the `java` run against `apache/kafka:3.9.1`; and by the `mixed-librdkafka` runs,
 and librdkafka members. These are findings about librdkafka, not Nisshi bugs, classified as
 matches, differs, missing, or not applicable. The driver sets only the keys that a scenario
 names, so a default of librdkafka that differs from Java's shows as a difference. Each row cites
-the key that `diff.py` prints, under the `librdkafka:` prefix, and the source of both clients,
+the key that `client-diff diff` prints, under the `librdkafka:` prefix, and the source of both clients,
 or says that it is observed only.
 
 **Verdict.** Java and librdkafka consumers can share a group: in every mixed run, with either as
@@ -187,7 +187,7 @@ Mixed groups of Java and librdkafka members, with either as the leader, read eac
 record exactly once in `eager-takeover`, `static-restart` and `cooperative-join` against both
 brokers, and their members owned
 disjoint partitions at each labelled step. A librdkafka leader may give a member other partitions
-than a Java leader (the two rows above), so `diff.py` checks that those runs cover as many
+than a Java leader (the two rows above), so `client-diff diff` checks that those runs cover as many
 partitions as the Java run, not the same ones.
 
 ## Facade

@@ -6144,6 +6144,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nisshi-client-diff"
+version = "0.9.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nisshi-fuzz-harness"
 version = "0.9.0"
 dependencies = [

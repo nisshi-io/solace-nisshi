@@ -253,7 +253,7 @@ name of the Java exception; the Rust driver prints the name of the corresponding
 when it knows one, and the Rust error's debug form otherwise) and `closed`. A producer
 prints `produced` for each record: its partition, its offset and the outcome of its transaction.
 
-## What diff.py compares
+## What `client-diff diff` compares
 
 For each consumer, between the Java run and each run of one other driver (`rust`, `librdkafka`,
 `nisshi-rdkafka`):
@@ -293,8 +293,8 @@ own disjoint partitions that cover what the Java run's members owned, or, for a 
 for another, and no line of `expected-diffs.txt` can accept them. For a driver without
 `ordered_events`, each callback must run inside its member's session and during a step that
 polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, for each run that is not mixed and has a
-Kafka baseline, `diff.py` compares its outcomes with the same run against Kafka, and also its
-requests if its driver sets `broker_traced`, under keys that start with `broker:` and the run's
+Kafka baseline, `client-diff diff` compares its outcomes with the same run against Kafka, and also
+its requests if its driver sets `broker_traced`, under keys that start with `broker:` and the run's
 name. `run.sh` passes the Kafka results only when the `kafka` run finished and wrote its
 `report.txt`. The report lists under "no Kafka baseline" each run that is not mixed and whose
 Kafka run is missing or has a driver that failed, and its last line counts them. Without the Kafka results, the report instead has one

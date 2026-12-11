@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Runs each client-diff scenario with Apache Kafka 3.9.1's Java consumer, with
 # nisshi_client::Consumer, with rust-rdkafka over librdkafka and with nisshi-rdkafka, each behind a
-# recording `nisshi proxy`, against a target broker, and compares the runs with diff.py. README.md
-# describes the scenarios, the runs and the output.
+# recording `nisshi proxy`, against a target broker, and compares the runs with `client-diff diff`
+# (the crate in tool/). README.md describes the scenarios, the runs and the output.
 #
 # Usage: run.sh kafka|nisshi [SCENARIO.txt ...]   (default: every file in scenarios/)
 #        run.sh build-librdkafka                   (only builds the librdkafka driver)
 #
-# Needs: docker, python3, curl, and a built ./target/debug/nisshi and the host drivers that
-#        drivers.json names (`just compat-client-diff` builds them).
+# Needs: docker, python3, curl, and a built ./target/debug/nisshi, ./target/debug/client-diff and
+#        host drivers that drivers.json names (`just compat-client-diff` builds them).
 # Env:   RUNS           comma-separated runs of drivers.json to run (default: every run), such as
 #                       java,rust,mixed,mixed-swapped
 #        BROKER_HOST    address of this machine as a docker container sees it (default 127.0.0.1
@@ -82,8 +82,8 @@ for tool in docker python3 curl; do
 done
 
 # drivers.json names each run's driver and whether a run mixes it with Java consumers, and each
-# driver's place (a container, or this machine) and binary. diff.py reads the drivers' traits
-# from the same table.
+# driver's place (a container, or this machine) and binary. `client-diff diff` reads the
+# drivers' traits from the same table.
 run_names=() run_drivers=() run_mixes=()
 driver_names=() driver_places=() driver_binaries=()
 while read -r kind name driver mix place binary; do
@@ -134,7 +134,7 @@ uses_driver() {
 }
 
 if [[ "$target" != build-librdkafka ]]; then
-    needed=("$root/target/debug/nisshi")
+    needed=("$root/target/debug/nisshi" "$root/target/debug/client-diff")
     for driver in rust nisshi-rdkafka; do
         uses_driver "$driver" && needed+=("$root/$(driver_field "$driver" binary)")
     done
@@ -378,7 +378,7 @@ run_once() {
         other_pid=$!
     fi
 
-    # Each driver's exit status: diff.py names 124 a timeout and 125 a container that did not
+    # Each driver's exit status: `client-diff diff` names 124 a timeout and 125 a container that did not
     # start.
     : >"$out/status"
     if [[ -n "$java_pid" ]]; then
@@ -488,5 +488,5 @@ if [[ "$target" == nisshi ]]; then
         echo "run.sh: no Kafka baseline in $jars/kafka; run \`just compat-client-diff kafka\` first" >&2
     fi
 fi
-python3 -I "$here/diff.py" ${complete[@]+"${complete[@]}"} "$results" "$here/expected-diffs.txt" \
-    "$here/FINDINGS.md" ${baseline[@]+"${baseline[@]}"}
+"$root/target/debug/client-diff" diff ${complete[@]+"${complete[@]}"} --drivers "$here/drivers.json" \
+    "$results" "$here/expected-diffs.txt" "$here/FINDINGS.md" ${baseline[@]+"${baseline[@]}"}
