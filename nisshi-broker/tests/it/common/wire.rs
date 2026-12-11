@@ -23,9 +23,10 @@ use bytes::Bytes;
 use nisshi_broker::broker;
 use nisshi_sans_io::{
     ApiKey as _, Body, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, FetchRequest,
-    FetchResponse, Frame, Header, ProduceRequest,
+    FetchResponse, Frame, Header, MetadataRequest, MetadataResponse, NULL_TOPIC_ID, ProduceRequest,
     create_topics_request::CreatableTopic,
     fetch_request::{FetchPartition, FetchTopic},
+    metadata_request::MetadataRequestTopic,
     produce_request::{PartitionProduceData, TopicProduceData},
     record::{Record, deflated, inflated},
 };
@@ -110,7 +111,7 @@ async fn spawn(
 ) -> Result<RunningBroker> {
     let (builder, addr) =
         test_broker::builder(broker::builtin_storage_factories(), storage.as_str()).await?;
-    let mut broker = builder
+    let broker = builder
         .tls_server_config(tls)
         .authentication(authentication)
         .schema_registry(schemas)
@@ -118,7 +119,7 @@ async fn spawn(
         .await?;
 
     let handle = tokio::spawn(async move {
-        if let Err(err) = broker.serve(Instant::now()).await {
+        if let Err(err) = broker.run(Instant::now()).await {
             debug!(?err);
         }
     });
@@ -140,6 +141,55 @@ pub(crate) async fn wait_until_listening(addr: SocketAddr) -> Result<()> {
             Err(err) => return Err(anyhow!("broker did not start listening on {addr}: {err}")),
         }
     }
+}
+
+/// Sends a Metadata request for `topic` at v12 that does not let the broker create the topic, and
+/// returns the response.
+pub(crate) async fn request_metadata<S>(stream: &mut S, topic: &str) -> Result<MetadataResponse>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send_metadata_request(stream, topic, false).await
+}
+
+/// Sends a Metadata request for `topic` at v12 that lets the broker create the topic, and returns
+/// the response.
+pub(crate) async fn request_metadata_creating_topic<S>(
+    stream: &mut S,
+    topic: &str,
+) -> Result<MetadataResponse>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send_metadata_request(stream, topic, true).await
+}
+
+async fn send_metadata_request<S>(
+    stream: &mut S,
+    topic: &str,
+    allow_auto_topic_creation: bool,
+) -> Result<MetadataResponse>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = round_trip(
+        stream,
+        MetadataRequest::KEY,
+        12,
+        1,
+        MetadataRequest::default()
+            .allow_auto_topic_creation(Some(allow_auto_topic_creation))
+            .include_topic_authorized_operations(Some(false))
+            .topics(Some(vec![
+                MetadataRequestTopic::default()
+                    .name(Some(topic.into()))
+                    .topic_id(Some(NULL_TOPIC_ID)),
+            ]))
+            .into(),
+    )
+    .await?;
+
+    Ok(MetadataResponse::try_from(frame.body)?)
 }
 
 /// Creates the topic `name` with one partition, and fails unless the broker creates it.

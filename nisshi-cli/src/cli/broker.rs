@@ -29,13 +29,11 @@ use crate::{EnvVarExp, Error, Result, cli::storage_engines, insecure_tls};
 use super::DEFAULT_BROKER;
 use clap::{ArgAction, Parser};
 use nisshi_broker::{
-    NODE_ID,
-    broker::Broker,
-    coordinator::group::administrator::{Controller, GroupCoordinatorConfig},
+    NODE_ID, broker::Broker, coordinator::group::administrator::GroupCoordinatorConfig,
 };
 use nisshi_sans_io::ErrorCode;
 use nisshi_schema::{Registry, redact_url};
-use nisshi_storage::{ArcDynStorage, DEFAULT_NUM_PARTITIONS, TopicCreationConfig};
+use nisshi_storage::{DEFAULT_NUM_PARTITIONS, TopicCreationConfig};
 use owo_colors::{OwoColorize as _, Stream, Style};
 use rustls::{
     ServerConfig,
@@ -471,7 +469,7 @@ impl Arg {
             .map_err(Into::into)
     }
 
-    async fn build(self) -> Result<Broker<Controller<ArcDynStorage>, ArcDynStorage>> {
+    async fn build(self) -> Result<Broker> {
         // A bad TLS configuration must fail startup loudly rather than silently
         // falling back to a plaintext listener. It is checked first: it is a
         // cheap local validation, so it fails before any registry, lake or
@@ -589,7 +587,7 @@ impl Arg {
             );
         }
 
-        let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+        let broker = Broker::builder()
             .node_id(NODE_ID)
             .cluster_id(cluster_id)
             .incarnation_id(incarnation_id)

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A program that embeds the broker builds it through the `Builder` with storage factories of its
-//! own.
+//! A program that embeds the broker builds it through the `Builder`, with storage factories of its
+//! own and with settings that the built broker uses.
 
 use std::{
     fmt::{self, Display, Formatter},
@@ -25,13 +25,18 @@ use std::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
-use nisshi_broker::{NODE_ID, broker::builtin_storage_factories};
+use nisshi_broker::{
+    NODE_ID,
+    broker::{Broker, builtin_storage_factories},
+    coordinator::group::administrator::GroupCoordinatorConfig,
+};
 use nisshi_sans_io::{
-    Ack, ApiKey as _, ErrorCode, ProduceRequest, ProduceResponse, record::inflated,
+    Ack, ApiKey as _, ErrorCode, JoinGroupRequest, JoinGroupResponse, ProduceRequest,
+    ProduceResponse, join_group_request::JoinGroupRequestProtocol, record::inflated,
 };
 use nisshi_storage::{
-    ArcDynStorage, ArcDynStorageFactory, StorageCapabilities, StorageFactory,
-    StorageFactoryConfiguration,
+    ArcDynStorage, ArcDynStorageFactory, DEFAULT_NUM_PARTITIONS, StorageCapabilities,
+    StorageFactory, StorageFactoryConfiguration, TopicCreationConfig,
 };
 use nisshi_storage_dynostore::MemoryEngineFactory;
 use regex::Regex;
@@ -46,7 +51,10 @@ use crate::common::{
     alphanumeric_string, init_tracing,
     recording_factory::RecordingFactory,
     test_broker,
-    wire::{create_topic, fetch, free_port, produce_body, round_trip, wait_until_listening},
+    wire::{
+        create_topic, fetch, free_port, produce_body, request_metadata,
+        request_metadata_creating_topic, round_trip, wait_until_listening,
+    },
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -207,7 +215,7 @@ async fn a_builder_without_a_factory_list_builds_with_nisshis_engines() -> Resul
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
     let listener = Url::parse(&format!("tcp://{addr}"))?;
 
-    let _broker = test_broker::TestBroker::builder()
+    let _broker = Broker::builder()
         .node_id(NODE_ID)
         .cluster_id(format!("builder-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())
@@ -284,4 +292,137 @@ async fn a_callers_factory_with_an_invalid_scheme_fails_the_build() -> Result<()
     );
 
     Ok(())
+}
+
+/// Creates the topic `topic` with a Metadata request, and fails unless the broker creates it.
+async fn create_topic_through_metadata(stream: &mut TcpStream, topic: &str) -> Result<()> {
+    let response = request_metadata_creating_topic(stream, topic).await?;
+    let topics = response.topics.unwrap_or_default();
+    assert_eq!(1, topics.len());
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(topics[0].error_code)?);
+
+    Ok(())
+}
+
+/// Returns the number of partitions of the topic `topic`, and fails unless the broker knows the
+/// topic.
+async fn topic_partition_count(stream: &mut TcpStream, topic: &str) -> Result<usize> {
+    let response = request_metadata(stream, topic).await?;
+    let mut topics = response.topics.unwrap_or_default();
+    let topic = topics
+        .pop()
+        .ok_or_else(|| anyhow!("the metadata response has no topic"))?;
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(topic.error_code)?);
+
+    Ok(topic.partitions.unwrap_or_default().len())
+}
+
+#[tokio::test]
+async fn a_topic_that_metadata_creates_has_the_builders_number_of_partitions() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    timeout(TEST_TIMEOUT, async {
+        // The test fails if the build drops the setting, because the number differs from the
+        // default.
+        let num_partitions = 3;
+        assert_ne!(DEFAULT_NUM_PARTITIONS, num_partitions);
+
+        let (builder, addr) =
+            test_broker::builder(builtin_storage_factories(), "memory://").await?;
+        let broker = builder
+            .topic_creation(TopicCreationConfig {
+                num_partitions,
+                ..TopicCreationConfig::default()
+            })
+            .build()
+            .await?;
+
+        let run = tokio::spawn(broker.run(Instant::now()));
+        wait_until_listening(addr).await?;
+
+        let mut stream = TcpStream::connect(addr).await?;
+        let topic = alphanumeric_string(15);
+        create_topic_through_metadata(&mut stream, &topic).await?;
+
+        assert_eq!(
+            usize::try_from(num_partitions)?,
+            topic_partition_count(&mut stream, &topic).await?
+        );
+
+        run.abort();
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("timed out after {TEST_TIMEOUT:?}"))?
+}
+
+#[tokio::test]
+async fn the_first_join_of_an_empty_group_waits_the_builders_initial_rebalance_delay() -> Result<()>
+{
+    let _guard = init_tracing()?;
+
+    timeout(TEST_TIMEOUT, async {
+        // The delay is longer than the default, so the test fails if the build drops the setting
+        // and the join waits only the default. The test then needs no upper bound on the time,
+        // which a slow runner could exceed.
+        let initial_rebalance_delay = Duration::from_secs(4);
+        assert!(
+            initial_rebalance_delay > GroupCoordinatorConfig::default().initial_rebalance_delay
+        );
+
+        let (builder, addr) =
+            test_broker::builder(builtin_storage_factories(), "memory://").await?;
+        let broker = builder
+            .group_coordinator(GroupCoordinatorConfig {
+                initial_rebalance_delay,
+                ..GroupCoordinatorConfig::default()
+            })
+            .build()
+            .await?;
+
+        let run = tokio::spawn(broker.run(Instant::now()));
+        wait_until_listening(addr).await?;
+
+        let mut stream = TcpStream::connect(addr).await?;
+        let started = Instant::now();
+
+        // Below v4, the coordinator adds a member that joins without an id on its first
+        // JoinGroup, instead of answering `MEMBER_ID_REQUIRED`, so one request makes the join.
+        let frame = round_trip(
+            &mut stream,
+            JoinGroupRequest::KEY,
+            3,
+            1,
+            JoinGroupRequest::default()
+                .group_id(alphanumeric_string(15))
+                .session_timeout_ms(30_000)
+                .rebalance_timeout_ms(Some(30_000))
+                .protocol_type("consumer".into())
+                .protocols(Some(vec![
+                    JoinGroupRequestProtocol::default()
+                        .name("range".into())
+                        .metadata(Bytes::from_static(b"range-meta")),
+                ]))
+                .into(),
+        )
+        .await?;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            i16::from(ErrorCode::None),
+            JoinGroupResponse::try_from(frame.body)?.error_code
+        );
+
+        assert!(
+            elapsed >= initial_rebalance_delay,
+            "the join took {elapsed:?}"
+        );
+
+        run.abort();
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("timed out after {TEST_TIMEOUT:?}"))?
 }
