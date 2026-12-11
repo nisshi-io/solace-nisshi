@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Compares each client assignor with Apache Kafka's, on the cases in
-//! `assignor/java-assignments.txt`. `compat/client-diff/assignor/run.sh` writes that file
-//! with Kafka 3.9.1's own assignors.
+//! `assignor/java-assignments.txt`. `client-diff assignor-oracle` (in `compat/client-diff/tool`)
+//! writes that file with Kafka 3.9.1's own assignors.
 //!
 //! The range and round-robin assignors must give Kafka's assignment exactly. The sticky
 //! assignors must give an assignment with the same properties as Kafka's, because Kafka breaks
