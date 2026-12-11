@@ -1,7 +1,6 @@
 [package]
 name = "nisshi-storage-integration-test"
 description = "Tests of Nisshi's broker running on top of a storage engine that the caller supplies"
-publish = false
 edition.workspace = true
 version.workspace = true
 license.workspace = true
