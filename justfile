@@ -832,7 +832,7 @@ compat-client-diff target="kafka" storage="memory://": (build "dev" "dynostore")
     cargo build -p nisshi-client --example consumer_scenario
     cargo build -p nisshi-client-diff
     cargo build -p nisshi-rdkafka --example rdkafka_scenario
-    STORAGE_ENGINE='{{ storage }}' ./compat/client-diff/run.sh {{ target }}
+    STORAGE_ENGINE='{{ storage }}' ./target/debug/client-diff run {{ target }}
 
 # run the Kafka CLI smoke suite (nisshi-smoke-test) against postgres, sqlite, memory or s3 (needs Docker; starts its own broker and services); passes extra arguments to `cargo nextest run`
 [positional-arguments]

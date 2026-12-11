@@ -1,0 +1,191 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use nisshi_proxy::Proxy;
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
+use tracing_subscriber::fmt::MakeWriter;
+use url::Url;
+
+use crate::runner::{Error, process, settings::Settings};
+
+/// The two recording proxies of one run, in this process. A driver in a container connects to
+/// the `java` one, and a driver on this machine to the `host` one, because each advertises an
+/// address that only its own side reaches.
+#[derive(Debug)]
+pub(crate) struct Proxies {
+    pub(crate) java_port: u16,
+    pub(crate) host_port: u16,
+    cancellation: CancellationToken,
+    tasks: Vec<(&'static str, JoinHandle<Result<(), nisshi_proxy::Error>>)>,
+    log: RunLog,
+    /// The folder of the run, which holds the recordings and `proxies.log`.
+    out: PathBuf,
+}
+
+impl Proxies {
+    /// Starts the proxies to the broker on `broker_port`. They record into `trace-java.jsonl`
+    /// and `trace-host.jsonl` in `out`, and log into `proxies.log` there.
+    pub(crate) async fn start(
+        settings: &Settings,
+        broker_port: u16,
+        out: &Path,
+        log: &RunLog,
+    ) -> Result<Self, Error> {
+        log.write_to(Some(process::create(&out.join("proxies.log"))?));
+        let cancellation = CancellationToken::new();
+        let origin = url(&format!("tcp://127.0.0.1:{broker_port}"))?;
+        let mut proxies = Self {
+            java_port: 0,
+            host_port: 0,
+            cancellation,
+            tasks: Vec::new(),
+            log: log.clone(),
+            out: out.to_owned(),
+        };
+        proxies.java_port = proxies
+            .start_one(
+                "java",
+                &settings.proxy_bind,
+                &settings.broker_host,
+                &origin,
+                out,
+            )
+            .await?;
+        proxies.host_port = proxies
+            .start_one("host", "127.0.0.1", "127.0.0.1", &origin, out)
+            .await?;
+        Ok(proxies)
+    }
+
+    /// Starts the proxy `side` on a free port of `bind`, which advertises that port on
+    /// `advertised_host`, and returns the port.
+    async fn start_one(
+        &mut self,
+        side: &'static str,
+        bind: &str,
+        advertised_host: &str,
+        origin: &Url,
+        out: &Path,
+    ) -> Result<u16, Error> {
+        let listener = TcpListener::bind((bind, 0)).await.map_err(|source| {
+            Error::Run(format!("the {side} proxy can't listen on {bind}: {source}"))
+        })?;
+        let address = listener
+            .local_addr()
+            .map_err(|source| Error::Run(format!("the {side} proxy has no address: {source}")))?;
+        let proxy = Proxy::new(
+            url(&format!("tcp://{address}"))?,
+            url(&format!("tcp://{advertised_host}:{}", address.port()))?,
+            origin.clone(),
+        )
+        .record(Some(out.join(format!("trace-{side}.jsonl"))))
+        .cancellation(self.cancellation.clone());
+        let task = tokio::spawn(
+            async move { proxy.serve(listener).await }
+                .instrument(tracing::error_span!("proxy", side)),
+        );
+        self.tasks.push((side, task));
+        Ok(address.port())
+    }
+
+    /// Stops the proxies, which write each queued line of their recordings first. Fails when
+    /// a proxy stopped with an error before, because the drivers of its run then waited for
+    /// it until their time ran out.
+    pub(crate) async fn stop(self) -> Result<(), Error> {
+        self.cancellation.cancel();
+        let mut failures = Vec::new();
+        for (side, task) in self.tasks {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(side, %error, "the proxy failed");
+                    failures.push(format!("the {side} proxy failed: {error}"));
+                }
+                Err(error) => {
+                    tracing::error!(side, %error, "the proxy's task failed");
+                    failures.push(format!("the {side} proxy's task failed: {error}"));
+                }
+            }
+        }
+        self.log.write_to(None);
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Run(format!(
+                "{}; see {}",
+                failures.join("; "),
+                self.out.join("proxies.log").display()
+            )))
+        }
+    }
+}
+
+fn url(text: &str) -> Result<Url, Error> {
+    Url::parse(text).map_err(|error| Error::Run(format!("{text} is not a URL: {error}")))
+}
+
+/// The file that this process's log goes to: the `proxies.log` of the run whose proxies are
+/// running, or none between runs, when the log is dropped. It is a writer for a `tracing`
+/// subscriber, and holds one file, so one run's proxies run at a time.
+#[derive(Clone, Debug, Default)]
+pub struct RunLog(Arc<Mutex<Option<File>>>);
+
+impl RunLog {
+    fn write_to(&self, file: Option<File>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = file;
+    }
+}
+
+impl Write for RunLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            Some(file) => file.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for RunLog {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}

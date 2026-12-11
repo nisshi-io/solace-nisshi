@@ -34,6 +34,7 @@ mod record_id;
 mod recording;
 mod report;
 mod run;
+pub mod runner;
 mod scenario;
 mod sequence;
 mod trace;

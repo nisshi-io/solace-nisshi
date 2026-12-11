@@ -673,8 +673,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No ECR fallback: run.sh pulls each image by digest, which a retagged ECR copy doesn't
-      # carry.
+      # No ECR fallback: `client-diff run` pulls each image by digest, which a retagged ECR copy
+      # doesn't carry.
       - uses: ./.github/actions/docker-hub-mirror
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
@@ -774,8 +774,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No ECR fallback: run.sh pulls each image by digest, which a retagged ECR copy doesn't
-      # carry.
+      # No ECR fallback: `client-diff run` pulls each image by digest, which a retagged ECR copy
+      # doesn't carry.
       - uses: ./.github/actions/docker-hub-mirror
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
@@ -785,12 +785,14 @@ jobs:
           cache-shared-key: dev
           cache-save-if: false
       # A change to the driver's source that breaks its build against rust-rdkafka fails here,
-      # apart from the runs. The cold build, librdkafka included, takes about 30 s on a laptop.
-      # It is not cached: this job doesn't run on main, and a cache saved on a pull request or in
-      # the merge queue is not read by the next one.
+      # apart from the runs. The step first compiles client-diff. The driver's cold build,
+      # librdkafka included, takes about 30 s on a laptop. It is not cached: this job doesn't
+      # run on main, and a cache saved on a pull request or in the merge queue is not read by
+      # the next one. The step's limit is above client-diff's own (10 minutes for the
+      # download, 15 for the build), so that client-diff names a build that hangs.
       - name: Build the librdkafka driver
-        timeout-minutes: 20
-        run: ./compat/client-diff/run.sh build-librdkafka
+        timeout-minutes: 40
+        run: cargo run -p nisshi-client-diff -- build-librdkafka
       # RUST_* on the step, not the job, for the cache key (see `test`). Each step's limit must
       # exceed RUN_SECONDS times its target's runs, with the warm-up, and its builds. Raise it
       # when scenarios or runs are added.
@@ -840,7 +842,7 @@ jobs:
                 # The other problems: the lines outside every scenario, but the last.
                 grep -vE '^(==| |note: )' "$report" | sed '$d' || true
               else
-                echo "no report.txt (step outcome: $outcome): run.sh did not reach the comparison; read the step's log"
+                echo "no report.txt (step outcome: $outcome): no report was written; check the step's log"
               fi
             } >"$summary"
             # A summary over 1 MiB fails the step, so each target shows at most 300 lines.

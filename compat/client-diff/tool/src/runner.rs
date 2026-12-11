@@ -1,0 +1,734 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Runs each client-diff scenario with each driver of `drivers.json`, behind two recording
+//! proxies in this process, against `apache/kafka:3.9.1` or a Nisshi broker, and compares the
+//! runs. `compat/client-diff/README.md` describes the scenarios, the runs and the output.
+
+mod broker;
+mod docker;
+mod error;
+mod preparation;
+mod process;
+mod proxies;
+mod scenario_file;
+mod settings;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub use error::Error;
+pub use proxies::RunLog;
+pub use settings::Target;
+
+use crate::{
+    Drivers, Report, ReportOptions,
+    drivers::Place,
+    files,
+    runner::{
+        broker::Broker,
+        preparation::create_folder,
+        proxies::Proxies,
+        scenario_file::{Actors, ScenarioFile},
+        settings::{JAVA_IMAGE, KAFKA_IMAGE, RUST_IMAGE, Settings},
+    },
+};
+
+/// The driver whose runs are the baseline of every comparison.
+const JAVA_DRIVER: &str = "java";
+
+/// The driver that `client-diff run` builds in the Rust image and runs in a container.
+const LIBRDKAFKA_DRIVER: &str = "librdkafka";
+
+/// The time allowed for a container to connect to the containers' proxy.
+const PROBE_TIME: Duration = Duration::from_secs(5);
+
+/// The inputs of [`run`].
+#[derive(Debug)]
+pub struct RunOptions {
+    pub target: Target,
+    /// The scenarios to run, or none for every scenario in `compat/client-diff/scenarios/`.
+    pub scenarios: Vec<PathBuf>,
+    /// The names of the runs of `drivers.json` to run, or none for every run.
+    pub runs: Vec<String>,
+    /// The address of this machine as a container sees it, or none for the platform's
+    /// default.
+    pub broker_host: Option<String>,
+    /// The address that the containers' proxy listens on.
+    pub proxy_bind: String,
+    /// The storage engine URL of the Nisshi broker.
+    pub storage_engine: String,
+    /// The time allowed for one run of one scenario.
+    pub run_time: Duration,
+}
+
+/// Builds the librdkafka driver alone.
+pub async fn build_librdkafka() -> Result<(), Error> {
+    check_tools(&["docker"])?;
+    let settings = Settings::new(None, String::new()).await?;
+    let outcome = tokio::select! {
+        outcome = preparation::build_librdkafka(&settings) => outcome,
+        signal = shutdown_signal() => {
+            exit_on_next_signal();
+            Err(Error::Run(format!("stopped by {signal}")))
+        }
+    };
+    remove_containers(&settings, None).await;
+    outcome
+}
+
+/// Runs each scenario of `options` with each selected run, compares the runs, and writes the
+/// report to `report.txt` in the results folder, `target/compat/client-diff/TARGET/`, which
+/// the run empties first.
+///
+/// Returns the report, and an error when a step that is not a client's fails, such as a
+/// broker that does not start or a driver that does not build. The proxies log to `log`,
+/// which the caller gives to its `tracing` subscriber as its writer.
+pub async fn run(options: &RunOptions, log: &RunLog) -> Result<Report, Error> {
+    check_tools(&["docker", "curl"])?;
+    let settings = Settings::new(options.broker_host.clone(), options.proxy_bind.clone()).await?;
+    let results = settings.work.join(options.target.name());
+    // A run that was killed can leave containers with this workspace's names, and Docker
+    // would then refuse to start this run's.
+    remove_containers(&settings, None).await;
+    let outcome = tokio::select! {
+        outcome = run_and_compare(&settings, options, log, &results) => outcome,
+        signal = shutdown_signal() => {
+            exit_on_next_signal();
+            Err(Error::Run(format!("stopped by {signal}")))
+        }
+    };
+    remove_containers(&settings, Some(&results)).await;
+    outcome
+}
+
+async fn run_and_compare(
+    settings: &Settings,
+    options: &RunOptions,
+    log: &RunLog,
+    results: &Path,
+) -> Result<Report, Error> {
+    let drivers = Drivers::read(&settings.here.join("drivers.json"))?;
+    let runs = selected_runs(&drivers, &options.runs)?;
+    let target = options.target.name();
+
+    let mut needed = Vec::new();
+    if options.target == Target::Nisshi {
+        needed.push(settings.root.join("target/debug/nisshi"));
+    }
+    let mut uses_librdkafka = false;
+    for run in &runs {
+        let (definition, driver) = drivers.run(run)?;
+        uses_librdkafka |= definition.driver == LIBRDKAFKA_DRIVER;
+        if let (Place::Host, Some(binary)) = (driver.place, &driver.binary) {
+            needed.push(settings.root.join(binary));
+        }
+    }
+    for binary in &needed {
+        if !binary.is_file() {
+            return Err(Error::Run(format!(
+                "needs {}; run `just compat-client-diff {target}`",
+                binary.display()
+            )));
+        }
+    }
+
+    let (scenarios, complete) = if options.scenarios.is_empty() {
+        let folder = settings.here.join("scenarios");
+        let scenarios = files::sorted_names(&folder)?
+            .into_iter()
+            .filter(|name| name.ends_with(".txt"))
+            .map(|name| folder.join(name))
+            .collect();
+        (scenarios, true)
+    } else {
+        (options.scenarios.clone(), false)
+    };
+
+    preparation::fetch_jars(settings).await?;
+    let mut images = vec![JAVA_IMAGE];
+    if uses_librdkafka {
+        images.push(RUST_IMAGE);
+    }
+    if options.target == Target::Kafka {
+        images.push(KAFKA_IMAGE);
+    }
+    preparation::pull_images(&images).await?;
+    preparation::compile_java_driver(settings).await?;
+    if uses_librdkafka {
+        preparation::build_librdkafka(settings).await?;
+    }
+
+    if results.exists() {
+        fs::remove_dir_all(results).map_err(|source| Error::Io {
+            path: results.to_owned(),
+            source,
+        })?;
+    }
+    create_folder(results)?;
+
+    let mut harness = Harness {
+        settings,
+        drivers,
+        options,
+        results,
+        log,
+        broker: None,
+        broker_port: free_port()?,
+    };
+    let outcome = harness.run_scenarios(&scenarios, &runs).await;
+    if let Some(broker) = harness.broker.take() {
+        broker.stop().await;
+    }
+    outcome?;
+
+    let report = Report::build(&ReportOptions {
+        results: results.to_owned(),
+        expected: settings.here.join("expected-diffs.txt"),
+        findings: settings.here.join("FINDINGS.md"),
+        drivers: settings.here.join("drivers.json"),
+        baseline: kafka_baseline(settings, options.target),
+        complete,
+    })?;
+    report.write(results)?;
+    Ok(report)
+}
+
+/// Returns the results of the run against Kafka when `target` is Nisshi and that run
+/// finished: a run writes `report.txt` only after its last scenario.
+fn kafka_baseline(settings: &Settings, target: Target) -> Option<PathBuf> {
+    if target != Target::Nisshi {
+        return None;
+    }
+    let kafka = settings.work.join(Target::Kafka.name());
+    if kafka.join("report.txt").is_file() {
+        Some(kafka)
+    } else {
+        eprintln!(
+            "client-diff: no Kafka baseline in {}; run `just compat-client-diff kafka` first",
+            kafka.display()
+        );
+        None
+    }
+}
+
+/// Removes this workspace's containers, and saves Kafka's log to `broker.log` in `results`
+/// first. The run removes them by name, so that it also removes a container whose start
+/// failed, or whose `docker run` ran out of time.
+async fn remove_containers(settings: &Settings, results: Option<&Path>) {
+    docker::remove(&[
+        &settings.container("java"),
+        &settings.container("other"),
+        &settings.container("build"),
+    ])
+    .await;
+    broker::remove_kafka(settings, results).await;
+}
+
+/// The state of one `client-diff run` while it runs the scenarios.
+#[derive(Debug)]
+struct Harness<'a> {
+    settings: &'a Settings,
+    drivers: Drivers,
+    options: &'a RunOptions,
+    results: &'a Path,
+    log: &'a RunLog,
+    broker: Option<Broker>,
+    broker_port: u16,
+}
+
+impl Harness<'_> {
+    async fn run_scenarios(&mut self, scenarios: &[PathBuf], runs: &[String]) -> Result<(), Error> {
+        let target = self.options.target.name();
+        let broker = self.broker.insert(
+            Broker::launch(
+                self.settings,
+                self.options.target,
+                self.broker_port,
+                &self.options.storage_engine,
+                self.results,
+            )
+            .await?,
+        );
+        broker.wait_until_serving(self.broker_port).await?;
+        self.probe().await?;
+
+        // The first group on a fresh broker waits for the broker to create its offsets topic,
+        // and a warm-up run takes that wait, so that no scenario's trace depends on its place
+        // in the order.
+        let warm_up = self.settings.work.join(format!("{target}-warm-up.txt"));
+        write(&warm_up, WARM_UP)?;
+        let warm_up_out = self.settings.work.join(format!("{target}-warm-up"));
+        let actors = Actors {
+            java: vec!["p".to_owned(), "m1".to_owned()],
+            other: Vec::new(),
+        };
+        let statuses = self
+            .run_once(&warm_up, &warm_up_out, &["m1".to_owned()], &actors, None)
+            .await?;
+        if statuses.iter().any(|(_, status)| *status != 0) {
+            return Err(Error::Run(format!(
+                "the warm-up run failed; see {}/java.log and {}/proxies.log",
+                warm_up_out.display(),
+                warm_up_out.display()
+            )));
+        }
+
+        for scenario in scenarios {
+            self.run_scenario(scenario, runs).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_scenario(&self, scenario: &Path, runs: &[String]) -> Result<(), Error> {
+        let target = self.options.target.name();
+        // A driver in a container reads the scenario at the same absolute path, which must
+        // hold no `..`, because the container lacks the folders that it would pass through.
+        let scenario = fs::canonicalize(scenario).map_err(|source| Error::Io {
+            path: scenario.to_owned(),
+            source,
+        })?;
+        let name = scenario
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let folder = self.results.join(&name);
+        create_folder(&folder)?;
+        let text = files::read_text(&scenario)?;
+        write(&folder.join("scenario.txt"), &text)?;
+        let file = ScenarioFile::parse(&text);
+
+        if let Some(citation) = file.skip(target) {
+            println!("client-diff: {target} {name} skipped: {citation}");
+            return write(&folder.join("skipped"), &format!("{citation}\n"));
+        }
+        for run in runs {
+            let (definition, _) = self.drivers.run(run)?;
+            if definition.is_mixed() && !file.mixed {
+                continue;
+            }
+            if let Some(citation) = file.skip_run(run) {
+                println!("client-diff: {target} {name} {run} skipped: {citation}");
+                write(
+                    &folder.join(format!("{run}.skipped")),
+                    &format!("{citation}\n"),
+                )?;
+                continue;
+            }
+            println!("client-diff: {target} {name} {run}");
+            let java_run = definition.driver == JAVA_DRIVER;
+            let actors = file.actors(java_run, definition.mixed);
+            let other_driver = (!java_run).then_some(definition.driver.as_str());
+            _ = self
+                .run_once(
+                    &scenario,
+                    &folder.join(run),
+                    &file.consumers,
+                    &actors,
+                    other_driver,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Runs `scenario` once into `out`: the Java actors with the Java driver and the others
+    /// with `other_driver`, at once. Returns each driver's exit status, which `out/status`
+    /// holds too.
+    async fn run_once(
+        &self,
+        scenario: &Path,
+        out: &Path,
+        consumers: &[String],
+        actors: &Actors,
+        other_driver: Option<&str>,
+    ) -> Result<Vec<(String, i32)>, Error> {
+        if out.exists() {
+            fs::remove_dir_all(out).map_err(|source| Error::Io {
+                path: out.to_owned(),
+                source,
+            })?;
+        }
+        create_folder(out)?;
+        let suffix = run_suffix();
+        write(&out.join("suffix"), &format!("{suffix}\n"))?;
+        write(
+            &out.join("consumers"),
+            &format!("{}\n", consumers.join(" ")),
+        )?;
+
+        let proxies = Proxies::start(self.settings, self.broker_port, out, self.log).await?;
+        let java_container = self.settings.container("java");
+        let other_container = self.settings.container("other");
+        let scenario_text = scenario.to_string_lossy().into_owned();
+        let barriers = out.join("barriers").to_string_lossy().into_owned();
+        let run_time = self.options.run_time;
+
+        let java = async {
+            if actors.java.is_empty() {
+                return Ok(None);
+            }
+            let root = self.settings.root.to_string_lossy().into_owned();
+            let mut arguments = vec![
+                "run".to_owned(),
+                "--rm".to_owned(),
+                "--name".to_owned(),
+                java_container.clone(),
+            ];
+            arguments.extend(self.settings.docker_network.iter().cloned());
+            arguments.extend([
+                "-v".to_owned(),
+                format!("{root}:{root}"),
+                "-w".to_owned(),
+                root,
+                JAVA_IMAGE.to_owned(),
+                "java".to_owned(),
+                "-cp".to_owned(),
+                self.settings.java_class_path(),
+                "ScenarioDriver".to_owned(),
+                scenario_text.clone(),
+                format!("{}:{}", self.settings.broker_host, proxies.java_port),
+                suffix.clone(),
+                barriers.clone(),
+            ]);
+            arguments.extend(actors.java.iter().cloned());
+            let status = process::run_with_limit(
+                process::command("docker", &arguments),
+                run_time,
+                &out.join("events-java.jsonl"),
+                &out.join("java.log"),
+            )
+            .await?;
+            Ok::<_, Error>(Some((JAVA_DRIVER.to_owned(), status)))
+        };
+        let other = async {
+            let Some(driver_name) = other_driver.filter(|_| !actors.other.is_empty()) else {
+                return Ok(None);
+            };
+            let driver = self.drivers.driver(driver_name)?;
+            let binary = driver
+                .binary
+                .as_deref()
+                .map(|binary| {
+                    self.settings
+                        .root
+                        .join(binary)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .ok_or_else(|| Error::Run(format!("drivers.json gives {driver_name} no binary")))?;
+            let command = match driver.place {
+                Place::Host => {
+                    let mut arguments = vec![
+                        scenario_text.clone(),
+                        format!("127.0.0.1:{}", proxies.host_port),
+                        suffix.clone(),
+                        barriers.clone(),
+                    ];
+                    arguments.extend(actors.other.iter().cloned());
+                    process::command(&binary, &arguments)
+                }
+                Place::Container => {
+                    // The driver is a Linux binary, so it runs in the image that built it. The
+                    // container sees the work folder, which holds the binary and the results,
+                    // and the scenario's folder.
+                    let work = self.settings.work.to_string_lossy().into_owned();
+                    let scenarios = scenario
+                        .parent()
+                        .map(|folder| folder.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let mut arguments = vec![
+                        "run".to_owned(),
+                        "--rm".to_owned(),
+                        "--name".to_owned(),
+                        other_container.clone(),
+                    ];
+                    arguments.extend(self.settings.docker_network.iter().cloned());
+                    arguments.extend(self.settings.container_user.iter().cloned());
+                    arguments.extend([
+                        "-v".to_owned(),
+                        format!("{work}:{work}"),
+                        "-v".to_owned(),
+                        format!("{scenarios}:{scenarios}:ro"),
+                        RUST_IMAGE.to_owned(),
+                        binary,
+                        scenario_text.clone(),
+                        format!("{}:{}", self.settings.broker_host, proxies.java_port),
+                        suffix.clone(),
+                        barriers.clone(),
+                    ]);
+                    arguments.extend(actors.other.iter().cloned());
+                    process::command("docker", &arguments)
+                }
+            };
+            let status = process::run_with_limit(
+                command,
+                run_time,
+                &out.join(format!("events-{driver_name}.jsonl")),
+                &out.join(format!("{driver_name}.log")),
+            )
+            .await?;
+            Ok::<_, Error>(Some((driver_name.to_owned(), status)))
+        };
+        let (java, other) = tokio::join!(java, other);
+        // A driver that ran out of time leaves its container running, so the run removes the
+        // containers by name.
+        docker::remove(&[&java_container, &other_container]).await;
+        let proxies_stopped = proxies.stop().await;
+
+        let statuses: Vec<(String, i32)> = [java?, other?].into_iter().flatten().collect();
+        write(&out.join("status"), &status_text(&statuses))?;
+        write_events(out)?;
+        // A run whose proxy failed keeps its files, so that a reader sees what its drivers did.
+        proxies_stopped?;
+        Ok(statuses)
+    }
+
+    /// Checks that a container reaches the containers' proxy, which would otherwise make every
+    /// run wait for its time to run out.
+    async fn probe(&self) -> Result<(), Error> {
+        let probe = self
+            .settings
+            .work
+            .join(format!("{}-probe", self.options.target.name()));
+        if probe.exists() {
+            fs::remove_dir_all(&probe).map_err(|source| Error::Io {
+                path: probe.clone(),
+                source,
+            })?;
+        }
+        create_folder(&probe)?;
+        let proxies = Proxies::start(self.settings, self.broker_port, &probe, self.log).await?;
+        let port = proxies.java_port;
+        let mut arguments = vec!["run".to_owned(), "--rm".to_owned()];
+        arguments.extend(self.settings.docker_network.iter().cloned());
+        arguments.extend([
+            JAVA_IMAGE.to_owned(),
+            "timeout".to_owned(),
+            PROBE_TIME.as_secs().to_string(),
+            "bash".to_owned(),
+            "-c".to_owned(),
+            format!("</dev/tcp/{}/{port}", self.settings.broker_host),
+        ]);
+        // The limit covers the container's start as well as the connection.
+        let reached = process::succeeds(
+            process::command("docker", &arguments),
+            PROBE_TIME + docker::COMMAND_TIME,
+        )
+        .await;
+        proxies.stop().await?;
+        if !reached? {
+            return Err(Error::Run(format!(
+                "a container can't reach this machine at {}:{}. Set BROKER_HOST to this \
+                 machine's address as a container sees it (Docker Desktop: \
+                 host.docker.internal; colima: 192.168.5.2), or PROXY_BIND to an address that \
+                 the container reaches.",
+                self.settings.broker_host, port
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the text of a run's `status` file: a line `DRIVER STATUS` for each driver.
+fn status_text(statuses: &[(String, i32)]) -> String {
+    statuses
+        .iter()
+        .map(|(driver, status)| format!("{driver} {status}\n"))
+        .collect()
+}
+
+/// Writes `events.jsonl` in `out`: the lines of each driver's `events-DRIVER.jsonl`, the
+/// drivers in the order of their names.
+fn write_events(out: &Path) -> Result<(), Error> {
+    let mut events = String::new();
+    for name in files::sorted_names(out)? {
+        if name.starts_with("events-") && name.ends_with(".jsonl") {
+            events.push_str(&files::read_text(&out.join(name))?);
+        }
+    }
+    write(&out.join("events.jsonl"), &events)
+}
+
+const WARM_UP: &str = "\
+producer p
+consumer m1 group.id=warm-up auto.offset.reset=earliest
+p topic warm-up 1
+p produce warm-up 0 1
+p barrier produced
+m1 barrier produced
+m1 start
+m1 subscribe warm-up
+m1 poll records=1
+m1 commit-sync
+m1 close
+";
+
+/// Returns the runs of `wanted`, or every run of `drivers.json` when it is empty, in the order
+/// of the file.
+fn selected_runs(drivers: &Drivers, wanted: &[String]) -> Result<Vec<String>, Error> {
+    let all = drivers.run_names();
+    let unknown: Vec<&String> = wanted.iter().filter(|name| !all.contains(name)).collect();
+    if !unknown.is_empty() {
+        return Err(Error::Run(format!(
+            "RUNS names no run {}; the runs: {}",
+            unknown
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            all.join(", ")
+        )));
+    }
+    Ok(all
+        .iter()
+        .filter(|name| wanted.is_empty() || wanted.contains(name))
+        .cloned()
+        .collect())
+}
+
+fn check_tools(tools: &[&str]) -> Result<(), Error> {
+    for tool in tools {
+        if !process::is_on_path(tool) {
+            return Err(Error::Run(format!("needs {tool} on the PATH")));
+        }
+    }
+    Ok(())
+}
+
+/// Returns a free port of 127.0.0.1 for the broker. Another process can take the port before
+/// the broker binds it, and the broker then fails to start.
+fn free_port() -> Result<u16, Error> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|source| Error::Run(format!("no free port on 127.0.0.1: {source}")))
+}
+
+/// Returns a suffix for the topic and group names of one run, so that a run does not see the
+/// topics and groups of an earlier one on the same broker.
+fn run_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() % 10_000_000_000)
+        .unwrap_or_default();
+    format!("r{nanos}")
+}
+
+fn write(path: &Path, text: &str) -> Result<(), Error> {
+    fs::write(path, text).map_err(|source| Error::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Ends the process at the next Ctrl-C or SIGTERM, without its clean-up, for a user whose
+/// clean-up is stuck.
+fn exit_on_next_signal() {
+    drop(tokio::spawn(async {
+        let signal = shutdown_signal().await;
+        eprintln!("client-diff: stopped by a second {signal}, before its clean-up ended");
+        std::process::exit(130);
+    }));
+}
+
+/// Waits for Ctrl-C or, on Unix, SIGTERM, and returns its name.
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return "Ctrl-C",
+                _ = terminate.recv() => return "SIGTERM",
+            }
+        }
+    }
+    _ = tokio::signal::ctrl_c().await;
+    "Ctrl-C"
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn drivers() -> (tempfile::TempDir, Drivers) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("drivers.json");
+        let driver = r#"{"place": "host", "binary": "x", "key_prefix": "", "ordered_requests": true,
+            "ordered_events": true, "own_assignors": false, "broker_traced": false}"#;
+        fs::write(
+            &path,
+            format!(
+                r#"{{"drivers": {{"java": {driver}}}, "runs": {{
+                    "java": {{"driver": "java", "mixed": null}},
+                    "rust": {{"driver": "java", "mixed": null}},
+                    "mixed": {{"driver": "java", "mixed": "java-leads"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let drivers = Drivers::read(&path).unwrap();
+        (folder, drivers)
+    }
+
+    #[test]
+    fn status_lists_each_driver_and_its_exit_status() {
+        let statuses = [("java".to_owned(), 0), ("librdkafka".to_owned(), 124)];
+        assert_eq!(status_text(&statuses), "java 0\nlibrdkafka 124\n");
+    }
+
+    #[test]
+    fn events_join_each_drivers_events_in_name_order() {
+        let out = tempfile::tempdir().unwrap();
+        fs::write(
+            out.path().join("events-rust.jsonl"),
+            "{\"member\":\"m2\"}\n",
+        )
+        .unwrap();
+        fs::write(out.path().join("events-java.jsonl"), "{\"member\":\"p\"}\n").unwrap();
+        // A driver's log, which `events.jsonl` leaves out.
+        fs::write(out.path().join("java.log"), "an exception\n").unwrap();
+        write_events(out.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(out.path().join("events.jsonl")).unwrap(),
+            "{\"member\":\"p\"}\n{\"member\":\"m2\"}\n"
+        );
+    }
+
+    #[test]
+    fn selected_runs_keep_the_order_of_drivers_json() {
+        let (_folder, drivers) = drivers();
+        assert_eq!(
+            selected_runs(&drivers, &[]).unwrap(),
+            ["java", "rust", "mixed"]
+        );
+        let wanted = ["mixed".to_owned(), "java".to_owned()];
+        assert_eq!(selected_runs(&drivers, &wanted).unwrap(), ["java", "mixed"]);
+    }
+
+    #[test]
+    fn an_unknown_run_names_the_known_ones() {
+        let (_folder, drivers) = drivers();
+        let error = selected_runs(&drivers, &["bogus".to_owned()]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "RUNS names no run bogus; the runs: java, rust, mixed"
+        );
+    }
+}

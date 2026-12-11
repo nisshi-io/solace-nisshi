@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reads the text files that `run.sh` and the drivers write.
+//! Reads the text files that `client-diff run` and the drivers write.
 
 use std::{fs, io, path::Path};
 

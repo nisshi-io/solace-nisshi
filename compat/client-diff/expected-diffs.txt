@@ -1,4 +1,4 @@
-# Differences that compat/client-diff/run.sh reports without failing, each with the row of
+# Differences that `client-diff run` and `client-diff diff` report without failing, each with the row of
 # FINDINGS.md that records it.
 #
 # Format: TARGET SCENARIO KEY | SECTION: ROW

@@ -42,7 +42,7 @@ pub(crate) struct Group {
 type Assignments = Vec<(String, BTreeSet<String>)>;
 
 impl Group {
-    /// Returns the groups of the scenario that `run.sh` copied into `folder`, in the order of
+    /// Returns the groups of the scenario that `client-diff run` copied into `folder`, in the order of
     /// their ids.
     pub(crate) fn read_all(folder: &Path) -> Result<Vec<Self>, Error> {
         let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();

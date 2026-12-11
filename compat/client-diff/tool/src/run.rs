@@ -32,7 +32,7 @@ pub(crate) struct Run {
     pub(crate) name: String,
     /// Each driver of the run that exited with a status other than 0.
     pub(crate) failed: Vec<FailedDriver>,
-    /// The suffix that `run.sh` adds to the run's topic and group names, so that a run does
+    /// The suffix that `client-diff run` adds to the run's topic and group names, so that a run does
     /// not see the topics of an earlier one.
     suffix: String,
     /// The consumers of the scenario.
@@ -95,7 +95,7 @@ pub(crate) struct RunPair<'a> {
 }
 
 impl Run {
-    /// Reads the run that `run.sh` wrote into `folder`.
+    /// Reads the run that `client-diff run` wrote into `folder`.
     pub(crate) fn read(folder: &Path) -> Result<Self, Error> {
         let mut failed = Vec::new();
         for line in files::read_lines(&folder.join("status"))? {

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     Drivers, Error,
@@ -23,9 +27,9 @@ use crate::{
 /// The inputs of a [`Report`].
 #[derive(Debug)]
 pub struct ReportOptions {
-    /// The results of one target, `kafka` or `nisshi`, that `run.sh` wrote: one folder for
+    /// The results of one target, `kafka` or `nisshi`, that `client-diff run` wrote: one folder for
     /// each scenario, with one folder for each run, or a file `skipped` that cites the
-    /// `FINDINGS.md` row for which `run.sh` skipped the scenario.
+    /// `FINDINGS.md` row for which `client-diff run` skipped the scenario.
     pub results: PathBuf,
     /// `expected-diffs.txt`: the differences that a row of `FINDINGS.md` explains.
     pub expected: PathBuf,
@@ -35,7 +39,7 @@ pub struct ReportOptions {
     pub drivers: PathBuf,
     /// The results of the same runs against Kafka, to compare each run against Nisshi with.
     pub baseline: Option<PathBuf>,
-    /// Whether `run.sh` ran every scenario, so that a line of `expected-diffs.txt` for this
+    /// Whether `client-diff run` ran every scenario, so that a line of `expected-diffs.txt` for this
     /// target that matched no difference is a problem, not a note.
     pub complete: bool,
 }
@@ -115,7 +119,7 @@ impl Report {
                 lines.push(format!("   run {}: {}", run.name, run.folder.display()));
             }
             compared_runs.extend(comparison.runs.into_keys());
-            // run.sh writes RUN.skipped for a run that a `#! skip-run RUN | SECTION: ROW` skips.
+            // `client-diff run` writes RUN.skipped for a run that a `#! skip-run RUN | SECTION: ROW` skips.
             for name in files::sorted_names(&folder)? {
                 let Some(run) = name.strip_suffix(".skipped") else {
                     continue;
@@ -196,5 +200,12 @@ impl Report {
         lines.extend(problems);
         lines.push(last);
         Ok(Self { lines, passed })
+    }
+
+    /// Writes the report to `report.txt` in `results`, a line for each of its lines.
+    pub fn write(&self, results: &Path) -> Result<(), Error> {
+        let path = results.join("report.txt");
+        fs::write(&path, format!("{}\n", self.lines.join("\n")))
+            .map_err(|source| Error::Io { path, source })
     }
 }
