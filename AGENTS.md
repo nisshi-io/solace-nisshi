@@ -101,7 +101,7 @@ Cargo workspace (members, including `nisshi-fuzz-harness`, are listed in the roo
 | `nisshi-storage-null` | Storage factory for `null://`, a stub backend with no message persistence |
 | `nisshi-storage-slatedb` | Storage factory for `slatedb://` (SlateDB, a KV store on object storage) |
 | `nisshi-storage-sql` | Storage factories for `postgres://` and `sqlite://` (PostgreSQL, libSQL) |
-| `nisshi-storage-integration-test` | Tests of the broker on a storage engine that the caller passes in; `nisshi-broker` runs them on each engine in `tests/it/storage_integration.rs`. Not published |
+| `nisshi-storage-integration-test` | Tests of the broker on a storage engine that the caller passes in; `nisshi-broker` runs them on each engine in `tests/it/storage_integration.rs`. Published, not API-stable |
 | `nisshi-schema` | Schema registry + Iceberg/Delta/Parquet lake integration |
 | `nisshi-client` | Async Kafka protocol client (rama service layers) |
 | `nisshi-model` | Kafka JSON protocol definitions (used in build.rs) |

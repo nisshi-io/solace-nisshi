@@ -10,9 +10,9 @@ in the engine that it tests. Nisshi runs the suite on its own engines in
 `nisshi-broker/tests/it/storage_integration.rs`, and an engine outside Nisshi can run it the same
 way.
 
-The crate isn't published (`publish = false`), and there is no plan yet to publish it. Depend on it
-through Git or a path, and take every `nisshi-*` crate from the same revision, so that your engine
-implements the `Storage` trait that the suite uses.
+Nisshi publishes the crate on crates.io with its other crates, at the same version. Take every
+`nisshi-*` crate at that one version, so that your engine implements the `Storage` trait that the
+suite uses. The suite isn't API-stable: see [Stability](#stability).
 
 ## Run the suite on an engine
 
@@ -60,9 +60,10 @@ the macro, such as `storage::my_engine::consumer_group::list_groups::simple` for
 
 ## Stability
 
-The macro, the areas, the files and the test names may change in any commit. When you move to a
-newer Nisshi, update your call and your skip list. In particular, a file that moves, splits or is
-renamed changes which cases a `without` name leaves out.
+The suite isn't API-stable. The macro, the areas, the files and the test names may change in any
+release, including a patch release. To stay on one release, pin the crate's exact version with `=`.
+When you move to a newer Nisshi, update your call and your skip list. In particular, a file that
+moves, splits or is renamed changes which cases a `without` name leaves out.
 
 ## Areas
 
