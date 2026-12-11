@@ -59,10 +59,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Routes = ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>;
 
-type MemoryBroker = Broker<Controller<ArcDynStorage>, ArcDynStorage>;
-
 struct BuiltBroker {
-    broker: MemoryBroker,
+    broker: Broker,
     addr: SocketAddr,
     cluster_id: String,
 }
@@ -70,7 +68,7 @@ struct BuiltBroker {
 struct RunningBroker {
     addr: SocketAddr,
     cluster_id: String,
-    serve: JoinHandle<nisshi_broker::Result<()>>,
+    run: JoinHandle<nisshi_broker::Result<ErrorCode>>,
 }
 
 /// Builds a memory-backed broker, with `extend_routes` when there is one.
@@ -79,7 +77,7 @@ async fn build_broker(extend_routes: Option<Routes>) -> Result<BuiltBroker> {
     let listener = Url::parse(&format!("tcp://{addr}"))?;
     let cluster_id = format!("extend-routes-{}", Uuid::now_v7());
 
-    let builder = MemoryBroker::builder();
+    let builder = Broker::builder();
 
     // The call comes before every setter that changes the type of the builder, so a setter that
     // does not carry it over drops it.
@@ -106,27 +104,24 @@ async fn build_broker(extend_routes: Option<Routes>) -> Result<BuiltBroker> {
     })
 }
 
-/// Serves `built` and waits until its listener accepts connections.
-async fn start_broker(built: BuiltBroker) -> Result<RunningBroker> {
+/// Spawns a run of a memory-backed broker, with `extend_routes` when there is one, and waits until
+/// its listener accepts connections.
+async fn spawn_broker(extend_routes: Option<Routes>) -> Result<RunningBroker> {
     let BuiltBroker {
-        mut broker,
+        broker,
         addr,
         cluster_id,
-    } = built;
+    } = build_broker(extend_routes).await?;
 
-    let serve = tokio::spawn(async move { broker.serve(Instant::now()).await });
+    let run = tokio::spawn(async move { broker.run(Instant::now()).await });
 
     wait_until_listening(addr).await?;
 
     Ok(RunningBroker {
         addr,
         cluster_id,
-        serve,
+        run,
     })
-}
-
-async fn spawn_broker(extend_routes: Option<Routes>) -> Result<RunningBroker> {
-    start_broker(build_broker(extend_routes).await?).await
 }
 
 /// A service that answers every GetTelemetrySubscriptions with a subscription that requests no
@@ -340,40 +335,6 @@ async fn added_route_answers_an_api_that_no_built_in_route_serves() -> Result<()
 }
 
 #[tokio::test]
-async fn broker_extend_routes_adds_a_route() -> Result<()> {
-    let _guard = init_tracing()?;
-
-    timeout(TEST_TIMEOUT, async {
-        let built = build_broker(None).await?;
-
-        let extended = BuiltBroker {
-            broker: built
-                .broker
-                .extend_routes(ExtendRoutes::new(|builder, _, _| {
-                    builder
-                        .with_route(
-                            GetTelemetrySubscriptionsRequest::KEY,
-                            telemetry_subscriptions_service(),
-                        )
-                        .map_err(Into::into)
-                })),
-            ..built
-        };
-
-        let broker = start_broker(extended).await?;
-
-        assert!(
-            advertised_api_keys(broker.addr)
-                .await?
-                .contains(&GetTelemetrySubscriptionsRequest::KEY)
-        );
-
-        Ok(())
-    })
-    .await?
-}
-
-#[tokio::test]
 async fn replaced_route_answers_instead_of_the_built_in_route() -> Result<()> {
     let _guard = init_tracing()?;
 
@@ -463,7 +424,7 @@ async fn extension_cannot_widen_a_capped_route_without_changing_its_handler() ->
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
-        let mut built = build_broker(Some(ExtendRoutes::new(|builder, _, _| {
+        let built = build_broker(Some(ExtendRoutes::new(|builder, _, _| {
             builder
                 .with_versions(ProduceRequest::KEY, 0..=11)
                 .map_err(Into::into)
@@ -471,7 +432,7 @@ async fn extension_cannot_widen_a_capped_route_without_changing_its_handler() ->
         .await?;
 
         assert_matches!(
-            built.broker.serve(Instant::now()).await,
+            built.broker.run(Instant::now()).await,
             Err(Error::Service(nisshi_service::Error::VersionRangeNotAllowed { api_key, .. }))
                 if api_key == ProduceRequest::KEY
         );
@@ -662,7 +623,7 @@ async fn failed_call_for_a_connection_does_not_stop_the_broker() -> Result<()> {
         fail.store(false, Ordering::SeqCst);
 
         assert!(!advertised_api_keys(broker.addr).await?.is_empty());
-        assert!(!broker.serve.is_finished());
+        assert!(!broker.run.is_finished());
 
         Ok(())
     })
@@ -674,7 +635,7 @@ async fn adding_an_api_that_a_built_in_route_serves_fails_the_start() -> Result<
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
-        let mut built = build_broker(Some(ExtendRoutes::new(|builder, _, _| {
+        let built = build_broker(Some(ExtendRoutes::new(|builder, _, _| {
             builder
                 .with_route(MetadataRequest::KEY, telemetry_subscriptions_service())
                 .map_err(Into::into)
@@ -682,7 +643,7 @@ async fn adding_an_api_that_a_built_in_route_serves_fails_the_start() -> Result<
         .await?;
 
         assert_matches!(
-            built.broker.serve(Instant::now()).await,
+            built.broker.run(Instant::now()).await,
             Err(Error::Service(nisshi_service::Error::DuplicateRoute(api_key)))
                 if api_key == MetadataRequest::KEY
         );
@@ -697,7 +658,7 @@ async fn wrapping_an_api_without_a_route_fails_the_start() -> Result<()> {
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
-        let mut built = build_broker(Some(ExtendRoutes::new(|builder, _, _| {
+        let built = build_broker(Some(ExtendRoutes::new(|builder, _, _| {
             builder
                 .wrap_route(GetTelemetrySubscriptionsRequest::KEY, |built_in| built_in)
                 .map_err(Into::into)
@@ -705,7 +666,7 @@ async fn wrapping_an_api_without_a_route_fails_the_start() -> Result<()> {
         .await?;
 
         assert_matches!(
-            built.broker.serve(Instant::now()).await,
+            built.broker.run(Instant::now()).await,
             Err(Error::Service(nisshi_service::Error::NoRouteToWrap(api_key)))
                 if api_key == GetTelemetrySubscriptionsRequest::KEY
         );

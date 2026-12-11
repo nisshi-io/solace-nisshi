@@ -16,55 +16,27 @@
 //! of the storage answers a topic that one connection read on every other connection, with its
 //! partitions and no leader.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
-use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
-use nisshi_sans_io::{
-    ApiKey as _, ErrorCode, MetadataRequest, MetadataResponse, NULL_TOPIC_ID,
-    create_topics_request::CreatableTopic, metadata_request::MetadataRequestTopic,
-};
-use nisshi_storage::{ArcDynStorage, Storage as _, TopicId};
-use nisshi_storage_dynostore::DynoStore;
+use nisshi_broker::NODE_ID;
+use nisshi_sans_io::{ErrorCode, MetadataResponse, create_topics_request::CreatableTopic};
+use nisshi_storage::{Storage as _, TopicId};
 use tokio::{
     net::TcpStream,
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use url::Url;
-use uuid::Uuid;
 
 use crate::{
     common::{
-        alphanumeric_string, init_tracing,
-        wire::{free_port, round_trip},
+        alphanumeric_string, init_tracing, recording_factory::RecordingFactory, test_broker,
+        wire::request_metadata,
     },
     fetch_metadata_storage_error::FailMetaReadStore,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Sends a Metadata request for `topic` at v12 on `client`.
-async fn metadata(client: &mut TcpStream, topic: &str) -> Result<MetadataResponse> {
-    let frame = round_trip(
-        client,
-        MetadataRequest::KEY,
-        12,
-        1,
-        MetadataRequest::default()
-            .allow_auto_topic_creation(Some(false))
-            .include_topic_authorized_operations(Some(false))
-            .topics(Some(vec![
-                MetadataRequestTopic::default()
-                    .name(Some(topic.into()))
-                    .topic_id(Some(NULL_TOPIC_ID)),
-            ]))
-            .into(),
-    )
-    .await?;
-
-    Ok(MetadataResponse::try_from(frame.body)?)
-}
 
 /// Returns the topic code, and each partition's code and leader, of the only topic in
 /// `response`.
@@ -92,16 +64,16 @@ async fn a_topic_read_on_one_connection_is_answered_without_a_leader_on_another(
 
     timeout(TEST_TIMEOUT, async {
         let object_store = Arc::new(FailMetaReadStore::new());
-        let cluster_id = format!("metadata-known-topics-{}", Uuid::now_v7());
-        let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
-        let listener = Url::parse(&format!("tcp://{addr}"))?;
+        let factory = RecordingFactory::over_object_store("known", object_store.clone());
 
-        let storage: ArcDynStorage = Arc::new(Box::new(
-            DynoStore::new(&cluster_id, NODE_ID, object_store.clone())?
-                .advertised_listener(listener.clone())
-                .schemas(None)
-                .lake(None),
-        ));
+        let token = CancellationToken::new();
+        let (builder, addr) =
+            test_broker::builder(vec![Arc::new(factory.clone())], "known://").await?;
+        let broker = builder.cancellation(token.clone()).build().await?;
+
+        // The factory built one engine, the one that the broker serves, so the test creates its
+        // topic in the broker's own storage.
+        let storage = factory.last_engine()?;
 
         let topic = alphanumeric_string(15);
         _ = storage
@@ -116,20 +88,7 @@ async fn a_topic_read_on_one_connection_is_answered_without_a_leader_on_another(
             )
             .await?;
 
-        let token = CancellationToken::new();
-        let run = tokio::spawn(
-            Broker::new(
-                NODE_ID,
-                &cluster_id,
-                listener.clone(),
-                listener,
-                storage.clone(),
-                Controller::with_storage(storage.clone())?,
-                Uuid::now_v7(),
-            )
-            .with_cancellation(token.clone())
-            .run(Instant::now()),
-        );
+        let run = tokio::spawn(broker.run(Instant::now()));
 
         let mut first = loop {
             match TcpStream::connect(addr).await {
@@ -143,13 +102,14 @@ async fn a_topic_read_on_one_connection_is_answered_without_a_leader_on_another(
                 i16::from(ErrorCode::None),
                 vec![(i16::from(ErrorCode::None), NODE_ID); 2]
             ),
-            codes(metadata(&mut first, &topic).await?)?
+            codes(request_metadata(&mut first, &topic).await?)?
         );
 
         object_store.arm();
 
-        // The storage answers a repeat read of `meta.json` from its cache for a few seconds, so
-        // the test waits until a read through the broker's own storage fails.
+        // The broker's storage answers a repeat read of `meta.json` from its cache for a few
+        // seconds, so the test waits until a read through that storage, and so through its cache,
+        // fails.
         while storage
             .metadata(Some(&[TopicId::Name(topic.clone())]))
             .await
@@ -165,7 +125,7 @@ async fn a_topic_read_on_one_connection_is_answered_without_a_leader_on_another(
                 i16::from(ErrorCode::None),
                 vec![(i16::from(ErrorCode::LeaderNotAvailable), -1); 2]
             ),
-            codes(metadata(&mut second, &topic).await?)?
+            codes(request_metadata(&mut second, &topic).await?)?
         );
 
         token.cancel();

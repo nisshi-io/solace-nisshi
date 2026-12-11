@@ -15,7 +15,7 @@
 //! A broker that shuts down waits for the produce writes that ran on after their request
 //! answered at its deadline, within what its connections left of the shutdown grace.
 //!
-//! The broker runs the memory engine over an object store whose write of a batch waits for the
+//! The broker runs a `DynoStore` engine over an object store whose write of a batch waits for the
 //! test to let it through, so that one produce has a write in progress when the broker is told
 //! to shut down.
 
@@ -34,15 +34,12 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
 use nisshi_sans_io::{
     Ack, ApiKey as _, ErrorCode, ProduceRequest, ProduceResponse,
     produce_request::{PartitionProduceData, TopicProduceData},
     produce_response::PartitionProduceResponse,
     record::{Record, deflated, inflated},
 };
-use nisshi_storage::ArcDynStorage;
-use nisshi_storage_dynostore::DynoStore;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
@@ -54,12 +51,12 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use url::Url;
-use uuid::Uuid;
 
 use crate::common::{
     alphanumeric_string, init_tracing,
-    wire::{create_topic, free_port, round_trip, stuck_connection, wait_until_listening},
+    recording_factory::RecordingFactory,
+    test_broker,
+    wire::{create_topic, round_trip, stuck_connection, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -189,36 +186,26 @@ struct RunningBroker {
     token: CancellationToken,
     run: JoinHandle<nisshi_broker::Result<ErrorCode>>,
     writes: Arc<GatedRecordWrites<InMemory>>,
+
+    /// The token that stops the broker's storage engine.
+    storage_cancellation: CancellationToken,
 }
 
-/// Starts a broker on the memory engine over a [`GatedRecordWrites`], which shuts down when its
-/// token is cancelled, and waits until its listener accepts connections.
+/// Starts a broker that shuts down when its token is cancelled, on a `DynoStore` engine over a
+/// [`GatedRecordWrites`], and waits until its listener accepts connections.
 async fn run_broker(shutdown_grace: Duration) -> Result<RunningBroker> {
     let writes = Arc::new(GatedRecordWrites::new(InMemory::new()));
-    let cluster_id = format!("shutdown-produce-{}", Uuid::now_v7());
-    let addr = SocketAddr::from(([127, 0, 0, 1], free_port().await?));
-    let listener = Url::parse(&format!("tcp://{addr}"))?;
-
-    let storage: ArcDynStorage = Arc::new(Box::new(
-        DynoStore::new(&cluster_id, NODE_ID, Arc::clone(&writes))?
-            .advertised_listener(listener.clone())
-            .schemas(None)
-            .lake(None),
-    ));
+    let factory = RecordingFactory::over_object_store("gated", Arc::clone(&writes) as _);
 
     let token = CancellationToken::new();
 
-    let broker = Broker::new(
-        NODE_ID,
-        &cluster_id,
-        listener.clone(),
-        listener,
-        storage.clone(),
-        Controller::with_storage(storage)?,
-        Uuid::now_v7(),
-    )
-    .with_cancellation(token.clone())
-    .with_shutdown_grace(shutdown_grace);
+    let (builder, addr) = test_broker::builder(vec![Arc::new(factory.clone())], "gated://").await?;
+    let broker = builder
+        .cancellation(token.clone())
+        .shutdown_grace(shutdown_grace)
+        .build()
+        .await?;
+    let storage_cancellation = factory.storage_cancellation()?;
 
     let run = tokio::spawn(broker.run(Instant::now()));
 
@@ -229,6 +216,7 @@ async fn run_broker(shutdown_grace: Duration) -> Result<RunningBroker> {
         token,
         run,
         writes,
+        storage_cancellation,
     })
 }
 
@@ -314,10 +302,18 @@ async fn a_write_that_ends_inside_the_grace_is_not_cut() -> Result<()> {
         !broker.run.is_finished(),
         "the broker stopped before the write ended"
     );
+    assert!(
+        !broker.storage_cancellation.is_cancelled(),
+        "the broker stopped the storage before the write ended"
+    );
 
     broker.writes.open();
 
     assert_eq!(ErrorCode::None, timeout(TEST_TIMEOUT, broker.run).await???);
+    assert!(
+        broker.storage_cancellation.is_cancelled(),
+        "the broker did not stop the storage"
+    );
     assert_eq!(
         1,
         broker.writes.completed(),

@@ -21,11 +21,10 @@
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context as _, Result};
-use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
+use nisshi_broker::{NODE_ID, broker::Broker};
 use nisshi_sans_io::{
     ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, MetadataRequest, MetadataResponse,
 };
-use nisshi_storage::ArcDynStorage;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
@@ -70,7 +69,7 @@ async fn spawn_authenticating_broker() -> Result<RunningBroker> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = Url::parse(&format!("tcp://{addr}"))?;
 
-    let mut broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+    let broker = Broker::builder()
         .node_id(NODE_ID)
         .cluster_id(format!("unauthenticated-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())
@@ -83,7 +82,7 @@ async fn spawn_authenticating_broker() -> Result<RunningBroker> {
         .await?;
 
     let handle = tokio::spawn(async move {
-        if let Err(err) = broker.serve(Instant::now()).await {
+        if let Err(err) = broker.run(Instant::now()).await {
             debug!(?err);
         }
     });

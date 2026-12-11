@@ -20,16 +20,12 @@ use anyhow::Result;
 use nisshi_broker::{
     NODE_ID,
     broker::{Broker, Builder},
-    coordinator::group::administrator::Controller,
 };
-use nisshi_storage::{ArcDynStorage, ArcDynStorageFactory};
+use nisshi_storage::ArcDynStorageFactory;
 use url::Url;
 use uuid::Uuid;
 
 use crate::common::wire::free_port;
-
-/// A broker that the `Builder` builds.
-pub(crate) type TestBroker = Broker<Controller<ArcDynStorage>, ArcDynStorage>;
 
 /// A `Builder` with every setting that it requires.
 pub(crate) type ReadyBuilder = Builder<i32, String, Uuid, Url, Url, Url>;
@@ -42,7 +38,7 @@ pub(crate) async fn builder(
     factories: Vec<ArcDynStorageFactory>,
     storage: &str,
 ) -> Result<(ReadyBuilder, SocketAddr)> {
-    builder_from(TestBroker::builder(), factories, storage).await
+    builder_from(Broker::builder(), factories, storage).await
 }
 
 /// Returns `start` with the settings that [`builder`] gives, for a builder that starts with

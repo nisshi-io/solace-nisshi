@@ -93,7 +93,7 @@ Cargo workspace (members, including `nisshi-fuzz-harness`, are listed in the roo
 | Crate | Role |
 |-------|------|
 | `nisshi` | Binary entry point, subcommand dispatch |
-| `nisshi-broker` | Kafka API broker: `Broker<G, S>` generic over Coordinator + Storage |
+| `nisshi-broker` | Kafka API broker: `Broker<G, S>`, built only through `Broker::builder()` or `Broker::builder_with_coordinator()` |
 | `nisshi-sans-io` | **Code-generated** Kafka wire protocol (pure serde, no I/O) |
 | `nisshi-service` | Network service layers built on `rama` (Layer/Service composition) |
 | `nisshi-storage` | Storage abstraction: `Storage`/`StorageFactory` traits, `StorageContainer` builder |

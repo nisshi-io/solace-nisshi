@@ -79,8 +79,7 @@ use uuid::Uuid;
 /// connects and never speaks, much like Kafka's `connections.max.idle.ms`.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The shutdown grace that a broker uses unless [`Builder::shutdown_grace`] or
-/// [`Broker::with_shutdown_grace`] sets another value.
+/// The default shutdown grace of a broker. [`Builder::shutdown_grace`] sets another value.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a broker waits for its serve task to end after the shutdown grace, before it aborts
@@ -284,8 +283,13 @@ fn preferred_listener_addr(resolved: impl IntoIterator<Item = SocketAddr>) -> Op
     first
 }
 
+/// A Kafka-compatible broker that serves one storage engine, with `G` as its group coordinator.
+/// [`Broker::builder`] and [`Broker::builder_with_coordinator`] return the [`Builder`] that builds
+/// it.
+///
+/// [`Builder::build`] always serves an [`ArcDynStorage`], so `S` has that type in every broker.
 #[derive(Clone, Debug)]
-pub struct Broker<G, S> {
+pub struct Broker<G = Controller<ArcDynStorage>, S = ArcDynStorage> {
     node_id: i32,
     cluster_id: String,
     incarnation_id: Uuid,
@@ -319,8 +323,10 @@ pub struct Broker<G, S> {
 
     /// The stopper of the storage container that [`Builder::build`] made. A run stops the storage
     /// after the connections have drained and the produce writes that ran on after their request
-    /// have ended. The stopper is `None` for a broker from [`Broker::new`], because that broker's
-    /// caller built the storage and stops it.
+    /// have ended.
+    ///
+    /// Every broker that [`Builder::build`] returns has a stopper. The field is an `Option` so
+    /// that a run can take the stopper before the serve task takes the broker.
     ///
     /// The stopper's token differs from `cancellation`, because an engine that stops on its token
     /// would fail the requests that the connections answer while they drain, and those writes.
@@ -336,77 +342,6 @@ where
     G: Coordinator,
     S: Storage + Clone + 'static,
 {
-    /// Returns a broker that serves `storage`, and does not validate the records of a Produce
-    /// against a schema. The storage engine does not validate them either, so call
-    /// [`Broker::schemas`] to validate them against a registry.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        node_id: i32,
-        cluster_id: &str,
-        listener: Url,
-        advertised_listener: Url,
-        storage: S,
-        groups: G,
-        incarnation_id: Uuid,
-    ) -> Self {
-        Self {
-            node_id,
-            cluster_id: cluster_id.to_owned(),
-            incarnation_id,
-            listener,
-            advertised_listener,
-            storage,
-            groups,
-            schemas: None,
-            topic_creation: TopicCreationConfig::default(),
-            auto_create_refusals: AutoCreateRefusals::default(),
-            known_topics: KnownTopics::default(),
-            extend_routes: None,
-
-            sasl_config: None,
-            tls_server_config: None,
-
-            silent: false,
-            banner: None,
-
-            maintenance_interval: None,
-            transaction_maintenance_interval: None,
-            storage_engine: String::from("unknown"),
-
-            cancellation: CancellationToken::new(),
-            connection_drain: ConnectionDrain::new(),
-            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
-            shutdown_deadline: CancellationToken::new(),
-            storage_stopper: None,
-
-            meter_provider: None,
-        }
-    }
-
-    /// Returns this broker with `schemas` as the registry that it validates the records of each
-    /// Produce against. A topic that has no schema in the registry has nothing to validate
-    /// against, and a topic with `nisshi.schema.validation` set to `false` is not validated unless
-    /// it has a lake sink.
-    pub fn schemas(self, schemas: Option<Registry>) -> Self {
-        Self { schemas, ..self }
-    }
-
-    /// Returns a [`Builder`] whose broker has a [`Controller`] as its group coordinator, whatever
-    /// the coordinator type that the call names. [`Broker::builder_with_coordinator`] starts a
-    /// builder with another coordinator.
-    pub fn builder() -> PhantomBuilder {
-        Builder::default()
-    }
-
-    /// Returns this broker with the given [`ExtendRoutes`], which changes the routes of the
-    /// service that the broker builds for each connection.
-    pub fn extend_routes(self, extend_routes: ExtendRoutes<G, S>) -> Self {
-        Self {
-            extend_routes: Some(extend_routes),
-            ..self
-        }
-    }
-
     /// Builds the service for one connection from the broker's routes.
     fn connection_service(&self) -> Result<TcpRouteFrame> {
         services(
@@ -422,33 +357,12 @@ where
         )
     }
 
-    /// Returns the broker with the given cancellation token, as [`Builder::cancellation`]
-    /// describes. The token replaces the one that the broker had.
-    ///
-    /// A broker from [`Broker::new`] never stops its storage, because the caller created that
-    /// storage. The caller stops it.
-    pub fn with_cancellation(self, cancellation: CancellationToken) -> Self {
-        Self {
-            cancellation,
-            ..self
-        }
-    }
-
     /// Returns the connection drain of this broker: the handle that drains the client connections
     /// that the broker has open, while the broker keeps running.
     ///
     /// Take the handle before [`Self::run`] or [`Self::main`], because each consumes the broker.
     pub fn connection_drain(&self) -> ConnectionDrain {
         self.connection_drain.clone()
-    }
-
-    /// Returns the broker with the given shutdown grace, as [`Builder::shutdown_grace`]
-    /// describes.
-    pub fn with_shutdown_grace(self, shutdown_grace: Duration) -> Self {
-        Self {
-            shutdown_grace,
-            ..self
-        }
     }
 
     /// Runs the broker until a terminate or an interrupt signal arrives, or until its
@@ -640,7 +554,7 @@ where
         failure.map_or(Ok(ErrorCode::None), Err)
     }
 
-    pub async fn serve(&mut self, started: Instant) -> Result<()> {
+    async fn serve(&mut self, started: Instant) -> Result<()> {
         // A route table that cannot build fails here, before the broker registers itself in
         // storage, and not on the first connection.
         drop(self.connection_service()?);
@@ -655,7 +569,7 @@ where
         self.listen(started).await
     }
 
-    pub async fn register(&mut self) -> Result<()> {
+    async fn register(&mut self) -> Result<()> {
         self.storage
             .register_broker(BrokerRegistrationRequest {
                 broker_id: self.node_id,
@@ -667,7 +581,7 @@ where
             .map_err(Into::into)
     }
 
-    pub async fn listen(&self, started: Instant) -> Result<()> {
+    async fn listen(&self, started: Instant) -> Result<()> {
         debug!(%self.listener, %self.advertised_listener);
 
         let addr = listener_addr(&self.listener).await?;
@@ -1023,6 +937,14 @@ where
     }
 }
 
+impl Broker {
+    /// Returns a [`Builder`] whose broker has a [`Controller`] as its group coordinator.
+    /// [`Broker::builder_with_coordinator`] starts a builder with another coordinator.
+    pub fn builder() -> PhantomBuilder {
+        Builder::default()
+    }
+}
+
 impl<G> Broker<G, ArcDynStorage>
 where
     G: Coordinator,
@@ -1108,7 +1030,7 @@ where
 /// use std::{fmt, sync::Arc};
 ///
 /// use async_trait::async_trait;
-/// use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
+/// use nisshi_broker::{NODE_ID, broker::Broker};
 /// use nisshi_storage::{
 ///     ArcDynStorage, Result, StorageCapabilities, StorageFactory, StorageFactoryConfiguration,
 /// };
@@ -1146,7 +1068,7 @@ where
 /// # async fn main() -> anyhow::Result<()> {
 /// let listener = Url::parse("tcp://127.0.0.1:9092")?;
 ///
-/// let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+/// let broker = Broker::builder()
 ///     .storage_factories(vec![Arc::new(EmbeddedFactory)])
 ///     .node_id(NODE_ID)
 ///     .cluster_id("embedded")
@@ -1339,6 +1261,13 @@ impl<N, C, I, A, S, L, G> Builder<N, C, I, A, S, L, G> {
         }
     }
 
+    /// Returns this builder with the given schema registry. The broker and its storage engine
+    /// validate the records of each Produce against the topic's schema in this registry. With
+    /// `None`, they do not validate records.
+    ///
+    /// The broker does not validate the records of a topic that has no schema in the registry. It
+    /// also does not validate a topic with `nisshi.schema.validation` set to `false`, unless the
+    /// topic has a lake sink.
     pub fn schema_registry(mut self, schema_registry: Option<Registry>) -> Self {
         self.settings.schema_registry = schema_registry;
         self
@@ -1604,11 +1533,7 @@ mod tests {
         Broker, address_family_unsupported_os_error, arm, bind, configure_listener, engine_label,
         ipv4_fallback, listener_addr, preferred_listener_addr,
     };
-    use crate::{
-        Error,
-        coordinator::group::administrator::{Controller, GroupCoordinatorConfig},
-    };
-    use nisshi_storage::ArcDynStorage;
+    use crate::{Error, coordinator::group::administrator::GroupCoordinatorConfig};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::time::Duration;
     use std::{
@@ -1630,7 +1555,7 @@ mod tests {
 
         let listener = Url::parse("tcp://127.0.0.1:9092")?;
 
-        let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+        let broker = Broker::builder()
             .node_id(crate::NODE_ID)
             .cluster_id("group-coordinator-config")
             .incarnation_id(Uuid::now_v7())

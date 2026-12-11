@@ -47,8 +47,7 @@ use tokio::{
 };
 
 use crate::common::{
-    alphanumeric_string, init_tracing,
-    test_broker::{self, TestBroker},
+    alphanumeric_string, init_tracing, test_broker,
     wire::{round_trip, wait_until_listening},
 };
 
@@ -270,7 +269,7 @@ async fn a_broker_built_without_a_coordinator_answers_through_the_controller() -
     within_timeout(async {
         let (builder, addr): (_, SocketAddr) =
             test_broker::builder(builtin_storage_factories(), "null://").await?;
-        let broker: TestBroker = builder.build().await?;
+        let broker: Broker = builder.build().await?;
         let broker = run(broker, addr).await?;
 
         assert_eq!(

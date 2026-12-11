@@ -16,10 +16,7 @@
 //! interval options on every engine, and rejects an invalid interval or an option
 //! that the engine does not read.
 
-use nisshi_broker::{
-    Error, NODE_ID, Result, broker::Broker, coordinator::group::administrator::Controller,
-};
-use nisshi_storage::ArcDynStorage;
+use nisshi_broker::{Error, NODE_ID, Result, broker::Broker};
 use std::assert_matches;
 use url::Url;
 use uuid::Uuid;
@@ -29,7 +26,7 @@ use crate::common::init_tracing;
 async fn build(storage: &str) -> Result<()> {
     let listener = Url::parse("tcp://127.0.0.1:9092")?;
 
-    Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+    Broker::builder()
         .node_id(NODE_ID)
         .cluster_id(format!("storage-options-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())

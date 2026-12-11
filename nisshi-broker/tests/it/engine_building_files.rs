@@ -23,7 +23,7 @@ use std::{collections::BTreeSet, fs, io, path::Path};
 
 use proc_macro2::{Ident, TokenStream, TokenTree};
 use syn::{
-    Attribute, LitStr, Macro, Meta, MetaList, Path as SynPath, PathSegment,
+    Attribute, LitStr, Macro, Meta, MetaList, Path as SynPath,
     visit::{self, Visit},
 };
 
@@ -56,13 +56,11 @@ const ENGINE_NAMES: &[&str] = &[
 /// Pairs of consecutive path segments that build an engine, as in `Broker::builder`. A pair
 /// counts when the first segment ends with the listed one, as `MemoryBroker::builder` does, for
 /// the same reason as in `ENGINE_NAMES`.
-const ENGINE_PATHS: &[[&str; 2]] = &[["StorageContainer", "builder"], ["Broker", "builder"]];
-
-/// Types that build an engine when the code gives them generic arguments, as in
-/// `Broker::<G, S>::new` or in a type such as `Broker<G, S>`. A type counts when its name ends with
-/// the listed one, as in `ENGINE_PATHS`. Inside a macro call, the check sees only the form
-/// `Broker::<`.
-const ENGINE_GENERIC_TYPES: &[&str] = &["Broker"];
+const ENGINE_PATHS: &[[&str; 2]] = &[
+    ["StorageContainer", "builder"],
+    ["Broker", "builder"],
+    ["Broker", "builder_with_coordinator"],
+];
 
 /// URL schemes that name an engine when a string literal contains them.
 const ENGINE_URL_SCHEMES: &[&str] = &[
@@ -244,12 +242,6 @@ impl EngineFinder {
         });
     }
 
-    fn generic_type(&mut self, name: &str) {
-        self.found |= ENGINE_GENERIC_TYPES
-            .iter()
-            .any(|listed| name.ends_with(listed));
-    }
-
     fn string(&mut self, value: &str) {
         self.found |= ENGINE_URL_SCHEMES
             .iter()
@@ -265,20 +257,15 @@ impl EngineFinder {
                 TokenTree::Ident(ident) => {
                     self.name(&ident.to_string());
 
-                    if let [TokenTree::Punct(first), TokenTree::Punct(second), next] =
-                        &trees[(index + 1).min(trees.len())..(index + 4).min(trees.len())]
+                    if let [
+                        TokenTree::Punct(first),
+                        TokenTree::Punct(second),
+                        TokenTree::Ident(next),
+                    ] = &trees[(index + 1).min(trees.len())..(index + 4).min(trees.len())]
                         && first.as_char() == ':'
                         && second.as_char() == ':'
                     {
-                        match next {
-                            TokenTree::Ident(next) => {
-                                self.path(&ident.to_string(), &next.to_string());
-                            }
-                            TokenTree::Punct(next) if next.as_char() == '<' => {
-                                self.generic_type(&ident.to_string());
-                            }
-                            _ => {}
-                        }
+                        self.path(&ident.to_string(), &next.to_string());
                     }
                 }
                 TokenTree::Literal(literal) => {
@@ -316,13 +303,6 @@ impl<'ast> Visit<'ast> for EngineFinder {
             self.path(&pair[0].ident.to_string(), &pair[1].ident.to_string());
         }
         visit::visit_path(self, path);
-    }
-
-    fn visit_path_segment(&mut self, segment: &'ast PathSegment) {
-        if !segment.arguments.is_none() {
-            self.generic_type(&segment.ident.to_string());
-        }
-        visit::visit_path_segment(self, segment);
     }
 
     fn visit_lit_str(&mut self, literal: &'ast LitStr) {
@@ -399,7 +379,7 @@ fn every_engine_building_file_is_listed() -> io::Result<()> {
     assert!(
         stale.is_empty(),
         "tests/it/engine_building_files.rs lists files that no longer exist, or in which the check \
-         no longer finds an engine name, path, generic type or URL scheme: {stale:?}. If a file \
+         no longer finds an engine name, path or URL scheme: {stale:?}. If a file \
          still builds an engine through a new helper, add the helper's name to ENGINE_NAMES. If \
          not, remove the file from its list"
     );

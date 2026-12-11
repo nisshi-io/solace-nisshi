@@ -18,8 +18,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use nisshi_broker::{NODE_ID, broker::Broker, coordinator::group::administrator::Controller};
-use nisshi_storage::ArcDynStorage;
+use nisshi_broker::{NODE_ID, broker::Broker};
 use tokio::{
     net::TcpListener,
     time::{Instant, timeout},
@@ -32,7 +31,7 @@ async fn main_fails_when_the_listener_cannot_bind() -> Result<()> {
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
     let listener = Url::parse(&format!("tcp://{}", occupied.local_addr()?))?;
 
-    let broker = Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+    let broker = Broker::builder()
         .node_id(NODE_ID)
         .cluster_id(format!("startup-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())

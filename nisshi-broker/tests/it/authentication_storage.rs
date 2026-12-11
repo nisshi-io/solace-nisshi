@@ -18,10 +18,7 @@
 
 use std::assert_matches;
 
-use nisshi_broker::{
-    Error, NODE_ID, Result, broker::Broker, coordinator::group::administrator::Controller,
-};
-use nisshi_storage::ArcDynStorage;
+use nisshi_broker::{Error, NODE_ID, Result, broker::Broker};
 use url::Url;
 use uuid::Uuid;
 
@@ -30,7 +27,7 @@ use crate::common::init_tracing;
 async fn build(storage: Url, authentication: bool) -> Result<()> {
     let listener = Url::parse("tcp://127.0.0.1:0")?;
 
-    Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()
+    Broker::builder()
         .node_id(NODE_ID)
         .cluster_id(format!("authentication-storage-{}", Uuid::now_v7()))
         .incarnation_id(Uuid::now_v7())
