@@ -150,9 +150,13 @@ impl Settings {
 
     /// Returns the class path of the Java driver.
     pub(crate) fn java_class_path(&self) -> String {
+        format!("{}:{}", self.java_classes().display(), self.kafka_jars())
+    }
+
+    /// Returns the class path of `kafka-clients` and `slf4j-api`.
+    pub(crate) fn kafka_jars(&self) -> String {
         format!(
-            "{}:{}:{}",
-            self.java_classes().display(),
+            "{}:{}",
             self.work
                 .join(format!("kafka-clients-{KAFKA_VERSION}.jar"))
                 .display(),

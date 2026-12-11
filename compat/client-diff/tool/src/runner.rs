@@ -19,6 +19,7 @@
 mod broker;
 mod docker;
 mod error;
+mod oracle;
 mod preparation;
 mod process;
 mod proxies;
@@ -87,8 +88,35 @@ pub async fn build_librdkafka() -> Result<(), Error> {
             Err(Error::Run(format!("stopped by {signal}")))
         }
     };
-    remove_containers(&settings, None).await;
+    // Only the build's container: a scenario run of this workspace may be running.
+    docker::remove(&[&settings.container("build")]).await;
     outcome
+}
+
+/// Regenerates `nisshi-sans-io/tests/it/assignor/java-assignments.txt` with Apache Kafka's
+/// client assignors, and returns a line that names the file, with its number of cases.
+pub async fn assignor_oracle() -> Result<String, Error> {
+    check_tools(&["docker", "curl"])?;
+    let settings = Settings::new(None, String::new()).await?;
+    let outcome = tokio::select! {
+        outcome = regenerate_assignments(&settings) => outcome,
+        signal = shutdown_signal() => {
+            exit_on_next_signal();
+            Err(Error::Run(format!("stopped by {signal}")))
+        }
+    };
+    // Only the oracle's container: a scenario run of this workspace may be running.
+    docker::remove(&[&settings.container("oracle")]).await;
+    if outcome.is_err() {
+        oracle::remove_partial_output(&settings);
+    }
+    outcome
+}
+
+async fn regenerate_assignments(settings: &Settings) -> Result<String, Error> {
+    preparation::fetch_jars(settings).await?;
+    preparation::pull_images(&[JAVA_IMAGE]).await?;
+    oracle::regenerate(settings).await
 }
 
 /// Runs each scenario of `options` with each selected run, compares the runs, and writes the

@@ -40,6 +40,9 @@ enum Command {
     /// Build the librdkafka driver alone, in the Rust image
     BuildLibrdkafka,
 
+    /// Regenerate nisshi-sans-io/tests/it/assignor/java-assignments.txt by running Kafka's client assignors on compat/client-diff/assignor/cases.txt and on seeded random cases
+    AssignorOracle,
+
     /// Compare the runs of the scenarios, report every difference to stdout and to
     /// RESULTS/report.txt, and exit with 1 when a difference is unexpected or an input has a
     /// problem
@@ -109,16 +112,28 @@ fn or_default(value: Option<String>, default: &str) -> String {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // The recordings and logs hold what the clients sent, and stay readable only by this
-    // user. Each file and folder that this process creates gets this mode.
+    let command = Cli::parse().command;
+    // The recordings, logs and reports hold what the clients sent, and stay readable only by
+    // this user: each file and folder that this process creates gets this mode. The oracle
+    // writes a file of the repository instead, which keeps the usual mode.
     #[cfg(unix)]
-    {
+    if !matches!(command, Command::AssignorOracle) {
         use nix::sys::stat::{Mode, umask};
         _ = umask(Mode::from_bits_truncate(0o077));
     }
-    match Cli::parse().command {
+    match command {
         Command::Diff(arguments) => diff(arguments),
         Command::Run(arguments) => run(arguments).await,
+        Command::AssignorOracle => match runner::assignor_oracle().await {
+            Ok(summary) => {
+                println!("client-diff assignor-oracle: {summary}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("client-diff assignor-oracle: {error}");
+                ExitCode::from(2)
+            }
+        },
         Command::BuildLibrdkafka => match runner::build_librdkafka().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
