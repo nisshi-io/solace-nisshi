@@ -136,8 +136,9 @@ fn path_roots(tokens: TokenStream, roots: &mut BTreeSet<String>) {
             TokenTree::Ident(ident) if is_path_separator(&trees, index + 1) => {
                 let continues = index >= 3
                     && is_path_separator(&trees, index - 2)
-                    && continues_a_path(&trees[index - 3]);
-                if !continues {
+                    && continues_a_path(&trees, index - 3);
+                let keyword = KEYWORDS_OUTSIDE_PATHS.contains(&ident.to_string().as_str());
+                if !continues && !keyword {
                     _ = roots.insert(ident.to_string());
                 }
             }
@@ -155,12 +156,91 @@ fn is_path_separator(trees: &[TokenTree], index: usize) -> bool {
     )
 }
 
-/// Returns whether a `::` after `tree` continues a path, as after `$crate` or `Vec<u8>`, instead
-/// of starting one.
-fn continues_a_path(tree: &TokenTree) -> bool {
-    match tree {
-        TokenTree::Ident(_) => true,
-        TokenTree::Punct(punct) => punct.as_char() == '>',
+/// Returns whether a `::` after the token at `index` continues a path, as after `$crate` or
+/// `Vec<u8>`, instead of starting one, as after `use`, `->` or `=>`.
+fn continues_a_path(trees: &[TokenTree], index: usize) -> bool {
+    match &trees[index] {
+        TokenTree::Ident(ident) => !KEYWORDS_OUTSIDE_PATHS.contains(&ident.to_string().as_str()),
+        TokenTree::Punct(punct) if punct.as_char() == '>' => !matches!(
+            index.checked_sub(1).map(|before| &trees[before]),
+            Some(TokenTree::Punct(before))
+                if before.spacing() == Spacing::Joint && matches!(before.as_char(), '-' | '=')
+        ),
         _ => false,
     }
+}
+
+/// The keywords that can't be a segment of a path, so a `::` after one of them starts a path. They
+/// are the strict and reserved [keywords] of the Rust 2024 edition, without `crate`, `self`,
+/// `super` and `Self`, which are segments of a path.
+///
+/// [keywords]: https://doc.rust-lang.org/reference/keywords.html
+const KEYWORDS_OUTSIDE_PATHS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+    "virtual", "where", "while", "yield",
+];
+
+/// Returns the roots of the paths in `source`, which must be valid tokens.
+fn roots_of(source: &str) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    path_roots(
+        source.parse().expect("the sample is valid tokens"),
+        &mut roots,
+    );
+    roots
+}
+
+/// Returns the given names as a set, to compare with [`roots_of`].
+fn names(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn path_with_or_without_a_leading_separator_has_a_root() {
+    assert_eq!(roots_of("::uuid::Uuid::now_v7()"), names(&["uuid"]));
+    assert_eq!(roots_of("uuid::Uuid::now_v7()"), names(&["uuid"]));
+}
+
+#[test]
+fn path_after_a_keyword_has_a_root() {
+    assert_eq!(roots_of("use ::uuid::Uuid;"), names(&["uuid"]));
+    assert_eq!(roots_of("return ::uuid::Uuid::nil();"), names(&["uuid"]));
+    assert_eq!(roots_of("let id = ::uuid::Uuid::nil();"), names(&["uuid"]));
+}
+
+#[test]
+fn path_after_an_arrow_has_a_root() {
+    assert_eq!(
+        roots_of("fn f() -> ::anyhow::Result<()> {}"),
+        names(&["anyhow"])
+    );
+    assert_eq!(
+        roots_of("match x { _ => ::rand::random() }"),
+        names(&["rand"])
+    );
+}
+
+#[test]
+fn segment_after_the_first_is_not_a_root() {
+    assert_eq!(
+        roots_of("$crate::__private::Uuid::now_v7()"),
+        names(&["crate"])
+    );
+    assert_eq!(
+        roots_of("self::inner::f(); super::g();"),
+        names(&["self", "super"])
+    );
+    assert_eq!(roots_of("Vec::<u8>::new()"), names(&["Vec"]));
+    assert_eq!(roots_of("<T as Default>::default()"), names(&[]));
+}
+
+#[test]
+fn path_in_a_group_has_a_root() {
+    assert_eq!(
+        roots_of("#[::tokio::test] async fn f() { ::core::f() }"),
+        names(&["core", "tokio"])
+    );
 }
