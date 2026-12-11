@@ -14,11 +14,21 @@
 
 //! The crate does not depend on a storage engine, so its cases can't build one.
 
-use std::process::Command;
+use std::{collections::BTreeSet, process::Command};
+
+use proc_macro2::{Spacing, TokenStream, TokenTree};
+use syn::Item;
 
 /// The crate that `nisshi-broker` always depends on: a stub engine that does not store records. It
 /// can't stand in for the caller's engine, so the crate may depend on it.
 const STUB_ENGINE: &str = "nisshi-storage-null";
+
+/// The source of the crate's macros.
+const MACROS: &str = include_str!("../../src/lib.rs");
+
+/// The crate that a caller adds as a dev-dependency itself, as the README says, because each
+/// generated test is a `#[tokio::test]`.
+const CALLER_DEPENDENCY: &str = "tokio";
 
 /// Returns the name of each crate that the crate depends on: its normal dependencies, on every
 /// target, with every feature of the crate on.
@@ -83,4 +93,74 @@ fn dependencies_include_no_engine() {
         "nisshi-storage-integration-test must not depend on a storage engine, also through \
          another crate or a feature of nisshi-broker: {engines:?}"
     );
+}
+
+/// The macros' expansion reaches a dependency of the crate only through `$crate`, so it compiles in
+/// a caller that has only the crate and `tokio`.
+///
+/// A test of this package, such as `outside_caller`, can't show this, because every dependency of
+/// the crate is in scope for it.
+#[test]
+fn macro_expansion_names_no_dependency_of_the_crate() -> syn::Result<()> {
+    let dependencies: BTreeSet<String> = resolved_dependencies()
+        .into_iter()
+        .filter(|name| name != env!("CARGO_PKG_NAME") && name != CALLER_DEPENDENCY)
+        .map(|name| name.replace('-', "_"))
+        .collect();
+
+    let mut named = BTreeSet::new();
+    for item in syn::parse_file(MACROS)?.items {
+        if let Item::Macro(item) = item
+            && item.mac.path.is_ident("macro_rules")
+        {
+            path_roots(item.mac.tokens, &mut named);
+        }
+    }
+    named.retain(|root| dependencies.contains(root));
+
+    assert!(
+        named.is_empty(),
+        "a macro of nisshi-storage-integration-test names a dependency of the crate, which a \
+         caller does not have; reach it through `$crate::__private` instead: {named:?}"
+    );
+    Ok(())
+}
+
+/// Adds to `roots` the first segment of each path in `tokens` that has more than one segment,
+/// such as `uuid` in `::uuid::Uuid` or in `uuid::Uuid`.
+fn path_roots(tokens: TokenStream, roots: &mut BTreeSet<String>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => path_roots(group.stream(), roots),
+            TokenTree::Ident(ident) if is_path_separator(&trees, index + 1) => {
+                let continues = index >= 3
+                    && is_path_separator(&trees, index - 2)
+                    && continues_a_path(&trees[index - 3]);
+                if !continues {
+                    _ = roots.insert(ident.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns whether `trees` holds `::` at `index`.
+fn is_path_separator(trees: &[TokenTree], index: usize) -> bool {
+    matches!(
+        (trees.get(index), trees.get(index + 1)),
+        (Some(TokenTree::Punct(first)), Some(TokenTree::Punct(second)))
+            if first.as_char() == ':' && first.spacing() == Spacing::Joint && second.as_char() == ':'
+    )
+}
+
+/// Returns whether a `::` after `tree` continues a path, as after `$crate` or `Vec<u8>`, instead
+/// of starting one.
+fn continues_a_path(tree: &TokenTree) -> bool {
+    match tree {
+        TokenTree::Ident(_) => true,
+        TokenTree::Punct(punct) => punct.as_char() == '>',
+        _ => false,
+    }
 }
