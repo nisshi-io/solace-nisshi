@@ -830,6 +830,7 @@ compat-kafka-java storage="memory://" features="dynostore": clean-nisshi-db (bui
 # run the client-diff scenarios with Kafka's Java consumer and nisshi_client::Consumer against apache/kafka:3.9.1 or a Nisshi broker, and report each difference (needs Docker)
 compat-client-diff target="kafka" storage="memory://": (build "dev" "dynostore")
     cargo build -p nisshi-client --example consumer_scenario
+    cargo build -p nisshi-client-diff
     cargo build -p nisshi-rdkafka --example rdkafka_scenario
     STORAGE_ENGINE='{{ storage }}' ./compat/client-diff/run.sh {{ target }}
 

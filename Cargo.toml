@@ -4,6 +4,7 @@ resolver = "3"
 # cargo-deny read, leaves out libfuzzer-sys.
 exclude = ["fuzz"]
 members = [
+    "compat/client-diff/tool",
     "nisshi",
     "nisshi-fuzz-harness",
     "nisshi-auth",

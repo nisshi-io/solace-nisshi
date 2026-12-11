@@ -1,0 +1,29 @@
+[package]
+name = "nisshi-client-diff"
+description = "Compares the runs of the client-diff scenarios, and reports every difference"
+publish = false
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+authors.workspace = true
+include.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "client-diff"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
