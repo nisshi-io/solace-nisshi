@@ -12,24 +12,67 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path};
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 
 use crate::{Error, files};
 
-/// The drivers and the runs of `drivers.json`, which `run.sh` reads too. README.md describes
-/// each trait of a driver.
+/// The drivers and the runs of `drivers.json`. README.md describes each trait of a driver.
 #[derive(Debug, Deserialize)]
 pub struct Drivers {
     drivers: BTreeMap<String, Driver>,
     runs: BTreeMap<String, RunDefinition>,
+    /// The names of the runs, in the order of the file, which is the order in which
+    /// `client-diff run` runs them.
+    #[serde(skip)]
+    run_order: Vec<String>,
+}
+
+/// The keys of the `runs` object of `drivers.json`, in the order of the file.
+#[derive(Deserialize)]
+struct RunOrder {
+    runs: OrderedKeys,
+}
+
+struct OrderedKeys(Vec<String>);
+
+impl<'de> Deserialize<'de> for OrderedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeysVisitor;
+
+        impl<'de> Visitor<'de> for KeysVisitor {
+            type Value = OrderedKeys;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OrderedKeys, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((key, IgnoredAny)) = map.next_entry::<String, IgnoredAny>()? {
+                    keys.push(key);
+                }
+                Ok(OrderedKeys(keys))
+            }
+        }
+
+        deserializer.deserialize_map(KeysVisitor)
+    }
 }
 
 /// The traits of one client's driver that decide how the comparison reads its runs.
 #[derive(Clone, Debug, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Driver {
+    /// Where the driver runs.
+    pub(crate) place: Place,
+    /// The driver's binary, relative to the workspace, or none for the Java driver, which
+    /// `client-diff run` compiles.
+    pub(crate) binary: Option<String>,
     /// The start of the key of each difference between a run of this driver and the Java
     /// run, or none for the Java driver, whose runs are the baseline.
     pub(crate) key_prefix: Option<String>,
@@ -39,28 +82,54 @@ pub(crate) struct Driver {
     pub(crate) broker_traced: bool,
 }
 
+/// Where a driver runs: in a container, or on this machine.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Place {
+    Container,
+    Host,
+}
+
 /// One run of a scenario: the driver of its consumers, and how it mixes them with Java
 /// consumers in one group, or none.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RunDefinition {
-    driver: String,
-    mixed: Option<String>,
+    pub(crate) driver: String,
+    pub(crate) mixed: Option<Mix>,
+}
+
+/// How a mixed run shares a group between Java consumers and the consumers of its driver.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Mix {
+    /// The scenario's first consumer, which leads the group, and every other one after it
+    /// are Java consumers.
+    JavaLeads,
+    /// The scenario's second consumer, and every other one after it, are Java consumers.
+    OtherLeads,
 }
 
 impl RunDefinition {
     pub(crate) fn is_mixed(&self) -> bool {
-        self.mixed.as_deref().is_some_and(|mixed| !mixed.is_empty())
+        self.mixed.is_some()
     }
 }
 
 impl Drivers {
     /// Reads `drivers.json`, and fails when a run names a driver that the file lacks.
     pub fn read(path: &Path) -> Result<Self, Error> {
-        let drivers: Self =
-            serde_json::from_str(&files::read_text(path)?).map_err(|source| Error::Json {
-                path: path.to_owned(),
-                source,
-            })?;
+        let text = files::read_text(path)?;
+        let parsed = serde_json::from_str::<Self>(&text).and_then(|drivers| {
+            let order = serde_json::from_str::<RunOrder>(&text)?;
+            Ok(Self {
+                run_order: order.runs.0,
+                ..drivers
+            })
+        });
+        let drivers = parsed.map_err(|source| Error::Json {
+            path: path.to_owned(),
+            source,
+        })?;
         for (name, run) in &drivers.runs {
             if !drivers.drivers.contains_key(&run.driver) {
                 return Err(Error::Format(format!(
@@ -88,6 +157,18 @@ impl Drivers {
         Ok((definition, driver))
     }
 
+    /// Returns the names of the runs, in the order of `drivers.json`.
+    pub(crate) fn run_names(&self) -> &[String] {
+        &self.run_order
+    }
+
+    /// Returns the driver `name`.
+    pub(crate) fn driver(&self, name: &str) -> Result<&Driver, Error> {
+        self.drivers
+            .get(name)
+            .ok_or_else(|| Error::Format(format!("drivers.json does not name the driver {name}")))
+    }
+
     /// Returns whether `drivers.json` names the run `name`.
     pub(crate) fn has_run(&self, name: &str) -> bool {
         self.runs.contains_key(name)
@@ -111,5 +192,48 @@ impl Drivers {
                         .is_some_and(|prefix| !prefix.is_empty() && key.starts_with(prefix))
             })
             .map_or("rust", |(name, _)| name.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert_matches, fs};
+
+    use super::*;
+
+    #[test]
+    fn runs_keep_the_order_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("drivers.json");
+        let driver = r#"{"place": "host", "binary": "x", "key_prefix": "", "ordered_requests": true,
+            "ordered_events": true, "own_assignors": false, "broker_traced": false}"#;
+        fs::write(
+            &path,
+            format!(
+                r#"{{"drivers": {{"rust": {driver}}}, "runs": {{
+                    "zeta": {{"driver": "rust", "mixed": null}},
+                    "alpha": {{"driver": "rust", "mixed": "java-leads"}},
+                    "mid": {{"driver": "rust", "mixed": "other-leads"}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let drivers = Drivers::read(&path).unwrap();
+        assert_eq!(drivers.run_names(), ["zeta", "alpha", "mid"]);
+        let (alpha, driver) = drivers.run("alpha").unwrap();
+        assert_eq!(alpha.mixed, Some(Mix::JavaLeads));
+        assert_eq!(driver.place, Place::Host);
+    }
+
+    #[test]
+    fn a_run_of_a_missing_driver_is_a_format_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("drivers.json");
+        fs::write(
+            &path,
+            r#"{"drivers": {}, "runs": {"java": {"driver": "java", "mixed": null}}}"#,
+        )
+        .unwrap();
+        assert_matches!(Drivers::read(&path), Err(Error::Format(_)));
     }
 }

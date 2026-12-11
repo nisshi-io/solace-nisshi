@@ -43,7 +43,7 @@ pub(crate) struct ScenarioComparison {
     pub(crate) unbased: Vec<String>,
 }
 
-/// Compares the runs that `run.sh` wrote into `folder` with each other and, given a
+/// Compares the runs that `client-diff run` wrote into `folder` with each other and, given a
 /// `baseline` folder of the same scenario against Kafka, with the same runs against Kafka.
 pub(crate) fn compare(
     folder: &Path,
@@ -285,7 +285,7 @@ fn check_callbacks(differences: &mut Vec<Difference>, run: &Run) {
     }
 }
 
-/// Returns the words of each `#!` directive of the scenario that `run.sh` copied into
+/// Returns the words of each `#!` directive of the scenario that `client-diff run` copied into
 /// `folder`.
 fn directives(folder: &Path) -> Result<Vec<Vec<String>>, Error> {
     Ok(files::read_lines(&folder.join("scenario.txt"))?

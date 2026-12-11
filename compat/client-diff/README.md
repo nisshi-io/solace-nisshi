@@ -20,12 +20,13 @@ just compat-client-diff kafka     # against apache/kafka:3.9.1, about 6 minutes
 just compat-client-diff nisshi    # against a Nisshi broker on the memory engine
 ```
 
-The recipe builds `nisshi` and the two drivers that run on this machine, then runs `run.sh`. Run
+The recipe builds `nisshi`, the two drivers that run on this machine and `client-diff` (the crate
+in [`tool/`](tool)), then runs `client-diff run`. Run
 `kafka` first: the `nisshi` run also compares each of its runs with the same run against Kafka.
 To run some scenarios only, after a build:
 
 ```shell
-./compat/client-diff/run.sh kafka compat/client-diff/scenarios/static-restart.txt
+./target/debug/client-diff run kafka compat/client-diff/scenarios/static-restart.txt
 ```
 
 `RUNS` selects runs by their names in [`drivers.json`](drivers.json); the comparison needs the
@@ -33,7 +34,7 @@ To run some scenarios only, after a build:
 
 ```shell
 RUNS=java,librdkafka,mixed-librdkafka,mixed-librdkafka-swapped just compat-client-diff kafka
-./compat/client-diff/run.sh build-librdkafka
+./target/debug/client-diff build-librdkafka
 ```
 
 When the librdkafka driver's build breaks for a reason outside its source (a cache from another
@@ -44,7 +45,7 @@ driver build failed (not a client difference)".
 To read a report without the expected differences: `grep -v '^  expected' report.txt`, which
 keeps each unexpected difference and the line after it.
 
-`run.sh` needs Docker, Python 3 and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from
+`client-diff run` needs Docker and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from
 Maven Central into `target/compat/client-diff/` and checks them against pinned SHA-256s, pulls
 the `apache/kafka`, `eclipse-temurin` and `rust` images by digest, compiles the Java driver in an
 `eclipse-temurin:17-jdk` container and runs it there, and builds and runs the librdkafka driver
@@ -52,7 +53,8 @@ in the `rust` container. The librdkafka build keeps its target folder and Cargo'
 `target/compat/client-diff/`, so only the first build compiles librdkafka (about 30 s). Before the first run it
 checks that a container reaches the Java driver's proxy, and names the setting to change when it
 can't. Each worktree uses free ports and container names of its own, so two runs on one machine
-don't meet. Its environment variables:
+don't meet. Its environment variables, which `client-diff run --help` lists as options too, and
+of which an empty one means its default:
 
 - `BROKER_HOST`: the address of this machine as the container sees it. On Linux the container
   shares the host network and the default is `127.0.0.1`. Under colima the default is
@@ -64,8 +66,11 @@ don't meet. Its environment variables:
 - `RUNS`: the runs to run, comma-separated (default: every run of `drivers.json`).
 
 The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
-`report.txt`. `run.sh` exits with 1 when a difference is not in `expected-diffs.txt`, a line
-there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing.
+`report.txt`. `client-diff run` exits with 1 when a difference is not in `expected-diffs.txt`, a
+line there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched
+nothing. It exits with 2, before it writes `report.txt`, when a step that is not a client's
+fails: a broker that does not start, a driver that does not build, a container that can't reach
+the proxy.
 
 ## CI
 
@@ -93,8 +98,8 @@ The `compat-client-diff-librdkafka` job runs the `java`, `librdkafka`, `nisshi-r
 own step summary and its `compat-client-diff-librdkafka-results` artifact. It builds librdkafka, so it runs in the merge
 queue, and on a pull request only when the pull request changes `compat/client-diff/`,
 `nisshi-client/`, `nisshi-rdkafka/`, `nisshi-sans-io/src/consumer.rs` or
-`nisshi-sans-io/src/consumer/`. Its first step builds the
-librdkafka driver alone (`run.sh build-librdkafka`), so that a change to the driver's source that
+`nisshi-sans-io/src/consumer/`. Its first step builds the librdkafka driver alone
+(`client-diff build-librdkafka`), so that a change to the driver's source that
 breaks its build against rust-rdkafka fails there, apart from the runs. The build is not cached:
 the job does not run on `main`, and GitHub does not share a cache that a pull request or a merge
 queue entry saves with the next one.
@@ -119,7 +124,7 @@ run folder holds:
 | `DRIVER.log` | each driver's errors: an exception, a barrier that timed out, a poll that did not hold; the librdkafka driver adds librdkafka's log and each commit callback |
 | `status` | each driver's exit status; the report names 124 a timeout after `RUN_SECONDS` and 125 a container that did not start |
 | `trace-java.jsonl`, `trace-host.jsonl` | the recordings of the containers' proxy (the Java and librdkafka drivers) and of this machine's proxy (the Rust drivers) |
-| `proxy-java.log`, `proxy-host.log` | the proxies' logs |
+| `proxies.log` | the proxies' log, at the level of `RUST_LOG` (default `warn`), each line naming its proxy as `proxy{side="java"}` or `proxy{side="host"}` |
 | `barriers/` | a file for each actor that reached each barrier, and `failed` when an actor failed |
 | `suffix`, `consumers` | the run's name suffix, and its consumers |
 
@@ -131,8 +136,8 @@ recording's first line names its format and its id, which the report shows short
 
 - Two proxies record a run: one for the drivers in containers (Java and librdkafka), and one
   for the drivers on this machine (`nisshi_client` and `nisshi-rdkafka`), because each proxy
-  advertises an address that only its own side reaches. `run.sh` stops them with SIGTERM, on
-  which each writes its last lines.
+  advertises an address that only its own side reaches. Both run in the `client-diff` process,
+  each on a port that the system picks, and write their last lines before a run ends.
 - `driver/ScenarioDriver.java` runs the producers of every run and the Java consumers.
   `nisshi-client/examples/consumer_scenario.rs` runs the Nisshi consumers. Each consumer is
   named by its `client.id`, which is its name in the scenario, so a recording tells the members
@@ -232,7 +237,7 @@ driver, and the other actors stop at their next barrier.
 2. Make every outcome independent of timing: produce before the consumers poll for the records,
    poll for an exact number of records, and give each `assignment` step that a mixed run
    compares a label.
-3. Run it against Kafka alone, `./compat/client-diff/run.sh kafka compat/client-diff/scenarios/<name>.txt`,
+3. Run it against Kafka alone, `./target/debug/client-diff run kafka compat/client-diff/scenarios/<name>.txt`,
    then against Nisshi, and read each difference.
 
 ### Adding an expected difference
@@ -292,12 +297,12 @@ own disjoint partitions that cover what the Java run's members owned, or, for a 
 `own_assignors`, as many partitions. These keys start with `mixed:` for a mixed run and `group:`
 for another, and no line of `expected-diffs.txt` can accept them. For a driver without
 `ordered_events`, each callback must run inside its member's session and during a step that
-polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, for each run that is not mixed and has a
-Kafka baseline, `client-diff diff` compares its outcomes with the same run against Kafka, and also
-its requests if its driver sets `broker_traced`, under keys that start with `broker:` and the run's
-name. `run.sh` passes the Kafka results only when the `kafka` run finished and wrote its
-`report.txt`. The report lists under "no Kafka baseline" each run that is not mixed and whose
-Kafka run is missing or has a driver that failed, and its last line counts them. Without the Kafka results, the report instead has one
+polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, `client-diff diff` also compares each run with the
+same run against Kafka, under keys that start with `broker:` and the run's name: the outcomes of
+every run, and the requests of the runs of a `broker_traced` driver. `client-diff run` passes the
+Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that are not mixed are compared with Kafka: the report
+lists under "no Kafka baseline" each of them whose Kafka run is missing or has a driver that
+failed, and its last line counts them. Without the Kafka results, the report instead has one
 line, "no Kafka baseline: no run is compared with a run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
@@ -318,5 +323,5 @@ bytes whole, to decode the subscriptions and assignments.
 - A table of the fields to compare for each API, so that the comparison covers producers and the
   admin client too.
 - A proxy mode that only forwards, without rewriting Metadata, FindCoordinator and Produce.
-- A `compat/lib.sh` that this script and `compat/kafka-java/run.sh` share, for the container
-  address, the broker start and the clean-up.
+- The broker start, the container address and the clean-up of `client-diff run`, shared with
+  `compat/kafka-java/run.sh`.

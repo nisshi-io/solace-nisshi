@@ -156,6 +156,7 @@ nisshi-storage-null = { version = "0.9.0", path = "nisshi-storage-null", default
 nisshi-storage-slatedb = { version = "0.9.0", path = "nisshi-storage-slatedb", default-features = false }
 nisshi-storage-sql = { version = "0.9.0", path = "nisshi-storage-sql", default-features = false }
 nisshi-topic = { version = "0.9.0", path = "nisshi-topic", default-features = false }
+nix = { version = "0.31", default-features = false, features = ["fs"] }
 nonzero_ext = "0.3.0"
 num-bigint = "0.5"
 object_store = { version = "0.14.1", features = ["aws", "gcp"] }
