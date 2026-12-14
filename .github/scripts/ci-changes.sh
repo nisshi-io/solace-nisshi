@@ -5,7 +5,8 @@
 # one per line, on stdin and writes `rust=true` or `rust=false` to
 # $GITHUB_OUTPUT (stdout when unset). Also writes `client_diff=true` when a
 # path is the client trace diff's or the consumer code that it compares, for
-# ci.yml's compat-client-diff-librdkafka, and `client_diff=false` otherwise.
+# ci.yml's compat-client-diff-librdkafka and compat-client-diff-confluent, and
+# `client_diff=false` otherwise.
 #
 # `rust=false` only when every path is on the skip list below: CI config
 # that none of those four workflows reads, and prose. Anything else,
@@ -50,7 +51,7 @@ while IFS= read -r path || [ -n "$path" ]; do
   fi
   if [ "$client_diff" = false ] && client_diff_path "$path"; then
     client_diff=true
-    echo "runs the librdkafka client diff: $path"
+    echo "runs the librdkafka and confluent client diffs: $path"
   fi
 done
 [ "$seen" -gt 0 ] || { rust=true; client_diff=true; echo "no changed paths listed, running everything"; }
