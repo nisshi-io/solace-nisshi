@@ -1,22 +1,25 @@
 # Client diff
 
-Compares `nisshi_client::Consumer`, rust-rdkafka 0.38 over librdkafka, and `nisshi-rdkafka` with
-Apache Kafka 3.9.1's Java `KafkaConsumer`. Each scenario in `scenarios/` runs once with each
-client's consumers (the runs `java`, `rust`, `librdkafka` and `nisshi-rdkafka`) and, for a group
-scenario, four times with a mixed group: `mixed` and `mixed-swapped` with Java and Nisshi
-consumers, `mixed-librdkafka` and `mixed-librdkafka-swapped` with Java and librdkafka consumers,
-each once with a Java leader and once with the other client's. Every client connects through a
+Compares `nisshi_client::Consumer`, rust-rdkafka 0.38 over librdkafka, `nisshi-rdkafka` and
+confluent-kafka-python 2.16.2 with Apache Kafka 3.9.1's Java `KafkaConsumer`. Each scenario in
+`scenarios/` runs once with each client's consumers (the runs `java`, `rust`, `librdkafka`,
+`nisshi-rdkafka` and `confluent`) and, for a group scenario, six times with a mixed group: `mixed`
+and `mixed-swapped` with Java and Nisshi consumers, `mixed-librdkafka` and
+`mixed-librdkafka-swapped` with Java and librdkafka consumers, `mixed-confluent` and
+`mixed-confluent-swapped` with Java and confluent-kafka-python consumers, each once with a Java
+leader and once with the other client's. Every client connects through a
 recording `nisshi proxy`, so the comparison sees both what each application received and what
 each client sent. The runs go first against `apache/kafka:3.9.1`, then against a Nisshi broker.
 
 [`FINDINGS.md`](FINDINGS.md) records each difference: `Consumer` for the client, `librdkafka` for
-librdkafka, `Facade` for `nisshi-rdkafka`, `Broker` for a Nisshi broker that answers otherwise
-than Kafka. `assignor/` holds the assignor oracle, which `FINDINGS.md` also covers.
+librdkafka, `confluent-kafka-python` for its Python binding, `Facade` for `nisshi-rdkafka`, `Broker`
+for a Nisshi broker that answers otherwise than Kafka. `assignor/` holds the assignor oracle, which
+`FINDINGS.md` also covers.
 
 ## Running
 
 ```shell
-just compat-client-diff kafka     # against apache/kafka:3.9.1, about 6 minutes
+just compat-client-diff kafka     # against apache/kafka:3.9.1, about 11 minutes
 just compat-client-diff nisshi    # against a Nisshi broker on the memory engine
 ```
 
@@ -30,31 +33,40 @@ To run some scenarios only, after a build:
 ```
 
 `RUNS` selects runs by their names in [`drivers.json`](drivers.json); the comparison needs the
-`java` run. To run only the librdkafka runs, or to build only the librdkafka driver:
+`java` run. To run only the librdkafka runs or the confluent-kafka-python runs, or to prepare
+one driver alone, as a run does before its first scenario:
 
 ```shell
 RUNS=java,librdkafka,mixed-librdkafka,mixed-librdkafka-swapped just compat-client-diff kafka
-./target/debug/client-diff build-librdkafka
+RUNS=java,confluent,mixed-confluent,mixed-confluent-swapped just compat-client-diff kafka
+./target/debug/client-diff prepare librdkafka
+./target/debug/client-diff prepare confluent
 ```
 
-When the librdkafka driver's build breaks for a reason outside its source (a cache from another
-toolchain, an interrupted download), remove `target/compat/client-diff/driver-rdkafka/` and
-`target/compat/client-diff/cargo-home/`, and build again. A build failure says "librdkafka
-driver build failed (not a client difference)".
+A driver's preparation keeps what it makes in `target/compat/client-diff/DRIVER/`. When it
+breaks for a reason outside the driver's source (a cache from another toolchain, an interrupted
+download), remove that folder and prepare again. A failure says "librdkafka driver build failed
+(not a client difference)" or "confluent driver install failed (not a client difference)". The
+confluent driver installs again only when `driver-confluent/requirements.txt` or the Python
+image changes.
 
 To read a report without the expected differences: `grep -v '^  expected' report.txt`, which
 keeps each unexpected difference and the line after it.
 
-`client-diff run` needs Docker and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from
-Maven Central into `target/compat/client-diff/` and checks them against pinned SHA-256s, pulls
-the `apache/kafka`, `eclipse-temurin` and `rust` images by digest, compiles the Java driver in an
-`eclipse-temurin:17-jdk` container and runs it there, and builds and runs the librdkafka driver
-in the `rust` container. The librdkafka build keeps its target folder and Cargo's downloads in
-`target/compat/client-diff/`, so only the first build compiles librdkafka (about 30 s). Before the first run it
-checks that a container reaches the Java driver's proxy, and names the setting to change when it
-can't. Each worktree uses free ports and container names of its own, so two runs on one machine
-don't meet. Its environment variables, which `client-diff run --help` lists as options too, and
-of which an empty one means its default:
+`client-diff run` needs Docker and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from Maven
+Central into `target/compat/client-diff/` and checks them against pinned SHA-256s, pulls the
+`apache/kafka`, `eclipse-temurin`, `rust` and `python` images by digest, compiles the Java driver in
+an `eclipse-temurin:17-jdk` container and runs it there, builds and runs the librdkafka driver in
+the `rust` container, and installs confluent-kafka-python in the `python:3.13-slim` container and
+runs its driver there. The librdkafka build keeps its target folder and Cargo's downloads in
+`target/compat/client-diff/librdkafka/`, so only the first build compiles librdkafka (about 30 s).
+pip installs confluent-kafka-python into `target/compat/client-diff/confluent/packages/` from the
+manylinux wheels whose SHA-256s `driver-confluent/requirements.txt` pins (`--require-hashes
+--only-binary :all:`), once for each version of that file, and the driver's container reads the
+packages read-only. Before the first run it checks that a container reaches the Java driver's proxy,
+and names the setting to change when it can't. Each worktree uses free ports and container names of
+its own, so two runs on one machine don't meet. Its environment variables, which `client-diff run
+--help` lists as options too, and of which an empty one means its default:
 
 - `BROKER_HOST`: the address of this machine as the container sees it. On Linux the container
   shares the host network and the default is `127.0.0.1`. Under colima the default is
@@ -105,20 +117,26 @@ targets' `report.txt` and run folders, which [Reading a failure](#reading-a-fail
 To reproduce a failure, run the two recipes on a machine with Docker, with the job's `RUNS`.
 
 The `compat-client-diff-librdkafka` job runs the `java`, `librdkafka`, `nisshi-rdkafka`,
-`mixed-librdkafka` and `mixed-librdkafka-swapped` runs, experimental in the same way, with its
-own step summary and its `compat-client-diff-librdkafka-results` artifact. It builds librdkafka, so it runs in the merge
-queue, and on a pull request only when the pull request changes `compat/client-diff/`,
+`mixed-librdkafka` and `mixed-librdkafka-swapped` runs, and the `compat-client-diff-confluent`
+job the `java`, `confluent` and `mixed-confluent` runs, each experimental in the same way, with
+its own step summary and its own artifact, `compat-client-diff-librdkafka-results` or
+`compat-client-diff-confluent-results`. They prepare a driver in a container, so they run in the
+merge queue, and on a pull request only when the pull request changes `compat/client-diff/`,
 `nisshi-client/`, `nisshi-rdkafka/`, `nisshi-sans-io/src/consumer.rs` or
-`nisshi-sans-io/src/consumer/`. Its first step builds the librdkafka driver alone
-(`client-diff build-librdkafka`), so that a change to the driver's source that
-breaks its build against rust-rdkafka fails there, apart from the runs. The build is not cached:
-the job does not run on `main`, and GitHub does not share a cache that a pull request or a merge
-queue entry saves with the next one.
+`nisshi-sans-io/src/consumer/`. The first step of each prepares its driver alone
+(`client-diff prepare librdkafka` or `client-diff prepare confluent`), so that a change to the
+driver's source that breaks its build against rust-rdkafka, or a wheel that pip refuses, fails
+there, apart from the runs. The preparation is not cached: the jobs do not run on `main`, and
+GitHub does not share a cache that a pull request or a merge queue entry saves with the next
+one.
 
 `driver-rdkafka/Cargo.lock` is a test-only lockfile: nothing from it ships, so `cargo-deny`,
 `third-party-license` and `lock-downgrade` deliberately don't read it. Dependabot proposes its
-updates; each needs a run of both jobs, because it changes the librdkafka that `FINDINGS.md`
-describes.
+updates; each needs a run of both jobs of its driver, because it changes the librdkafka that
+`FINDINGS.md` describes. `driver-confluent/requirements.txt` is test-only in the same way, and
+Dependabot proposes its updates too. A bump must replace the hashes with those of the new version's
+manylinux wheels for the Python of `PYTHON_IMAGE` (in `tool/src/runner/settings.rs`), for x86_64 and
+aarch64, and can change the bundled librdkafka, which `FINDINGS.md` names.
 
 ## Reading a failure
 
@@ -131,10 +149,10 @@ run folder holds:
 | File | Holds |
 | --- | --- |
 | `events.jsonl` | what every actor printed, in the format of [Output](#output) |
-| `events-DRIVER.jsonl` | the same, from each driver: `java`, `rust`, `librdkafka` or `nisshi-rdkafka` |
-| `DRIVER.log` | each driver's errors: an exception, a barrier that timed out, a poll that did not hold; the librdkafka driver adds librdkafka's log and each commit callback |
+| `events-DRIVER.jsonl` | the same, from each driver: `java`, `rust`, `librdkafka`, `nisshi-rdkafka` or `confluent` |
+| `DRIVER.log` | each driver's errors: an exception, a barrier that timed out, a poll that did not hold; the librdkafka and confluent drivers add librdkafka's log and each commit callback |
 | `status` | each driver's exit status; the report names 124 a timeout after `RUN_SECONDS` and 125 a container that did not start |
-| `trace-java.jsonl`, `trace-host.jsonl` | the recordings of the containers' proxy (the Java and librdkafka drivers) and of this machine's proxy (the Rust drivers) |
+| `trace-java.jsonl`, `trace-host.jsonl` | the recordings of the containers' proxy (the Java, librdkafka and confluent drivers) and of this machine's proxy (the Rust drivers) |
 | `proxies.log` | the proxies' log, at the level of `RUST_LOG` (default `warn`), each line naming its proxy as `proxy{side="java"}` or `proxy{side="host"}` |
 | `barriers/` | a file for each actor that reached each barrier, and `failed` when an actor failed |
 | `suffix`, `consumers` | the run's name suffix, and its consumers |
@@ -145,10 +163,10 @@ recording's first line names its format and its id, which the report shows short
 
 ## How a run works
 
-- Two proxies record a run: one for the drivers in containers (Java and librdkafka), and one
-  for the drivers on this machine (`nisshi_client` and `nisshi-rdkafka`), because each proxy
-  advertises an address that only its own side reaches. Both run in the `client-diff` process,
-  each on a port that the system picks, and write their last lines before a run ends.
+- Two proxies record a run: one for the drivers in containers (Java, librdkafka and confluent), and
+  one for the drivers on this machine (`nisshi_client` and `nisshi-rdkafka`), because each proxy
+  advertises an address that only its own side reaches. Both run in the `client-diff` process, each
+  on a port that the system picks, and write their last lines before a run ends.
 - `driver/ScenarioDriver.java` runs the producers of every run and the Java consumers.
   `nisshi-client/examples/consumer_scenario.rs` runs the Nisshi consumers. Each consumer is
   named by its `client.id`, which is its name in the scenario, so a recording tells the members
@@ -168,10 +186,23 @@ recording's first line names its format and its id, which the report shows short
   application must handle: the driver prints those as `poll-error` events and polls on. Each
   callback event of this driver names the step that it ran `during`, which the comparison checks
   and otherwise ignores.
+- `driver-confluent/scenario.py` runs the consumers with confluent-kafka-python's `Consumer`, and
+  uses only the standard library besides it. `driver-confluent/requirements.txt` pins
+  confluent-kafka 2.16.2, whose wheel bundles librdkafka 2.16.0
+  (`confluent_kafka.libversion()`), by the SHA-256s of its manylinux wheels for Python 3.13. The
+  driver behaves as the librdkafka driver does: it translates the same two values, prints
+  `Unsupported` for `enforce-rebalance` and `poll-error` for an error that Kafka's `poll` does not
+  throw, names the step of each callback, and polls with `consume`, up to 500 messages, Kafka's
+  default `max.poll.records`. The binding reports a consumer error as a message whose `error()`
+  is set: the driver prints every record of the batch, then raises the first error that Kafka's
+  `poll` throws.
 - [`drivers.json`](drivers.json) names each driver and each run. A run has a `driver` and, for a
   mixed group, `mixed`: `java-leads` or `other-leads`. A driver has a `place` (`container` or
-  `host`), a `binary`, the `key_prefix` of its differences from the Java run (null for Java), and
-  three traits of the comparison: `ordered_requests` (its group requests compare in order, or
+  `host`); for a driver in a container other than Java's, the `image` that it runs in (`rust`
+  or `python`, each pinned by digest in `tool/src/runner/settings.rs`) and, when it needs one,
+  its preparation, `prepare` (`cargo-build` or `pip-install`), of its `source` folder; a
+  `binary`; the `key_prefix` of its differences from the Java run (null for Java); and three
+  traits of the comparison: `ordered_requests` (its group requests compare in order, or
   field by field and by number), `ordered_events` (its events compare in one order, or as three
   sequences: callbacks, `poll` events, the others), `own_assignors` (its assignors may give a
   member other partitions than Kafka's, so its events count partitions and its records compare
@@ -185,12 +216,13 @@ recording's first line names its format and its id, which the report shows short
 A scenario declares its actors, then lists the steps of each actor. The actors run at once, and
 wait for each other at barriers. `#` starts a comment, and `#!` a directive:
 
-- `#! mixed` also runs the scenario with mixed groups: in `mixed` and `mixed-librdkafka`,
-  every other consumer in the order of declaration, starting with the first, is a Java
-  consumer, and in the `-swapped` runs every other consumer starting with the second. The other
-  consumers are Nisshi consumers in `mixed` and `mixed-swapped`, and librdkafka consumers in the
-  others. The order of declaration does not decide which consumer leads the group: the
-  scenario's barriers make the intended leader join first.
+- `#! mixed` also runs the scenario with mixed groups: in `mixed`, `mixed-librdkafka` and
+  `mixed-confluent`, every other consumer in the order of declaration, starting with the first,
+  is a Java consumer, and in the `-swapped` runs every other consumer starting with the second.
+  The other consumers are Nisshi consumers in `mixed` and `mixed-swapped`, librdkafka consumers
+  in the `mixed-librdkafka` runs, and confluent-kafka-python consumers in the `mixed-confluent`
+  runs. The order of declaration does not decide which consumer leads the group: the scenario's
+  barriers make the intended leader join first.
 - `#! skip-run RUN | SECTION: ROW` skips the run `RUN` of the scenario, against both targets,
   because the client of that run can't express the scenario.
 - `#! skip TARGET | SECTION: ROW` skips the scenario against `TARGET`, because of the row of
@@ -221,7 +253,7 @@ A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 | `start` | consumer | creates the consumer (again after a `close`) |
 | `subscribe T[,T...]` | consumer | subscribes, with a listener that prints each callback |
 | `assign P[,P...]` | consumer | assigns partitions by hand |
-| `poll records=N\|assigned=N\|ms=N\|positioned=P[,P...] [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, `N` ms passed, or knows the position of each `P` (over librdkafka, which knows a position only after it returned a message: owns each `P`); for `records`, `assigned` and `positioned` the timeout is 30 s, and `timeout=MS` replaces it; for `ms`, `timeout=MS` replaces `N` |
+| `poll records=N\|assigned=N\|ms=N\|positioned=P[,P...] [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, `N` ms passed, or knows the position of each `P` (over librdkafka, which knows a position only after it returned a message, in the librdkafka and confluent drivers: owns each `P`); for `records`, `assigned` and `positioned` the timeout is 30 s, and `timeout=MS` replaces it; for `ms`, `timeout=MS` replaces `N` |
 | `received N` | consumer | fails unless the consumer received exactly `N` records since `start` |
 | `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
 | `commit-async` | consumer | starts an asynchronous commit of the positions, waits for the result or the timeout before the next step, and prints the outcome |
@@ -235,7 +267,8 @@ A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 | `sleep MS` | both | waits |
 
 Kafka's consumer calls the callback of `commitAsync` only inside a later call, so the Java driver
-polls until the callback runs, and the Rust driver awaits the commit's future. A poll whose
+polls until the callback runs, the confluent driver polls until `on_commit` runs, and the Rust
+driver awaits the commit's future. A poll whose
 `records=` or `assigned=` condition does not hold, or a barrier that times out, fails its
 driver, and the other actors stop at their next barrier.
 
@@ -276,24 +309,24 @@ prints `produced` for each record: its partition, its offset and the outcome of 
 ## What `client-diff diff` compares
 
 For each consumer, between the Java run and each run of one other driver (`rust`, `librdkafka`,
-`nisshi-rdkafka`):
+`nisshi-rdkafka`, `confluent`):
 
 - **Outcomes**: the events other than records, in order, and the records of each partition in
   order, for each member or, with `#! group-records`, for the group. The order of records across
   partitions, and of records against `poll` events, depends on timing. For a driver without
-  `ordered_events` (`librdkafka`, `nisshi-rdkafka`), whose poll returns after each rebalance
-  callback, three sequences instead, each in order: the callbacks, with the commits that the
+  `ordered_events` (`librdkafka`, `nisshi-rdkafka`, `confluent`), whose poll can return between
+  the callbacks of one rebalance, three sequences instead, each in order: the callbacks, with the commits that the
   listener makes (keys `outcome:M:callbacks`); the `poll` events (`outcome:M:polls`); and the
   other events (`outcome:M:events`): a `poll assigned=N` step can end between the two rebalances
   of a cooperative one, and the second can end after the scenario's next steps. For a driver with
-  `own_assignors` (`librdkafka`), an event names how many partitions it has, not which, and the
+  `own_assignors` (`librdkafka`, `confluent`), an event names how many partitions it has, not which, and the
   records are compared for the group, by offset (`outcome:group:records`); the requests show
   which member read which partition.
 - **Requests**: JoinGroup (with the subscription decoded), SyncGroup (with the assignments
   decoded), LeaveGroup, OffsetCommit, OffsetFetch and ListOffsets in order, after a retry of the
   same request collapses into one. Member ids, the run's suffix and the `reason` fields are
   normalised, and topics and partitions sorted. For a driver without `ordered_requests`
-  (`librdkafka`), which sends these requests from threads of its own in an order that depends on
+  (`librdkafka`, `confluent`), which sends these requests from threads of its own in an order that depends on
   timing, the comparison holds each field of each API instead, the distinct values that each
   client sent in it (keys such as `librdkafka:trace:m1:fields:JoinGroup.protocols[].name`), and
   the number of requests of each API, with both numbers in the key (such as
@@ -331,7 +364,7 @@ the Kafka results, the report instead has one line, "no Kafka baseline: no run i
 run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
-and the entries on both sides. A difference of the `librdkafka` or `nisshi-rdkafka` run has a key
+and the entries on both sides. A difference of the `librdkafka`, `nisshi-rdkafka` or `confluent` run has a key
 that starts with the run's name, such as `librdkafka:trace:m1:fields:JoinGroup.protocols[].name`. `expected-diffs.txt` lists the keys of the differences that are
 expected, each with the row of `FINDINGS.md` that records it.
 

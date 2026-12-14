@@ -19,7 +19,10 @@ use serde::{
     de::{Error as _, IgnoredAny, MapAccess, Visitor},
 };
 
-use crate::{Error, files};
+use crate::{
+    Error, files,
+    runner::{DriverImage, Preparation},
+};
 
 /// The name of the Java driver, whose runs are the baseline of every other driver's runs.
 pub(crate) const JAVA_DRIVER: &str = "java";
@@ -81,6 +84,18 @@ impl<'de> Deserialize<'de> for OrderedKeys {
 pub(crate) struct Driver {
     /// Where the driver runs.
     pub(crate) place: Place,
+    /// The image that runs a driver in a container, or none for the Java driver, whose image
+    /// `client-diff run` knows, and for a driver on this machine.
+    #[serde(default)]
+    pub(crate) image: Option<DriverImage>,
+    /// How `client-diff run` makes a driver in a container ready to run in its image, or none
+    /// for a driver that needs nothing.
+    #[serde(default)]
+    pub(crate) prepare: Option<Preparation>,
+    /// The folder of the driver's source, relative to the workspace, which its preparation
+    /// reads.
+    #[serde(default)]
+    pub(crate) source: Option<String>,
     /// The driver's binary, relative to the workspace, or none for the Java driver, which
     /// `client-diff run` compiles.
     pub(crate) binary: Option<String>,
@@ -277,6 +292,45 @@ mod tests {
         let (alpha, driver) = drivers.run("alpha").unwrap();
         assert_eq!(alpha.mixed, Some(Mix::JavaLeads));
         assert_eq!(driver.place, Place::Host);
+    }
+
+    #[test]
+    fn a_container_driver_names_its_image() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("drivers.json");
+        fs::write(
+            &path,
+            r#"{"drivers": {"confluent": {"place": "container", "image": "python",
+                "binary": "x.py", "key_prefix": "confluent:", "ordered_requests": false,
+                "ordered_events": false, "own_assignors": true, "broker_traced": true}},
+                "runs": {"confluent": {"driver": "confluent", "mixed": null}}}"#,
+        )
+        .unwrap();
+        let drivers = Drivers::read(&path).unwrap();
+        assert_eq!(
+            drivers.driver("confluent").unwrap().image,
+            Some(DriverImage::Python)
+        );
+    }
+
+    #[test]
+    fn each_driver_of_the_scenarios_names_what_its_container_needs() {
+        // The crate's folder is `compat/client-diff/tool`, beside `drivers.json`.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../drivers.json");
+        let drivers = Drivers::read(&path).unwrap();
+        for name in drivers.run_names() {
+            let (_, driver) = drivers.run(name).unwrap();
+            // The Java driver has no binary, and its image is the runner's own.
+            if driver.place == Place::Container && driver.binary.is_some() {
+                assert!(driver.image.is_some(), "the run {name} names no image");
+            }
+            if driver.prepare.is_some() {
+                assert!(
+                    driver.image.is_some() && driver.source.is_some(),
+                    "the run {name} prepares a driver without an image or a source"
+                );
+            }
+        }
     }
 
     #[test]

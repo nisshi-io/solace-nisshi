@@ -18,6 +18,8 @@
 
 mod broker;
 mod docker;
+mod driver_image;
+mod driver_preparation;
 mod error;
 mod oracle;
 mod preparation;
@@ -28,32 +30,32 @@ mod settings;
 mod worktree_lock;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) use driver_image::DriverImage;
+pub(crate) use driver_preparation::Preparation;
 pub use error::Error;
 pub use proxies::RunLog;
 pub use settings::Target;
 
 use crate::{
     Drivers, Report, ReportOptions,
-    drivers::{JAVA_DRIVER, Place},
+    drivers::{Driver, JAVA_DRIVER, Place},
     files,
     runner::{
         broker::Broker,
+        driver_preparation::PreparedDriver,
         preparation::create_folder,
         proxies::{Proxies, ProxyRegistry},
         scenario_file::{Actors, ScenarioFile},
-        settings::{JAVA_IMAGE, KAFKA_IMAGE, RUST_IMAGE, Settings},
+        settings::{JAVA_IMAGE, KAFKA_IMAGE, Settings},
         worktree_lock::WorktreeLock,
     },
 };
-
-/// The driver that `client-diff run` builds in the Rust image and runs in a container.
-const LIBRDKAFKA_DRIVER: &str = "librdkafka";
 
 /// The time allowed for a container to connect to the containers' proxy.
 const PROBE_TIME: Duration = Duration::from_secs(5);
@@ -81,13 +83,21 @@ pub struct RunOptions {
     pub run_time: Duration,
 }
 
-/// Builds the librdkafka driver alone.
-pub async fn build_librdkafka() -> Result<(), Error> {
+/// Prepares the driver `name` of `drivers.json` alone, as `client-diff run` does before its
+/// runs: builds it, or installs its packages.
+pub async fn prepare(name: &str) -> Result<(), Error> {
     check_tools(&["docker"])?;
     let settings = Settings::new(None, String::new()).await?;
-    let _lock = WorktreeLock::acquire(&settings.work, "client-diff build-librdkafka")?;
+    let _lock = WorktreeLock::acquire(&settings.work, &format!("client-diff prepare {name}"))?;
+    let drivers = Drivers::read(&settings.here.join("drivers.json"))?;
+    let Some((preparation, driver)) = prepared_driver(&settings, name, drivers.driver(name)?)?
+    else {
+        return Err(Error::Run(format!(
+            "drivers.json gives {name} nothing to prepare"
+        )));
+    };
     let outcome = tokio::select! {
-        outcome = preparation::build_librdkafka(&settings) => outcome,
+        outcome = preparation.run(&settings, &driver) => outcome,
         signal = shutdown_signal() => {
             exit_on_next_signal();
             Err(Error::Run(format!("stopped by {signal}")))
@@ -210,13 +220,20 @@ async fn run_and_compare(
     if options.target == Target::Nisshi {
         needed.push(settings.root.join("target/debug/nisshi"));
     }
-    let mut uses_librdkafka = false;
+    let mut driver_names = BTreeSet::new();
     for run in &runs {
         let (definition, driver) = drivers.run(run)?;
-        uses_librdkafka |= definition.driver == LIBRDKAFKA_DRIVER;
         if let (Place::Host, Some(binary)) = (driver.place, &driver.binary) {
             needed.push(settings.root.join(binary));
         }
+        _ = driver_names.insert(definition.driver.as_str());
+    }
+    let mut images = BTreeSet::new();
+    let mut prepared = Vec::new();
+    for name in driver_names {
+        let driver = drivers.driver(name)?;
+        images.extend(container_image(name, driver)?);
+        prepared.extend(prepared_driver(settings, name, driver)?);
     }
     for binary in &needed {
         if !binary.is_file() {
@@ -235,17 +252,15 @@ async fn run_and_compare(
     let scenarios = scenario_names(&scenarios)?;
 
     preparation::fetch_jars(settings).await?;
-    let mut images = vec![JAVA_IMAGE];
-    if uses_librdkafka {
-        images.push(RUST_IMAGE);
-    }
+    let mut references = vec![JAVA_IMAGE];
+    references.extend(images.iter().map(|image| image.reference()));
     if options.target == Target::Kafka {
-        images.push(KAFKA_IMAGE);
+        references.push(KAFKA_IMAGE);
     }
-    preparation::pull_images(&images).await?;
+    preparation::pull_images(&references).await?;
     preparation::compile_java_driver(settings).await?;
-    if uses_librdkafka {
-        preparation::build_librdkafka(settings).await?;
+    for (preparation, driver) in &prepared {
+        preparation.run(settings, driver).await?;
     }
 
     if results.exists() {
@@ -617,13 +632,7 @@ impl Harness<'_> {
             let binary = driver
                 .binary
                 .as_deref()
-                .map(|binary| {
-                    self.settings
-                        .root
-                        .join(binary)
-                        .to_string_lossy()
-                        .into_owned()
-                })
+                .map(|binary| self.settings.root.join(binary))
                 .ok_or_else(|| Error::Run(format!("drivers.json gives {driver_name} no binary")))?;
             let command = match driver.place {
                 Place::Host => {
@@ -634,12 +643,15 @@ impl Harness<'_> {
                         barriers.clone(),
                     ];
                     arguments.extend(actors.other.iter().cloned());
-                    process::command(&binary, &arguments)
+                    process::command(&binary.to_string_lossy(), &arguments)
                 }
                 Place::Container => {
-                    // The driver is a Linux binary, so it runs in the image that built it. The
-                    // container sees the work folder, which holds the binary and the results,
-                    // and the scenario's folder.
+                    let image = container_image(driver_name, driver)?.ok_or_else(|| {
+                        Error::Run(format!("drivers.json gives {driver_name} no image"))
+                    })?;
+                    // The driver runs in the image that prepared it. The container sees the
+                    // work folder, which holds what the preparation made and the results, and
+                    // the scenario's folder.
                     let work = self.settings.work.to_string_lossy().into_owned();
                     let scenarios = scenario
                         .parent()
@@ -658,8 +670,15 @@ impl Harness<'_> {
                         format!("{work}:{work}"),
                         "-v".to_owned(),
                         format!("{scenarios}:{scenarios}:ro"),
-                        RUST_IMAGE.to_owned(),
-                        binary,
+                    ]);
+                    if let Some((preparation, prepared)) =
+                        prepared_driver(self.settings, driver_name, driver)?
+                    {
+                        arguments.extend(preparation.run_options(self.settings, &prepared));
+                    }
+                    arguments.push(image.reference().to_owned());
+                    arguments.extend(image.command(&binary));
+                    arguments.extend([
                         scenario_text.clone(),
                         format!("{}:{}", self.settings.broker_host, proxies.java_port),
                         suffix.clone(),
@@ -840,6 +859,43 @@ fn check_tools(tools: &[&str]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Returns the image of the driver `name` that runs in a container, or none for a driver
+/// without a binary, the Java driver, or one on this machine.
+fn container_image(name: &str, driver: &Driver) -> Result<Option<DriverImage>, Error> {
+    match (driver.place, &driver.binary, driver.image) {
+        (Place::Container, Some(_), None) => Err(Error::Run(format!(
+            "drivers.json gives {name}, a driver in a container, no image"
+        ))),
+        (Place::Container, Some(_), image) => Ok(image),
+        _ => Ok(None),
+    }
+}
+
+/// Returns how the driver `name` is prepared, and the driver as its preparation sees it, or
+/// none for a driver without a preparation.
+fn prepared_driver<'a>(
+    settings: &Settings,
+    name: &'a str,
+    driver: &Driver,
+) -> Result<Option<(Preparation, PreparedDriver<'a>)>, Error> {
+    let Some(preparation) = driver.prepare else {
+        return Ok(None);
+    };
+    let (Some(image), Some(source)) = (driver.image, &driver.source) else {
+        return Err(Error::Run(format!(
+            "drivers.json gives {name} a preparation, and needs its image and source too"
+        )));
+    };
+    Ok(Some((
+        preparation,
+        PreparedDriver {
+            name,
+            image,
+            source: settings.root.join(source),
+        },
+    )))
 }
 
 /// Returns a free port of 127.0.0.1 for the broker. Another process can take the port before
