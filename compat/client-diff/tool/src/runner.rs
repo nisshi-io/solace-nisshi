@@ -584,7 +584,12 @@ impl Harness<'_> {
         let java_container = self.settings.container("java");
         let other_container = self.settings.container("other");
         let scenario_text = scenario.to_string_lossy().into_owned();
-        let barriers = out.join("barriers").to_string_lossy().into_owned();
+        // The run creates the barriers' folder before the drivers start, so that drivers in two
+        // containers don't create it at once: under colima, a file created in a folder that
+        // another container has just created failed now and then with `Permission denied`.
+        let barriers = out.join("barriers");
+        create_folder(&barriers)?;
+        let barriers = barriers.to_string_lossy().into_owned();
         let run_time = self.options.run_time;
 
         let java = async {

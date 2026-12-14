@@ -657,7 +657,8 @@ jobs:
     if: needs.changes.outputs.rust == 'true' && github.ref != 'refs/heads/main'
     needs: [changes]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # The sum of the steps' limits, and 10 minutes for the setup, the summary and the upload.
+    timeout-minutes: 105
     continue-on-error: true
     env:
       # The limit of each run. It must exceed the drivers' 30 s poll timeout and static-restart's
@@ -688,14 +689,14 @@ jobs:
       # remove the run's containers for each run, with the warm-up, and the recipe's builds.
       # Raise it when scenarios or runs are added.
       - id: kafka
-        timeout-minutes: 40
+        timeout-minutes: 55
         run: just compat-client-diff kafka
         env:
           RUST_BACKTRACE: 1
           RUST_LOG: warn
       - id: nisshi
         if: ${{ !cancelled() }}
-        timeout-minutes: 35
+        timeout-minutes: 40
         run: just compat-client-diff nisshi
         env:
           RUST_BACKTRACE: 1
@@ -763,7 +764,8 @@ jobs:
     if: needs.changes.outputs.rust == 'true' && github.ref != 'refs/heads/main' && (github.event_name != 'pull_request' || needs.changes.outputs.client_diff == 'true')
     needs: [changes]
     runs-on: ubuntu-latest
-    timeout-minutes: 140
+    # The sum of the steps' limits, and 10 minutes for the setup, the summary and the upload.
+    timeout-minutes: 175
     continue-on-error: true
     env:
       # The limit of each run, as in compat-client-diff: above the drivers' 30 s poll timeout and
@@ -799,14 +801,14 @@ jobs:
       # remove the run's containers for each run, with the warm-up, and the recipe's builds.
       # Raise it when scenarios or runs are added.
       - id: kafka
-        timeout-minutes: 45
+        timeout-minutes: 70
         run: just compat-client-diff kafka
         env:
           RUST_BACKTRACE: 1
           RUST_LOG: warn
       - id: nisshi
         if: ${{ !cancelled() }}
-        timeout-minutes: 45
+        timeout-minutes: 55
         run: just compat-client-diff nisshi
         env:
           RUST_BACKTRACE: 1
@@ -877,7 +879,7 @@ jobs:
     needs: [changes]
     runs-on: ubuntu-latest
     # The sum of the steps' limits, and 10 minutes for the setup, the summary and the upload.
-    timeout-minutes: 130
+    timeout-minutes: 135
     continue-on-error: true
     env:
       # The limit of each run, as in compat-client-diff: above the drivers' 30 s poll timeout and
@@ -910,7 +912,7 @@ jobs:
       # exceed RUN_SECONDS times its target's runs, with the warm-up, and its builds. Raise it
       # when scenarios or runs are added.
       - id: kafka
-        timeout-minutes: 50
+        timeout-minutes: 55
         run: just compat-client-diff kafka
         env:
           RUST_BACKTRACE: 1

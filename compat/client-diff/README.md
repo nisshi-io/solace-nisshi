@@ -193,7 +193,9 @@ recording's first line names its format and its id, which the report shows short
   driver behaves as the librdkafka driver does: it translates the same two values, prints
   `Unsupported` for `enforce-rebalance` and `poll-error` for an error that Kafka's `poll` does not
   throw, names the step of each callback, and polls with `consume`, up to 500 messages, Kafka's
-  default `max.poll.records`. The binding reports a consumer error as a message whose `error()`
+  default `max.poll.records`. The binding returns `None` for empty metadata: the driver prints
+  the empty string that Java prints, and names the partition in the `committed` event's
+  `absent_metadata`. The binding reports a consumer error as a message whose `error()`
   is set: the driver prints every record of the batch, then raises the first error that Kafka's
   `poll` throws.
 - [`drivers.json`](drivers.json) names each driver and each run. A run has a `driver` and, for a
@@ -255,9 +257,9 @@ A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 | `assign P[,P...]` | consumer | assigns partitions by hand |
 | `poll records=N\|assigned=N\|ms=N\|positioned=P[,P...] [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, `N` ms passed, or knows the position of each `P` (over librdkafka, which knows a position only after it returned a message, in the librdkafka and confluent drivers: owns each `P`); for `records`, `assigned` and `positioned` the timeout is 30 s, and `timeout=MS` replaces it; for `ms`, `timeout=MS` replaces `N` |
 | `received N` | consumer | fails unless the consumer received exactly `N` records since `start` |
-| `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
+| `commit-sync [P=OFFSET,... [metadata=TEXT\|metadata-bytes=N]]` | consumer | commits the positions, or the given offsets with the metadata `TEXT` or `N` bytes of `m` (without either, the `java` and `rust` drivers pass an empty string, and the drivers over librdkafka none, which librdkafka sends as an empty string). Kafka limits the metadata's length in characters, so `N` is its length in both, as `m` is ASCII |
 | `commit-async` | consumer | starts an asynchronous commit of the positions, waits for the result or the timeout before the next step, and prints the outcome |
-| `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets |
+| `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets and their metadata |
 | `seek P OFFSET`, `seek-beginning P[,...]`, `seek-end P[,...]` | consumer | moves positions |
 | `pause P[,...]`, `resume P[,...]` | consumer | stops and starts fetching |
 | `enforce-rebalance`, `unsubscribe` | consumer | as the consumer methods of the same names |

@@ -280,7 +280,9 @@ public class ScenarioDriver {
                 case '\\' -> out.append("\\\\");
                 case '\n' -> out.append("\\n");
                 default -> {
-                    if (c < 0x20) {
+                    // Escapes every character outside printable ASCII, so that the output
+                    // doesn't depend on the container's charset.
+                    if (c < 0x20 || c > 0x7e) {
                         out.append(String.format("\\u%04x", (int) c));
                     } else {
                         out.append(c);
@@ -475,11 +477,12 @@ public class ScenarioDriver {
                 case "received" -> received(Long.parseLong(step.get(1)));
                 case "commit-sync" -> {
                     if (step.size() > 1) {
+                        String metadata = commitMetadata(step);
                         Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
                         for (String entry : step.get(1).split(",")) {
                             int equals = entry.indexOf('=');
                             offsets.put(partition(entry.substring(0, equals)),
-                                new OffsetAndMetadata(Long.parseLong(entry.substring(equals + 1))));
+                                new OffsetAndMetadata(Long.parseLong(entry.substring(equals + 1)), metadata));
                         }
                         consumer.commitSync(offsets);
                     } else {
@@ -496,11 +499,13 @@ public class ScenarioDriver {
                     Map<TopicPartition, OffsetAndMetadata> committed =
                         consumer.committed(new java.util.HashSet<>(partitions(step.get(1))));
                     Map<String, Object> offsets = new TreeMap<>();
+                    Map<String, Object> metadata = new TreeMap<>();
                     for (TopicPartition partition : partitions(step.get(1))) {
                         OffsetAndMetadata offset = committed.get(partition);
                         offsets.put(name(partition), offset == null ? null : offset.offset());
+                        metadata.put(name(partition), offset == null ? null : offset.metadata());
                     }
-                    emit("committed", "offsets", offsets);
+                    emit("committed", "offsets", offsets, "metadata", metadata);
                 }
                 case "seek" -> consumer.seek(partition(step.get(1)), Long.parseLong(step.get(2)));
                 case "seek-beginning" -> consumer.seekToBeginning(partitions(step.get(1)));
@@ -529,6 +534,24 @@ public class ScenarioDriver {
                 case "sleep" -> Thread.sleep(Long.parseLong(step.get(1)));
                 default -> throw new IllegalArgumentException("unknown consumer step " + step);
             }
+        }
+
+        /**
+         * Returns the metadata of `commit-sync P=OFFSET[,...] [metadata=TEXT|metadata-bytes=N]`:
+         * TEXT, N bytes of `m`, or none, which Kafka's consumer sends as an empty string.
+         */
+        static String commitMetadata(List<String> step) {
+            if (step.size() < 3) {
+                return "";
+            }
+            String option = step.get(2);
+            if (option.startsWith("metadata=")) {
+                return option.substring("metadata=".length());
+            }
+            if (option.startsWith("metadata-bytes=")) {
+                return "m".repeat(Integer.parseInt(option.substring("metadata-bytes=".length())));
+            }
+            throw new IllegalArgumentException("unknown commit-sync option " + option);
         }
 
         /**
