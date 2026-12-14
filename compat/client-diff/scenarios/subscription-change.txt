@@ -1,0 +1,33 @@
+# A member with cooperative-sticky changes its subscription twice without unsubscribing. Adding
+# a topic assigns only its partitions and revokes none; dropping a topic revokes only its
+# partitions. The member then reads only the topic that it still subscribes to.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+p topic t 2
+p topic u 1
+p produce t 0 2
+p produce t 1 2
+p produce u 0 2
+p barrier produced
+m1 barrier produced
+m1 start
+m1 subscribe t
+m1 poll records=4
+m1 assignment t
+m1 subscribe t,u
+m1 poll records=6
+m1 assignment t-and-u
+m1 subscribe u
+m1 poll assigned=1
+m1 assignment u
+m1 barrier dropped poll
+p barrier dropped
+p produce t 0 1
+p produce u 0 1
+p barrier produced-again
+m1 barrier produced-again poll
+m1 poll records=7
+# Longer than heartbeat.interval.ms, so that every client heartbeats in the stable group.
+m1 poll ms=4000
+m1 position u:0
+m1 close

@@ -18,6 +18,8 @@
 * * trace:*:fetch:sessions | Consumer: The consumer fetches without a fetch session
 kafka * trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: The consumer does not validate a position with OffsetsForLeaderEpoch
 * * trace:*:metadata:only-java:allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics= | Consumer: `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker
+# A consumer that neither subscribes nor assigns sends no Metadata request at all.
+* commit-metadata trace:*:apis:only-java:Metadata | Consumer: `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker
 
 nisshi * broker:java:trace:*:group:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | Broker: Nisshi returns each batch with the partition leader epoch that the producer wrote
 nisshi * broker:java:trace:*:apis:only-kafka:OffsetForLeaderEpoch | Broker: Nisshi does not offer OffsetForLeaderEpoch
@@ -78,8 +80,6 @@ kafka cooperative-join librdkafka:trace:*:fields:OffsetCommit.topics[[]].partiti
 * cooperative-join librdkafka:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join librdkafka:trace:*:fields:OffsetFetch.groups[[]].topics[[]].partition_indexes[[]] | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join librdkafka:trace:*:apis:only-librdkafka:ListOffsets | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
-nisshi cooperative-join broker:librdkafka:trace:*:fields:JoinGroup.protocols[[]].metadata.user_data | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
-nisshi cooperative-join broker:librdkafka:trace:*:fields:SyncGroup.assignments[[]].assignment.user_data | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * static-restart librdkafka:trace:*:fetch:partitions:* | librdkafka: librdkafka's `range` leader orders members
 * static-restart librdkafka:trace:*:fields:ListOffsets.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka's `range` leader orders members
 * static-restart librdkafka:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka's `range` leader orders members
@@ -89,6 +89,7 @@ nisshi cooperative-join broker:librdkafka:trace:*:fields:SyncGroup.assignments[[
 * * nisshi-rdkafka:trace:*:fetch:sessions | Consumer: The consumer fetches without a fetch session
 kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: The consumer does not validate a position with OffsetsForLeaderEpoch
 * * nisshi-rdkafka:trace:*:metadata:only-java:allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics= | Consumer: `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker
+* commit-metadata nisshi-rdkafka:trace:*:apis:only-java:Metadata | Consumer: `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker
 * * nisshi-rdkafka:outcome:*:events:position.offset | Facade: `position()` returns librdkafka's stored position.
 * assign-seek-pause* nisshi-rdkafka:trace:*:group:only-java:ListOffsets | Facade: `position()` returns librdkafka's stored position.
 * eager-takeover nisshi-rdkafka:outcome:*:callbacks:only-java:revoked | Facade: `enforce_rebalance` does not exist.
@@ -173,8 +174,6 @@ kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitio
 * cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join confluent:trace:*:fields:OffsetFetch.groups[[]].topics[[]].partition_indexes[[]] | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join confluent:trace:*:apis:only-confluent:ListOffsets | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
-nisshi cooperative-join broker:confluent:trace:*:fields:JoinGroup.protocols[[]].metadata.user_data | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
-nisshi cooperative-join broker:confluent:trace:*:fields:SyncGroup.assignments[[]].assignment.user_data | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * static-restart confluent:trace:*:fetch:partitions:* | librdkafka: librdkafka's `range` leader orders members
 * static-restart confluent:trace:*:fields:ListOffsets.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka's `range` leader orders members
 * static-restart confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka's `range` leader orders members
@@ -202,3 +201,16 @@ nisshi cooperative-join broker:confluent:trace:*:fields:SyncGroup.assignments[[]
 * seek-after-assign confluent:trace:*:counts:ListOffsets:java=0:confluent=1 | librdkafka: librdkafka looks up the committed offset of each partition
 * seek-pause-resume librdkafka:trace:*:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * seek-pause-resume confluent:trace:*:counts:ListOffsets:java=1:confluent=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
+* subscription-change librdkafka:trace:*:counts:ListOffsets:java=2:librdkafka=3 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
+* subscription-change confluent:trace:*:counts:ListOffsets:java=2:confluent=3 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
+* max-poll-exceeded librdkafka:outcome:*:events:only-librdkafka:poll-error | librdkafka: When the application does not poll within `max.poll.interval.ms`
+* max-poll-exceeded confluent:outcome:*:events:only-confluent:poll-error | librdkafka: When the application does not poll within `max.poll.interval.ms`
+* commit-metadata confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].committed_metadata | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* * confluent:outcome:*:events:committed.absent_metadata | confluent-kafka-python: `committed` returns `None` for the metadata of an offset committed without metadata
+# The commit of 4096 characters on t-1, which the NUL byte makes one too long.
+* commit-metadata confluent:outcome:*:events:only-java:commit | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* commit-metadata confluent:outcome:*:events:only-java:committed | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* commit-metadata confluent:outcome:*:events:committed.metadata.t-1 | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* commit-metadata confluent:outcome:*:events:committed.offsets.t-1 | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* commit-metadata confluent:outcome:*:events:only-confluent:error | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* commit-metadata confluent:outcome:*:events:only-confluent:committed | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte

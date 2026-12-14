@@ -61,6 +61,9 @@ JAVA_EXCEPTIONS = {
     KafkaError.OFFSET_OUT_OF_RANGE: "OffsetOutOfRangeException",
     KafkaError.ILLEGAL_GENERATION: "CommitFailedException",
     KafkaError.UNKNOWN_MEMBER_ID: "CommitFailedException",
+    # librdkafka refuses to commit the partitions of a member that lost them, where Kafka refuses a
+    # commit of a member without a generation.
+    KafkaError._ASSIGNMENT_LOST: "CommitFailedException",
     KafkaError.REBALANCE_IN_PROGRESS: "RebalanceInProgressException",
     KafkaError.FENCED_INSTANCE_ID: "FencedInstanceIdException",
     KafkaError._TIMED_OUT: "TimeoutException",
@@ -69,6 +72,7 @@ JAVA_EXCEPTIONS = {
     KafkaError._STATE: "IllegalStateException",
     KafkaError._INVALID_ARG: "IllegalArgumentException",
     KafkaError._UNKNOWN_GROUP: "InvalidGroupIdException",
+    KafkaError.OFFSET_METADATA_TOO_LARGE: "OffsetMetadataTooLarge",
 }
 
 # The names that rust-rdkafka gives librdkafka's logical offsets, so that both librdkafka
@@ -107,6 +111,10 @@ def java_exception(error):
     return JAVA_EXCEPTIONS.get(error.code(), f"KafkaError.{error.name()}")
 
 
+# The error codes of JAVA_EXCEPTIONS that only a commit returns, which a Java poll never throws.
+COMMIT_ERRORS = (KafkaError._ASSIGNMENT_LOST, KafkaError.OFFSET_METADATA_TOO_LARGE)
+
+
 def raised_by_java_poll(error):
     """Returns whether a Java consumer would raise `error` from its poll.
 
@@ -114,7 +122,7 @@ def raised_by_java_poll(error):
     connection that dropped, and documents them as informational; the driver prints those as
     `poll-error`.
     """
-    return error.fatal() or error.code() in JAVA_EXCEPTIONS
+    return error.fatal() or (error.code() in JAVA_EXCEPTIONS and error.code() not in COMMIT_ERRORS)
 
 
 def librdkafka_value(key, value):
@@ -205,8 +213,9 @@ class Run:
     def partition_names(self, partitions):
         return sorted({self.partition_name(p.topic, p.partition) for p in partitions})
 
-    def partition(self, name, offset=None):
-        """Returns the `TopicPartition` of `name`, written `topic:index`, at `offset`."""
+    def partition(self, name, offset=None, metadata=None):
+        """Returns the `TopicPartition` of `name`, written `topic:index`, at `offset`, with
+        `metadata`."""
         topic, colon, index = name.rpartition(":")
         if not colon:
             raise ScenarioError(f"not topic:partition: {name}")
@@ -216,7 +225,10 @@ class Run:
             raise ScenarioError(f"not a partition index: {name}") from None
         if offset is None:
             return TopicPartition(self.topic(topic), index)
-        return TopicPartition(self.topic(topic), index, offset)
+        if metadata is None:
+            # The binding takes no metadata as an absent argument, and refuses None.
+            return TopicPartition(self.topic(topic), index, offset)
+        return TopicPartition(self.topic(topic), index, offset, metadata)
 
     def partitions(self, names, offset=None):
         return [self.partition(name, offset) for name in names.split(",")]
@@ -352,6 +364,7 @@ class ConsumerActor:
             self.poll(step)
         elif name == "commit-sync":
             if len(step) > 1:
+                metadata = commit_metadata(step)
                 offsets = []
                 for entry in step[1].split(","):
                     partition, equals, offset = entry.partition("=")
@@ -361,7 +374,7 @@ class ConsumerActor:
                         offset = int(offset)
                     except ValueError:
                         raise ScenarioError(f"not an offset: {entry}") from None
-                    offsets.append(self.run.partition(partition, offset))
+                    offsets.append(self.run.partition(partition, offset, metadata))
                 self.require_consumer().commit(offsets=offsets, asynchronous=False)
             else:
                 self.require_consumer().commit(asynchronous=False)
@@ -380,11 +393,27 @@ class ConsumerActor:
         elif name == "committed":
             partitions = self.run.partitions(argument(1))
             committed = self.require_consumer().committed(partitions, timeout=DEFAULT_TIMEOUT)
-            offsets = {
-                self.run.partition_name(p.topic, p.partition): p.offset if p.offset >= 0 else None
-                for p in committed
+            offsets = {}
+            metadata = {}
+            absent = []
+            for p in committed:
+                name = self.run.partition_name(p.topic, p.partition)
+                # A partition without a committed offset has no metadata either.
+                offsets[name] = p.offset if p.offset >= 0 else None
+                metadata[name] = p.metadata if p.offset >= 0 else None
+                # The binding returns None for an empty metadata. The driver prints the empty
+                # string that Kafka returns, and names the partition in `absent_metadata`, so
+                # that the comparison still checks every other value.
+                if p.offset >= 0 and p.metadata is None:
+                    metadata[name] = ""
+                    absent.append(name)
+            fields = {
+                "offsets": dict(sorted(offsets.items())),
+                "metadata": dict(sorted(metadata.items())),
             }
-            self.emit("committed", offsets=dict(sorted(offsets.items())))
+            if absent:
+                fields["absent_metadata"] = sorted(absent)
+            self.emit("committed", **fields)
         elif name == "seek":
             try:
                 offset = int(argument(2))
@@ -551,6 +580,23 @@ class ConsumerActor:
             "value": text(message.value()),
             "headers": headers,
         }
+
+
+def commit_metadata(step):
+    """Returns the metadata of `commit-sync P=OFFSET[,...] [metadata=TEXT|metadata-bytes=N]`:
+    TEXT, N bytes of `m`, or none, which Kafka's consumer sends as an empty string and this
+    driver passes to librdkafka as no metadata."""
+    if len(step) < 3:
+        return None
+    option = step[2]
+    if option.startswith("metadata="):
+        return option[len("metadata=") :]
+    if option.startswith("metadata-bytes="):
+        try:
+            return "m" * int(option[len("metadata-bytes=") :])
+        except ValueError:
+            raise ScenarioError(f"not a number of bytes: {option}") from None
+    raise ScenarioError(f"unknown commit-sync option {option}")
 
 
 def offset_value(offset):
