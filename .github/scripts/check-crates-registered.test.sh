@@ -53,7 +53,7 @@ fail_count=0
 expect() {
   local case="$1" want="$2" api="$3" pattern="$4" got=pass
   shift 4
-  printf '%s\n' "$@" | CRATES_IO_API="$api" bash "$CHECK" > "$WORK/out.log" 2>&1 || got=fail
+  printf '%s\n' "$@" | CRATES_IO_API="$api" "$BASH" "$CHECK" > "$WORK/out.log" 2>&1 || got=fail
   if ! grep -q -e "$pattern" "$WORK/out.log"; then got="$got without [$pattern]"; fi
   if [ "$got" = "$want" ]; then
     pass_count=$((pass_count + 1)); printf 'ok   - %s: %s\n' "$case" "$want"
