@@ -34,32 +34,32 @@ API="${CRATES_IO_API:-https://crates.io/api/v1}"
 # crates.io refuses a request without a User-Agent that names the client.
 USER_AGENT="nisshi-release-check (https://github.com/nisshi-io/solace-nisshi)"
 
-mapfile -t CRATES < <(grep -v '^[[:space:]]*$' || true)
-if [ "${#CRATES[@]}" -eq 0 ]; then
-  echo "::error::There is no crate to check: the list on stdin is empty."
-  exit 1
-fi
-
-missing=()
-unknown=()
-for crate in "${CRATES[@]}"; do
+checked=false
+failed=false
+while IFS= read -r crate || [ -n "$crate" ]; do
+  [[ "$crate" =~ [^[:space:]] ]] || continue
+  checked=true
   status=$(curl -s -o /dev/null -w '%{http_code}' -A "$USER_AGENT" \
     --retry 3 --max-time 30 "${API}/crates/${crate}" || true)
   case "$status" in
     200) echo "${crate} is on crates.io" ;;
-    404) missing+=("$crate") ;;
-    *) unknown+=("${crate} (HTTP status ${status:-none})") ;;
+    404)
+      echo "::error::${crate} is not on crates.io. A crate owner publishes its first version by hand, then adds release.yml as its trusted publisher, before a release can publish it."
+      failed=true
+      ;;
+    *)
+      echo "::error::The check could not tell whether ${crate} is on crates.io: (HTTP status ${status:-none}). Run it again when crates.io answers."
+      failed=true
+      ;;
   esac
 done
 
-for crate in "${missing[@]}"; do
-  echo "::error::${crate} is not on crates.io. A crate owner publishes its first version by hand, then adds release.yml as its trusted publisher, before a release can publish it."
-done
-for crate in "${unknown[@]}"; do
-  echo "::error::The check could not tell whether ${crate%% *} is on crates.io: ${crate#* }. Run it again when crates.io answers."
-done
+if ! "$checked"; then
+  echo "::error::There is no crate to check: the list on stdin is empty."
+  exit 1
+fi
 
-if [ "${#missing[@]}" -gt 0 ] || [ "${#unknown[@]}" -gt 0 ]; then
+if "$failed"; then
   echo "::error::Nothing was published. Without this check, publish-crates would stop at the first missing crate, after the image and the GitHub release are out."
   exit 1
 fi
