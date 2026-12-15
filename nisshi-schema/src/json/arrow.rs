@@ -103,9 +103,15 @@ impl Schema {
 
             Value::String(_) => Ok(DataType::Utf8),
 
-            Value::Array(values) => self.common_data_type(path, values).map(|data_type| {
-                DataType::List(FieldRef::new(self.new_list_field(path, data_type)))
-            }),
+            // The type of an array's items must use the path of the list's element field,
+            // because `data_type_builder` and the schema's field ids use that path. If the
+            // two paths differ, the field ids differ, and Arrow panics when it builds the
+            // list.
+            Value::Array(values) => self
+                .common_data_type(&append_path(path, ARROW_LIST_FIELD_NAME)[..], values)
+                .map(|data_type| {
+                    DataType::List(FieldRef::new(self.new_list_field(path, data_type)))
+                }),
 
             Value::Object(object) => object
                 .iter()
@@ -168,7 +174,7 @@ impl Schema {
 
             (DataType::List(left), DataType::List(right)) => self
                 .merge_data_types(
-                    path,
+                    &append_path(path, ARROW_LIST_FIELD_NAME)[..],
                     left.data_type().to_owned(),
                     right.data_type().to_owned(),
                 )
@@ -1281,6 +1287,135 @@ mod tests {
                 "|             |",
                 "+-------------+",
             ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_of_lists_is_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "array",
+                    "items": { "type": "array", "items": { "type": "integer" } }
+                }
+            }
+        });
+
+        let values = value_column(schema, &[json!([[1, 2], [3]]), json!([[], [4]])]).await?;
+
+        assert_eq!(
+            values,
+            [
+                "+---------------+",
+                "| value         |",
+                "+---------------+",
+                "| [[1, 2], [3]] |",
+                "| [[], [4]]     |",
+                "+---------------+",
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lists_in_objects_in_a_list_are_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "cells": { "type": "array", "items": { "type": "integer" } }
+                        }
+                    }
+                }
+            }
+        });
+
+        let values =
+            value_column(schema, &[json!([{ "cells": [1, 2] }, { "cells": [3] }])]).await?;
+
+        assert_eq!(
+            values,
+            [
+                "+---------------------------------+",
+                "| value                           |",
+                "+---------------------------------+",
+                "| [{cells: [1, 2]}, {cells: [3]}] |",
+                "+---------------------------------+",
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn properties_of_objects_in_a_list_have_field_ids() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = serde_json::to_vec(&json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "name": { "type": "string" } }
+                    }
+                }
+            }
+        }))
+        .map_err(Into::into)
+        .map(Bytes::from)
+        .and_then(Schema::try_from)?;
+
+        let batch = Batch::builder()
+            .base_timestamp(1_234_567_890 * 1_000)
+            .record(
+                Record::builder().value(
+                    serde_json::to_vec(&json!([{ "name": "abc" }]))
+                        .map(Bytes::from)?
+                        .into(),
+                ),
+            )
+            .build()?;
+
+        let record_batch = schema
+            .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+            .await?;
+
+        let DataType::List(element) = record_batch
+            .schema()
+            .field_with_name("value")?
+            .data_type()
+            .to_owned()
+        else {
+            panic!("value is not a list");
+        };
+        let DataType::Struct(fields) = element.data_type() else {
+            panic!("the element of value is not a struct");
+        };
+        let (_, name) = fields
+            .find("name")
+            .expect("the element of value has a name field");
+
+        assert_eq!(
+            name.metadata().get(PARQUET_FIELD_ID_META_KEY),
+            schema
+                .ids
+                .get("value.element.name")
+                .map(i32::to_string)
+                .as_ref()
         );
 
         Ok(())

@@ -1948,6 +1948,42 @@ mod json {
             .collect())
     }
 
+    #[tokio::test]
+    async fn list_of_lists_is_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "object",
+                    "properties": {
+                        "matrix": {
+                            "type": "array",
+                            "items": { "type": "array", "items": { "type": "integer" } }
+                        }
+                    }
+                }
+            }
+        });
+
+        let values =
+            stored_values(schema, &[(None, Some(json!({ "matrix": [[1, 2], [3]] })))]).await?;
+
+        assert_eq!(
+            values,
+            [
+                "+-------------------------+",
+                "| value                   |",
+                "+-------------------------+",
+                "| {matrix: [[1, 2], [3]]} |",
+                "+-------------------------+",
+            ]
+        );
+
+        Ok(())
+    }
+
     mod common_type {
         use super::*;
 
