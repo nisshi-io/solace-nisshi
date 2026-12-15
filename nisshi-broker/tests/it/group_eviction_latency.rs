@@ -26,7 +26,7 @@
 //! The test runs [`GroupConsumer`] members through the coordinator, as the consumer group cases
 //! of the storage integration suite do, with every storage call delayed by a fixed latency. The
 //! client sends one request at a time and heartbeats every third of its session timeout, so about
-//! one write wins per storage call, and the limit grows with the session timeout divided by the
+//! one write wins per storage call, and the largest group that holds shrinks in proportion to the
 //! latency. The engine is the in-memory object store, whose conditional write is an e-tag put, on
 //! one coordinator. A SQL engine, or several coordinators that share one group, can hold a
 //! different number of members.
@@ -35,11 +35,14 @@
 //! client and the coordinator. This file delays storage instead, because the removal comes from
 //! the race between storage writes.
 //!
+//! The test client has a session timeout of 10 s and a rebalance timeout of 60 s. Kafka's Java
+//! client defaults to 45 s and 3 s heartbeats, so these limits apply to a client that sets a
+//! 10 s session timeout.
+//!
 //! These tests are ignored, because each latency's sweep takes up to two hours. They print a
 //! Markdown table, and fail only when the harness fails, because a removed member is a result.
-//! Two environment variables change the sweep:
+//! An environment variable changes the sweep:
 //!
-//! - `NISSHI_GROUP_EVICTION_SESSION_TIMEOUT_MS`: the members' session timeout, 10000 by default.
 //! - `NISSHI_GROUP_EVICTION_MEMBERS`: a comma-separated list of group sizes to run once each,
 //!   instead of the search.
 //!
@@ -79,17 +82,15 @@ use uuid::Uuid;
 
 use crate::common::memory_storage;
 
-const SESSION_TIMEOUT_VAR: &str = "NISSHI_GROUP_EVICTION_SESSION_TIMEOUT_MS";
 const MEMBERS_VAR: &str = "NISSHI_GROUP_EVICTION_MEMBERS";
 
-/// The session timeout of the test client's default configuration.
-const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The test client's default rebalance timeout.
-const REBALANCE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The test client's session timeout. `ConsumerGroupLayer` does not pass its own session timeout
+/// to the client, so the client always uses its default, and each run checks that it still does.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a group may take to form, or to form again after a member leaves. A join phase can
-/// last up to the rebalance timeout, and the sync and first heartbeats follow it.
+/// last up to the client's rebalance timeout of 60 s, and the sync and first heartbeats follow
+/// it.
 const FORMATION_LIMIT: Duration = Duration::from_secs(120);
 
 /// How many session timeouts each point watches a formed group for.
@@ -131,7 +132,7 @@ async fn members_held_at_250ms() -> Result<()> {
 /// the two sizes at the boundary [`BOUNDARY_REPEATS`] more times, because one run is one draw of
 /// the race.
 async fn sweep(latency: Duration) -> Result<()> {
-    let session = session_timeout()?;
+    let session = SESSION_TIMEOUT;
     println!("{}", Point::HEADER);
 
     if let Some(sizes) = fixed_sizes()? {
@@ -193,16 +194,6 @@ async fn sweep(latency: Duration) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn session_timeout() -> Result<Duration> {
-    match env::var(SESSION_TIMEOUT_VAR) {
-        Ok(value) if !value.is_empty() => value
-            .parse()
-            .map(Duration::from_millis)
-            .map_err(|error| Error::Message(format!("{SESSION_TIMEOUT_VAR}={value}: {error}"))),
-        _ => Ok(DEFAULT_SESSION_TIMEOUT),
-    }
 }
 
 fn fixed_sizes() -> Result<Option<Vec<usize>>> {
@@ -480,13 +471,18 @@ async fn run(
     let mut tasks = (0..members)
         .map(|member| {
             let service = (
-                ConsumerGroupLayer::new(group_id.clone(), ["t"], metadata.clone())
-                    .session_timeout(Some(session))
-                    .rebalance_timeout(Some(REBALANCE_TIMEOUT)),
+                ConsumerGroupLayer::new(group_id.clone(), ["t"], metadata.clone()),
                 FrameBytesLayer,
                 BytesFrameLayer::default(),
             )
                 .into_layer(route.clone());
+
+            let client_session = service.session_timeout()?;
+            if client_session != session {
+                return Err(Error::Message(format!(
+                    "the client's session timeout is {client_session:?}, not {session:?}"
+                )));
+            }
 
             let token = stop.child_token();
             let task = tokio::spawn(member_loop(
@@ -496,9 +492,9 @@ async fn run(
                 sender.clone(),
                 token.clone(),
             ));
-            (Some(task), token)
+            Ok((Some(task), token))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     drop(sender);
 
     let started = Instant::now();
