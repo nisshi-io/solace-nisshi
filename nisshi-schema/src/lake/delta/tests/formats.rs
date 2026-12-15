@@ -18,6 +18,8 @@
 //! its batch in its own way. A scenario that passes for one format shows nothing about the
 //! others, so each scenario here runs once for each format, with one expected result.
 
+use std::assert_matches;
+
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -125,6 +127,32 @@ impl Lake {
         Ok(table)
     }
 
+    /// Returns the names of the taxi table's partition columns.
+    async fn partition_columns(&self) -> Result<Vec<String>> {
+        Ok(self
+            .table()
+            .await?
+            .snapshot()?
+            .metadata()
+            .partition_columns()
+            .to_owned())
+    }
+
+    /// Returns the names of the taxi table's columns, in order of name, because the column
+    /// order differs by format.
+    async fn column_names(&self) -> Result<Vec<String>> {
+        let mut names = self
+            .table()
+            .await?
+            .snapshot()?
+            .schema()
+            .fields()
+            .map(|field| field.name().to_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        Ok(names)
+    }
+
     /// Runs the query on the taxi table, which it names `t`, and returns the result formatted
     /// as a table.
     async fn query(&self, sql: &str) -> Result<Vec<String>> {
@@ -208,6 +236,12 @@ each_format!(
     normalize_makes_a_column_of_each_field,
     normalize_separator_joins_column_names,
     timestamp_and_enum_columns,
+    generate_adds_a_column,
+    partition_on_a_normalized_column,
+    partition_on_an_unnormalized_column_is_an_error,
+    partition_on_a_generated_column,
+    partition_on_columns_generated_from_meta_and_value,
+    unsafe_generated_column_is_left_out,
 );
 
 async fn meta_and_value_are_struct_columns(format: Format) -> Result<()> {
@@ -341,6 +375,184 @@ async fn timestamp_and_enum_columns(format: Format) -> Result<()> {
     };
 
     assert_eq!(rows, expected);
+
+    Ok(())
+}
+
+async fn generate_adds_a_column(format: Format) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let lake = Lake::new(format).await?;
+    lake.store(
+        &[("tansu.lake.generate.date", "cast(meta.timestamp as date)")],
+        &[taxi_trip()],
+    )
+    .await?;
+
+    let rows = lake.query("select date from t").await?;
+
+    assert_eq!(
+        rows,
+        [
+            "+------------+",
+            "| date       |",
+            "+------------+",
+            "| 1973-10-17 |",
+            "+------------+",
+        ]
+    );
+
+    Ok(())
+}
+
+async fn partition_on_a_normalized_column(format: Format) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let lake = Lake::new(format).await?;
+    lake.store(
+        &[
+            ("tansu.lake.normalize", "true"),
+            ("tansu.lake.partition", "value.vendor_id"),
+        ],
+        &[taxi_trip()],
+    )
+    .await?;
+
+    assert_eq!(lake.partition_columns().await?, ["value.vendor_id"]);
+
+    let rows = lake
+        .query(r#"select "value.vendor_id", "value.trip_id" from t"#)
+        .await?;
+
+    assert_eq!(
+        rows,
+        [
+            "+-----------------+---------------+",
+            "| value.vendor_id | value.trip_id |",
+            "+-----------------+---------------+",
+            "| 1               | 1000371       |",
+            "+-----------------+---------------+",
+        ]
+    );
+
+    Ok(())
+}
+
+async fn partition_on_an_unnormalized_column_is_an_error(format: Format) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let lake = Lake::new(format).await?;
+    let result = lake
+        .store(
+            &[("tansu.lake.partition", "value.vendor_id")],
+            &[taxi_trip()],
+        )
+        .await;
+
+    // Without normalization, `value` is one struct column, and the table has no column
+    // named `value.vendor_id`.
+    assert_matches!(
+        result,
+        Err(Error::DeltaTable(ref error))
+            if matches!(
+                &**error,
+                deltalake::errors::DeltaTableError::Generic(message)
+                    if message == "Partition column value.vendor_id not found in schema"
+            )
+    );
+
+    Ok(())
+}
+
+async fn partition_on_a_generated_column(format: Format) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let lake = Lake::new(format).await?;
+    lake.store(
+        &[
+            ("tansu.lake.generate.date", "cast(meta.timestamp as date)"),
+            ("tansu.lake.partition", "date"),
+        ],
+        &[taxi_trip()],
+    )
+    .await?;
+
+    assert_eq!(lake.partition_columns().await?, ["date"]);
+
+    let rows = lake.query("select date from t").await?;
+
+    assert_eq!(
+        rows,
+        [
+            "+------------+",
+            "| date       |",
+            "+------------+",
+            "| 1973-10-17 |",
+            "+------------+",
+        ]
+    );
+
+    Ok(())
+}
+
+async fn partition_on_columns_generated_from_meta_and_value(format: Format) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let lake = Lake::new(format).await?;
+    lake.store(
+        &[
+            ("tansu.lake.generate.year", "cast(meta.year as integer)"),
+            ("tansu.lake.generate.month", "cast(meta.month as integer)"),
+            ("tansu.lake.generate.day", "cast(meta.day as integer)"),
+            (
+                "tansu.lake.generate.vendor_id",
+                "cast(value.vendor_id as integer)",
+            ),
+            ("tansu.lake.partition", "year,month,day,vendor_id"),
+        ],
+        &[taxi_trip()],
+    )
+    .await?;
+
+    assert_eq!(
+        lake.partition_columns().await?,
+        ["year", "month", "day", "vendor_id"]
+    );
+
+    let rows = lake
+        .query("select year, month, day, vendor_id from t")
+        .await?;
+
+    assert_eq!(
+        rows,
+        [
+            "+------+-------+-----+-----------+",
+            "| year | month | day | vendor_id |",
+            "+------+-------+-----+-----------+",
+            "| 1973 | 10    | 17  | 1         |",
+            "+------+-------+-----+-----------+",
+        ]
+    );
+
+    Ok(())
+}
+
+async fn unsafe_generated_column_is_left_out(format: Format) -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let lake = Lake::new(format).await?;
+    lake.store(
+        &[
+            ("tansu.lake.generate.date", "cast(meta.timestamp as date)"),
+            // A generated column accepts only a cast of a column path, and `1/0` is not a
+            // column path.
+            ("tansu.lake.generate.evil", "cast(1/0 as integer)"),
+        ],
+        &[taxi_trip()],
+    )
+    .await?;
+
+    assert_eq!(lake.column_names().await?, ["date", "meta", "value"]);
 
     Ok(())
 }
