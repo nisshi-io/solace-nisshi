@@ -17,5 +17,6 @@
 pub mod offset_commit_fence;
 pub mod offset_commit_generation;
 pub mod offset_commit_v1_timestamp;
+pub mod offset_fetch_all_topics;
 pub mod offset_fetch_commit_metadata;
 pub mod offset_metadata_max_size;

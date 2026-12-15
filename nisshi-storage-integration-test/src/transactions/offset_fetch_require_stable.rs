@@ -21,7 +21,7 @@
 //! Without `require_stable`, `OffsetFetch` answers the last committed offset.
 //!
 //! The tests set up the transaction through `Storage`, and fetch through the
-//! group coordinator in the per-topic shape of versions 0 to 7 and the
+//! group coordinator in the per-topic shapes of versions 0 to 7 and the
 //! per-group shapes of version 8 and later.
 
 use std::collections::BTreeMap;
@@ -100,11 +100,20 @@ enum Shape {
     /// Version 8 and later: each group names its topics.
     ByGroup,
 
+    /// Versions 2 to 7: the group at the top level, with a null `topics` that
+    /// asks for every committed offset.
+    AllTopics,
+
     /// Version 8 and later: each group asks for every committed offset.
     AllPartitions,
 }
 
-const SHAPES: [Shape; 3] = [Shape::ByTopic, Shape::ByGroup, Shape::AllPartitions];
+const SHAPES: [Shape; 4] = [
+    Shape::ByTopic,
+    Shape::ByGroup,
+    Shape::AllTopics,
+    Shape::AllPartitions,
+];
 
 /// Registers a broker and creates a topic with two partitions, returning the
 /// topic's name.
@@ -172,6 +181,12 @@ where
                 .await
         }
 
+        Shape::AllTopics => {
+            controller
+                .offset_fetch(Some(group_id), None, None, require_stable)
+                .await
+        }
+
         Shape::ByGroup | Shape::AllPartitions => {
             controller
                 .offset_fetch(None, None, Some(&groups), require_stable)
@@ -182,7 +197,7 @@ where
 
     let mut fetched = BTreeMap::new();
 
-    if let Shape::ByTopic = shape {
+    if let Shape::ByTopic | Shape::AllTopics = shape {
         assert_eq!(Some(i16::from(ErrorCode::None)), response.error_code);
 
         for response_topic in response.topics.unwrap_or_default() {
@@ -547,10 +562,13 @@ where
         );
     }
 
-    assert_eq!(
-        BTreeMap::new(),
-        fetch(storage, &group_id, &topic, Shape::AllPartitions, Some(true)).await?
-    );
+    for shape in [Shape::AllTopics, Shape::AllPartitions] {
+        assert_eq!(
+            BTreeMap::new(),
+            fetch(storage.clone(), &group_id, &topic, shape, Some(true)).await?,
+            "{shape:?}"
+        );
+    }
 
     Ok(())
 }

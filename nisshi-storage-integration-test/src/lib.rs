@@ -327,6 +327,15 @@ macro_rules! __area_offset {
                     ),
                 ], $config);
 
+                $crate::__file!(offset, offset_fetch_all_topics, [
+                    [not_on_slatedb]
+                    null_topics_returns_every_committed_offset(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    null_topics_of_a_group_without_commits_returns_no_offsets(storage),
+                    [not_on_slatedb]
+                    empty_topics_returns_no_offsets(cluster_id, broker_id, storage),
+                ], $config);
+
                 $crate::__file!(offset, offset_fetch_commit_metadata, [
                     commit_returns_leader_epoch_and_metadata(cluster_id, broker_id, storage),
                     commit_without_epoch_or_metadata_returns_defaults(
@@ -646,6 +655,11 @@ macro_rules! __unless_listed {
     (
         @search offset_commit_v1_timestamp;
         [offset_commit_v1_timestamp $(, $rest:ident)*];
+        $($item:tt)*
+    ) => {};
+    (
+        @search offset_fetch_all_topics;
+        [offset_fetch_all_topics $(, $rest:ident)*];
         $($item:tt)*
     ) => {};
     (
