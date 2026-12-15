@@ -52,6 +52,10 @@ pub enum ConfigError {
     /// `key` has no default, and the map does not set it.
     #[error("Missing required configuration \"{0}\" which has no default value.")]
     Missing(&'static str),
+    /// The values together are ones that Kafka's consumer refuses, such as
+    /// `enable.auto.commit` without a `group.id`. The message says why.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// What a consumer is built from: where it connects, how it secures its connections, and the
@@ -197,6 +201,8 @@ impl Settings {
                 *setting = duration;
             }
         }
+        let reconnect_backoff_set = entries.0.contains_key("reconnect.backoff.ms");
+        let reconnect_backoff_max_set = entries.0.contains_key("reconnect.backoff.max.ms");
         for (key, setting) in [
             ("metadata.max.age.ms", &mut consumer.metadata_max_age),
             ("reconnect.backoff.ms", &mut consumer.reconnect_backoff),
@@ -209,11 +215,28 @@ impl Settings {
                 *setting = duration;
             }
         }
+        // Kafka turns the exponential reconnect backoff off when the configuration sets
+        // `reconnect.backoff.ms` and not `reconnect.backoff.max.ms` ([its post-processing]).
+        //
+        // [its post-processing]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/CommonClientConfigs.java#L245-L254
+        if reconnect_backoff_set && !reconnect_backoff_max_set {
+            warn!(
+                "disabling exponential reconnect backoff because reconnect.backoff.ms is set, but \
+                 reconnect.backoff.max.ms is not"
+            );
+            consumer.reconnect_backoff_max = consumer.reconnect_backoff;
+        }
         if let Some(check) = entries.boolean("check.crcs")? {
             consumer.check_crcs = check;
         }
-        if let Some(rack) = entries.take("client.rack") {
-            consumer.client_rack = rack;
+        // The consumer fetches only from partition leaders, so it refuses a rack, with which a
+        // broker would send it to a follower in the rack.
+        if let Some(rack) = entries.take_nonempty("client.rack") {
+            return Err(invalid(
+                "client.rack",
+                rack,
+                "the client fetches only from partition leaders, and does not support a rack",
+            ));
         }
 
         let client_id = entries
@@ -272,6 +295,21 @@ impl Entries {
 
     fn take_nonempty(&mut self, key: &str) -> Option<String> {
         self.take(key).filter(|value| !value.is_empty())
+    }
+
+    /// Returns the value of a trust or key store setting `key`. A blank value is refused
+    /// rather than read as an absent one: Kafka keeps an explicit PEM setting and fails on one
+    /// without certificates, and an absent trust store would trust the system's certificates
+    /// instead of a private one.
+    fn take_store(&mut self, key: &str) -> Result<Option<String>, ConfigError> {
+        match self.take(key) {
+            Some(value) if value.is_empty() => Err(invalid(
+                key,
+                value,
+                "the value is blank; leave the setting out to use the default",
+            )),
+            value => Ok(value),
+        }
     }
 
     fn boolean(&mut self, key: &str) -> Result<Option<bool>, ConfigError> {
@@ -376,6 +414,18 @@ impl Entries {
                 .split_once("://")
                 .map_or(address, |(_scheme, rest)| rest);
 
+            // An address with credentials would carry them into logs and metric labels, and
+            // the consumer takes its credentials from `sasl.jaas.config` only, so it refuses
+            // one, and leaves the address out of the error.
+            if host_port.contains('@') {
+                return Err(invalid(
+                    KEY,
+                    "[hidden]".into(),
+                    "a bootstrap address must not hold credentials, which the client takes \
+                     from sasl.jaas.config",
+                ));
+            }
+
             let url = host_port
                 .rsplit_once(':')
                 .filter(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
@@ -383,7 +433,7 @@ impl Entries {
                 .filter(|url| url.host().is_some() && url.port().is_some())
                 .ok_or_else(|| ConfigError::InvalidValue {
                     key: KEY.into(),
-                    value: value.clone(),
+                    value: address.into(),
                     reason: format!("Invalid url in {KEY}: {address}"),
                 })?;
             urls.push(url);
@@ -525,12 +575,16 @@ impl Entries {
         };
 
         let jaas = self.take(JAAS).ok_or(ConfigError::Missing(JAAS))?;
-        let option = |name| {
-            jaas_option(&jaas, name).ok_or_else(|| ConfigError::InvalidValue {
-                key: JAAS.into(),
-                value: "[hidden]".into(),
-                reason: format!("the login module has no {name} option"),
-            })
+        let hidden = |reason: String| ConfigError::InvalidValue {
+            key: JAAS.into(),
+            value: "[hidden]".into(),
+            reason,
+        };
+        let mut options = jaas_options(&jaas).map_err(hidden)?;
+        let mut option = |name: &str| {
+            options
+                .remove(name)
+                .ok_or_else(|| hidden(format!("the login module has no {name} option")))
         };
 
         Ok(Sasl::new(
@@ -558,8 +612,8 @@ impl Entries {
             }
         }
 
-        if let Some(pem) = self.truststore()? {
-            options.ca_certificates = certificates("ssl.truststore", &pem)?;
+        if let Some((key, pem)) = self.truststore()? {
+            options.ca_certificates = certificates(key, &pem)?;
         }
 
         if self.take_nonempty("ssl.key.password").is_some() {
@@ -579,14 +633,14 @@ impl Entries {
         })
     }
 
-    /// Returns the PEM text of the trust store: the file at `ssl.truststore.location`, or
-    /// `ssl.truststore.certificates`.
-    fn truststore(&mut self) -> Result<Option<String>, ConfigError> {
+    /// Returns the PEM text of the trust store, with the setting that holds it: the file at
+    /// `ssl.truststore.location`, or `ssl.truststore.certificates`.
+    fn truststore(&mut self) -> Result<Option<(&'static str, String)>, ConfigError> {
         const LOCATION: &str = "ssl.truststore.location";
 
         let store_type = self.take_nonempty("ssl.truststore.type");
-        let location = self.take_nonempty(LOCATION);
-        let certificates = self.take_nonempty("ssl.truststore.certificates");
+        let location = self.take_store(LOCATION)?;
+        let certificates = self.take_store("ssl.truststore.certificates")?;
 
         if location.is_none() && certificates.is_none() {
             return Ok(None);
@@ -599,8 +653,12 @@ impl Entries {
                 location,
                 "set either ssl.truststore.location or ssl.truststore.certificates",
             )),
-            (Some(location), None) => read_store(LOCATION, location).map(Some),
-            (None, certificates) => Ok(certificates),
+            (Some(location), None) => {
+                read_store(LOCATION, location).map(|pem| Some((LOCATION, pem)))
+            }
+            (None, certificates) => {
+                Ok(certificates.map(|pem| ("ssl.truststore.certificates", pem)))
+            }
         }
     }
 
@@ -615,9 +673,9 @@ impl Entries {
         const KEY: &str = "ssl.keystore.key";
 
         let store_type = self.take_nonempty("ssl.keystore.type");
-        let location = self.take_nonempty(LOCATION);
-        let chain = self.take_nonempty(CHAIN);
-        let key = self.take_nonempty(KEY);
+        let location = self.take_store(LOCATION)?;
+        let chain = self.take_store(CHAIN)?;
+        let key = self.take_store(KEY)?;
 
         if location.is_none() && chain.is_none() && key.is_none() {
             return Ok(None);
@@ -664,33 +722,138 @@ fn read_store(key: &str, location: String) -> Result<String, ConfigError> {
     fs::read_to_string(&location).map_err(|error| invalid(key, location, &error.to_string()))
 }
 
-/// Returns the value of the option `name` in a JAAS login module entry, such as
-/// `org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="p";`.
-fn jaas_option(jaas: &str, name: &str) -> Option<String> {
-    let mut rest = jaas;
+/// Returns the options of the first login module entry of a JAAS configuration, such as
+/// `org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="p";`,
+/// as Kafka's [`JaasConfig`] reads it with its `StreamTokenizer`: a module name, a control
+/// flag, then `name=value` options up to a `;`. A value is a word or a quoted string, in which a
+/// backslash escapes the next character, and `//` and `/* */` start comments.
+///
+/// The errors leave out every value, so that none holds a part of a password.
+///
+/// [`JaasConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/security/JaasConfig.java#L52-L122
+fn jaas_options(jaas: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut tokens = JaasTokens {
+        chars: jaas.chars().peekable(),
+    };
 
-    while let Some(position) = rest.find(name) {
-        let preceded_by_space = rest[..position]
-            .chars()
-            .next_back()
-            .is_none_or(char::is_whitespace);
-        let after = rest[position + name.len()..].trim_start();
-
-        if preceded_by_space && let Some(value) = after.strip_prefix('=') {
-            let value = value.trim_start();
-            return match value.strip_prefix('"') {
-                Some(quoted) => quoted.split_once('"').map(|(value, _)| value.to_owned()),
-                None => value
-                    .split(|c: char| c.is_whitespace() || c == ';')
-                    .next()
-                    .map(str::to_owned),
-            };
-        }
-
-        rest = &rest[position + name.len()..];
+    if !matches!(tokens.next()?, Some(JaasToken::Word(_))) {
+        return Err("Login module not specified in JAAS config".into());
     }
 
-    None
+    match tokens.next()? {
+        Some(JaasToken::Word(flag))
+            if ["required", "requisite", "sufficient", "optional"]
+                .iter()
+                .any(|known| flag.eq_ignore_ascii_case(known)) => {}
+        Some(_) => return Err("Invalid login module control flag in JAAS config".into()),
+        None => return Err("Login module control flag not specified in JAAS config".into()),
+    }
+
+    let mut options = BTreeMap::new();
+    loop {
+        let name = match tokens.next()? {
+            Some(JaasToken::Symbol(';')) => return Ok(options),
+            Some(JaasToken::Word(name) | JaasToken::Quoted(name)) => name,
+            Some(JaasToken::Symbol(_)) => return Err("Unexpected symbol in JAAS config".into()),
+            None => return Err("JAAS config entry not terminated by semi-colon".into()),
+        };
+
+        let value = match (tokens.next()?, tokens.next()?) {
+            (
+                Some(JaasToken::Symbol('=')),
+                Some(JaasToken::Word(value) | JaasToken::Quoted(value)),
+            ) => value,
+            // Kafka names the key here. A key can be a part of a password that the parser
+            // split, such as one with an unquoted space, so the error names only a key that
+            // the client reads.
+            _ if matches!(name.as_str(), "username" | "password") => {
+                return Err(format!(
+                    "Value not specified for key '{name}' in JAAS config"
+                ));
+            }
+            _ => return Err("Value not specified for an option in JAAS config".into()),
+        };
+        _ = options.insert(name, value);
+    }
+}
+
+/// A token of a JAAS configuration.
+enum JaasToken {
+    Word(String),
+    Quoted(String),
+    Symbol(char),
+}
+
+/// Reads the tokens of a JAAS configuration, as Kafka's `StreamTokenizer` does.
+struct JaasTokens<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+}
+
+impl JaasTokens<'_> {
+    fn is_word(c: char) -> bool {
+        c.is_alphanumeric() || matches!(c, '-' | '_' | '$' | '.') || !c.is_ascii()
+    }
+
+    /// Returns the next token, `None` at the end, or an error for a comment or a quoted string
+    /// that does not end.
+    fn next(&mut self) -> Result<Option<JaasToken>, String> {
+        loop {
+            match self.chars.peek().copied() {
+                None => return Ok(None),
+                Some(c) if c.is_whitespace() || c.is_control() => _ = self.chars.next(),
+                Some('/') => {
+                    _ = self.chars.next();
+                    match self.chars.peek() {
+                        Some('/') => while self.chars.next().is_some_and(|c| c != '\n') {},
+                        Some('*') => {
+                            _ = self.chars.next();
+                            let mut previous = None;
+                            loop {
+                                match self.chars.next() {
+                                    Some('/') if previous == Some('*') => break,
+                                    Some(c) => previous = Some(c),
+                                    None => {
+                                        return Err("Unterminated comment in JAAS config".into());
+                                    }
+                                }
+                            }
+                        }
+                        _ => return Ok(Some(JaasToken::Symbol('/'))),
+                    }
+                }
+                Some(quote @ ('"' | '\'')) => {
+                    _ = self.chars.next();
+                    let mut value = String::new();
+                    loop {
+                        match self.chars.next() {
+                            Some(c) if c == quote => return Ok(Some(JaasToken::Quoted(value))),
+                            Some('\\') => match self.chars.next() {
+                                Some('n') => value.push('\n'),
+                                Some('t') => value.push('\t'),
+                                Some('r') => value.push('\r'),
+                                Some(escaped) => value.push(escaped),
+                                None => break,
+                            },
+                            Some(c) => value.push(c),
+                            None => break,
+                        }
+                    }
+                    return Err("Unterminated quoted string in JAAS config".into());
+                }
+                Some(c) if Self::is_word(c) => {
+                    let mut word = String::new();
+                    while let Some(c) = self.chars.next_if(|c| Self::is_word(*c)) {
+                        word.push(c);
+                    }
+                    return Ok(Some(JaasToken::Word(word)));
+                }
+                Some(c) => {
+                    _ = self.chars.next();
+                    return Ok(Some(JaasToken::Symbol(c)));
+                }
+            }
+        }
+    }
 }
 
 fn certificates(key: &str, pem: &str) -> Result<Vec<CertificateDer<'static>>, ConfigError> {

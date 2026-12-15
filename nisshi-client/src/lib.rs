@@ -212,6 +212,12 @@ pub enum Error {
     TlsRejected(TlsRejection),
     UnknownApiKey(i16),
     UnknownHost(Url),
+    /// The broker supports no version of the API `api_key` that the client supports, at most
+    /// `max_version` when the request caps it: Kafka's `UnsupportedVersionException`.
+    UnsupportedVersion {
+        api_key: i16,
+        max_version: Option<i16>,
+    },
 }
 
 /// The kind of failure that an I/O error on the connection to the broker is.
@@ -275,7 +281,7 @@ impl Error {
             | Self::Tls(_)
             | Self::TlsRejected(_) => FailureKind::Refused,
             Self::Timeout(_) => FailureKind::TimedOut,
-            Self::ResponseTooLarge { .. } => FailureKind::Other,
+            Self::ResponseTooLarge { .. } | Self::UnsupportedVersion { .. } => FailureKind::Other,
             Self::Io(cause) => io_failure_kind(cause),
             // The pool wraps what its connection manager returned while it opened a connection.
             // Only a failed attempt to reach the broker, or a create timeout, is unreachable:
@@ -422,6 +428,19 @@ impl fmt::Display for Error {
                 "the broker announced a response of {size} bytes, more than the {max} bytes \
                  that the client reads"
             ),
+            Self::UnsupportedVersion {
+                api_key,
+                max_version,
+            } => write!(
+                f,
+                "the broker supports no version of {} (API key {api_key}) that the client \
+                 supports{}",
+                RootMessageMeta::messages()
+                    .requests()
+                    .get(api_key)
+                    .map_or("an API", |meta| meta.name),
+                max_version.map_or_else(String::new, |max| format!(" at {max} or below"))
+            ),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -487,6 +506,23 @@ pub struct Connection {
     in_flight: bool,
 }
 
+impl Connection {
+    /// Returns whether the broker's SASL session of the connection ends soon, so that the
+    /// client opens a new connection, which logs in, rather than send on this one.
+    pub(crate) fn session_expiring(&self) -> bool {
+        self.session_expires
+            .is_some_and(|expires| Instant::now() >= expires)
+    }
+}
+
+/// Returns `broker` for a metric label, without any user name or password that it holds.
+fn broker_label(broker: &Url) -> String {
+    let mut broker = broker.clone();
+    _ = broker.set_username("");
+    _ = broker.set_password(None);
+    broker.to_string()
+}
+
 /// Manager of supported API versions for a broker
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConnectionManager {
@@ -495,6 +531,8 @@ pub struct ConnectionManager {
     security: Security,
     versions: BTreeMap<i16, i16>,
     connect_timeout: Duration,
+    /// How long one attempt to open the TCP connection may take.
+    attempt_timeout: Duration,
     max_idle: Duration,
     request_timeout: Duration,
     max_request_wait: Duration,
@@ -530,9 +568,10 @@ impl managed::Manager for ConnectionManager {
     type Error = Error;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
-        debug!(%self.broker);
+        let label = broker_label(&self.broker);
+        debug!(broker = label);
 
-        let attributes = [KeyValue::new("broker", self.broker.to_string())];
+        let attributes = [KeyValue::new("broker", label)];
         let start = SystemTime::now();
 
         let addr = host_port(self.broker.clone()).await?;
@@ -541,7 +580,7 @@ impl managed::Manager for ConnectionManager {
             .with_max_elapsed_time(Some(self.connect_timeout))
             .build();
         let stream = retry(backoff, || async {
-            Ok(timeout(CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(addr))
+            Ok(timeout(self.attempt_timeout, TcpStream::connect(addr))
                 .await
                 .unwrap_or_else(|_elapsed| Err(io::ErrorKind::TimedOut.into()))
                 .inspect(|_| {
@@ -614,10 +653,7 @@ impl ConnectionManager {
             return Err("idle");
         }
 
-        if obj
-            .session_expires
-            .is_some_and(|expires| Instant::now() >= expires)
-        {
+        if obj.session_expiring() {
             return Err("session expiring");
         }
 
@@ -797,6 +833,7 @@ impl Builder {
             security,
             versions,
             connect_timeout: self.connect_timeout,
+            attempt_timeout: CONNECT_ATTEMPT_TIMEOUT,
             max_idle: self.max_idle,
             request_timeout: self.request_timeout,
             max_request_wait: self.max_request_wait,
@@ -1793,6 +1830,7 @@ mod tests {
             security: Security::default(),
             versions: BTreeMap::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            attempt_timeout: CONNECT_ATTEMPT_TIMEOUT,
             max_idle: DEFAULT_MAX_IDLE,
             request_timeout,
             max_request_wait,

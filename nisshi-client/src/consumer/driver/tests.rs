@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use nisshi_sans_io::{
     MetadataRequest,
     consumer::{
@@ -25,7 +23,10 @@ use nisshi_sans_io::{
 };
 use tokio::{net::TcpListener, time::sleep};
 
-use crate::{Consumer, Security};
+use crate::{
+    Consumer, Security,
+    consumer::{ConfigError, PollStep, RebalanceEvent},
+};
 
 fn settings() -> ConnectionSettings {
     ConnectionSettings {
@@ -65,6 +66,7 @@ fn add(connections: &mut Connections, key: ConnectionKey, in_flight: usize, last
         key,
         Entry {
             connection,
+            backlog: VecDeque::new(),
             in_flight,
             last_used,
         },
@@ -129,6 +131,7 @@ async fn stopped_connection_is_forgotten() {
     };
 
     connections.dispatch(request, now).unwrap();
+    assert!(connections.flush().is_empty());
     let key = key(1);
     while !connections
         .open
@@ -148,11 +151,11 @@ async fn stopped_connection_is_forgotten() {
 async fn failed_requests_back_off() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&attempts);
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let counted = Arc::clone(&accepted);
     _ = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            _ = counted.fetch_add(1, Ordering::SeqCst);
+            counted.lock().unwrap().push(Instant::now());
             drop(stream);
         }
     });
@@ -167,6 +170,309 @@ async fn failed_requests_back_off() {
     consumer.assign([Partition::new("topic", 0)]).unwrap();
 
     sleep(Duration::from_secs(2)).await;
-    let attempts = attempts.load(Ordering::SeqCst);
-    assert!((1..=30).contains(&attempts), "{attempts} attempts in 2s");
+    let accepted = accepted.lock().unwrap().clone();
+    // The driver retries, and waits at least the retry backoff, less its jitter, in between.
+    assert!(
+        (2..=30).contains(&accepted.len()),
+        "{} attempts in 2s",
+        accepted.len()
+    );
+    let shortest = accepted
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .min()
+        .unwrap();
+    assert!(
+        shortest >= Duration::from_millis(40),
+        "attempts {shortest:?} apart"
+    );
+}
+
+/// A consumer can have more requests to send at one instant than a batch, such as a fetch to
+/// each of many partition leaders. The driver takes a batch at a time, so that it serves
+/// cancellation and outcomes in between, and takes the rest at its next step.
+#[test]
+fn driver_takes_at_most_a_batch_of_requests() {
+    let now = std::time::Instant::now();
+    let mut consumer = fetching_from_many_brokers(100, now);
+    assert_eq!(MAX_BATCH, take_requests(&mut consumer, now).len());
+    assert!(!take_requests(&mut consumer, now).is_empty());
+}
+
+/// A refusal concerns the application while the consumer still retries its connection, also
+/// when requests on other connections succeed meanwhile, and ends once the refusal lifetime
+/// passes without another refusal, when the consumer no longer sends to the connection, such
+/// as a former partition leader.
+#[tokio::test]
+async fn refusal_lasts_while_the_consumer_retries_its_connection() {
+    let lifetime = Duration::from_secs(10);
+    let shared = Shared::new(
+        ClassicConsumer::new(ConsumerConfig::new(None)).unwrap(),
+        lifetime,
+    );
+    let refused_at = Instant::now();
+
+    let refused = shared
+        .update(|state| {
+            state.record(
+                &key(1),
+                false,
+                Some(Error::Tls("refused".into())),
+                refused_at,
+            );
+            // A request on another connection succeeds.
+            state.record(&key(2), true, None, refused_at + Duration::from_secs(1));
+            state.retire_refusals(refused_at + Duration::from_secs(1));
+            state.refusal().is_some()
+        })
+        .unwrap();
+    assert!(refused);
+
+    let remaining = shared
+        .update(|state| {
+            state.retire_refusals(refused_at + lifetime);
+            state.refusals.len()
+        })
+        .unwrap();
+    assert_eq!(0, remaining);
+}
+
+/// A driver that its runtime drops before it first runs marks itself stopped, so that no call
+/// waits for it.
+#[test]
+fn driver_dropped_before_it_runs_marks_itself_stopped() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let consumer = runtime
+        .block_on(async { Consumer::new([("bootstrap.servers", "127.0.0.1:1")]) })
+        .unwrap();
+    drop(runtime);
+
+    assert!(consumer.shared.stopped.is_cancelled());
+}
+
+/// A combination of values that the sans-io consumer refuses is a configuration error.
+#[tokio::test]
+async fn auto_commit_without_a_group_is_a_configuration_error() {
+    let refused = Consumer::new([
+        ("bootstrap.servers", "127.0.0.1:1"),
+        ("enable.auto.commit", "true"),
+    ]);
+    assert!(
+        matches!(refused, Err(Error::Config(ConfigError::Invalid(_)))),
+        "{refused:?}"
+    );
+}
+
+/// A caller's iterator runs before the consumer is locked, so it may call the consumer.
+#[tokio::test(flavor = "multi_thread")]
+async fn caller_iterator_may_call_the_consumer() {
+    let consumer = Arc::new(Consumer::new([("bootstrap.servers", "127.0.0.1:1")]).unwrap());
+    let partition = Partition::new("topic", 0);
+    consumer.assign([partition.clone()]).unwrap();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let calling = Arc::clone(&consumer);
+    _ = std::thread::spawn(move || {
+        let reading = Arc::clone(&calling);
+        let partitions = [partition].into_iter().inspect(move |_| {
+            _ = reading.paused();
+        });
+        _ = sender.send(calling.pause(partitions).map_err(|error| error.to_string()));
+    });
+
+    let paused = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("pause deadlocked on the caller's iterator");
+    assert_eq!(Ok(()), paused);
+}
+
+/// A completion names its event, so a second completion of an event that has ended does not
+/// complete the next one, which no listener has heard of.
+#[tokio::test]
+async fn completion_of_an_ended_rebalance_event_changes_nothing() {
+    let consumer = Consumer::new([("bootstrap.servers", "127.0.0.1:1")]).unwrap();
+    let partitions = BTreeSet::from([Partition::new("topic", 0)]);
+    consumer
+        .shared
+        .update(|state| {
+            for (id, event) in [
+                ConsumerEvent::PartitionsAssigned {
+                    added: partitions.clone(),
+                    assignment: partitions.clone(),
+                },
+                ConsumerEvent::PartitionsRevoked(partitions.clone()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                state.rebalance.push_back(Queued {
+                    id: u64::try_from(id).unwrap(),
+                    event,
+                    listener: None,
+                });
+            }
+        })
+        .unwrap();
+
+    let PollStep::Rebalance(first) = consumer.try_poll().unwrap() else {
+        panic!("expected a rebalance");
+    };
+    let PollStep::Rebalance(again) = consumer.try_poll().unwrap() else {
+        panic!("expected a rebalance");
+    };
+    assert!(consumer.complete_rebalance(&first).unwrap());
+    assert!(!consumer.complete_rebalance(&again).unwrap());
+
+    let PollStep::Rebalance(next) = consumer.try_poll().unwrap() else {
+        panic!("expected a rebalance");
+    };
+    assert_eq!(&RebalanceEvent::Revoked(partitions), next.event());
+}
+
+/// With a request timeout and a retry backoff of zero, the driver still yields between its
+/// batches, so that it stops when it is cancelled, also on a runtime of one thread.
+#[test]
+fn driver_with_zero_timeouts_stops_when_cancelled() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    _ = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stopped = runtime.block_on(async {
+            let mut config = ConsumerConfig::new(None);
+            config.member.request_timeout = Duration::ZERO;
+            config.member.retry_backoff = Duration::ZERO;
+            config.member.retry_backoff_max = Duration::ZERO;
+            let mut consumer = ClassicConsumer::new(config).unwrap();
+            consumer
+                .assign([Partition::new("topic", 0)], std::time::Instant::now())
+                .unwrap();
+            let shared = Arc::new(Shared::new(consumer, Duration::from_secs(1)));
+            let cancel = CancellationToken::new();
+            let driver = tokio::spawn(run(
+                StoppedGuard(Arc::clone(&shared)),
+                settings(),
+                cancel.clone(),
+            ));
+
+            sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(5), driver).await
+        });
+        _ = sender.send(stopped.is_ok());
+    });
+
+    assert_eq!(
+        Ok(true),
+        receiver.recv_timeout(Duration::from_secs(10)),
+        "the driver did not stop"
+    );
+}
+
+/// A burst of requests to one connection, more than its queue holds, waits in the
+/// connection's backlog rather than fail as a disconnection, which would make the consumer
+/// forget its coordinator or back off from a broker.
+#[tokio::test]
+async fn burst_of_requests_waits_in_the_backlog() {
+    let (sender, _receiver) = mpsc::channel(OUTCOME_CAPACITY);
+    let mut connections = connections(sender);
+    let now = Instant::now();
+
+    // Forty consumers each ask a bootstrap broker for metadata, so forty requests go to one
+    // connection, whose queue holds 32.
+    for _ in 0..40 {
+        let mut consumer = ClassicConsumer::new(ConsumerConfig::new(None)).unwrap();
+        consumer
+            .assign([Partition::new("topic", 0)], now.into_std())
+            .unwrap();
+        for request in take_requests(&mut consumer, now.into_std()) {
+            assert!(connections.dispatch(request, now).is_ok());
+        }
+    }
+
+    assert!(connections.flush().is_empty());
+    assert!(
+        connections
+            .open
+            .values()
+            .any(|entry| !entry.backlog.is_empty())
+    );
+}
+
+/// Returns a consumer without a group that has `brokers` partitions, each led by a broker of
+/// its own and positioned, so that it fetches from each broker at once.
+fn fetching_from_many_brokers(brokers: i32, now: std::time::Instant) -> ClassicConsumer {
+    use nisshi_sans_io::{
+        MetadataResponse,
+        metadata_response::{
+            MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
+        },
+    };
+
+    let mut consumer = ClassicConsumer::new(ConsumerConfig::new(None)).unwrap();
+    let partitions = (0..brokers)
+        .map(|index| Partition::new("topic", index))
+        .collect::<Vec<_>>();
+    consumer.assign(partitions.clone(), now).unwrap();
+
+    let request = consumer.next_request(now).unwrap();
+    let metadata = MetadataResponse::default()
+        .brokers(Some(
+            (0..brokers)
+                .map(|node_id| {
+                    MetadataResponseBroker::default()
+                        .node_id(node_id)
+                        .host("127.0.0.1".into())
+                        .port(1)
+                })
+                .collect(),
+        ))
+        .topics(Some(vec![
+            MetadataResponseTopic::default()
+                .name(Some("topic".into()))
+                .partitions(Some(
+                    (0..brokers)
+                        .map(|index| {
+                            MetadataResponsePartition::default()
+                                .partition_index(index)
+                                .leader_id(index)
+                        })
+                        .collect(),
+                )),
+        ]));
+    consumer.on_response(request.id, Ok(metadata.into()), now);
+    for partition in &partitions {
+        consumer.seek(partition, 0).unwrap();
+    }
+    consumer
+}
+
+/// A poll delivers a rebalance event, and polls the consumer, before it raises a refused
+/// connection, so that it keeps the member in its group, as Kafka's poll heartbeats first.
+#[tokio::test]
+async fn rebalance_comes_before_a_refusal() {
+    let consumer = Consumer::new([("bootstrap.servers", "127.0.0.1:1")]).unwrap();
+    let partitions = BTreeSet::from([Partition::new("topic", 0)]);
+    consumer
+        .shared
+        .update(|state| {
+            state.record(
+                &key(1),
+                false,
+                Some(Error::Tls("refused".into())),
+                Instant::now(),
+            );
+            state.rebalance.push_back(Queued {
+                id: 0,
+                event: ConsumerEvent::PartitionsRevoked(partitions.clone()),
+                listener: None,
+            });
+        })
+        .unwrap();
+
+    assert!(matches!(consumer.try_poll(), Ok(PollStep::Rebalance(_))));
 }

@@ -55,6 +55,8 @@ enum Behaviour {
     Hang,
     /// Answers whatever arrives first with bytes that are not TLS, and closes the connection.
     NotTls,
+    /// Answers ApiVersions with `UNSUPPORTED_VERSION`.
+    ApiVersionsError,
 }
 
 /// A broker on a local port that answers ApiVersions, and then behaves as its [`Behaviour`].
@@ -125,7 +127,14 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
             panic!("not a request: {frame:?}");
         };
 
-        let body: Body = if api_key == ApiVersionsRequest::KEY {
+        let body: Body = if api_key == ApiVersionsRequest::KEY
+            && matches!(behaviour, Behaviour::ApiVersionsError)
+        {
+            ApiVersionsResponse::default()
+                .error_code(ErrorCode::UnsupportedVersion.into())
+                .api_keys(Some(Vec::new()))
+                .into()
+        } else if api_key == ApiVersionsRequest::KEY {
             ApiVersionsResponse::default()
                 .error_code(0)
                 .api_keys(Some(vec![
@@ -138,16 +147,18 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
         } else {
             versions.send(api_version).unwrap();
             match behaviour {
-                Behaviour::Answer | Behaviour::CloseFirst | Behaviour::Hang | Behaviour::NotTls => {
-                    MetadataResponse::default()
-                        .throttle_time_ms(Some(0))
-                        .brokers(Some(Vec::new()))
-                        .cluster_id(Some("cluster".into()))
-                        .controller_id(Some(-1))
-                        .topics(Some(Vec::new()))
-                        .cluster_authorized_operations(Some(-2147483648))
-                        .into()
-                }
+                Behaviour::Answer
+                | Behaviour::CloseFirst
+                | Behaviour::Hang
+                | Behaviour::NotTls
+                | Behaviour::ApiVersionsError => MetadataResponse::default()
+                    .throttle_time_ms(Some(0))
+                    .brokers(Some(Vec::new()))
+                    .cluster_id(Some("cluster".into()))
+                    .controller_id(Some(-1))
+                    .topics(Some(Vec::new()))
+                    .cluster_authorized_operations(Some(-2147483648))
+                    .into(),
                 Behaviour::Silent => {
                     std::future::pending::<()>().await;
                     return;
@@ -317,9 +328,111 @@ async fn request_without_a_common_version_fails_and_keeps_the_connection() {
         Err(RequestFailure::Disconnected),
         outcomes[0].response.clone().map(|_| ())
     );
+    // The application hears of it, as Kafka raises `UnsupportedVersionException`.
+    assert_matches!(
+        outcomes[0].failure,
+        Some(Error::UnsupportedVersion {
+            api_key: ApiVersionsRequest::KEY,
+            max_version: None,
+        })
+    );
     assert!(outcomes[1].response.is_ok());
     assert_eq!(Some(BROKER_METADATA_MAX), broker.versions.recv().await);
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
+/// A request whose deadline passed while it waited behind another is not sent, and the
+/// connection stays open.
+#[tokio::test]
+async fn request_that_expired_in_the_queue_is_not_sent() {
+    let mut broker = fake_broker(Behaviour::Answer).await;
+
+    let outcomes = outcomes(
+        broker.port,
+        1024 * 1024,
+        vec![
+            job(1, None, Duration::from_secs(5)),
+            job(2, None, Duration::ZERO),
+            job(3, None, Duration::from_secs(5)),
+        ],
+    )
+    .await;
+
+    assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    assert_eq!(
+        Err(RequestFailure::TimedOut),
+        outcomes[1].response.clone().map(|_| ())
+    );
+    assert!(outcomes[2].response.is_ok(), "{outcomes:?}");
+    assert!(broker.versions.recv().await.is_some());
+    assert!(broker.versions.recv().await.is_some());
+    assert!(broker.versions.try_recv().is_err());
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
+/// A broker that answers ApiVersions with an error fails the setup, and the connection tries
+/// the next bootstrap broker.
+#[tokio::test]
+async fn api_versions_error_fails_the_setup() {
+    let refusing = fake_broker(Behaviour::ApiVersionsError).await;
+    let broker = fake_broker(Behaviour::Answer).await;
+    let settings = ConnectionSettings {
+        bootstrap: vec![url(refusing.port), url(broker.port)],
+        ..settings(1024 * 1024)
+    };
+
+    let outcomes = outcomes_on(
+        ConnectionKey::Bootstrap,
+        &settings,
+        vec![job(1, None, Duration::from_secs(5))],
+    )
+    .await;
+    assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
+/// A bootstrap broker that answers ApiVersions, and then closes the connection at every
+/// request, does not keep the connection: the next attempt tries the next broker.
+#[tokio::test]
+async fn bootstrap_fails_over_after_a_failed_request() {
+    let closing = fake_broker(Behaviour::Close).await;
+    let broker = fake_broker(Behaviour::Answer).await;
+    let settings = ConnectionSettings {
+        bootstrap: vec![url(closing.port), url(broker.port)],
+        ..settings(1024 * 1024)
+    };
+
+    let outcomes = outcomes_on(
+        ConnectionKey::Bootstrap,
+        &settings,
+        vec![
+            job(1, None, Duration::from_secs(5)),
+            job(2, None, Duration::from_secs(5)),
+        ],
+    )
+    .await;
+    assert!(outcomes[0].response.is_err(), "{outcomes:?}");
+    assert!(outcomes[1].response.is_ok(), "{outcomes:?}");
+}
+
+/// When every bootstrap broker fails, a refused TLS handshake on one of them reaches the
+/// application, also when a later broker fails another way.
+#[tokio::test]
+async fn refusal_of_an_earlier_bootstrap_broker_is_surfaced() {
+    let refusing = fake_broker(Behaviour::NotTls).await;
+    let settings = ConnectionSettings {
+        bootstrap: vec![url(refusing.port), url(dead_port().await)],
+        security: Security::default().tls(Tls::new(TlsOptions::default()).unwrap()),
+        ..settings(1024 * 1024)
+    };
+
+    let outcomes = outcomes_on(
+        ConnectionKey::Bootstrap,
+        &settings,
+        vec![job(1, None, Duration::from_secs(5))],
+    )
+    .await;
+    assert_matches!(outcomes[0].failure, Some(Error::Tls(_)));
 }
 
 #[tokio::test]
@@ -558,6 +671,11 @@ fn setup_budget_doubles_with_each_failure_up_to_the_maximum() {
         })
         .collect::<Vec<_>>();
     assert_eq!(vec![10, 20, 30, 30], budgets);
+
+    // A maximum below the initial budget caps it too, as Kafka's `ExponentialBackoff` does.
+    worker.setup_timeout_max = Duration::from_secs(1);
+    worker.setup_failures = 0;
+    assert_eq!(Duration::from_secs(1), worker.setup_budget());
 }
 
 /// A connection whose task stops, as a panic or an abort stops it, reports each of its
@@ -621,4 +739,42 @@ async fn response_before_the_login_is_capped_small() {
             ..
         })
     );
+}
+
+/// The worker opens a new connection, which logs in again, rather than send on one whose SASL
+/// session ends, as the pool discards such a connection.
+#[tokio::test]
+async fn expiring_session_reconnects() {
+    let broker = fake_broker(Behaviour::Answer).await;
+    let mut worker = Worker {
+        targets: vec![url(broker.port)],
+        client_id: "test".into(),
+        security: Security::default(),
+        max_response_bytes: 1024 * 1024,
+        setup_timeout: Duration::from_secs(5),
+        setup_timeout_max: Duration::from_secs(5),
+        setup_failures: 0,
+        session: None,
+        next_target: 0,
+    };
+
+    assert!(
+        worker
+            .exchange(job(1, None, Duration::from_secs(5)).body, None)
+            .await
+            .is_ok()
+    );
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+
+    if let Some(session) = worker.session.as_mut() {
+        session.connection.session_expires =
+            std::time::Instant::now().checked_sub(Duration::from_secs(1));
+    }
+    assert!(
+        worker
+            .exchange(job(2, None, Duration::from_secs(5)).body, None)
+            .await
+            .is_ok()
+    );
+    assert_eq!(2, broker.connections.load(Ordering::SeqCst));
 }

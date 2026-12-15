@@ -34,7 +34,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use super::connection::{ConnectionKey, ConnectionSettings, Job, NodeConnection, Outcome};
+use super::{
+    RebalanceListener,
+    connection::{ConnectionKey, ConnectionSettings, Job, NodeConnection, Outcome},
+};
 use crate::Error;
 
 /// The outcomes that wait for the driver. Each connection waits for room before it reports
@@ -45,6 +48,12 @@ const OUTCOME_CAPACITY: usize = 64;
 /// of brokers, so the driver closes the least recently used idle connection to open another,
 /// and fails a request when every connection is busy.
 const MAX_CONNECTIONS: usize = 128;
+
+/// The most requests that the driver takes from the consumer in one step. With a request
+/// timeout and a retry backoff of zero, the consumer can raise requests at one instant without
+/// end, so the driver takes a batch, sends it, and then serves cancellation, outcomes and
+/// timers before it takes the next.
+const MAX_BATCH: usize = 64;
 
 /// The shortest time that the driver sleeps for. A deadline that the consumer reports at or
 /// before the time of its last step would otherwise make the driver spin.
@@ -65,6 +74,25 @@ pub(super) struct Shared {
     pub(super) stopped: CancellationToken,
 }
 
+/// A rebalance event that the application has not completed, with its id and the listener
+/// that hears of it.
+#[derive(Debug)]
+pub(super) struct Queued {
+    pub(super) id: u64,
+    pub(super) event: ConsumerEvent,
+    pub(super) listener: Option<Listener>,
+}
+
+/// A rebalance listener, shared between the consumer and its queued events.
+#[derive(Clone)]
+pub(super) struct Listener(pub(super) Arc<dyn RebalanceListener>);
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
+}
+
 /// The consumer, and the outcomes and events that the application waits for.
 #[derive(Debug)]
 pub(super) struct State {
@@ -74,14 +102,25 @@ pub(super) struct State {
     /// The rebalance events that the application has not completed yet. The first stays at the
     /// front until the application completes it, so that a listener that the application
     /// drops runs again.
-    pub(super) rebalance: VecDeque<ConsumerEvent>,
+    pub(super) rebalance: VecDeque<Queued>,
+    /// The id of the next rebalance event.
+    next_rebalance: u64,
+    /// The listener of the subscription, which each rebalance event takes when the consumer
+    /// raises it, as Kafka calls the listener that is installed when the rebalance happens.
+    pub(super) listener: Option<Listener>,
     /// The requests that the driver queued on a connection, and whose outcome has not come
     /// back. The driver adds each request that it queues, and subtracts each outcome.
     pub(super) in_flight: usize,
-    /// The refused TLS handshake or login of each connection, until a request on the
-    /// connection succeeds. Calls of the application fail with it, as Kafka's
-    /// `maybeThrowAuthFailure` throws.
-    refusals: BTreeMap<ConnectionKey, Error>,
+    /// The refused TLS handshake or login of each connection, with when it was last refused.
+    /// Calls of the application fail with it, as Kafka's `maybeThrowAuthFailure` throws, until
+    /// a request on the connection succeeds, or `refusal_lifetime` passes without another
+    /// refusal, because the consumer no longer sends to the connection.
+    refusals: BTreeMap<ConnectionKey, (Error, Instant)>,
+    /// How long a refusal concerns the application without another refusal of its connection:
+    /// longer than the consumer waits between two attempts at a connection that it still sends
+    /// to, its longest backoff and setup budget, so a refusal of a broker that the consumer
+    /// still wants stays, and one of a former partition leader ends.
+    refusal_lifetime: Duration,
     /// A failure that the next poll raises once.
     pub(super) deferred: Option<Error>,
     /// Why the driver stopped, when it stopped on its own.
@@ -107,14 +146,19 @@ impl State {
         _ = self.lookups.insert(handle, sender);
     }
 
-    /// Returns the refusal of a connection, when one refused its TLS handshake or login.
+    /// Returns the refusal of a connection, when one refused its TLS handshake or login within
+    /// the refusal lifetime.
     pub(super) fn refusal(&self) -> Option<Error> {
-        self.refusals.values().next().cloned()
+        let now = Instant::now();
+        self.refusals
+            .values()
+            .find(|(_, refused_at)| now.duration_since(*refused_at) < self.refusal_lifetime)
+            .map(|(error, _)| error.clone())
     }
 
     /// Passes each event of the consumer on: the outcome of a commit or a lookup to whoever
     /// waits for it, and a rebalance event to the queue of the application.
-    fn route_events(&mut self) {
+    pub(super) fn route_events(&mut self) {
         while let Some(event) = self.consumer.next_event() {
             match event {
                 ConsumerEvent::CommitCompleted { handle, result, .. } => {
@@ -137,18 +181,50 @@ impl State {
                         _ = sender.send(result.map_err(Error::from));
                     }
                 }
-                event => self.rebalance.push_back(event),
+                event => {
+                    let id = self.next_rebalance;
+                    self.next_rebalance = self.next_rebalance.wrapping_add(1);
+                    self.rebalance.push_back(Queued {
+                        id,
+                        event,
+                        listener: self.listener.clone(),
+                    });
+                }
             }
         }
     }
 
-    fn record(&mut self, key: &ConnectionKey, succeeded: bool, failure: Option<Error>) {
+    fn record(
+        &mut self,
+        key: &ConnectionKey,
+        succeeded: bool,
+        failure: Option<Error>,
+        now: Instant,
+    ) {
         match failure {
-            Some(error @ Error::ResponseTooLarge { .. }) => self.deferred = Some(error),
-            Some(error) => _ = self.refusals.insert(key.clone(), error),
+            Some(error @ (Error::ResponseTooLarge { .. } | Error::UnsupportedVersion { .. })) => {
+                self.deferred = Some(error)
+            }
+            Some(error) => _ = self.refusals.insert(key.clone(), (error, now)),
             None if succeeded => _ = self.refusals.remove(key),
             None => {}
         }
+    }
+
+    /// Forgets each refusal older than the refusal lifetime: the consumer no longer sends to
+    /// its connection, such as a former partition leader.
+    fn retire_refusals(&mut self, now: Instant) {
+        let lifetime = self.refusal_lifetime;
+        self.refusals.retain(|key, (_, refused_at)| {
+            let kept = now.duration_since(*refused_at) < lifetime;
+            if !kept {
+                debug!(
+                    ?key,
+                    "forgetting the refusal of a connection that the consumer no longer uses"
+                );
+            }
+            kept
+        });
     }
 }
 
@@ -204,15 +280,18 @@ impl Changes {
 }
 
 impl Shared {
-    pub(super) fn new(consumer: ClassicConsumer) -> Self {
+    pub(super) fn new(consumer: ClassicConsumer, refusal_lifetime: Duration) -> Self {
         Self {
             state: Mutex::new(State {
                 consumer,
                 commits: BTreeMap::new(),
                 lookups: BTreeMap::new(),
                 rebalance: VecDeque::new(),
+                next_rebalance: 0,
+                listener: None,
                 in_flight: 0,
                 refusals: BTreeMap::new(),
+                refusal_lifetime,
                 deferred: None,
                 stop_reason: None,
             }),
@@ -249,8 +328,9 @@ impl Shared {
 }
 
 /// Marks the driver as stopped when the driver's task ends, also when it panics or is
-/// aborted, so that no caller waits for it.
-struct StoppedGuard(Arc<Shared>);
+/// aborted, or when its runtime drops it before it first runs, so that no caller waits for it.
+/// The consumer makes it before it spawns the driver, and moves it into the driver's future.
+pub(super) struct StoppedGuard(pub(super) Arc<Shared>);
 
 impl Drop for StoppedGuard {
     fn drop(&mut self) {
@@ -274,13 +354,37 @@ struct Connections {
 
 struct Entry {
     connection: NodeConnection<RequestId>,
+    /// The requests that the connection's queue had no room for, in order. The driver moves
+    /// them to the queue as the connection reports outcomes. The consumer bounds them, because
+    /// it has a bounded number of requests that wait for an outcome.
+    backlog: VecDeque<Job<RequestId>>,
     in_flight: usize,
     last_used: Instant,
 }
 
+impl Entry {
+    /// Moves the requests of the backlog to the connection's queue while it has room. Returns
+    /// the id of each request whose connection has stopped.
+    fn flush(&mut self) -> Vec<RequestId> {
+        let mut stopped = Vec::new();
+        while let Some(job) = self.backlog.pop_front() {
+            match self.connection.try_send(job).map_err(|error| *error) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(job)) => {
+                    self.backlog.push_front(job);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(job)) => stopped.push(job.id),
+            }
+        }
+        self.in_flight = self.in_flight.saturating_sub(stopped.len());
+        stopped
+    }
+}
+
 impl Connections {
-    /// Queues `request` on its connection, and opens the connection first when it isn't open.
-    /// Returns the request's id when no connection can take it.
+    /// Adds `request` to the backlog of its connection, and opens the connection first when it
+    /// isn't open. Returns the request's id when no connection can take it.
     fn dispatch(&mut self, request: OutboundRequest, now: Instant) -> Result<(), RequestId> {
         let id = request.id;
         let Some(key) = ConnectionKey::of(&request.destination) else {
@@ -295,6 +399,7 @@ impl Connections {
 
         let entry = self.open.entry(key.clone()).or_insert_with(|| Entry {
             connection: NodeConnection::spawn(key, &self.settings, self.outcomes.clone()),
+            backlog: VecDeque::new(),
             in_flight: 0,
             last_used: now,
         });
@@ -306,10 +411,17 @@ impl Connections {
             max_version: request.max_version,
         };
 
-        entry.connection.try_send(job).map(|()| {
-            entry.in_flight += 1;
-            entry.last_used = now;
-        })
+        // The driver moves the job to the connection's queue when it flushes the backlogs.
+        entry.in_flight += 1;
+        entry.last_used = now;
+        entry.backlog.push_back(job);
+        Ok(())
+    }
+
+    /// Moves the backlog of each connection to its queue while it has room. Returns the id of
+    /// each request whose connection has stopped.
+    fn flush(&mut self) -> Vec<RequestId> {
+        self.open.values_mut().flat_map(Entry::flush).collect()
     }
 
     /// Closes the least recently used idle connection when the consumer has the most
@@ -349,11 +461,12 @@ impl Connections {
 /// Returns an error when the driver stops before `cancel`, which only a poisoned mutex does:
 /// a panic of a call that held it.
 pub(super) async fn run(
-    shared: Arc<Shared>,
+    stopped_guard: StoppedGuard,
     settings: ConnectionSettings,
     cancel: CancellationToken,
 ) -> Result<(), Error> {
-    let _stopped = StoppedGuard(Arc::clone(&shared));
+    let shared = Arc::clone(&stopped_guard.0);
+    let _stopped = stopped_guard;
     let (outcome_sender, mut outcomes) = mpsc::channel(OUTCOME_CAPACITY);
     let mut connections = Connections {
         settings,
@@ -365,27 +478,30 @@ pub(super) async fn run(
         let now = Instant::now();
         connections.reap();
 
+        // The driver counts the requests in flight under the lock that takes them from the
+        // consumer, so that `close` never sees a closed consumer with a request that the driver
+        // has taken and not yet counted, such as the member's LeaveGroup request.
         let step = shared.update(|state| {
-            let requests = std::iter::from_fn(|| state.consumer.next_request(now.into_std()))
-                .collect::<Vec<_>>();
+            let requests = take_requests(&mut state.consumer, now.into_std());
+            state.in_flight += requests.len();
             (requests, state.consumer.next_deadline())
         });
         let (requests, deadline) = match step {
             Ok(step) => step,
             Err(error) => break Err(error),
         };
+        let full_batch = requests.len() == MAX_BATCH;
 
-        let mut dispatched = 0;
         let mut refused = BTreeSet::new();
         for request in requests {
-            match connections.dispatch(request, now) {
-                Ok(()) => dispatched += 1,
-                Err(id) => _ = refused.insert(id),
+            if let Err(id) = connections.dispatch(request, now) {
+                _ = refused.insert(id);
             }
         }
+        refused.extend(connections.flush());
 
         if let Err(error) = shared.update(|state| {
-            state.in_flight += dispatched;
+            state.in_flight = state.in_flight.saturating_sub(refused.len());
             for id in &refused {
                 state
                     .consumer
@@ -395,9 +511,36 @@ pub(super) async fn run(
             break Err(error);
         }
 
-        if !refused.is_empty() {
+        // More requests wait: the driver takes the next batch at once, after it serves
+        // cancellation and the outcomes that have arrived. A refusal changed the consumer,
+        // which then backs off, so the driver waits for its next deadline instead.
+        let deadline = if refused.is_empty() {
+            deadline
+        } else {
             shared.changes.notify();
-            continue;
+            match shared.update(|state| state.consumer.next_deadline()) {
+                Ok(deadline) => deadline,
+                Err(error) => break Err(error),
+            }
+        };
+
+        if full_batch {
+            shared.changes.notify();
+            tokio::task::yield_now().await;
+            if cancel.is_cancelled() {
+                break Ok(());
+            }
+            let mut failed = None;
+            while let Ok(outcome) = outcomes.try_recv() {
+                if let Err(error) = apply(&shared, &mut connections, outcome) {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            match failed {
+                Some(error) => break Err(error),
+                None => continue,
+            }
         }
 
         let wake_at = deadline
@@ -410,18 +553,9 @@ pub(super) async fn run(
             () = cancel.cancelled() => break Ok(()),
 
             Some(outcome) = outcomes.recv() => {
-                connections.completed(&outcome.key);
-                let applied = shared.update(|state| {
-                    state.in_flight = state.in_flight.saturating_sub(1);
-                    state.record(&outcome.key, outcome.response.is_ok(), outcome.failure);
-                    state
-                        .consumer
-                        .on_response(outcome.id, outcome.response, Instant::now().into_std());
-                });
-                if let Err(error) = applied {
+                if let Err(error) = apply(&shared, &mut connections, outcome) {
                     break Err(error);
                 }
-                shared.changes.notify();
             }
 
             () = shared.driver_wake.notified() => {}
@@ -441,6 +575,35 @@ pub(super) async fn run(
             Err(error)
         }
     }
+}
+
+/// Returns the requests that `consumer` has to send at `now`, at most [`MAX_BATCH`].
+fn take_requests(consumer: &mut ClassicConsumer, now: std::time::Instant) -> Vec<OutboundRequest> {
+    std::iter::from_fn(|| consumer.next_request(now))
+        .take(MAX_BATCH)
+        .collect()
+}
+
+/// Passes `outcome` back to the consumer, and wakes the waiting calls of the application.
+fn apply(
+    shared: &Shared,
+    connections: &mut Connections,
+    outcome: Outcome<RequestId>,
+) -> Result<(), Error> {
+    let now = Instant::now();
+    connections.completed(&outcome.key);
+    let succeeded = outcome.response.is_ok();
+
+    shared.update(|state| {
+        state.in_flight = state.in_flight.saturating_sub(1);
+        state.record(&outcome.key, succeeded, outcome.failure, now);
+        state.retire_refusals(now);
+        state
+            .consumer
+            .on_response(outcome.id, outcome.response, now.into_std());
+    })?;
+    shared.changes.notify();
+    Ok(())
 }
 
 /// Returns `duration` after `now`, or a year after `now` when that is later than an `Instant`

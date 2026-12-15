@@ -34,12 +34,47 @@ fn invalid_key(entries: &[(&str, &str)]) -> String {
     }
 }
 
+/// The defaults of a consumer without these settings are those of Kafka 3.9.1's
+/// `ConsumerConfig` and `CommonClientConfigs`, written out here rather than taken from the
+/// parser's own defaults.
 #[test]
 fn defaults_are_kafkas() -> Result<(), ConfigError> {
     let settings = parse(&[("group.id", "g")])?;
-    let expected = ConsumerConfig::new(Some("g".into()));
+    let consumer = &settings.consumer;
+    let member = &consumer.member;
+    let ms = Duration::from_millis;
 
-    assert_eq!(expected, settings.consumer);
+    assert_eq!(1, consumer.fetch_min_bytes);
+    assert_eq!(52_428_800, consumer.fetch_max_bytes);
+    assert_eq!(ms(500), consumer.fetch_max_wait);
+    assert_eq!(1_048_576, consumer.max_partition_fetch_bytes);
+    assert_eq!(500, consumer.max_poll_records);
+    assert_eq!(
+        Some(OffsetResetStrategy::Latest),
+        consumer.auto_offset_reset
+    );
+    assert!(consumer.enable_auto_commit);
+    assert_eq!(ms(5_000), consumer.auto_commit_interval);
+    assert_eq!(IsolationLevel::ReadUncommitted, consumer.isolation_level);
+    assert!(consumer.check_crcs);
+    assert_eq!(ms(60_000), consumer.default_api_timeout);
+    assert_eq!(ms(300_000), consumer.metadata_max_age);
+    assert_eq!(ms(50), consumer.reconnect_backoff);
+    assert_eq!(ms(1_000), consumer.reconnect_backoff_max);
+    assert_eq!(ms(45_000), member.session_timeout);
+    assert_eq!(ms(3_000), member.heartbeat_interval);
+    assert_eq!(ms(300_000), member.max_poll_interval);
+    assert_eq!(ms(30_000), member.request_timeout);
+    assert_eq!(ms(100), member.retry_backoff);
+    assert_eq!(ms(1_000), member.retry_backoff_max);
+    assert_eq!(
+        vec![Assignor::Range, Assignor::CooperativeSticky],
+        member.assignors
+    );
+    assert!(member.allow_auto_create_topics);
+    assert_eq!(None, member.group_instance_id);
+    assert_eq!(ms(10_000), settings.setup_timeout);
+    assert_eq!(ms(30_000), settings.setup_timeout_max);
     assert_eq!(
         vec![Url::parse("tcp://localhost:9092").map_err(|_| ConfigError::Missing("url"))?],
         settings.bootstrap
@@ -117,7 +152,6 @@ fn each_setting_reaches_the_consumer() -> Result<(), ConfigError> {
         ),
         ("allow.auto.create.topics", "false"),
         ("check.crcs", "false"),
-        ("client.rack", "rack-1"),
         ("socket.connection.setup.timeout.ms", "120"),
         ("socket.connection.setup.timeout.max.ms", "130"),
     ])?;
@@ -157,7 +191,6 @@ fn each_setting_reaches_the_consumer() -> Result<(), ConfigError> {
     );
     assert!(!member.allow_auto_create_topics);
     assert!(!consumer.check_crcs);
-    assert_eq!("rack-1", consumer.client_rack);
     assert_eq!(ms(120), settings.setup_timeout);
     assert_eq!(ms(130), settings.setup_timeout_max);
     Ok(())
@@ -316,12 +349,126 @@ fn sasl_takes_its_credentials_from_the_jaas_config() -> Result<(), ConfigError> 
     Ok(())
 }
 
+fn option(jaas: &str, name: &str) -> Option<String> {
+    jaas_options(jaas).ok()?.remove(name)
+}
+
+/// The JAAS options are read as Kafka's `StreamTokenizer` reads them: quoted and bare values,
+/// a value that holds the name of another option, in either order, escapes and comments.
 #[test]
-fn jaas_option_reads_quoted_and_bare_values() {
+fn jaas_options_read_whole_tokens() {
     let jaas = "PlainLoginModule required myusername=\"x\" username = bob password=\"p w\";";
-    assert_eq!(Some("bob".to_owned()), jaas_option(jaas, "username"));
-    assert_eq!(Some("p w".to_owned()), jaas_option(jaas, "password"));
-    assert_eq!(None, jaas_option(jaas, "token"));
+    assert_eq!(Some("bob".to_owned()), option(jaas, "username"));
+    assert_eq!(Some("p w".to_owned()), option(jaas, "password"));
+    assert_eq!(None, option(jaas, "token"));
+
+    for jaas in [
+        "M required password=\"x username=eve\" username=\"alice\";",
+        "M required username=\"alice\" password=\"x username=eve\";",
+    ] {
+        assert_eq!(Some("alice".to_owned()), option(jaas, "username"), "{jaas}");
+        assert_eq!(
+            Some("x username=eve".to_owned()),
+            option(jaas, "password"),
+            "{jaas}"
+        );
+    }
+
+    let escaped = r#"M required username="a" password="p\"q\\r";"#;
+    assert_eq!(Some(r#"p"q\r"#.to_owned()), option(escaped, "password"));
+
+    let commented = "M /* a comment */ required // to the end of the line\n username=\"a\";";
+    assert_eq!(Some("a".to_owned()), option(commented, "username"));
+}
+
+/// A JAAS configuration that Kafka refuses is refused, and the error holds no value of it.
+#[test]
+fn malformed_jaas_config_is_refused_without_its_values() {
+    for jaas in [
+        "",
+        "M",
+        "M sometimes username=\"a\";",
+        "M required username=\"a\"",
+        "M required username;",
+        "M required password=\"never closed;",
+        "M required username=\"a\" password=\"pa\"never\"word\";",
+        "M required username=a password=hunter2 never;",
+    ] {
+        let refused = parse(&[
+            ("security.protocol", "SASL_PLAINTEXT"),
+            ("sasl.mechanism", "PLAIN"),
+            ("sasl.jaas.config", jaas),
+        ]);
+        assert_matches!(
+            refused,
+            Err(ConfigError::InvalidValue { ref key, ref value, ref reason })
+                if key == "sasl.jaas.config" && value == "[hidden]" && !reason.contains("never"),
+            "{jaas}"
+        );
+    }
+}
+
+/// An explicitly blank trust or key store setting is refused, rather than read as absent,
+/// which would trust the system's certificates in place of a private authority.
+#[test]
+fn blank_store_settings_are_refused() {
+    let ssl = ("security.protocol", "SASL_SSL");
+    for key in [
+        "ssl.truststore.location",
+        "ssl.truststore.certificates",
+        "ssl.keystore.location",
+        "ssl.keystore.certificate.chain",
+        "ssl.keystore.key",
+    ] {
+        assert_eq!(
+            key,
+            invalid_key(&[ssl, ("ssl.truststore.type", "PEM"), (key, "  ")])
+        );
+    }
+}
+
+/// With `reconnect.backoff.ms` and without `reconnect.backoff.max.ms`, the backoff stays at
+/// `reconnect.backoff.ms`, as Kafka's post-processing of its configuration does.
+#[test]
+fn reconnect_backoff_alone_turns_the_exponential_backoff_off() -> Result<(), ConfigError> {
+    let settings = parse(&[("reconnect.backoff.ms", "5000")])?;
+    assert_eq!(Duration::from_secs(5), settings.consumer.reconnect_backoff);
+    assert_eq!(
+        Duration::from_secs(5),
+        settings.consumer.reconnect_backoff_max
+    );
+
+    let settings = parse(&[("reconnect.backoff.max.ms", "5000")])?;
+    assert_eq!(
+        Duration::from_millis(50),
+        settings.consumer.reconnect_backoff
+    );
+    assert_eq!(
+        Duration::from_secs(5),
+        settings.consumer.reconnect_backoff_max
+    );
+    Ok(())
+}
+
+/// A bootstrap address with credentials is refused, and the error leaves the address out.
+#[test]
+fn bootstrap_address_with_credentials_is_refused() {
+    let refused = Settings::parse([(
+        "bootstrap.servers".to_owned(),
+        "a:1, user:secret@b:2".to_owned(),
+    )]);
+    assert_matches!(
+        refused,
+        Err(ConfigError::InvalidValue { ref value, ref reason, .. })
+            if !value.contains("secret") && !reason.contains("secret")
+    );
+}
+
+/// A rack is refused, because the client fetches only from partition leaders.
+#[test]
+fn client_rack_is_refused() {
+    assert_eq!("client.rack", invalid_key(&[("client.rack", "rack-1")]));
+    assert!(parse(&[("client.rack", "")]).is_ok());
 }
 
 fn pem_certificate() -> Result<(String, String), rcgen::Error> {
@@ -366,7 +513,7 @@ fn tls_refuses_what_it_can_not_read() -> Result<(), Box<dyn std::error::Error>> 
         ])
     );
     assert_eq!(
-        "ssl.truststore",
+        "ssl.truststore.certificates",
         invalid_key(&[
             ssl,
             ("ssl.truststore.type", "PEM"),
