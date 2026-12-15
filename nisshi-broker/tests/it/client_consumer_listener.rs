@@ -55,6 +55,11 @@ struct Recorder {
     seek_on_assign: Option<i64>,
     /// The calls of `on_partitions_revoked` with partitions that never return.
     hanging_revokes: Arc<AtomicUsize>,
+    /// How long `on_partitions_revoked` takes, before it does anything else.
+    revoke_delay: Option<Duration>,
+    /// The position of each partition that `on_partitions_revoked` reads.
+    positions: Arc<Mutex<Vec<Result<i64, String>>>>,
+    read_positions_on_revoke: bool,
 }
 
 impl Recorder {
@@ -87,6 +92,23 @@ impl RebalanceListener for Recorder {
 
         if partitions.is_empty() {
             return;
+        }
+
+        if let Some(delay) = self.revoke_delay {
+            sleep(delay).await;
+        }
+
+        if self.read_positions_on_revoke {
+            for partition in partitions {
+                let position = consumer
+                    .position(partition, Some(Duration::from_secs(1)))
+                    .await
+                    .map_err(|error| error.to_string());
+                self.positions
+                    .lock()
+                    .expect("the test does not panic while it holds the lock")
+                    .push(position);
+            }
         }
 
         if self
@@ -143,6 +165,36 @@ fn owns(consumer: &Consumer, count: usize) -> bool {
     consumer
         .assignment()
         .is_ok_and(|assignment| assignment.len() == count)
+}
+
+/// Appends a marker to each partition of `topic`, at offset 5, and checks that the first
+/// record that `consumer` reads of each partition that it owns is that marker.
+async fn resumes_at_the_marker(topic: &Topic, consumer: &Consumer) -> Result<()> {
+    let owned = consumer.assignment()?;
+    let all = topic.all.iter().cloned().collect::<Vec<_>>();
+    _ = produce_to_each(&topic.broker, &all, 1).await?;
+
+    let mut first = std::collections::BTreeMap::new();
+    timeout(TEST_TIMEOUT, async {
+        while first.len() < owned.len() {
+            for record in consumer.poll(POLL).await? {
+                _ = first
+                    .entry(Partition::new(record.topic.clone(), record.partition))
+                    .or_insert(record.offset);
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    assert_eq!(
+        owned
+            .iter()
+            .map(|partition| (partition.clone(), 5))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        first
+    );
+    Ok(())
 }
 
 /// A topic of four partitions, with five records in each, and a group to consume it.
@@ -354,8 +406,9 @@ async fn listener_commits_synchronously_when_partitions_are_revoked() -> Result<
     assert_matches!(listener.commits().first(), Some(Ok(())));
 
     // The second consumer starts each of its partitions at the offset that the listener
-    // committed, so it reads nothing.
+    // committed, so the first record that it reads of each is a marker at offset 5.
     assert!(second_consumed.is_empty(), "{second_consumed:?}");
+    resumes_at_the_marker(&topic, &second).await?;
 
     second.close(Duration::from_secs(5)).await?;
     first.close(Duration::from_secs(5)).await?;
@@ -420,8 +473,11 @@ async fn poll_dropped_inside_revoke_listener_still_completes_the_rebalance() -> 
     let joined_at = Instant::now();
     timeout(Duration::from_secs(10), async {
         while !owns(&first, 2) || !owns(&second, 2) {
-            // A poll that the listener holds ends here, and the next one starts over.
-            _ = timeout(Duration::from_millis(300), first.poll(POLL)).await;
+            // A poll that the listener holds ends here, and the next one starts over. A poll
+            // that ends on its own must succeed.
+            if let Ok(polled) = timeout(Duration::from_millis(300), first.poll(POLL)).await {
+                _ = polled?;
+            }
             _ = second.poll(POLL).await?;
         }
         Ok::<_, anyhow::Error>(())
@@ -441,8 +497,9 @@ async fn poll_dropped_inside_revoke_listener_still_completes_the_rebalance() -> 
     Ok(())
 }
 
-/// A consumer that does not poll within `max.poll.interval.ms` leaves the group, and its next
-/// poll reports its partitions as lost.
+/// A consumer that does not poll within `max.poll.interval.ms` leaves the group, and another
+/// member takes over its partitions well before its session would expire. Its first poll
+/// after that reports its partitions as lost.
 #[tokio::test]
 async fn partitions_are_lost_after_the_poll_interval_expires() -> Result<()> {
     let _guard = init_tracing()?;
@@ -458,23 +515,241 @@ async fn partitions_are_lost_after_the_poll_interval_expires() -> Result<()> {
     consumer.subscribe([topic.name.clone()], listener.clone())?;
     poll_until(&consumer, |consumer| owns(consumer, 4)).await?;
 
-    sleep(Duration::from_secs(3)).await;
-    let lost = listener.clone();
-    poll_until(&consumer, move |_| {
-        lost.events()
-            .iter()
-            .any(|event| matches!(event, RebalanceEvent::Lost(_)))
-    })
-    .await?;
-
+    // The first consumer stops polling, and leaves once its poll interval of 1 s ends. The
+    // session timeout of `config` is 10 s: the other member owns every partition long before
+    // then, so the first consumer left on its poll interval, not on its session.
+    let last_poll = Instant::now();
+    sleep(Duration::from_millis(1500)).await;
+    let other = topic.consumer(NoRebalanceListener)?;
+    poll_until(&other, |consumer| owns(consumer, 4)).await?;
     assert!(
+        last_poll.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        last_poll.elapsed()
+    );
+
+    _ = consumer.poll(Duration::from_secs(2)).await?;
+    assert_eq!(
+        Some(&RebalanceEvent::Lost(topic.all.clone())),
         listener
             .events()
-            .contains(&RebalanceEvent::Lost(topic.all.clone())),
+            .iter()
+            .find(|event| matches!(event, RebalanceEvent::Lost(_))),
         "{:?}",
         listener.events()
     );
 
+    other.close(Duration::from_secs(5)).await?;
     consumer.close(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// An empty subscription unsubscribes, and the listener of the subscription that it ends hears
+/// of the partitions that it gives up, not the listener that the call passes, as in Kafka.
+#[tokio::test]
+async fn empty_subscription_revokes_with_the_listener_of_the_old_one() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder::default();
+    let consumer = topic.consumer(listener.clone())?;
+    poll_until(&consumer, |consumer| owns(consumer, 4)).await?;
+
+    consumer.subscribe(Vec::<String>::new(), NoRebalanceListener)?;
+    _ = consumer.poll(POLL).await;
+    assert!(consumer.assignment()?.is_empty());
+    assert_eq!(
+        Some(&RebalanceEvent::Revoked(topic.all.clone())),
+        listener.events().last()
+    );
+
+    consumer.close(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// An empty assignment unsubscribes as an empty subscription does: the listener of the
+/// subscription that it ends hears of the partitions that it gives up.
+#[tokio::test]
+async fn empty_assignment_revokes_with_the_listener_of_the_subscription() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder::default();
+    let consumer = topic.consumer(listener.clone())?;
+    poll_until(&consumer, |consumer| owns(consumer, 4)).await?;
+
+    consumer.assign(Vec::new())?;
+    _ = consumer.poll(POLL).await;
+    assert!(consumer.assignment()?.is_empty());
+    assert_eq!(
+        Some(&RebalanceEvent::Revoked(topic.all.clone())),
+        listener.events().last()
+    );
+
+    consumer.close(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// A listener commits in `unsubscribe` with the member's generation, so the commit succeeds,
+/// and the next owner of the partitions starts at the committed offsets.
+#[tokio::test]
+async fn next_owner_resumes_where_the_unsubscribe_listener_committed() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder {
+        commit_on_revoke: true,
+        ..Recorder::default()
+    };
+    let first = topic.consumer(listener.clone())?;
+    let mut consumed = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        while consumed.len() < 20 {
+            consumed.extend(first.poll(POLL).await?);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    first.unsubscribe().await?;
+    assert_eq!(vec![Ok(())], listener.commits());
+
+    let second = topic.consumer(NoRebalanceListener)?;
+    poll_until(&second, |consumer| owns(consumer, 4)).await?;
+    resumes_at_the_marker(&topic, &second).await?;
+
+    second.close(Duration::from_secs(5)).await?;
+    first.close(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// A close that the application drops before it ends leaves the consumer open, and the next
+/// close goes on with it, rather than report success at once.
+#[tokio::test]
+async fn close_dropped_inside_the_listener_resumes_on_the_next_close() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder {
+        hanging_revokes: Arc::new(AtomicUsize::new(1)),
+        ..Recorder::default()
+    };
+    let consumer = topic.consumer(listener.clone())?;
+    poll_until(&consumer, |consumer| owns(consumer, 4)).await?;
+
+    assert!(
+        timeout(
+            Duration::from_millis(300),
+            consumer.close(Duration::from_secs(5))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(4, consumer.assignment()?.len());
+
+    consumer.close(Duration::from_secs(5)).await?;
+    assert!(consumer.assignment().is_err());
+    let revocations = listener
+        .events()
+        .iter()
+        .filter(|event| **event == RebalanceEvent::Revoked(topic.all.clone()))
+        .count();
+    assert_eq!(2, revocations);
+    Ok(())
+}
+
+/// A close while another call polls fails, and changes nothing: the poll goes on, and a later
+/// close commits, revokes and leaves as usual.
+#[tokio::test]
+async fn close_during_a_poll_is_refused_and_changes_nothing() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder::default();
+    let consumer = topic.consumer(listener.clone())?;
+    // The consumer reads every record first, so the poll below finds none, and the close
+    // overlaps it.
+    let mut consumed = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        while consumed.len() < 20 {
+            consumed.extend(consumer.poll(POLL).await?);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    let (polled, closed) = tokio::join!(consumer.poll(Duration::from_secs(1)), async {
+        sleep(Duration::from_millis(100)).await;
+        consumer.close(Duration::from_secs(5)).await
+    });
+    _ = polled?;
+    assert_matches!(closed, Err(nisshi_client::Error::ConcurrentPoll));
+    assert_eq!(4, consumer.assignment()?.len());
+
+    consumer.close(Duration::from_secs(5)).await?;
+    assert_eq!(
+        Some(&RebalanceEvent::Revoked(topic.all.clone())),
+        listener.events().last()
+    );
+    Ok(())
+}
+
+/// The listener of a close reads the positions of the partitions that it gives up, as Kafka's
+/// close keeps the consumer open through its callbacks.
+#[tokio::test]
+async fn close_listener_reads_positions() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder {
+        read_positions_on_revoke: true,
+        ..Recorder::default()
+    };
+    let consumer = topic.consumer(listener.clone())?;
+    let mut consumed = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        while consumed.len() < 20 {
+            consumed.extend(consumer.poll(POLL).await?);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    consumer.close(Duration::from_secs(5)).await?;
+    assert_eq!(
+        vec![Ok(5); 4],
+        *listener
+            .positions
+            .lock()
+            .expect("the test does not panic while it holds the lock")
+    );
+    Ok(())
+}
+
+/// The close timeout bounds the close's wait for its requests, not the listener, which runs to
+/// its end, as Kafka's does.
+#[tokio::test]
+async fn close_timeout_does_not_bound_the_listener() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder {
+        revoke_delay: Some(Duration::from_secs(1)),
+        ..Recorder::default()
+    };
+    let consumer = topic.consumer(listener.clone())?;
+    poll_until(&consumer, |consumer| owns(consumer, 4)).await?;
+
+    let started = Instant::now();
+    consumer.close(Duration::from_millis(100)).await?;
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        Some(&RebalanceEvent::Revoked(topic.all.clone())),
+        listener.events().last()
+    );
     Ok(())
 }

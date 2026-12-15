@@ -508,7 +508,7 @@ impl ClassicConsumer {
     ///
     /// [`position`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L836-L857
     pub fn position(&mut self, partition: &Partition) -> Result<Option<i64>, Error> {
-        self.ensure_open()?;
+        self.ensure_open_or_revoking()?;
         let state = self.assigned_state(partition)?;
 
         if state.fetch_state == FetchState::Fetching {
@@ -526,7 +526,7 @@ impl ClassicConsumer {
     ///
     /// [`seek`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L758-L773
     pub fn seek(&mut self, partition: &Partition, offset: i64) -> Result<(), Error> {
-        self.ensure_open()?;
+        self.ensure_open_or_revoking()?;
 
         if offset < 0 {
             return Err(ConsumerError::NegativeOffset(offset).into());
@@ -1006,11 +1006,24 @@ impl ClassicConsumer {
 
     /// Returns when [`ClassicConsumer::poll`] sends the next auto-commit, as Kafka's `poll`
     /// wakes for it. A driver that waits in `poll` for records calls `poll` again by then.
+    ///
+    /// Returns `None` while a group member has no coordinator or is not stable, when `poll`
+    /// can't send the commit: the commit waits for the member, whose change wakes the driver,
+    /// so a time that has passed would only make the driver poll without end.
     pub fn next_auto_commit(&self) -> Option<Instant> {
-        self.config
-            .enable_auto_commit
-            .then_some(self.auto_commit_at)
-            .flatten()
+        if !self.config.enable_auto_commit {
+            return None;
+        }
+
+        let waits_for_the_group = self.group_managed()
+            && self.member.as_ref().is_some_and(|member| {
+                member.coordinator().is_none() || member.generation_if_stable().is_none()
+            });
+        if waits_for_the_group {
+            return None;
+        }
+
+        self.auto_commit_at
     }
 
     /// Returns whether the consumer has closed: its last commit has ended, and the driver has
@@ -1032,13 +1045,20 @@ impl ClassicConsumer {
 }
 
 impl ClassicConsumer {
-    fn ensure_can_commit(&self) -> Result<(), Error> {
-        // Kafka's close calls the rebalance listener before it marks the consumer closed, so a
-        // listener can commit the partitions that the close gives up. The consumer accepts a
-        // commit after `close` until the application completes that revocation.
-        if !(self.closed && !self.revoking.is_empty()) {
-            self.ensure_open()?;
+    /// Returns `Ok` while the consumer is open, and also after `close` until the application
+    /// completes the revocation of the close. Kafka's close calls the rebalance listener
+    /// before it marks the consumer closed, so a listener can commit, seek, or read the
+    /// positions of the partitions that the close gives up.
+    fn ensure_open_or_revoking(&self) -> Result<(), Error> {
+        if self.closed && !self.revoking.is_empty() {
+            Ok(())
+        } else {
+            self.ensure_open()
         }
+    }
+
+    fn ensure_can_commit(&self) -> Result<(), Error> {
+        self.ensure_open_or_revoking()?;
 
         if self.member.is_none() {
             Err(ConsumerError::NoGroupId.into())

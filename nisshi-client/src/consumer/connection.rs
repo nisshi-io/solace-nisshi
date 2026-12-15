@@ -26,7 +26,8 @@ use std::{collections::BTreeMap, fmt, ops::RangeInclusive, time::Duration};
 
 use deadpool::managed::Manager as _;
 use nisshi_sans_io::{
-    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, Frame, Header, RootMessageMeta,
+    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, ErrorCode, Frame, Header,
+    RootMessageMeta,
     consumer::request::{Destination, RequestFailure},
 };
 use tokio::{
@@ -42,8 +43,9 @@ use crate::{
     PRE_AUTHENTICATION_RESPONSE_BYTES, Security,
 };
 
-/// The requests that wait for one connection. The consumer has at most a few requests in
-/// flight to one broker, so a full queue means that the connection has stopped.
+/// The requests that wait in the queue of one connection. The driver keeps any more in a
+/// backlog of the connection, and moves them to the queue as it empties, so a burst of
+/// requests, such as asynchronous commits released together, waits rather than fails.
 const JOB_CAPACITY: usize = 32;
 
 /// The connection that a request goes on: Kafka's client keeps the connection to a group's
@@ -193,11 +195,12 @@ where
         Self { jobs, task }
     }
 
-    /// Queues `job`, or returns its id when the queue is full or the task has stopped.
-    pub(super) fn try_send(&self, job: Job<I>) -> Result<(), I> {
-        self.jobs.try_send(job).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(job) | mpsc::error::TrySendError::Closed(job) => job.id,
-        })
+    /// Queues `job`, or returns it when the queue is full or the task has stopped.
+    pub(super) fn try_send(
+        &self,
+        job: Job<I>,
+    ) -> Result<(), Box<mpsc::error::TrySendError<Job<I>>>> {
+        self.jobs.try_send(job).map_err(Box::new)
     }
 
     pub(super) fn is_finished(&self) -> bool {
@@ -252,6 +255,8 @@ impl<I> Drop for Queue<I> {
 /// supports.
 struct Session {
     broker: Url,
+    /// The index of `broker` among the targets of the connection.
+    target: usize,
     connection: Connection,
     versions: BTreeMap<i16, RangeInclusive<i16>>,
 }
@@ -303,6 +308,26 @@ impl Worker {
             } = job;
             queue.current = Some(id);
 
+            // A request whose deadline passed while it waited in the queue fails without being
+            // sent, so that a commit that the consumer has timed out never reaches the broker.
+            // The connection stays open, because nothing was sent on it.
+            if Instant::now() >= deadline {
+                debug!(?queue.key, "request timed out before it was sent");
+                let Some(id) = queue.current.take() else {
+                    break;
+                };
+                let outcome = Outcome {
+                    key: queue.key.clone(),
+                    id,
+                    response: Err(RequestFailure::TimedOut),
+                    failure: None,
+                };
+                if queue.outcomes.send(outcome).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
             // Kafka's client closes a connection whose request timed out, because a late
             // response would otherwise be read as the answer to the next request.
             let (response, failure) =
@@ -312,9 +337,17 @@ impl Worker {
                         api_key,
                         max_version,
                     })) => {
-                        // The connection stays open, because nothing was sent on it.
+                        // The connection stays open, because nothing was sent on it, and the
+                        // application hears of the failure, as Kafka raises
+                        // `UnsupportedVersionException` to the caller.
                         warn!(?queue.key, api_key, ?max_version, "no common API version");
-                        (Err(RequestFailure::Disconnected), None)
+                        (
+                            Err(RequestFailure::Disconnected),
+                            Some(Error::UnsupportedVersion {
+                                api_key,
+                                max_version,
+                            }),
+                        )
                     }
                     Ok(Err(ExchangeError::Connect(error))) => {
                         (Err(RequestFailure::Disconnected), surfaced(error))
@@ -351,6 +384,17 @@ impl Worker {
         body: Body,
         max_version: Option<i16>,
     ) -> Result<Body, ExchangeError> {
+        // A broker closes a connection whose SASL session expired before it reads the next
+        // request, so the worker opens a new connection, which logs in, as the pool does.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.connection.session_expiring())
+        {
+            debug!("the SASL session of the connection ends, so the worker reconnects");
+            self.session = None;
+        }
+
         let session = match &mut self.session {
             Some(session) => session,
             None => {
@@ -366,7 +410,7 @@ impl Worker {
                 max_version,
             })?;
 
-        exchange(
+        let response = exchange(
             &mut session.connection,
             &self.client_id,
             api_key,
@@ -378,7 +422,13 @@ impl Worker {
         .map_err(|error| ExchangeError::Connection {
             broker: Box::new(session.broker.clone()),
             error,
-        })
+        })?;
+
+        // The connection stays with this target once a request on it succeeded. Until then,
+        // the next connection tries the next target, so that a broker that answers ApiVersions
+        // and then fails every request does not keep the connection.
+        self.next_target = session.target;
+        Ok(response)
     }
 
     /// Opens a connection to the first target that accepts one, logged in when the security
@@ -389,8 +439,12 @@ impl Worker {
     /// Kafka's jitter.
     ///
     /// [`ClusterConnectionStates`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/ClusterConnectionStates.java#L377-L380
+    ///
+    /// When every target fails, returns the first refused TLS handshake or login, which the
+    /// application must hear of, rather than a later failure of another kind.
     async fn open(&mut self) -> Result<Session, Error> {
         let mut last_error = Error::Message("no broker address to connect to".into());
+        let mut refused = None;
 
         let first = self.next_target;
         for attempt in 0..self.targets.len() {
@@ -404,35 +458,47 @@ impl Worker {
             self.next_target = index.wrapping_add(1);
 
             let budget = self.setup_budget();
-            let attempt = timeout(budget, self.connect(broker.clone()))
+            let attempt = timeout(budget, self.connect(broker.clone(), index, budget))
                 .await
                 .unwrap_or(Err(Error::Timeout(budget)));
 
             match attempt {
                 Ok(session) => {
                     self.setup_failures = 0;
-                    self.next_target = index;
                     return Ok(session);
                 }
                 Err(error) => {
                     self.setup_failures = self.setup_failures.saturating_add(1);
                     log_failure(&broker, &error);
+                    if refused.is_none() && error.failure_kind() == FailureKind::Refused {
+                        refused = Some(error.clone());
+                    }
                     last_error = error;
                 }
             }
         }
 
-        Err(last_error)
+        Err(refused.unwrap_or(last_error))
     }
 
+    /// Returns the budget of the next attempt: `socket.connection.setup.timeout.ms`, doubled
+    /// with each failed attempt, and at most `socket.connection.setup.timeout.max.ms`, also
+    /// when that is below the initial budget, as Kafka's `ExponentialBackoff` caps it.
     fn setup_budget(&self) -> Duration {
         self.setup_timeout
             .checked_mul(2u32.saturating_pow(self.setup_failures))
             .unwrap_or(Duration::MAX)
-            .min(self.setup_timeout_max.max(self.setup_timeout))
+            .min(self.setup_timeout_max)
     }
 
-    async fn connect(&self, broker: Url) -> Result<Session, Error> {
+    /// Opens a connection to `broker`, the target `target`, whose TCP connect may take the
+    /// whole `budget`.
+    async fn connect(
+        &self,
+        broker: Url,
+        target: usize,
+        budget: Duration,
+    ) -> Result<Session, Error> {
         let manager = ConnectionManager {
             broker: broker.clone(),
             client_id: Some(self.client_id.clone()),
@@ -441,6 +507,7 @@ impl Worker {
             // One attempt, as Kafka's client makes: the consumer backs off from a broker
             // after a failure, and tries again after reconnect.backoff.ms.
             connect_timeout: Duration::ZERO,
+            attempt_timeout: budget,
             max_idle: Duration::MAX,
             request_timeout: Duration::MAX,
             max_request_wait: Duration::MAX,
@@ -450,6 +517,7 @@ impl Worker {
         let versions = api_versions(&mut connection, &self.client_id).await?;
         Ok(Session {
             broker,
+            target,
             connection,
             versions,
         })
@@ -461,7 +529,13 @@ impl Worker {
 fn log_failure(broker: &Url, error: &Error) {
     match error {
         Error::ResponseTooLarge { size, max } if *max == PRE_AUTHENTICATION_RESPONSE_BYTES => {
-            warn!(%broker, size, max, "refused a response larger than a login allows")
+            warn!(
+                %broker,
+                size,
+                max,
+                "refused a response to the login or to ApiVersions larger than the client reads \
+                 before a connection is set up"
+            )
         }
         Error::ResponseTooLarge { size, max } => warn!(
             %broker,
@@ -526,6 +600,19 @@ async fn api_versions(
     .await?;
 
     let response = ApiVersionsResponse::try_from(body)?;
+
+    // Kafka's client closes a connection whose ApiVersions response carries an error, and
+    // tries again, so the worker fails the attempt, and tries the next target.
+    if response.error_code != 0 {
+        let error = ErrorCode::try_from(response.error_code).map_or_else(
+            |_| format!("error code {}", response.error_code),
+            |error| format!("{error:?}"),
+        );
+        return Err(Error::Message(format!(
+            "the broker refused the ApiVersions request with {error}"
+        )));
+    }
+
     Ok(response
         .api_keys
         .unwrap_or_default()

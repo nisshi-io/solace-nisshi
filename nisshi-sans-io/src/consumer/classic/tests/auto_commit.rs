@@ -431,3 +431,21 @@ fn auto_commit_waiting_for_the_coordinator_ends_after_the_request_timeout() -> R
     assert!(consumer.commits.is_empty());
     Ok(())
 }
+
+/// While the member joins, `poll` can't send the auto-commit, so the consumer gives no time
+/// for it, which would otherwise pass and make a driver poll without end. It gives the time
+/// again once the member is stable.
+#[test]
+fn auto_commit_has_no_wake_up_time_while_the_member_joins() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut config = grouped();
+    config.enable_auto_commit = true;
+    let mut consumer = ClassicConsumer::new(config)?;
+    consumer.subscribe([TOPIC.to_owned()], now)?;
+    _ = consumer.poll(now)?;
+    assert_eq!(None, consumer.next_auto_commit());
+
+    _ = join_group(&mut consumer, now, 1, &[0])?;
+    assert!(consumer.next_auto_commit().is_some());
+    Ok(())
+}

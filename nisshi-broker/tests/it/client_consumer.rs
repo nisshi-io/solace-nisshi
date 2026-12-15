@@ -620,11 +620,22 @@ async fn thread_polls_with_steps() -> Result<()> {
 
         let stepping = Arc::clone(&consumer);
         let consumed = tokio::task::spawn_blocking(move || -> Result<Vec<ConsumerRecord>> {
+            // The runtime waits for a blocking task to return, so the loop keeps a deadline of
+            // its own, rather than outlive the test's timeout.
+            let deadline = std::time::Instant::now() + TEST_TIMEOUT;
             let mut consumed = Vec::new();
             while consumed.len() < 5 {
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "consumed {} records before the deadline",
+                        consumed.len()
+                    ));
+                }
                 match stepping.try_poll()? {
                     PollStep::Records(records) => consumed.extend(records),
-                    PollStep::Rebalance(_) => stepping.complete_rebalance()?,
+                    PollStep::Rebalance(rebalance) => {
+                        _ = stepping.complete_rebalance(&rebalance)?
+                    }
                     PollStep::WouldBlock(wait) => {
                         stepping.wait_blocking(&wait, Duration::from_millis(100));
                     }
