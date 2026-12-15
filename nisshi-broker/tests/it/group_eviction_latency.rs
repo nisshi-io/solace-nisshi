@@ -240,21 +240,24 @@ impl Display for Scenario {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
-    /// No member got an unexpected answer while the test watched the formed group.
+    /// No member got an unexpected answer while the test watched the formed group, and
+    /// `DescribeGroups` listed every member that had not left after the watch.
     Held,
 
-    /// A member got an unexpected answer, which shows that the coordinator removed a live member.
+    /// A member got an unexpected answer, or `DescribeGroups` left out a live member, which shows
+    /// that the coordinator removed a live member.
     Removed,
 
     /// The group did not form within [`FORMATION_LIMIT`].
     NotFormed,
 }
 
-/// The first answer that shows a removal: the API that gave it and its error code.
+/// The first sign of a removal: the API that showed it, and the error code of its answer if the
+/// answer carried one.
 #[derive(Clone, Copy, Debug)]
 struct Signal {
     api: &'static str,
-    error_code: ErrorCode,
+    error_code: Option<ErrorCode>,
 }
 
 /// One run of a scenario at one storage latency and group size.
@@ -286,7 +289,10 @@ impl Display for Point {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let first_signal = self
             .first_signal
-            .map(|signal| format!("{} {:?}", signal.api, signal.error_code))
+            .map(|signal| match signal.error_code {
+                Some(error_code) => format!("{} {error_code:?}", signal.api),
+                None => String::from(signal.api),
+            })
             .unwrap_or_else(|| String::from("-"));
         let described_members = self
             .described_members
@@ -421,7 +427,7 @@ async fn watch(
         if !expected(answer.error_code) {
             return Ok(Watched::Unexpected(Signal {
                 api: answer.api,
-                error_code: answer.error_code,
+                error_code: Some(answer.error_code),
             }));
         }
     }
@@ -546,6 +552,25 @@ async fn run(
         };
     }
 
+    // DescribeGroups removes each member whose session timeout has expired before it answers. It
+    // runs while the members still send heartbeats, so a missing member is one whose writes kept
+    // losing until the end of the watch, not one that the test stopped.
+    let described = described_members(&controller, &group_id).await?;
+    point.described_members = Some(described);
+
+    let expected_members = match scenario {
+        Scenario::Steady => members,
+        Scenario::Leave => members - 1,
+    };
+
+    if point.outcome == Outcome::Held && described < expected_members {
+        point.outcome = Outcome::Removed;
+        point.first_signal = Some(Signal {
+            api: "DescribeGroups member missing",
+            error_code: None,
+        });
+    }
+
     stop.cancel();
     for task in tasks.into_iter().filter_map(|(task, _)| task) {
         task.await
@@ -554,7 +579,6 @@ async fn run(
 
     point.unknown_member_ids = group.unknown_member_ids;
     point.slowest_heartbeat = group.slowest_heartbeat;
-    point.described_members = Some(described_members(&controller, &group_id).await?);
 
     println!("{point}");
     Ok(point)
@@ -619,7 +643,7 @@ async fn observe(
             Watched::Deadline => {
                 return Ok(Some(Signal {
                     api: "rejoin deadline",
-                    error_code: ErrorCode::RebalanceInProgress,
+                    error_code: None,
                 }));
             }
         }
