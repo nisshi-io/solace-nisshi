@@ -2649,6 +2649,245 @@ mod tests {
 
             Ok(())
         }
+
+        mod no_common_type {
+            use std::assert_matches;
+
+            use arrow::datatypes::DataType;
+
+            use super::*;
+
+            /// Returns the data type of the named field in each struct, or `None` for a struct
+            /// that does not have that field or a data type that is not a struct.
+            fn field_data_types(data_types: &[DataType], name: &str) -> Vec<Option<DataType>> {
+                data_types
+                    .iter()
+                    .map(|data_type| match data_type {
+                        DataType::Struct(fields) => fields
+                            .find(name)
+                            .map(|(_, field)| field.data_type().to_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// Stores one batch, of the given keys and values, in a Delta lake house for a topic
+            /// with the given JSON schema.
+            ///
+            /// The batch must conform to the schema: the function validates it before the store,
+            /// and returns the validation error if it does not.
+            async fn store_batch(
+                schema: Value,
+                records: &[(Option<Value>, Option<Value>)],
+            ) -> Result<()> {
+                let topic = "abc";
+
+                let object_store = InMemory::new();
+                _ = object_store
+                    .put(
+                        &Path::from(format!("{topic}.json")),
+                        serde_json::to_vec(&schema)
+                            .map(Bytes::from)
+                            .map(PutPayload::from)?,
+                    )
+                    .await?;
+                let schema_registry = Registry::new(object_store);
+
+                let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
+                for (key, value) in records {
+                    let mut record = Record::builder();
+                    if let Some(key) = key {
+                        record = record.key(serde_json::to_vec(key).map(Bytes::from)?.into());
+                    }
+                    if let Some(value) = value {
+                        record = record.value(serde_json::to_vec(value).map(Bytes::from)?.into());
+                    }
+                    batch = batch.record(record);
+                }
+                let batch = batch.build()?;
+
+                schema_registry.validate(topic, &batch).await?;
+
+                let temp_dir = tempdir()?;
+                let lake_house = Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
+                    .location(Url::parse(&format!(
+                        "file://{}",
+                        temp_dir.path().to_str().unwrap()
+                    ))?)
+                    .database(Some("pqr".into()))
+                    .schema_registry(schema_registry)
+                    .build()?;
+
+                let config = DescribeConfigsResult::default()
+                    .error_code(ErrorCode::None.into())
+                    .error_message(None)
+                    .resource_type(ConfigResource::Topic.into())
+                    .resource_name(topic.into())
+                    .configs(Some(vec![]));
+
+                lake_house
+                    .store(topic, 32123, 543212345, &batch, config)
+                    .await
+            }
+
+            #[tokio::test]
+            async fn integer_and_float_in_one_number_property() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                let schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "value": {
+                            "type": "object",
+                            "properties": { "score": { "type": "number" } }
+                        }
+                    }
+                });
+
+                // serde_json reads 40 as an integer and 40.5 as a float, and the schema's
+                // `number` accepts both.
+                let result = store_batch(
+                    schema,
+                    &[
+                        (None, Some(json!({ "score": 40 }))),
+                        (None, Some(json!({ "score": 40.5 }))),
+                    ],
+                )
+                .await;
+
+                assert_matches!(
+                    result,
+                    Err(Error::NoCommonType(data_types))
+                        if field_data_types(&data_types, "score")
+                            == [Some(DataType::Int64), Some(DataType::Float64)]
+                );
+
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn string_and_null_in_one_nullable_property() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                let schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "value": {
+                            "type": "object",
+                            "properties": { "name": { "type": ["string", "null"] } }
+                        }
+                    }
+                });
+
+                let result = store_batch(
+                    schema,
+                    &[
+                        (None, Some(json!({ "name": "abc" }))),
+                        (None, Some(json!({ "name": null }))),
+                    ],
+                )
+                .await;
+
+                assert_matches!(
+                    result,
+                    Err(Error::NoCommonType(data_types))
+                        if field_data_types(&data_types, "name")
+                            == [Some(DataType::Null), Some(DataType::Utf8)]
+                );
+
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn optional_property_present_in_only_some_values() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                let schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "value": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" } }
+                        }
+                    }
+                });
+
+                let result = store_batch(
+                    schema,
+                    &[
+                        (None, Some(json!({ "name": "abc" }))),
+                        (None, Some(json!({}))),
+                    ],
+                )
+                .await;
+
+                assert_matches!(
+                    result,
+                    Err(Error::NoCommonType(data_types))
+                        if field_data_types(&data_types, "name") == [None, Some(DataType::Utf8)]
+                );
+
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn array_of_integer_and_string_items() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                let schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "value": {
+                            "type": "object",
+                            "properties": {
+                                "tags": {
+                                    "type": "array",
+                                    "items": { "type": ["integer", "string"] }
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // One value is enough: the items of a single array have no common type.
+                let result =
+                    store_batch(schema, &[(None, Some(json!({ "tags": [1, "abc"] })))]).await;
+
+                assert_matches!(
+                    result,
+                    Err(Error::NoCommonType(data_types))
+                        if data_types == [DataType::Int64, DataType::Utf8]
+                );
+
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn integer_and_string_keys() -> Result<()> {
+                let _guard = init_tracing()?;
+
+                let schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": ["integer", "string"] }
+                    }
+                });
+
+                let result = store_batch(
+                    schema,
+                    &[(Some(json!(123)), None), (Some(json!("abc")), None)],
+                )
+                .await;
+
+                assert_matches!(
+                    result,
+                    Err(Error::NoCommonType(data_types))
+                        if data_types == [DataType::Int64, DataType::Utf8]
+                );
+
+                Ok(())
+            }
+        }
     }
 }
 
