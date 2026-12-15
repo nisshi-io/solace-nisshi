@@ -1,0 +1,23 @@
+{
+  "type": "record",
+  "name": "taxi",
+  "fields": [
+    {
+      "name": "value",
+      "type": {
+        "type": "record",
+        "name": "Value",
+        "fields": [
+          { "name": "vendor_id", "type": "long" },
+          { "name": "trip_id", "type": "long" },
+          { "name": "trip_distance", "type": "double" },
+          { "name": "fare_amount", "type": "double" },
+          {
+            "name": "store_and_fwd",
+            "type": { "type": "enum", "name": "Flag", "symbols": ["N", "Y"] }
+          }
+        ]
+      }
+    }
+  ]
+}
