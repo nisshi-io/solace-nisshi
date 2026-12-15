@@ -94,23 +94,23 @@ fn held(member_id: &str) -> Reply {
 /// A group that each method settles at the given time and then sends a request to, as
 /// [`Controller`] does.
 struct Harness {
-    group: Option<Wrapper<ArcDynStorage>>,
+    group: Option<Wrapper>,
     rebalance_timeout_ms: i32,
 }
 
 impl Harness {
     async fn new() -> Result<Self> {
         Ok(Self {
-            group: Some(Wrapper::Forming(Inner::new(null_storage().await?))),
+            group: Some(Wrapper::Forming(Inner::new())),
             rebalance_timeout_ms: REBALANCE_TIMEOUT_MS,
         })
     }
 
-    fn group(&self) -> &Wrapper<ArcDynStorage> {
+    fn group(&self) -> &Wrapper {
         self.group.as_ref().expect("a group")
     }
 
-    fn settled(&mut self, now: SystemTime) -> Wrapper<ArcDynStorage> {
+    fn settled(&mut self, now: SystemTime) -> Wrapper {
         self.group.take().expect("a group").settle(GROUP, now)
     }
 
@@ -780,8 +780,6 @@ async fn member_that_never_syncs_is_removed_at_the_rebalance_timeout() -> Result
 
 #[tokio::test]
 async fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejoin() -> Result<()> {
-    let storage = null_storage().await?;
-
     let member = |member_id: &str| {
         (
             member_id.to_owned(),
@@ -809,7 +807,7 @@ async fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejo
     };
 
     let mut harness = Harness {
-        group: Some(Wrapper::with_storage_group_detail(storage, detail)),
+        group: Some(Wrapper::from_group_detail(detail)),
         rebalance_timeout_ms: REBALANCE_TIMEOUT_MS,
     };
 
@@ -1139,7 +1137,7 @@ fn offset_commit(generation_id: Option<i32>, member_id: Option<&str>) -> OffsetC
 }
 
 fn offset_commit_fence(
-    group: &Wrapper<ArcDynStorage>,
+    group: &Wrapper,
     generation_id: Option<i32>,
     member_id: Option<&str>,
 ) -> Option<ErrorCode> {
@@ -1291,10 +1289,8 @@ async fn join_stores_the_member_client_id_and_host() -> Result<()> {
 
 #[tokio::test]
 async fn next_deadline_is_the_earliest_change_that_settling_makes() -> Result<()> {
-    let storage = null_storage().await?;
-
     let deadline = |join_phase: Option<JoinPhase>, pending_sync: Option<PendingSync>| {
-        let mut group = Inner::new(storage.clone());
+        let mut group = Inner::new();
         group.state.join_phase = join_phase;
         group.pending_sync = pending_sync;
         _ = group

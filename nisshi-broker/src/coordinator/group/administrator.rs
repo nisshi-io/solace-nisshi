@@ -186,7 +186,6 @@ pub trait Group: Debug + Send {
     type HeartbeatState;
     type LeaveState;
     type OffsetCommitState;
-    type OffsetFetchState;
 
     async fn join(
         self,
@@ -224,24 +223,15 @@ pub trait Group: Debug + Send {
         now: SystemTime,
         detail: &OffsetCommit<'_>,
     ) -> (Self::OffsetCommitState, Option<ErrorCode>);
-
-    async fn offset_fetch(
-        self,
-        now: SystemTime,
-        group_id: Option<&str>,
-        topics: Option<&[OffsetFetchRequestTopic]>,
-        groups: Option<&[OffsetFetchRequestGroup]>,
-        require_stable: Option<bool>,
-    ) -> (Self::OffsetFetchState, Body);
 }
 
 #[derive(Clone, Debug)]
-pub enum Wrapper<O> {
-    Forming(Inner<O, Forming>),
-    Formed(Inner<O, Formed>),
+pub enum Wrapper {
+    Forming(Inner<Forming>),
+    Formed(Inner<Formed>),
 }
 
-impl<O> fmt::Display for Wrapper<O> {
+impl fmt::Display for Wrapper {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Wrapper::Forming(inner) => write!(f, "wrap: {}", inner),
@@ -250,7 +240,7 @@ impl<O> fmt::Display for Wrapper<O> {
     }
 }
 
-impl<O> PartialEq for Wrapper<O> {
+impl PartialEq for Wrapper {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Forming(sinner), Self::Forming(oinner)) => sinner == oinner,
@@ -260,10 +250,7 @@ impl<O> PartialEq for Wrapper<O> {
     }
 }
 
-impl<O> Hash for Wrapper<O>
-where
-    O: Storage,
-{
+impl Hash for Wrapper {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             Self::Forming(inner) => {
@@ -278,29 +265,20 @@ where
     }
 }
 
-impl<O> From<Inner<O, Forming>> for Wrapper<O>
-where
-    O: Storage,
-{
-    fn from(value: Inner<O, Forming>) -> Self {
+impl From<Inner<Forming>> for Wrapper {
+    fn from(value: Inner<Forming>) -> Self {
         Self::Forming(value)
     }
 }
 
-impl<O> From<Inner<O, Formed>> for Wrapper<O>
-where
-    O: Storage,
-{
-    fn from(value: Inner<O, Formed>) -> Self {
+impl From<Inner<Formed>> for Wrapper {
+    fn from(value: Inner<Formed>) -> Self {
         Self::Formed(value)
     }
 }
 
-impl<O> From<&Wrapper<O>> for GroupDetail
-where
-    O: Storage,
-{
-    fn from(value: &Wrapper<O>) -> Self {
+impl From<&Wrapper> for GroupDetail {
+    fn from(value: &Wrapper) -> Self {
         match value {
             Wrapper::Forming(inner) => GroupDetail {
                 session_timeout_ms: inner.session_timeout_ms,
@@ -352,11 +330,8 @@ where
     }
 }
 
-impl<O> Wrapper<O>
-where
-    O: Storage,
-{
-    pub fn with_storage_group_detail(storage: O, gd: GroupDetail) -> Self {
+impl Wrapper {
+    pub fn from_group_detail(gd: GroupDetail) -> Self {
         let GroupRebalance {
             join_phase,
             pending_sync,
@@ -388,7 +363,6 @@ where
                         join_phase,
                         ..Forming::from_parts(protocol_type, protocol_name, leader)
                     },
-                    storage,
                     skip_assignment: gd.skip_assignment,
                     inception: gd.inception,
                     pending_members,
@@ -440,7 +414,6 @@ where
                     leader,
                     assignments,
                 },
-                storage,
                 skip_assignment: gd.skip_assignment,
                 inception: gd.inception,
                 pending_members,
@@ -620,35 +593,22 @@ where
             Self::Formed(inner) => inner.next_deadline(),
         }
     }
-
-    /// Stores the offsets of `detail`, a commit that [`Group::check_offset_commit`] accepted, and
-    /// returns the response.
-    async fn commit_offset(&mut self, detail: &OffsetCommit<'_>) -> Result<Body> {
-        match self {
-            Self::Forming(inner) => inner.commit_offset(detail).await,
-            Self::Formed(inner) => inner.commit_offset(detail).await,
-        }
-    }
 }
 
 #[async_trait]
-impl<O> Group for Wrapper<O>
-where
-    O: Storage,
-{
-    type JoinState = Wrapper<O>;
-    type SyncState = Wrapper<O>;
-    type HeartbeatState = Wrapper<O>;
-    type LeaveState = Wrapper<O>;
-    type OffsetCommitState = Wrapper<O>;
-    type OffsetFetchState = Wrapper<O>;
+impl Group for Wrapper {
+    type JoinState = Wrapper;
+    type SyncState = Wrapper;
+    type HeartbeatState = Wrapper;
+    type LeaveState = Wrapper;
+    type OffsetCommitState = Wrapper;
 
     async fn join(
         self,
         now: SystemTime,
         request: &JoinRequest<'_>,
         initial_rebalance_delay: Duration,
-    ) -> (Wrapper<O>, Reply) {
+    ) -> (Wrapper, Reply) {
         match self {
             Self::Forming(inner) => {
                 let (state, reply) = inner.join(now, request, initial_rebalance_delay).await;
@@ -659,7 +619,7 @@ where
         }
     }
 
-    async fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Wrapper<O>, Reply) {
+    async fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Wrapper, Reply) {
         match self {
             Wrapper::Forming(inner) => inner.sync(now, request).await,
 
@@ -676,7 +636,7 @@ where
         group_id: &str,
         member_id: Option<&str>,
         members: Option<&[MemberIdentity]>,
-    ) -> (Wrapper<O>, Body) {
+    ) -> (Wrapper, Body) {
         match self {
             Wrapper::Forming(inner) => {
                 let (state, body) = inner.leave(now, group_id, member_id, members).await;
@@ -691,7 +651,7 @@ where
         self,
         now: SystemTime,
         detail: &OffsetCommit<'_>,
-    ) -> (Wrapper<O>, Option<ErrorCode>) {
+    ) -> (Wrapper, Option<ErrorCode>) {
         match self {
             Wrapper::Forming(inner) => {
                 let (state, error_code) = inner.check_offset_commit(now, detail);
@@ -701,31 +661,6 @@ where
             Wrapper::Formed(inner) => {
                 let (state, error_code) = inner.check_offset_commit(now, detail);
                 (state.into(), error_code)
-            }
-        }
-    }
-
-    async fn offset_fetch(
-        self,
-        now: SystemTime,
-        group_id: Option<&str>,
-        topics: Option<&[OffsetFetchRequestTopic]>,
-        groups: Option<&[OffsetFetchRequestGroup]>,
-        require_stable: Option<bool>,
-    ) -> (Wrapper<O>, Body) {
-        match self {
-            Wrapper::Forming(inner) => {
-                let (state, body) = inner
-                    .offset_fetch(now, group_id, topics, groups, require_stable)
-                    .await;
-                (state.into(), body)
-            }
-
-            Wrapper::Formed(inner) => {
-                let (state, body) = inner
-                    .offset_fetch(now, group_id, topics, groups, require_stable)
-                    .await;
-                (state.into(), body)
             }
         }
     }
@@ -737,7 +672,7 @@ where
         generation_id: i32,
         member_id: &str,
         group_instance_id: Option<&str>,
-    ) -> (Wrapper<O>, Body) {
+    ) -> (Wrapper, Body) {
         debug!(
             ?now,
             ?group_id,
@@ -766,13 +701,13 @@ where
 
 /// A group as this coordinator last learned it from storage, by a read or a write.
 #[derive(Clone, Debug)]
-struct Learned<O> {
-    group: Wrapper<O>,
+struct Learned {
+    group: Wrapper,
     version: Option<Version>,
     at: Instant,
 }
 
-type WrapperMap<O> = Arc<Mutex<BTreeMap<String, Learned<O>>>>;
+type WrapperMap = Arc<Mutex<BTreeMap<String, Learned>>>;
 
 /// Where a request found the group that it runs on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -785,7 +720,7 @@ enum Source {
 pub struct Controller<O> {
     storage: O,
     config: GroupCoordinatorConfig,
-    wrappers: WrapperMap<O>,
+    wrappers: WrapperMap,
     /// Wakes the requests that this coordinator holds for a group, after each change that it
     /// stores for the group.
     changes: ChangeMap,
@@ -846,7 +781,7 @@ where
         &self,
         group_id: &str,
         max_age: Duration,
-    ) -> Result<Option<(Wrapper<O>, Option<Version>)>> {
+    ) -> Result<Option<(Wrapper, Option<Version>)>> {
         self.wrappers
             .lock()
             .map(|wrappers| {
@@ -858,7 +793,7 @@ where
             .map_err(Into::into)
     }
 
-    fn cache(&self, group_id: &str, group: Wrapper<O>, version: Option<Version>) -> Result<()> {
+    fn cache(&self, group_id: &str, group: Wrapper, version: Option<Version>) -> Result<()> {
         self.wrappers
             .lock()
             .map(|mut wrappers| {
@@ -876,14 +811,11 @@ where
 
     /// Returns the group as storage holds it, or an empty group if storage holds none. The
     /// coordinator caches only a group that storage holds, because a client chooses the group id.
-    async fn stored_group(&self, group_id: &str) -> Result<(Wrapper<O>, Option<Version>)> {
+    async fn stored_group(&self, group_id: &str) -> Result<(Wrapper, Option<Version>)> {
         let stored = match self.storage.group_with_version(group_id).await? {
-            Some((detail, version)) => (
-                Wrapper::with_storage_group_detail(self.storage.clone(), detail),
-                Some(version),
-            ),
+            Some((detail, version)) => (Wrapper::from_group_detail(detail), Some(version)),
 
-            None => return Ok((Wrapper::Forming(Inner::new(self.storage.clone())), None)),
+            None => return Ok((Wrapper::Forming(Inner::new()), None)),
         };
 
         self.cache(group_id, stored.0.clone(), stored.1.clone())?;
@@ -896,7 +828,7 @@ where
         &self,
         group_id: &str,
         max_age: Duration,
-    ) -> Result<(Wrapper<O>, Option<Version>, Source)> {
+    ) -> Result<(Wrapper, Option<Version>, Source)> {
         match self.cached(group_id, max_age)? {
             Some((group, version)) => Ok((group, version, Source::Cache)),
             None => self
@@ -911,7 +843,7 @@ where
     async fn store_group(
         &self,
         group_id: &str,
-        wrapper: &Wrapper<O>,
+        wrapper: &Wrapper,
         version: Option<Version>,
         method: &'static str,
     ) -> Result<bool> {
@@ -934,7 +866,7 @@ where
 
                 self.cache(
                     group_id,
-                    Wrapper::with_storage_group_detail(self.storage.clone(), *current),
+                    Wrapper::from_group_detail(*current),
                     Some(version),
                 )?;
 
@@ -955,7 +887,7 @@ where
     /// interval, if it has one, so that the held requests of a group on one broker share a read
     /// of storage instead of each making one, and a change stored here reaches them without a
     /// read. A change by another broker reaches them by the next read, within the poll interval.
-    async fn wait_for_change(&self, changed: impl Future<Output = ()>, group: &Wrapper<O>) {
+    async fn wait_for_change(&self, changed: impl Future<Output = ()>, group: &Wrapper) {
         let now = SystemTime::now();
         let until_deadline = group
             .next_deadline()
@@ -1357,7 +1289,7 @@ where
                 let (original, version) = self.stored_group(group_id).await?;
                 let now = SystemTime::now();
 
-                let (mut wrapper, error_code) = original
+                let (wrapper, error_code) = original
                     .clone()
                     .settle(group_id, now)
                     .check_offset_commit(now, &offset_commit);
@@ -1381,7 +1313,10 @@ where
                 return Ok(match error_code {
                     Some(error_code) => offset_commit_response(&offset_commit, error_code),
 
-                    None => wrapper.commit_offset(&offset_commit).await?,
+                    None => {
+                        self.commit_offset(wrapper.generation_id(), &offset_commit)
+                            .await?
+                    }
                 });
             }
         }
@@ -1455,13 +1390,13 @@ where
 
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "offset_fetch")]);
 
-        let wrapper = Wrapper::Forming(Inner::new(self.storage.clone()));
-
-        let now = SystemTime::now();
-        let (_wrapper, body) = wrapper
-            .offset_fetch(now, group_id, topics, groups, require_stable)
-            .await;
-        Ok(body)
+        Ok(self
+            .fetch_offset(group_id, topics, groups, require_stable)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(group_id, ?topics, ?error);
+                offset_fetch_error_response(topics, groups, group_error_code(&error))
+            }))
     }
 
     #[instrument(skip(self, group_instance_id))]
@@ -1568,9 +1503,7 @@ where
                         // The coordinator removes each member whose session
                         // timeout has expired, so that a member that never sent
                         // `LeaveGroup` does not keep the group alive.
-                        let wrapper =
-                            Wrapper::with_storage_group_detail(self.storage.clone(), detail)
-                                .settle(&group_id, now);
+                        let wrapper = Wrapper::from_group_detail(detail).settle(&group_id, now);
 
                         (!wrapper.members().is_empty()).then_some(ErrorCode::NonEmptyGroup)
                     }
@@ -1664,7 +1597,7 @@ where
             .storage
             .list_groups()
             .await
-            .map(|groups| settled_groups(&self.storage, groups, SystemTime::now()));
+            .map(|groups| settled_groups(groups, SystemTime::now()));
 
         Ok(Body::ListGroupsResponse(list_groups_response(
             listed,
@@ -1686,7 +1619,7 @@ where
             .storage
             .describe_groups(group_ids, include_authorized_operations)
             .await
-            .map(|groups| settled_groups(&self.storage, groups, SystemTime::now()));
+            .map(|groups| settled_groups(groups, SystemTime::now()));
 
         Ok(Body::DescribeGroupsResponse(describe_groups_response(
             described,
@@ -1700,20 +1633,12 @@ where
 /// so the group gets each change that is due by then, as for any other request: a member whose
 /// session has expired is removed, and a join phase whose deadline has passed ends. The settled
 /// group is not stored.
-fn settled_groups<O>(
-    storage: &O,
-    groups: Vec<NamedGroupDetail>,
-    now: SystemTime,
-) -> Vec<NamedGroupDetail>
-where
-    O: Storage + Clone,
-{
+fn settled_groups(groups: Vec<NamedGroupDetail>, now: SystemTime) -> Vec<NamedGroupDetail> {
     groups
         .into_iter()
         .map(|NamedGroupDetail { name, response }| match response {
             GroupDetailResponse::Found(detail) => {
-                let settled =
-                    Wrapper::with_storage_group_detail(storage.clone(), detail).settle(&name, now);
+                let settled = Wrapper::from_group_detail(detail).settle(&name, now);
 
                 NamedGroupDetail::found(name, GroupDetail::from(&settled))
             }
@@ -1837,7 +1762,7 @@ impl fmt::Display for Formed {
 }
 
 #[derive(Clone, Debug)]
-pub struct Inner<O, S> {
+pub struct Inner<S> {
     /// The session timeout of the member that formed the group. Kafka keeps a session timeout for
     /// each member. Nisshi applies one to the whole group, as it did before it stored rebalances.
     session_timeout_ms: i32,
@@ -1849,14 +1774,13 @@ pub struct Inner<O, S> {
     members: BTreeMap<String, Member>,
     generation_id: i32,
     state: S,
-    storage: O,
     skip_assignment: Option<bool>,
     inception: SystemTime,
     pending_members: BTreeMap<String, SystemTime>,
     pending_sync: Option<PendingSync>,
 }
 
-impl<O, S> fmt::Display for Inner<O, S>
+impl<S> fmt::Display for Inner<S>
 where
     S: fmt::Display,
 {
@@ -1871,7 +1795,7 @@ where
     }
 }
 
-impl<O, S> PartialEq for Inner<O, S>
+impl<S> PartialEq for Inner<S>
 where
     S: PartialEq,
 {
@@ -1888,7 +1812,7 @@ where
     }
 }
 
-impl<O, S> Hash for Inner<O, S>
+impl<S> Hash for Inner<S>
 where
     S: Hash,
 {
@@ -1905,11 +1829,8 @@ where
     }
 }
 
-impl<O> Inner<O, PhantomData<Forming>>
-where
-    O: Storage,
-{
-    pub fn new(storage: O) -> Inner<O, Forming> {
+impl Inner<PhantomData<Forming>> {
+    pub fn new() -> Inner<Forming> {
         Inner {
             session_timeout_ms: Default::default(),
             rebalance_timeout_ms: Default::default(),
@@ -1917,7 +1838,6 @@ where
             generation_id: 0,
             state: Forming::default(),
             skip_assignment: Some(false),
-            storage,
             inception: SystemTime::now(),
             pending_members: Default::default(),
             pending_sync: None,
@@ -1991,10 +1911,9 @@ fn heartbeat_response(error_code: ErrorCode) -> Body {
         .into()
 }
 
-impl<O, S> Inner<O, S>
+impl<O> Controller<O>
 where
-    O: Storage,
-    S: Debug,
+    O: Storage + Clone,
 {
     /// Returns the partitions that an `OffsetFetch` with `require_stable` answers with
     /// `UNSTABLE_OFFSET_COMMIT`: those for which an open transaction holds an offset of the
@@ -2018,7 +1937,7 @@ where
     }
 
     async fn fetch_offset(
-        &mut self,
+        &self,
         group_id: Option<&str>,
         topics: Option<&[OffsetFetchRequestTopic]>,
         groups: Option<&[OffsetFetchRequestGroup]>,
@@ -2211,7 +2130,13 @@ where
             .into())
     }
 
-    async fn commit_offset(&mut self, detail: &OffsetCommit<'_>) -> Result<Body> {
+    /// Stores the offsets of `detail`, a commit that [`Group::check_offset_commit`] accepted for
+    /// the group at `stored_generation_id`, and returns the response.
+    async fn commit_offset(
+        &self,
+        stored_generation_id: i32,
+        detail: &OffsetCommit<'_>,
+    ) -> Result<Body> {
         let retention_time_ms = detail.retention_time_ms.map_or(Ok(None), |ms| {
             u64::try_from(ms)
                 .map(Duration::from_millis)
@@ -2246,7 +2171,7 @@ where
             self.storage
                 .offset_commit_in_generation(
                     detail.group_id,
-                    self.generation_id,
+                    stored_generation_id,
                     retention_time_ms,
                     offsets.deref(),
                 )
@@ -2315,7 +2240,12 @@ where
                 .into())
         }
     }
+}
 
+impl<S> Inner<S>
+where
+    S: Debug,
+{
     fn session_timeout(&self) -> Duration {
         positive_millis(self.session_timeout_ms).unwrap_or(FALLBACK_SESSION_TIMEOUT)
     }
@@ -2632,10 +2562,7 @@ where
     }
 }
 
-impl<O> Inner<O, Forming>
-where
-    O: Storage,
-{
+impl Inner<Forming> {
     /// Returns whether `member_id` waits in the join phase or for the leader's assignment, so
     /// that its session can't expire.
     ///
@@ -3116,10 +3043,7 @@ where
     }
 }
 
-impl<O> Inner<O, Formed>
-where
-    O: Storage,
-{
+impl Inner<Formed> {
     fn remove_expired(&mut self, now: SystemTime) -> bool {
         self.remove_expired_members(now, |_| false)
     }
@@ -3139,7 +3063,7 @@ where
 
     /// Returns the group in a join phase that starts now, with its protocol and its leader if the
     /// leader is still a member.
-    fn into_preparing_rebalance(self, now: SystemTime) -> Inner<O, Forming> {
+    fn into_preparing_rebalance(self, now: SystemTime) -> Inner<Forming> {
         let leader = self
             .members
             .contains_key(&self.state.leader)
@@ -3159,7 +3083,6 @@ where
                 }),
                 join_phase: None,
             },
-            storage: self.storage,
             skip_assignment: self.skip_assignment,
             inception: self.inception,
             pending_members: self.pending_members,
@@ -3339,16 +3262,12 @@ fn member_id_required(member_id: String) -> Reply {
 }
 
 #[async_trait::async_trait]
-impl<O> Group for Inner<O, Forming>
-where
-    O: Storage,
-{
-    type JoinState = Inner<O, Forming>;
-    type SyncState = Wrapper<O>;
-    type HeartbeatState = Inner<O, Forming>;
-    type LeaveState = Inner<O, Forming>;
-    type OffsetCommitState = Inner<O, Forming>;
-    type OffsetFetchState = Inner<O, Forming>;
+impl Group for Inner<Forming> {
+    type JoinState = Inner<Forming>;
+    type SyncState = Wrapper;
+    type HeartbeatState = Inner<Forming>;
+    type LeaveState = Inner<Forming>;
+    type OffsetCommitState = Inner<Forming>;
 
     /// Handles `JoinGroup` as Kafka's [`classicGroupJoinExistingMember`] and the methods it calls
     /// do, in Kafka's Empty, PreparingRebalance and CompletingRebalance states.
@@ -3518,7 +3437,6 @@ where
                 leader,
                 assignments,
             },
-            storage: self.storage,
             skip_assignment: self.skip_assignment,
             inception: self.inception,
             pending_members: self.pending_members,
@@ -3610,44 +3528,15 @@ where
         debug!(offset_commit_outcome = ?error_code);
         (self, error_code)
     }
-
-    async fn offset_fetch(
-        mut self,
-        now: SystemTime,
-        group_id: Option<&str>,
-        topics: Option<&[OffsetFetchRequestTopic]>,
-        groups: Option<&[OffsetFetchRequestGroup]>,
-        require_stable: Option<bool>,
-    ) -> (Self::OffsetFetchState, Body) {
-        let _ = now;
-        debug!(group_id, ?topics, ?groups, ?require_stable);
-        match self
-            .fetch_offset(group_id, topics, groups, require_stable)
-            .await
-        {
-            Ok(body) => (self, body),
-            Err(error) => {
-                warn!(group_id, ?topics, ?error);
-                (
-                    self,
-                    offset_fetch_error_response(topics, groups, group_error_code(&error)),
-                )
-            }
-        }
-    }
 }
 
 #[async_trait::async_trait]
-impl<O> Group for Inner<O, Formed>
-where
-    O: Storage,
-{
-    type JoinState = Wrapper<O>;
-    type SyncState = Inner<O, Formed>;
-    type HeartbeatState = Inner<O, Formed>;
-    type LeaveState = Wrapper<O>;
-    type OffsetCommitState = Inner<O, Formed>;
-    type OffsetFetchState = Inner<O, Formed>;
+impl Group for Inner<Formed> {
+    type JoinState = Wrapper;
+    type SyncState = Inner<Formed>;
+    type HeartbeatState = Inner<Formed>;
+    type LeaveState = Wrapper;
+    type OffsetCommitState = Inner<Formed>;
 
     /// Handles `JoinGroup` in Kafka's Stable state. A follower that rejoins with the same metadata
     /// gets the current generation. The leader, or a member with new metadata, starts a rebalance,
@@ -3879,31 +3768,6 @@ where
         let error_code = self.offset_commit_fence(now, detail, false);
         debug!(offset_commit_outcome = ?error_code);
         (self, error_code)
-    }
-
-    async fn offset_fetch(
-        mut self,
-        now: SystemTime,
-        group_id: Option<&str>,
-        topics: Option<&[OffsetFetchRequestTopic]>,
-        groups: Option<&[OffsetFetchRequestGroup]>,
-        require_stable: Option<bool>,
-    ) -> (Self::OffsetFetchState, Body) {
-        let _ = now;
-
-        match self
-            .fetch_offset(group_id, topics, groups, require_stable)
-            .await
-        {
-            Ok(body) => (self, body),
-            Err(error) => {
-                warn!(group_id, ?topics, ?error);
-                (
-                    self,
-                    offset_fetch_error_response(topics, groups, group_error_code(&error)),
-                )
-            }
-        }
     }
 }
 
