@@ -264,20 +264,6 @@ impl CompletedFetch {
             self.last_epoch = (batch.partition_leader_epoch != NO_PARTITION_LEADER_EPOCH)
                 .then_some(batch.partition_leader_epoch);
 
-            if batch.magic != MAGIC {
-                return Err(format!(
-                    "record batch at offset {} has unsupported magic {}",
-                    batch.base_offset, batch.magic
-                ));
-            }
-
-            if self.check_crcs && batch.computed_crc() != batch.crc {
-                return Err(format!(
-                    "record batch at offset {} is invalid: its CRC does not match its contents",
-                    batch.base_offset
-                ));
-            }
-
             let next_offset = batch
                 .base_offset
                 .checked_add(i64::from(batch.last_offset_delta))
@@ -288,6 +274,24 @@ impl CompletedFetch {
                         batch.base_offset
                     )
                 })?;
+
+            if batch.magic != MAGIC {
+                return Err(format!(
+                    "record batch at offsets {} to {} has unsupported magic {}",
+                    batch.base_offset,
+                    next_offset.saturating_sub(1),
+                    batch.magic
+                ));
+            }
+
+            if self.check_crcs && batch.computed_crc() != batch.crc {
+                return Err(format!(
+                    "record batch at offsets {} to {} is invalid: its CRC does not match its \
+                     contents",
+                    batch.base_offset,
+                    next_offset.saturating_sub(1)
+                ));
+            }
 
             if self.isolation == IsolationLevel::ReadCommitted
                 && batch.producer_id != NO_PRODUCER_ID
@@ -303,11 +307,11 @@ impl CompletedFetch {
                 }
             }
 
-            let decoded = self.decode(&batch)?;
+            let decoded = self.decode(&batch, next_offset.saturating_sub(1))?;
 
             if self.isolation == IsolationLevel::ReadCommitted
                 && batch.producer_id != NO_PRODUCER_ID
-                && contains_abort_marker(&decoded)
+                && contains_abort_marker(&decoded)?
             {
                 _ = self.aborted_producer_ids.remove(&batch.producer_id);
             }
@@ -321,12 +325,16 @@ impl CompletedFetch {
         }
     }
 
-    /// Returns `batch` decoded, within the decoding budget of the consumer.
+    /// Returns `batch` decoded, within the decoding budget of the consumer:
+    /// `min(MAX_DECODED_BATCH_BYTES, max(configured budget, 16 × encoded size))`.
     ///
-    /// The budget is at least 16 times the encoded size of the batch, so that each batch that
-    /// a broker may return decodes, unless it compresses better than that and decodes beyond
-    /// the configured budget.
-    fn decode(&self, batch: &deflated::Batch) -> Result<inflated::Batch, String> {
+    /// The budget grows with the encoded size, so that a large batch that a broker returns
+    /// beyond `max.partition.fetch.bytes` still decodes, unless it compresses better than 16
+    /// to 1 or decodes beyond the codec's limit of 100 MiB.
+    ///
+    /// A batch over the budget is not corrupt, so its error names the setting that raises the
+    /// budget, and the batch's offsets, which a seek skips.
+    fn decode(&self, batch: &deflated::Batch, last_offset: i64) -> Result<inflated::Batch, String> {
         let limit = self
             .max_decoded_batch_bytes
             .max(batch.record_data.len().saturating_mul(16))
@@ -334,7 +342,9 @@ impl CompletedFetch {
 
         let records = batch.records_within(limit).map_err(|error| {
             format!(
-                "record batch at offset {} failed to decode within {limit} bytes: {error}",
+                "record batch at offsets {} to {last_offset} failed to decode within {limit} \
+                 bytes, the budget of 16 times max.partition.fetch.bytes, at most 100 MiB: \
+                 {error}",
                 batch.base_offset
             )
         })?;
@@ -378,15 +388,46 @@ impl CompletedFetch {
 }
 
 /// Returns whether `batch` is a control batch whose first record ends a transaction with an
-/// abort, as Kafka's `containsAbortMarker` does.
-fn contains_abort_marker(batch: &inflated::Batch) -> bool {
-    batch.is_control()
-        && batch
-            .records
-            .first()
-            .and_then(|record| record.key.clone())
-            .and_then(|key| ControlBatch::try_from(key).ok())
-            .is_some_and(|marker| marker.is_abort())
+/// abort, as Kafka's [`containsAbortMarker`] does. A control batch without records holds no
+/// marker.
+///
+/// Returns an error for a first record whose key is not a control key, as Kafka's
+/// [`ControlRecordType.parse`] throws for a missing or short key, or a negative version, so that
+/// the consumer stops at the batch instead of skipping the producer's later records.
+///
+/// [`containsAbortMarker`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java#L379-L389
+/// [`ControlRecordType.parse`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/record/ControlRecordType.java#L88-L101
+fn contains_abort_marker(batch: &inflated::Batch) -> Result<bool, String> {
+    if !batch.is_control() {
+        return Ok(false);
+    }
+
+    let Some(record) = batch.records.first() else {
+        return Ok(false);
+    };
+
+    let invalid = |reason: &str| {
+        format!(
+            "the control batch at offset {} is invalid: {reason}",
+            batch.base_offset
+        )
+    };
+
+    let key = record
+        .key
+        .clone()
+        .ok_or_else(|| invalid("its first record has no key"))?;
+    let marker = ControlBatch::try_from(key)
+        .map_err(|error| invalid(&format!("its first record's key fails to decode: {error}")))?;
+
+    if marker.version < 0 {
+        return Err(invalid(&format!(
+            "its first record's key has the version {}",
+            marker.version
+        )));
+    }
+
+    Ok(marker.is_abort())
 }
 
 fn consumer_record(
@@ -548,12 +589,64 @@ mod tests {
         for _ in 0..2 {
             assert_matches!(
                 fetch.fetch_records(10),
-                Err(ConsumerError::CorruptRecord { offset: 0, .. })
+                Err(ConsumerError::CorruptRecord { offset: 0, ref cause, .. })
+                    if cause.contains("offsets 0 to 1")
             );
         }
 
         fetch.drain();
         assert!(fetch.fetch_records(10)?.is_empty());
+        Ok(())
+    }
+
+    /// A control batch of producer 1 at `offset` whose first record has `key`.
+    fn control_with_key(offset: i64, key: Option<Bytes>) -> Result<deflated::Batch, Error> {
+        inflated::Batch::builder()
+            .base_offset(offset)
+            .producer_id(1)
+            .producer_epoch(0)
+            .attributes(
+                crate::BatchAttribute::default()
+                    .transaction(true)
+                    .control(true)
+                    .into(),
+            )
+            .record(
+                crate::record::Record::builder()
+                    .key(key)
+                    .value(Some(Bytes::try_from(
+                        crate::EndTransactionMarker::default(),
+                    )?)),
+            )
+            .build()
+            .and_then(deflated::Batch::try_from)
+    }
+
+    /// A `read_committed` fetch stops at a control batch whose key is not a control key, as
+    /// Kafka's `ControlRecordType.parse` throws, instead of leaving the producer aborted and
+    /// skipping its committed records after the batch.
+    #[test]
+    fn malformed_control_key_is_corrupt() -> Result<(), Error> {
+        let negative_version = Bytes::try_from(ControlBatch::default().abort().version(-1))?;
+
+        for key in [None, Some(Bytes::from_static(&[0])), Some(negative_version)] {
+            let mut fetch = completed(
+                vec![
+                    transactional(0, 1, &["a"])?,
+                    control_with_key(1, key.clone())?,
+                    transactional(2, 1, &["c"])?,
+                ],
+                aborted_by_producer_1(),
+                IsolationLevel::ReadCommitted,
+            );
+
+            assert_matches!(
+                fetch.fetch_records(10),
+                Err(ConsumerError::CorruptRecord { ref cause, .. })
+                    if cause.contains("control batch at offset 1"),
+                "{key:?}"
+            );
+        }
         Ok(())
     }
 

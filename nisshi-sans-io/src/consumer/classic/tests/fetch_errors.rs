@@ -349,7 +349,10 @@ fn partition_with_an_error_moves_to_the_end() -> Result<(), Error> {
     answer_fetch(
         &mut consumer,
         now,
-        vec![partition_error(0, ErrorCode::UnknownLeaderEpoch)],
+        vec![
+            partition_error(0, ErrorCode::UnknownLeaderEpoch),
+            partition_data(1, Vec::new(), 100),
+        ],
     )?;
     assert!(consumer.poll(now)?.is_empty());
 

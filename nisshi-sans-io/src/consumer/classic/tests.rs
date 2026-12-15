@@ -570,6 +570,33 @@ fn configuration_refuses_zero_poll_records_and_negative_sizes() {
     }
 }
 
+/// The consumer refuses a `client.rack`: it cannot fetch from the follower that a broker
+/// prefers for the rack, and the leader returns no records to a consumer that it redirects.
+#[test]
+fn client_rack_is_refused() {
+    assert_matches!(
+        ClassicConsumer::new(ConsumerConfig {
+            client_rack: "rack-1".into(),
+            ..manual()
+        }),
+        Err(Error::Consumer(ConsumerError::ClientRackUnsupported))
+    );
+}
+
+/// An empty group id is no group, so its configuration has auto-commit off, as for `None`, and
+/// a consumer accepts it.
+#[test]
+fn empty_group_id_is_no_group() -> Result<(), Error> {
+    for group_id in [None, Some(String::new())] {
+        let config = ConsumerConfig::new(group_id);
+        assert_eq!(None, config.group_id());
+        assert!(!config.enable_auto_commit);
+        let consumer = ClassicConsumer::new(config)?;
+        assert!(consumer.member().is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn defaults_are_kafkas() {
     let config = ConsumerConfig::new(Some(GROUP_ID.into()));

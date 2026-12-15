@@ -419,3 +419,55 @@ fn committed_offsets_of_an_earlier_generation_are_dropped() -> Result<(), Error>
     assert_eq!(Some(200), consumer.position(&tp(0))?);
     Ok(())
 }
+
+/// An OffsetFetch response with results by group, but none for the consumer's group, fails the
+/// lookup instead of reading as a group without committed offsets, which would reset the
+/// position.
+#[test]
+fn response_without_the_group_fails_the_lookup() -> Result<(), Error> {
+    let now = Instant::now();
+
+    for groups in [
+        vec![
+            OffsetFetchResponseGroup::default()
+                .group_id("another-group".into())
+                .topics(Some(Vec::new())),
+        ],
+        Vec::new(),
+    ] {
+        let (mut consumer, request) = awaiting_committed(&[0])?;
+        consumer.on_response(
+            request.id,
+            Ok(OffsetFetchResponse::default()
+                .groups(Some(groups.clone()))
+                .into()),
+            now,
+        );
+
+        assert_matches!(
+            consumer.poll(now),
+            Err(Error::Consumer(ConsumerError::GroupMissingFromResponse(group))) if group == GROUP_ID
+        );
+        assert!(
+            std::iter::from_fn(|| consumer.next_request(now))
+                .all(|request| body::<ListOffsetsRequest>(&request).is_err())
+        );
+
+        // A lookup for the application fails the same way.
+        let lookup = consumer.committed([tp(0)], None, now)?;
+        let request = next_request(&mut consumer, now)?;
+        consumer.on_response(
+            request.id,
+            Ok(OffsetFetchResponse::default().groups(Some(groups)).into()),
+            now,
+        );
+        assert_matches!(
+            events(&mut consumer).as_slice(),
+            [ConsumerEvent::Committed {
+                handle,
+                result: Err(Error::Consumer(ConsumerError::GroupMissingFromResponse(_))),
+            }] if *handle == lookup
+        );
+    }
+    Ok(())
+}

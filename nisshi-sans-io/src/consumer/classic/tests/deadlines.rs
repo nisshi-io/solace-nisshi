@@ -209,3 +209,80 @@ fn due_auto_commit_leaves_no_past_deadline() -> Result<(), Error> {
     assert!(consumer.next_auto_commit().is_some_and(|at| at <= due));
     Ok(())
 }
+
+/// Metadata that expires during the backoff after its last refresh leaves no deadline before
+/// the backoff ends, as the consumer refreshes it only then.
+#[test]
+fn metadata_expiry_during_the_backoff_leaves_no_past_deadline() -> Result<(), Error> {
+    let now = Instant::now();
+    let config = ConsumerConfig {
+        metadata_max_age: Duration::from_millis(10),
+        ..manual()
+    };
+    let mut consumer = positioned(config, &[0], 0, now)?;
+    let requests = settle(&mut consumer, now);
+    assert!(
+        requests
+            .iter()
+            .any(|request| body::<FetchRequest>(request).is_ok())
+    );
+
+    let expired = now + Duration::from_millis(10);
+    assert!(settle(&mut consumer, expired).is_empty());
+
+    let allowed = now + Duration::from_millis(100);
+    assert!(
+        settle(&mut consumer, allowed)
+            .iter()
+            .any(|request| body::<MetadataRequest>(request).is_ok())
+    );
+    Ok(())
+}
+
+/// The backoff of a broker grows with each failed request to it, also after a backoff has
+/// passed, until a request to it succeeds, as Kafka keeps the count of failed connections.
+#[test]
+fn backoff_of_a_broker_grows_until_a_request_succeeds() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = positioned(manual(), &[0], 0, now)?;
+
+    // reconnect.backoff.ms is 50 ms: the first backoff is at most 60 ms, with its jitter, and
+    // the second at least 80 ms.
+    let (request, _) = fetch_request(&mut consumer, now)?;
+    consumer.on_response(request.id, Err(RequestFailure::Disconnected), now);
+
+    let retry = now + Duration::from_millis(60);
+    let (request, _) = fetch_request(&mut consumer, retry)?;
+    consumer.on_response(request.id, Err(RequestFailure::Disconnected), retry);
+
+    let requests = settle(&mut consumer, retry + Duration::from_millis(70));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| body::<FetchRequest>(request).is_ok()),
+        "{requests:?}"
+    );
+
+    // A Metadata response without the broker forgets its backoff, so the next failure backs
+    // off by the first delay again.
+    let metadata_request = requests
+        .iter()
+        .find(|request| body::<MetadataRequest>(request).is_ok())
+        .ok_or_else(|| Error::Message("no Metadata request".into()))?;
+    let refreshed = retry + Duration::from_millis(70);
+    consumer.on_response(
+        metadata_request.id,
+        Ok(MetadataResponse::default().brokers(Some(Vec::new())).into()),
+        refreshed,
+    );
+    let known = refreshed + Duration::from_millis(100);
+    answer_metadata(&mut consumer, known, &[(TOPIC, 4)])?;
+    let (request, _) = fetch_request(&mut consumer, known)?;
+    consumer.on_response(request.id, Err(RequestFailure::Disconnected), known);
+    assert!(
+        settle(&mut consumer, known + Duration::from_millis(60))
+            .iter()
+            .any(|request| body::<FetchRequest>(request).is_ok())
+    );
+    Ok(())
+}

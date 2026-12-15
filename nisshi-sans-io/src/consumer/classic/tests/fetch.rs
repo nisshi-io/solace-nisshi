@@ -68,7 +68,6 @@ fn fetch_request_is_sessionless_with_the_configured_limits() -> Result<(), Error
         fetch_max_wait: Duration::from_millis(250),
         max_partition_fetch_bytes: 100,
         isolation_level: IsolationLevel::ReadCommitted,
-        client_rack: "rack-1".into(),
         ..manual()
     };
     let mut consumer = positioned(config, &[0, 1], 3, now)?;
@@ -86,7 +85,7 @@ fn fetch_request_is_sessionless_with_the_configured_limits() -> Result<(), Error
     assert_eq!(Some(1), fetch.isolation_level);
     assert_eq!(Some(0), fetch.session_id);
     assert_eq!(Some(-1), fetch.session_epoch);
-    assert_eq!(Some("rack-1".to_owned()), fetch.rack_id);
+    assert_eq!(Some(String::new()), fetch.rack_id);
     assert_matches!(fetch.forgotten_topics_data.as_deref(), Some([]));
     assert_matches!(
         fetch.topics.as_deref(),
@@ -501,35 +500,41 @@ fn failed_fetch_is_fetched_again() -> Result<(), Error> {
     Ok(())
 }
 
-/// Kafka's [`fetchResponseWithUnexpectedPartitionIsIgnored`]: the consumer ignores the data of
-/// a partition that the request did not ask for.
+/// Kafka's [`fetchResponseWithUnexpectedPartitionIsIgnored`]: a full fetch response with a
+/// partition that the request did not ask for, or without one that it asked for, is invalid,
+/// and the consumer buffers none of it, as Kafka's `FetchSessionHandler` discards it.
 ///
 /// [`fetchResponseWithUnexpectedPartitionIsIgnored`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/KafkaConsumerTest.java#L1287-L1311
 #[test]
-fn data_of_an_unrequested_partition_is_ignored() -> Result<(), Error> {
+fn full_response_with_other_partitions_is_dropped() -> Result<(), Error> {
     let now = Instant::now();
-    let mut consumer = positioned(manual(), &[0, 3], 0, now)?;
-    // The request leaves out the paused partition 3.
-    consumer.pause([tp(3)])?;
 
-    answer_fetch(
-        &mut consumer,
-        now,
+    for partitions in [
+        // Partition 3 is paused, so the request leaves it out.
         vec![
             partition_data(3, vec![records(0, 1)?], 100),
             partition_data(0, vec![records(0, 1)?], 100),
         ],
-    )?;
-    consumer.resume([tp(3)])?;
+        // The request asks for partitions 0 and 1.
+        vec![partition_data(0, vec![records(0, 1)?], 100)],
+        // Partition 0 comes twice.
+        vec![
+            partition_data(0, vec![records(0, 1)?], 100),
+            partition_data(1, Vec::new(), 100),
+            partition_data(0, vec![records(0, 1)?], 100),
+        ],
+    ] {
+        let mut consumer = positioned(manual(), &[0, 1, 3], 0, now)?;
+        consumer.pause([tp(3)])?;
 
-    assert_eq!(
-        vec![(0, 0)],
-        consumer
-            .poll(now)?
-            .iter()
-            .map(|record| (record.partition, record.offset))
-            .collect::<Vec<_>>()
-    );
+        let (request, fetch) = fetch_request(&mut consumer, now)?;
+        assert_eq!(vec![(0, 0), (1, 0)], fetched_offsets(&fetch));
+        consumer.on_response(request.id, Ok(fetched(partitions)), now);
+        consumer.resume([tp(3)])?;
+
+        assert!(consumer.poll(now)?.is_empty());
+        assert_eq!(Some(0), consumer.position(&tp(0))?);
+    }
     Ok(())
 }
 
@@ -595,7 +600,10 @@ fn partition_that_returned_records_moves_to_the_end() -> Result<(), Error> {
     answer_fetch(
         &mut consumer,
         now,
-        vec![partition_data(0, vec![records(0, 1)?], 100)],
+        vec![
+            partition_data(0, vec![records(0, 1)?], 100),
+            partition_data(1, Vec::new(), 100),
+        ],
     )?;
     assert_eq!(vec![0], offsets(&consumer.poll(now)?));
 
@@ -775,5 +783,48 @@ fn batch_larger_than_the_budget_decodes_within_its_encoded_size() -> Result<(), 
     )?;
 
     assert_eq!(20, consumer.poll(now)?.len());
+    Ok(())
+}
+
+/// A broker answers a throttled fetch without partitions, which the consumer drops as no error,
+/// as Kafka's `FetchSessionHandler` does, and fetches again without a backoff from the broker.
+#[test]
+fn throttled_empty_response_is_not_an_error() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = positioned(manual(), &[0], 0, now)?;
+
+    let (request, _) = fetch_request(&mut consumer, now)?;
+    consumer.on_response(
+        request.id,
+        Ok(FetchResponse::default()
+            .throttle_time_ms(Some(100))
+            .error_code(Some(0))
+            .responses(Some(Vec::new()))
+            .into()),
+        now,
+    );
+
+    assert!(consumer.poll(now)?.is_empty());
+    let (_, fetch) = fetch_request(&mut consumer, now)?;
+    assert_eq!(vec![(0, 0)], fetched_offsets(&fetch));
+    Ok(())
+}
+
+/// A full fetch response with other partitions makes the consumer back off from its broker,
+/// so that a broker that keeps sending one does not get the same fetch again at once.
+#[test]
+fn invalid_full_response_backs_off_from_the_broker() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = positioned(manual(), &[0], 0, now)?;
+
+    answer_fetch(
+        &mut consumer,
+        now,
+        vec![partition_data(1, vec![records(0, 1)?], 100)],
+    )?;
+
+    assert_matches!(consumer.next_request(now), None);
+    let (_, fetch) = fetch_request(&mut consumer, now + Duration::from_millis(60))?;
+    assert_eq!(vec![(0, 0)], fetched_offsets(&fetch));
     Ok(())
 }

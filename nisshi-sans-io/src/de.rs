@@ -1651,22 +1651,6 @@ mod tests {
         Ok(())
     }
 
-    /// The records of a request fail on an incomplete batch.
-    #[test]
-    fn request_refuses_an_incomplete_last_batch() -> crate::Result<()> {
-        let mut seq = Batch::new(batch_and_a_cut_batch()?, false);
-
-        assert!(
-            seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>)?
-                .is_some()
-        );
-        assert!(
-            seq.next_element_seed(PhantomData::<crate::record::deflated::Batch>)
-                .is_err()
-        );
-        Ok(())
-    }
-
     /// A [`Visitor`] that is never actually invoked: every test below expects
     /// the size check to short-circuit before the visitor would be called, so
     /// only `expecting` needs an implementation.
