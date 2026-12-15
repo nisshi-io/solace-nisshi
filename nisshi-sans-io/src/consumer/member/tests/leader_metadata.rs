@@ -58,8 +58,8 @@ fn electing(now: Instant) -> Result<(ClassicGroupMember, OutboundRequest), Error
     Ok((member, request))
 }
 
-/// Returns a stable leader of generation 1, which assigned from `topics` with two partitions
-/// each, with its events read.
+/// Returns a stable leader of generation 1, which assigned from [`TOPIC1`] and [`TOPIC2`] with
+/// two partitions each, with its events read.
 fn stable_leader(now: Instant) -> Result<ClassicGroupMember, Error> {
     let (mut member, request) = electing(now)?;
     member.on_response(
@@ -300,5 +300,122 @@ fn subscription_that_does_not_decode_is_fatal() -> Result<(), Error> {
         Some("rebalance failed due to SchemaException".into()),
         rejoin.reason
     );
+    Ok(())
+}
+
+/// Kafka's leader refreshes its metadata before it assigns, and the refresh throws a
+/// `TopicAuthorizationException` for a topic of the group that it may not read. The member
+/// fails the join with the topic, instead of assigning without it.
+#[test]
+fn unauthorized_topic_fails_the_leader_s_join() -> Result<(), Error> {
+    let now = Instant::now();
+    let (mut member, request) = electing(now)?;
+
+    let mut response = metadata(&[(TOPIC1, 2), (TOPIC2, 2)]);
+    if let Some(topics) = response.topics.as_mut() {
+        topics[1].error_code = ErrorCode::TopicAuthorizationFailed.into();
+    }
+    member.on_response(request.id, Ok(response.into()), now);
+
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::Fatal(Error::Member(MemberError::TopicAuthorization(topics)))]
+            if *topics == BTreeSet::from([TOPIC2.to_owned()])
+    );
+    assert_matches!(member.next_request(now), None);
+    Ok(())
+}
+
+/// A topic that is not valid fails the join with Kafka's `InvalidTopicException`.
+#[test]
+fn invalid_topic_fails_the_leader_s_join() -> Result<(), Error> {
+    let now = Instant::now();
+    let (mut member, request) = electing(now)?;
+
+    let mut response = metadata(&[(TOPIC1, 2), (TOPIC2, 2)]);
+    if let Some(topics) = response.topics.as_mut() {
+        topics[1].error_code = ErrorCode::InvalidTopicException.into();
+    }
+    member.on_response(request.id, Ok(response.into()), now);
+
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::Fatal(Error::Member(MemberError::InvalidTopics(topics)))]
+            if *topics == BTreeSet::from([TOPIC2.to_owned()])
+    );
+    Ok(())
+}
+
+/// A leader that leaves its generation while its Metadata request is in flight, here after a
+/// heartbeat answered `UNKNOWN_MEMBER_ID`, drops the assignment of that generation: it rejoins,
+/// and sends no SyncGroup request without a generation.
+#[test]
+fn generation_reset_during_metadata_rejoins_instead_of_syncing() -> Result<(), Error> {
+    let now = Instant::now();
+    let (mut member, request) = electing(now)?;
+
+    let due = now + Duration::from_secs(3);
+    let heartbeat = next_request(&mut member, due)?;
+    _ = body::<HeartbeatRequest>(&heartbeat)?;
+    member.on_response(
+        heartbeat.id,
+        Ok(heartbeat_response(ErrorCode::UnknownMemberId)),
+        due,
+    );
+    member.on_response(
+        request.id,
+        Ok(metadata(&[(TOPIC1, 2), (TOPIC2, 2)]).into()),
+        due,
+    );
+
+    member.poll(due);
+    let rejoin = next_request_after_revocation(&mut member, due)?;
+    let join = body::<JoinGroupRequest>(&rejoin)?;
+    assert_eq!("", join.member_id);
+    Ok(())
+}
+
+/// The Metadata response of an election that the member left serves no later election: after
+/// a reset and a new election, the leader waits for its own Metadata response before it
+/// assigns.
+#[test]
+fn metadata_of_an_earlier_election_is_not_used() -> Result<(), Error> {
+    let now = Instant::now();
+    let (mut member, first) = electing(now)?;
+
+    let due = now + Duration::from_secs(3);
+    let heartbeat = next_request(&mut member, due)?;
+    member.on_response(
+        heartbeat.id,
+        Ok(heartbeat_response(ErrorCode::UnknownMemberId)),
+        due,
+    );
+
+    member.poll(due);
+    let join = next_request_after_revocation(&mut member, due)?;
+    member.on_response(
+        join.id,
+        Ok(leader_joined(
+            2,
+            Assignor::RANGE,
+            vec![
+                subscription(MEMBER_ID, &[TOPIC1])?,
+                subscription(OTHER_MEMBER_ID, &[TOPIC1, TOPIC2])?,
+            ],
+        )),
+        due,
+    );
+    let second = next_request(&mut member, due)?;
+    _ = body::<MetadataRequest>(&second)?;
+
+    member.on_response(first.id, Ok(metadata(&[(TOPIC1, 2)]).into()), due);
+    assert_matches!(member.next_request(due), None);
+
+    member.on_response(
+        second.id,
+        Ok(metadata(&[(TOPIC1, 2), (TOPIC2, 2)]).into()),
+        due,
+    );
+    _ = body::<SyncGroupRequest>(&next_request(&mut member, due)?)?;
     Ok(())
 }

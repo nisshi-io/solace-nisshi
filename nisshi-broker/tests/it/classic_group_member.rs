@@ -168,7 +168,10 @@ async fn exchange(
     limit: Duration,
 ) -> Result<Body, RequestFailure> {
     let api_key = body.api_key();
-    let api_version = routable_max_version(api_key).ok_or(RequestFailure::Disconnected)?;
+    let Some(api_version) = routable_max_version(api_key) else {
+        tracing::warn!(api_key, "the broker routes no version of the API");
+        return Err(RequestFailure::Disconnected);
+    };
 
     let response = timeout(limit, async {
         let mut stream = TcpStream::connect(&address).await?;
@@ -176,9 +179,20 @@ async fn exchange(
     })
     .await;
 
+    // The member sees a failed exchange as a disconnection, so the test logs what failed, which
+    // a codec error would otherwise hide behind a timeout of the test.
     match response {
         Ok(Ok(frame)) => Ok(frame.body),
-        Ok(Err(_)) => Err(RequestFailure::Disconnected),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                api_key,
+                api_version,
+                address,
+                %error,
+                "the exchange failed, which the member sees as a disconnection"
+            );
+            Err(RequestFailure::Disconnected)
+        }
         Err(_) => Err(RequestFailure::TimedOut),
     }
 }
@@ -219,7 +233,7 @@ fn member(group_id: &str, topic: &str) -> Result<ClassicGroupMember> {
         max_poll_interval: Duration::from_secs(30),
         ..MemberConfig::new(group_id)
     })?;
-    member.subscribe([topic.to_owned()], Instant::now().into_std());
+    member.subscribe([topic.to_owned()], Instant::now().into_std())?;
     Ok(member)
 }
 

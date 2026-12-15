@@ -90,10 +90,13 @@ fn first_join_group_request_has_kafkas_fields() -> Result<(), Error> {
     }
 
     // `range` sends no user data, and `cooperative-sticky` sends the default generation.
-    assert_eq!(None, subscriptions[0].1.subscription.user_data);
+    let [(_, range), (_, cooperative_sticky)] = subscriptions.as_slice() else {
+        panic!("expected the two default assignors");
+    };
+    assert_eq!(None, range.subscription.user_data);
     assert_eq!(
         Some(Bytes::from_static(&[0xff, 0xff, 0xff, 0xff])),
-        subscriptions[1].1.subscription.user_data
+        cooperative_sticky.subscription.user_data
     );
     Ok(())
 }
@@ -558,7 +561,7 @@ fn join_group_response_after_the_member_left_is_retried() -> Result<(), Error> {
     let (mut member, join) = joining(eager(), now)?;
 
     member.unsubscribe(now);
-    member.subscribe([TOPIC1.to_owned()], now);
+    member.subscribe([TOPIC1.to_owned()], now)?;
     member.on_response(
         join.id,
         Ok(joined(1, MEMBER_ID, LEADER_ID, Assignor::RANGE)),
@@ -645,5 +648,47 @@ fn follower_sends_an_empty_sync_group_request() -> Result<(), Error> {
     assert_eq!(Some(CONSUMER.into()), sync.protocol_type);
     assert_eq!(Some(Assignor::RANGE.into()), sync.protocol_name);
     assert_eq!(Some(Vec::new()), sync.assignments);
+    Ok(())
+}
+
+/// Kafka calls `onAssignment` only on the assignor that the group chose, so another assignor
+/// sends no history of an assignment that it did not make. After `range` assigned, the
+/// `sticky` user data is the same as before any assignment.
+#[test]
+fn only_the_chosen_assignor_keeps_the_assignment() -> Result<(), Error> {
+    let now = Instant::now();
+    let config = MemberConfig {
+        assignors: vec![Assignor::Range, Assignor::Sticky],
+        ..MemberConfig::new(GROUP_ID)
+    };
+    let mut member = subscribed_member(config, &[TOPIC1], now)?;
+    discover(&mut member, now)?;
+
+    let first = next_request_after_revocation(&mut member, now)?;
+    let sticky_before = subscriptions(&body::<JoinGroupRequest>(&first)?)?[1]
+        .1
+        .subscription
+        .user_data
+        .clone();
+    member.on_response(
+        first.id,
+        Ok(joined(1, MEMBER_ID, LEADER_ID, Assignor::RANGE)),
+        now,
+    );
+    let sync = next_request(&mut member, now)?;
+    member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0)])?), now);
+    assert_eq!(MemberState::Stable, member.state());
+
+    member.enforce_rebalance(None);
+    let second = next_request_after_revocation(&mut member, now)?;
+    let subscriptions = subscriptions(&body::<JoinGroupRequest>(&second)?)?;
+    let [(range, _), (sticky, sticky_after)] = subscriptions.as_slice() else {
+        panic!("expected two assignors");
+    };
+    assert_eq!(
+        (Assignor::RANGE, Assignor::STICKY),
+        (range.as_str(), sticky.as_str())
+    );
+    assert_eq!(sticky_before, sticky_after.subscription.user_data);
     Ok(())
 }

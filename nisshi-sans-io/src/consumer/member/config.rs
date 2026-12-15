@@ -28,14 +28,20 @@ use crate::{
 pub struct MemberConfig {
     /// `group.id`.
     pub group_id: String,
-    /// `group.instance.id`: a static member sets it. A static member does not leave the group
-    /// when it closes, and keeps its partitions while it restarts within the session timeout.
+    /// `group.instance.id`: a static member sets it, to a name that follows Kafka's rules for a
+    /// topic name. A static member does not leave the group when it closes, and keeps its
+    /// partitions while it restarts within the session timeout.
     pub group_instance_id: Option<String>,
     /// `session.timeout.ms`.
     pub session_timeout: Duration,
-    /// `heartbeat.interval.ms`, which must be shorter than the session timeout.
+    /// `heartbeat.interval.ms`, which must be shorter than the session timeout, and longer than
+    /// zero. Kafka accepts zero, because its heartbeat thread reads the network between
+    /// heartbeats; a driver that drains [`ClassicGroupMember::next_request`] at one instant would
+    /// get a heartbeat that is due again at once, and never reach the member's next request.
+    ///
+    /// [`ClassicGroupMember::next_request`]: crate::consumer::member::ClassicGroupMember::next_request
     pub heartbeat_interval: Duration,
-    /// `max.poll.interval.ms`, which is also the rebalance timeout.
+    /// `max.poll.interval.ms`, which is also the rebalance timeout: at least 1 ms, as in Kafka.
     pub max_poll_interval: Duration,
     /// `retry.backoff.ms`.
     pub retry_backoff: Duration,
@@ -48,7 +54,7 @@ pub struct MemberConfig {
     /// `request_timeout`, as Kafka does.
     pub close_timeout: Duration,
     /// `partition.assignment.strategy`, in the order of preference that the member sends to the
-    /// coordinator.
+    /// coordinator, each once.
     pub assignors: Vec<Assignor>,
     /// `internal.leave.group.on.close`.
     pub leave_group_on_close: bool,
@@ -99,13 +105,41 @@ impl MemberConfig {
         .ok_or_else(|| MemberError::NoCommonRebalanceProtocol.into())
     }
 
-    /// Returns `Ok` for a configuration that a member can use, as Kafka checks it.
+    /// Returns the values that a member uses from a configuration that it can use, as Kafka
+    /// checks it ([`ConsumerConfig`], [`GroupRebalanceConfig`], [`getAssignorInstances`]).
     ///
     /// The durations that a member sends to the coordinator, and those that it adds to an
     /// `Instant`, must each fit in an `i32` of milliseconds, as Kafka's do.
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    ///
+    /// [`ConsumerConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerConfig.java#L605-L610
+    /// [`GroupRebalanceConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/GroupRebalanceConfig.java#L63-L69
+    /// [`getAssignorInstances`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerPartitionAssignor.java#L312-L319
+    pub(super) fn validate(&self) -> Result<Validated, Error> {
         if self.heartbeat_interval >= self.session_timeout {
             return Err(MemberError::HeartbeatIntervalNotBelowSessionTimeout.into());
+        }
+
+        if self.heartbeat_interval.is_zero() {
+            return Err(MemberError::ZeroHeartbeatInterval.into());
+        }
+
+        if self.max_poll_interval < Duration::from_millis(1) {
+            return Err(MemberError::PollIntervalBelowMinimum.into());
+        }
+
+        if let Some(instance_id) = &self.group_instance_id
+            && !crate::topic::is_valid_topic_name(instance_id)
+        {
+            return Err(MemberError::InvalidGroupInstanceId(instance_id.clone()).into());
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(duplicate) = self
+            .assignors
+            .iter()
+            .find(|assignor| !seen.insert(**assignor))
+        {
+            return Err(MemberError::DuplicateAssignor(duplicate.as_ref().into()).into());
         }
 
         for (name, duration) in [
@@ -120,8 +154,20 @@ impl MemberConfig {
             _ = milliseconds(name, duration)?;
         }
 
-        self.rebalance_protocol().map(|_| ())
+        Ok(Validated {
+            protocol: self.rebalance_protocol()?,
+            session_timeout_ms: milliseconds("session.timeout.ms", self.session_timeout)?,
+            rebalance_timeout_ms: milliseconds("max.poll.interval.ms", self.max_poll_interval)?,
+        })
     }
+}
+
+/// The values of a valid [`MemberConfig`] that a member sends or decides by.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Validated {
+    pub(super) protocol: RebalanceProtocol,
+    pub(super) session_timeout_ms: i32,
+    pub(super) rebalance_timeout_ms: i32,
 }
 
 /// Returns the highest protocol in every list of `supported`, or `None` when the lists have no

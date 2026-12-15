@@ -38,7 +38,13 @@ pub struct OutboundRequest {
     pub destination: Destination,
     pub body: Body,
     /// How long the member waits for the response. The member treats a request without a
-    /// response after this time as [`RequestFailure::TimedOut`].
+    /// response after this time as [`RequestFailure::TimedOut`], when the driver next calls
+    /// [`ClassicGroupMember::next_request`]: a response that the driver delivers before that
+    /// call still counts, even after the timeout, as Kafka's client handles the responses that
+    /// it read before it expires requests ([`NetworkClient.poll`]).
+    ///
+    /// [`ClassicGroupMember::next_request`]: crate::consumer::member::ClassicGroupMember::next_request
+    /// [`NetworkClient.poll`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/NetworkClient.java#L603-L611
     pub timeout: Duration,
 }
 
