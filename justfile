@@ -151,6 +151,19 @@ test-fast *args:
 nextest *args:
     cargo nextest {{ args }}
 
+# measure how many members a consumer group holds at each storage latency before the
+# coordinator removes a live member, and print a Markdown table (each latency takes up to two hours);
+# `session_ms` sets the members' session timeout, `members` runs a comma-separated list of
+# group sizes instead of the search, and `latency` (50, 100 or 250) runs one latency.
+# --no-capture prints each row as it ends and runs one test at a time. The tests use the
+# in-memory engine, so NISSHI_WORKTREE_SERVICES=0 starts no service.
+measure-group-eviction session_ms="10000" members="" latency="":
+    NISSHI_WORKTREE_SERVICES=0 \
+    NISSHI_GROUP_EVICTION_SESSION_TIMEOUT_MS={{ session_ms }} \
+    NISSHI_GROUP_EVICTION_MEMBERS={{ members }} \
+    cargo nextest run -p nisshi-broker --all-features --run-ignored only --no-capture \
+      -E 'test(/^group_eviction_latency::members_held_at_{{ latency }}/)'
+
 test-doc:
     cargo test --workspace --doc --all-features
 
