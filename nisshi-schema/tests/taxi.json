@@ -1,0 +1,17 @@
+{
+  "title": "taxi",
+  "type": "object",
+  "properties": {
+    "value": {
+      "type": "object",
+      "properties": {
+        "vendor_id": { "type": "integer" },
+        "trip_id": { "type": "integer" },
+        "trip_distance": { "type": "number" },
+        "fare_amount": { "type": "number" },
+        "store_and_fwd": { "type": "string", "enum": ["N", "Y"] }
+      },
+      "required": ["vendor_id", "trip_id", "trip_distance", "fare_amount", "store_and_fwd"]
+    }
+  }
+}
