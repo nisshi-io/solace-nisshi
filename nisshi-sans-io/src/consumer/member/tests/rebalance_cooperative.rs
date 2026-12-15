@@ -64,7 +64,7 @@ fn subscription_change_revokes_the_partitions_of_dropped_topics() -> Result<(), 
         now,
     )?;
 
-    member.subscribe([TOPIC1.to_owned()], now);
+    member.subscribe([TOPIC1.to_owned()], now)?;
     assert_matches!(member.next_request(now), None);
     member.revocation_complete();
     let join = next_request(&mut member, now)?;

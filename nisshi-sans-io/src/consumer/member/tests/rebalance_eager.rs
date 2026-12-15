@@ -25,7 +25,7 @@ fn subscription_change_revokes_everything_and_rejoins() -> Result<(), Error> {
     let now = Instant::now();
     let mut member = stable_member(eager(), &[TOPIC1], &[(TOPIC1, 0)], now)?;
 
-    member.subscribe([TOPIC1.to_owned(), TOPIC2.to_owned()], now);
+    member.subscribe([TOPIC1.to_owned(), TOPIC2.to_owned()], now)?;
     let join = next_request_after_revocation(&mut member, now)?;
 
     assert_matches!(
@@ -100,7 +100,7 @@ fn assignment_outside_the_subscription_rejoins() -> Result<(), Error> {
     );
     let sync = next_request_after_revocation(&mut member, now)?;
 
-    member.subscribe([TOPIC1.to_owned()], now);
+    member.subscribe([TOPIC1.to_owned()], now)?;
     member.on_response(sync.id, Ok(synced(&[(TOPIC2, 0)])?), now);
 
     assert!(member.assignment().is_empty());

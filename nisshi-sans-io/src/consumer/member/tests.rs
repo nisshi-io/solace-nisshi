@@ -69,7 +69,7 @@ fn subscribed_member(
     now: Instant,
 ) -> Result<ClassicGroupMember, Error> {
     let mut member = ClassicGroupMember::new(config)?;
-    member.subscribe(topics.iter().map(|topic| (*topic).to_owned()), now);
+    member.subscribe(topics.iter().map(|topic| (*topic).to_owned()), now)?;
     member.poll(now);
     Ok(member)
 }
@@ -284,7 +284,7 @@ fn stable_member(
 fn member_does_nothing_before_the_application_polls() -> Result<(), Error> {
     let now = Instant::now();
     let mut member = ClassicGroupMember::new(eager())?;
-    member.subscribe([TOPIC1.to_owned()], now);
+    member.subscribe([TOPIC1.to_owned()], now)?;
 
     assert_matches!(member.next_request(now), None);
     Ok(())

@@ -115,3 +115,97 @@ fn defaults_are_kafkas() {
     assert!(config.allow_auto_create_topics);
     assert_eq!(None, config.group_instance_id);
 }
+
+/// Kafka accepts a heartbeat interval of zero, because its heartbeat thread reads the network
+/// between heartbeats. A driver that drains the member's requests at one instant would only
+/// ever get heartbeats, so the member refuses it.
+#[test]
+fn zero_heartbeat_interval_is_refused() {
+    assert_matches!(
+        ClassicGroupMember::new(MemberConfig {
+            heartbeat_interval: Duration::ZERO,
+            ..MemberConfig::new(GROUP_ID)
+        }),
+        Err(Error::Member(MemberError::ZeroHeartbeatInterval))
+    );
+}
+
+/// Kafka's `max.poll.interval.ms` is at least 1 ms, and the member sends it in whole
+/// milliseconds, so less than 1 ms would send zero.
+#[test]
+fn poll_interval_below_one_millisecond_is_refused() {
+    for max_poll_interval in [Duration::ZERO, Duration::from_micros(999)] {
+        assert_matches!(
+            ClassicGroupMember::new(MemberConfig {
+                max_poll_interval,
+                ..MemberConfig::new(GROUP_ID)
+            }),
+            Err(Error::Member(MemberError::PollIntervalBelowMinimum)),
+            "{max_poll_interval:?}"
+        );
+    }
+
+    assert_matches!(
+        ClassicGroupMember::new(MemberConfig {
+            max_poll_interval: Duration::from_millis(1),
+            heartbeat_interval: Duration::from_millis(1),
+            session_timeout: Duration::from_millis(2),
+            ..MemberConfig::new(GROUP_ID)
+        }),
+        Ok(_)
+    );
+}
+
+/// Kafka refuses two assignors of one name, which would send two JoinGroup protocols of that
+/// name.
+#[test]
+fn duplicate_assignors_are_refused() {
+    assert_matches!(
+        ClassicGroupMember::new(MemberConfig {
+            assignors: vec![Assignor::Range, Assignor::CooperativeSticky, Assignor::Range],
+            ..MemberConfig::new(GROUP_ID)
+        }),
+        Err(Error::Member(MemberError::DuplicateAssignor(name))) if name == Assignor::RANGE
+    );
+}
+
+/// Kafka applies the rules of a topic name to `group.instance.id`. An empty or malformed id
+/// would make a static member, which sends no LeaveGroup request.
+#[test]
+fn malformed_group_instance_id_is_refused() {
+    for instance_id in ["", ".", "..", "has space", &"x".repeat(250)] {
+        assert_matches!(
+            ClassicGroupMember::new(MemberConfig {
+                group_instance_id: Some(instance_id.to_owned()),
+                ..MemberConfig::new(GROUP_ID)
+            }),
+            Err(Error::Member(MemberError::InvalidGroupInstanceId(_))),
+            "{instance_id:?}"
+        );
+    }
+
+    assert_matches!(
+        ClassicGroupMember::new(MemberConfig {
+            group_instance_id: Some("instance-1".to_owned()),
+            ..MemberConfig::new(GROUP_ID)
+        }),
+        Ok(_)
+    );
+}
+
+/// Kafka's `subscribe` refuses a topic that is empty or only whitespace, and keeps the
+/// subscription.
+#[test]
+fn blank_topic_is_refused_and_keeps_the_subscription() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut member = subscribed_member(eager(), &[TOPIC1], now)?;
+
+    for blank in ["", "  "] {
+        assert_matches!(
+            member.subscribe([TOPIC2.to_owned(), blank.to_owned()], now),
+            Err(Error::Member(MemberError::BlankTopic))
+        );
+    }
+    assert_eq!(&BTreeSet::from([TOPIC1.to_owned()]), member.subscription());
+    Ok(())
+}

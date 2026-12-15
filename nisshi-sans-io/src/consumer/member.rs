@@ -105,7 +105,9 @@ pub enum MemberState {
     PreparingRebalance,
     /// The member joined a generation, and waits for its assignment.
     CompletingRebalance,
-    /// The member has the assignment of its generation.
+    /// The member's SyncGroup request succeeded. The member applies the assignment next, and
+    /// may refuse it, for example when it does not match the subscription; a
+    /// [`MemberEvent::PartitionsAssigned`] tells when it applied one.
     Stable,
 }
 
@@ -138,7 +140,9 @@ pub struct ClassicGroupMember {
     join_not_before: Option<Instant>,
     is_leader: bool,
     assignment: BTreeSet<Partition>,
-    last_assignment: Option<LastAssignment>,
+    /// The last assignment of each assignor that the group chose, which only that assignor
+    /// sends back in its user data, as Kafka calls `onAssignment` only on the chosen assignor.
+    last_assignment: BTreeMap<Assignor, LastAssignment>,
     metadata_snapshot: MetadataSnapshot,
     /// The metadata of the last assignment that this member computed as leader.
     assignment_snapshot: Option<MetadataSnapshot>,
@@ -181,6 +185,10 @@ enum AfterRevocation {
     Join,
     Close,
     Unsubscribe,
+    /// An unsubscribe that waits for its revocation, after which the member also closes: the
+    /// unsubscribe's LeaveGroup request goes out whatever `leave_group_on_close` says, as
+    /// Kafka's `unsubscribe` leaves before its `close` begins.
+    UnsubscribeThenClose,
 }
 
 /// The last assignment that a member received, which an assignor sends back in its user data.
@@ -226,11 +234,23 @@ struct InFlight {
 #[derive(Clone, Debug)]
 enum Purpose {
     FindCoordinator,
-    JoinGroup { sent_generation: Generation },
-    SyncGroup { sent_generation: Generation },
-    Heartbeat { sent_generation: Generation },
-    Metadata,
-    LeaveGroup,
+    JoinGroup {
+        sent_generation: Generation,
+    },
+    SyncGroup {
+        sent_generation: Generation,
+    },
+    Heartbeat {
+        sent_generation: Generation,
+    },
+    /// The Metadata request of the leader of `generation_id`, whose response serves only that
+    /// generation's assignment.
+    Metadata {
+        generation_id: i32,
+    },
+    LeaveGroup {
+        member_id: String,
+    },
 }
 
 impl Purpose {
@@ -240,7 +260,7 @@ impl Purpose {
             Self::JoinGroup { .. }
                 | Self::SyncGroup { .. }
                 | Self::Heartbeat { .. }
-                | Self::LeaveGroup
+                | Self::LeaveGroup { .. }
         )
     }
 
@@ -251,8 +271,8 @@ impl Purpose {
             Self::JoinGroup { .. } => "JoinGroup",
             Self::SyncGroup { .. } => "SyncGroup",
             Self::Heartbeat { .. } => "Heartbeat",
-            Self::Metadata => "Metadata",
-            Self::LeaveGroup => "LeaveGroup",
+            Self::Metadata { .. } => "Metadata",
+            Self::LeaveGroup { .. } => "LeaveGroup",
         }
     }
 
@@ -262,8 +282,8 @@ impl Purpose {
             Self::JoinGroup { .. } => JoinGroupResponse::NAME,
             Self::SyncGroup { .. } => SyncGroupResponse::NAME,
             Self::Heartbeat { .. } => HeartbeatResponse::NAME,
-            Self::Metadata => MetadataResponse::NAME,
-            Self::LeaveGroup => LeaveGroupResponse::NAME,
+            Self::Metadata { .. } => MetadataResponse::NAME,
+            Self::LeaveGroup { .. } => LeaveGroupResponse::NAME,
         }
     }
 }
@@ -315,12 +335,11 @@ impl ClassicGroupMember {
     ///
     /// Returns [`Error::Member`] for a configuration that Kafka's consumer refuses.
     pub fn new(config: MemberConfig) -> Result<Self, Error> {
-        config.validate()?;
-        let protocol = config.rebalance_protocol()?;
-        let session_timeout_ms =
-            config::milliseconds("session.timeout.ms", config.session_timeout)?;
-        let rebalance_timeout_ms =
-            config::milliseconds("max.poll.interval.ms", config.max_poll_interval)?;
+        let config::Validated {
+            protocol,
+            session_timeout_ms,
+            rebalance_timeout_ms,
+        } = config.validate()?;
 
         let retry_backoff = ExponentialBackoff::new(config.retry_backoff, config.retry_backoff_max);
         let heartbeat = Heartbeat::new(
@@ -347,7 +366,7 @@ impl ClassicGroupMember {
             join_not_before: None,
             is_leader: false,
             assignment: BTreeSet::new(),
-            last_assignment: None,
+            last_assignment: BTreeMap::new(),
             metadata_snapshot: MetadataSnapshot::new(),
             assignment_snapshot: None,
             metadata_not_before: None,
@@ -368,28 +387,41 @@ impl ClassicGroupMember {
     }
 
     /// Subscribes to `topics`, in place of the previous subscription. An empty subscription
-    /// unsubscribes, as Kafka's `subscribe` does.
+    /// unsubscribes, as Kafka's [`subscribe`] does.
     ///
-    /// The member rejoins with the new subscription at its next step.
-    pub fn subscribe(&mut self, topics: impl IntoIterator<Item = String>, now: Instant) {
+    /// The member rejoins with the new subscription at its next step. Returns
+    /// [`MemberError::BlankTopic`], and keeps the subscription, when a topic is empty or only
+    /// whitespace, as Kafka refuses it.
+    ///
+    /// Kafka's `unsubscribe` and `close` return only after their rebalance listener, so the
+    /// next `subscribe` comes after the member left. A member that still waits for
+    /// [`ClassicGroupMember::revocation_complete`] before it leaves returns
+    /// [`MemberError::Leaving`], and changes nothing: the caller, which owns the subscription,
+    /// subscribes again once the member has left.
+    ///
+    /// [`subscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L454-L467
+    pub fn subscribe(
+        &mut self,
+        topics: impl IntoIterator<Item = String>,
+        now: Instant,
+    ) -> Result<(), Error> {
         let topics = topics.into_iter().collect::<BTreeSet<_>>();
+
+        if topics.iter().any(|topic| topic.trim().is_empty()) {
+            return Err(MemberError::BlankTopic.into());
+        }
 
         if topics.is_empty() {
             self.unsubscribe(now);
-            return;
+            return Ok(());
         }
 
-        // Kafka's `unsubscribe` ends before its `subscribe` starts, so a member that still
-        // waits for the revocation of an unsubscribe leaves first.
-        if self
-            .pending_revocation
-            .is_some_and(|pending| pending.then == AfterRevocation::Unsubscribe)
-        {
-            self.pending_revocation = None;
-            self.finish_unsubscribe();
+        if self.is_leaving() || self.closed {
+            return Err(MemberError::Leaving.into());
         }
 
         self.subscription = topics;
+        Ok(())
     }
 
     /// Gives up the assignment and leaves the group, as Kafka's [`unsubscribe`] does.
@@ -404,11 +436,12 @@ impl ClassicGroupMember {
             return;
         }
 
-        if self.prepare_leave() {
-            self.pending_revocation = Some(PendingRevocation {
-                deadline: later(now, self.close_timeout()),
-                then: AfterRevocation::Unsubscribe,
-            });
+        self.abandon_join();
+
+        // A revocation that a rejoin started is still the application's to finish, so the
+        // member waits for it too before it leaves.
+        if self.prepare_leave() || self.pending_revocation.is_some() {
+            self.leave_after_revocation(AfterRevocation::Unsubscribe, now);
         } else {
             self.finish_unsubscribe();
         }
@@ -446,24 +479,35 @@ impl ClassicGroupMember {
     /// while it waits. After it leaves, [`ClassicGroupMember::next_request`] returns only the
     /// LeaveGroup request.
     ///
+    /// The member also waits for a revocation that a rejoin started, and ignores the responses
+    /// of the rejoin. With `leave_group_on_close` off, as for Kafka's
+    /// `internal.leave.group.on.close=false`, the member neither gives up its assignment nor
+    /// leaves, and closes at once; an unsubscribe that still waits for its revocation leaves
+    /// first, and the member closes after it.
+    ///
     /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L1123-L1145
     pub fn close(&mut self, now: Instant) {
         if self.closed {
             return;
         }
 
-        if let Some(pending) = self.pending_revocation.as_mut()
-            && pending.then != AfterRevocation::Join
-        {
-            pending.then = AfterRevocation::Close;
+        self.abandon_join();
+
+        if !self.config.leave_group_on_close {
+            match self.pending_revocation.as_mut() {
+                Some(pending) if pending.then == AfterRevocation::Unsubscribe => {
+                    pending.then = AfterRevocation::UnsubscribeThenClose;
+                }
+                _ => {
+                    self.pending_revocation = None;
+                    self.finish_close();
+                }
+            }
             return;
         }
 
-        if self.config.leave_group_on_close && self.prepare_leave() {
-            self.pending_revocation = Some(PendingRevocation {
-                deadline: later(now, self.close_timeout()),
-                then: AfterRevocation::Close,
-            });
+        if self.prepare_leave() || self.pending_revocation.is_some() {
+            self.leave_after_revocation(AfterRevocation::Close, now);
         } else {
             self.finish_close();
         }
@@ -479,6 +523,10 @@ impl ClassicGroupMember {
         match self.pending_revocation.take().map(|pending| pending.then) {
             Some(AfterRevocation::Close) => self.finish_close(),
             Some(AfterRevocation::Unsubscribe) => self.finish_unsubscribe(),
+            Some(AfterRevocation::UnsubscribeThenClose) => {
+                self.finish_unsubscribe();
+                self.finish_close();
+            }
             Some(AfterRevocation::Join) | None => {}
         }
     }
@@ -493,6 +541,16 @@ impl ClassicGroupMember {
     ///
     /// [leader]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L873-L896
     pub fn update_metadata(&mut self, metadata: &MetadataResponse) {
+        log_unknown_error_codes(
+            &self.config.group_id,
+            "Metadata",
+            metadata
+                .topics
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|topic| topic.error_code),
+        );
         let topics = self.metadata_topics();
         self.metadata_snapshot
             .retain(|topic, _| topics.contains(topic));
@@ -550,6 +608,8 @@ impl ClassicGroupMember {
         }
 
         if self.closed {
+            // A closed member waits only for its LeaveGroup request, which still times out.
+            self.expire_requests(now);
             return None;
         }
 
@@ -582,14 +642,15 @@ impl ClassicGroupMember {
         response: Result<Body, RequestFailure>,
         now: Instant,
     ) {
-        if self.closed {
-            return;
-        }
-
         let Some(in_flight) = self.in_flight.remove(&id) else {
             debug!(%id, "ignoring the outcome of a request that the member does not wait for");
             return;
         };
+
+        // A closed member reads only the outcome of its LeaveGroup request, which it logs.
+        if self.closed && !matches!(in_flight.purpose, Purpose::LeaveGroup { .. }) {
+            return;
+        }
 
         match (in_flight.purpose, response) {
             (Purpose::FindCoordinator, Ok(Body::FindCoordinatorResponse(response))) => {
@@ -606,12 +667,17 @@ impl ClassicGroupMember {
             (Purpose::Heartbeat { sent_generation }, Ok(Body::HeartbeatResponse(response))) => {
                 self.on_heartbeat(&sent_generation, &response, now)
             }
-            (Purpose::Metadata, Ok(Body::MetadataResponse(response))) => {
-                self.on_metadata(&response, now)
+            (Purpose::Metadata { generation_id }, Ok(Body::MetadataResponse(response))) => {
+                self.on_metadata(generation_id, &response, now)
             }
-            (Purpose::LeaveGroup, Ok(Body::LeaveGroupResponse(response))) => {
-                on_leave_group(&response)
+            (Purpose::LeaveGroup { member_id }, Ok(Body::LeaveGroupResponse(response))) => {
+                on_leave_group(&self.config.group_id, &member_id, &response)
             }
+            (purpose, Ok(_)) if self.closed => debug!(
+                group_id = self.config.group_id,
+                api = purpose.api(),
+                "ignoring a response of another API after the member closed"
+            ),
             (purpose, Ok(body)) => {
                 self.fatal(
                     MemberError::UnexpectedResponse {
@@ -631,7 +697,11 @@ impl ClassicGroupMember {
     /// application can change that.
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.closed {
-            return None;
+            return self
+                .in_flight
+                .values()
+                .map(|in_flight| in_flight.deadline)
+                .min();
         }
 
         let heartbeat = (matches!(
@@ -667,15 +737,23 @@ impl ClassicGroupMember {
         &self.generation
     }
 
-    /// Returns the generation that the member is in once it has the generation's assignment,
-    /// as Kafka's [`generationIfStable`] does.
+    /// Returns the generation that the member is in once its SyncGroup request succeeded, as
+    /// Kafka's [`generationIfStable`] does. The assignment that the member applied comes with
+    /// [`MemberEvent::PartitionsAssigned`].
     ///
     /// [`generationIfStable`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L1041-L1045
     pub fn generation_if_stable(&self) -> Option<&Generation> {
         (self.state == MemberState::Stable).then_some(&self.generation)
     }
 
-    /// Returns the partitions that the member owns.
+    /// Returns the last assignment that the member applied, without the partitions that it has
+    /// given up since.
+    ///
+    /// After the member is fenced, or leaves because the application did not poll in time, it
+    /// is no longer in its generation, but keeps these partitions until its next join gives
+    /// them up with [`MemberEvent::PartitionsLost`], as Kafka's `assignment()` does. Another
+    /// member may own them already, so the application stops processing them when it learns
+    /// of either: from a [`MemberEvent::Fatal`] or from `generation_if_stable` returning `None`.
     pub fn assignment(&self) -> &BTreeSet<Partition> {
         &self.assignment
     }
@@ -724,11 +802,12 @@ impl ClassicGroupMember {
 
     fn send_pending_leave(&mut self, now: Instant) -> Option<OutboundRequest> {
         let (coordinator, request) = self.pending_leave.take()?;
+        let member_id = request.member_id.clone().unwrap_or_default();
         Some(self.send(
             Destination::Coordinator(coordinator),
             request.into(),
             self.config.request_timeout,
-            Purpose::LeaveGroup,
+            Purpose::LeaveGroup { member_id },
             now,
         ))
     }
@@ -883,6 +962,7 @@ impl ClassicGroupMember {
             return;
         };
 
+        log_unknown_error_codes(&self.config.group_id, "FindCoordinator", [found.error_code]);
         match error_code(found.error_code) {
             ErrorCode::None => {
                 let coordinator = Coordinator {
@@ -1052,7 +1132,14 @@ impl ClassicGroupMember {
     }
 
     /// Waits for the application to complete the revocation before the next JoinGroup
-    /// request, for at most the rebalance timeout, as Kafka's `joinPrepareTimer` does.
+    /// request, for at most the rebalance timeout.
+    ///
+    /// Kafka's `joinPrepareTimer` bounds only its wait for the offset commit, and then runs
+    /// the rebalance listener to its end before it joins. This member cannot wait for code it
+    /// does not run. It has already taken the partitions out of
+    /// [`ClassicGroupMember::assignment`], and after the timeout it joins while the
+    /// application may still be handling them, so the rebalance that follows may give them to
+    /// another member at the same time.
     fn await_revocation(&mut self, now: Instant) {
         if self.pending_revocation.is_none() {
             self.pending_revocation = Some(PendingRevocation {
@@ -1073,6 +1160,44 @@ impl ClassicGroupMember {
         self.config.close_timeout.min(self.config.request_timeout)
     }
 
+    /// Waits for the application to complete each revocation so far, then does `then`: for at
+    /// most the close timeout, or less when a rejoin's wait ends sooner.
+    fn leave_after_revocation(&mut self, then: AfterRevocation, now: Instant) {
+        let deadline = later(now, self.close_timeout());
+        self.pending_revocation = Some(PendingRevocation {
+            deadline: self
+                .pending_revocation
+                .map_or(deadline, |pending| pending.deadline.min(deadline)),
+            then,
+        });
+    }
+
+    /// Stops the join in progress when the member starts to leave, so that it does not give the
+    /// member partitions that it has given up. A JoinGroup or SyncGroup request in flight stays,
+    /// so that the member sends no other until its response: the response then fails the join,
+    /// as one does after the generation was reset. The member keeps its generation for its
+    /// heartbeats and its LeaveGroup request.
+    fn abandon_join(&mut self) {
+        self.cancel_join_steps();
+        if matches!(self.join, JoinProgress::Completed(_)) {
+            self.join = JoinProgress::Idle;
+        }
+    }
+
+    /// Ends the steps of a join that wait for no response of the coordinator: a leader's
+    /// metadata and its SyncGroup request, and a follower's SyncGroup request.
+    fn cancel_join_steps(&mut self) {
+        if matches!(
+            self.join,
+            JoinProgress::MetadataNeeded(_)
+                | JoinProgress::AwaitingMetadata(_)
+                | JoinProgress::SyncNeeded(_)
+        ) {
+            self.join = JoinProgress::Idle;
+            self.metadata_not_before = None;
+        }
+    }
+
     fn finish_unsubscribe(&mut self) {
         self.maybe_leave_group("the consumer unsubscribed from all topics");
         self.subscription.clear();
@@ -1084,6 +1209,9 @@ impl ClassicGroupMember {
             self.maybe_leave_group("the consumer is being closed");
         }
         self.closed = true;
+        // A closed member reads only the outcome of its LeaveGroup request.
+        self.in_flight
+            .retain(|_, in_flight| matches!(in_flight.purpose, Purpose::LeaveGroup { .. }));
     }
 
     fn push_revoked(&mut self, revoked: BTreeSet<Partition>) {
@@ -1163,12 +1291,12 @@ impl ClassicGroupMember {
     /// [`metadata`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L259-L279
     fn join_protocols(&self) -> Result<Vec<JoinGroupRequestProtocol>, Error> {
         let owned = Partition::group(&self.assignment);
-        let last_assignment = self.last_assignment.as_ref();
 
         self.config
             .assignors
             .iter()
             .map(|assignor| {
+                let last_assignment = self.last_assignment.get(assignor);
                 let user_data = assignor.subscription_user_data(
                     last_assignment.map(|last| last.partitions.as_slice()),
                     last_assignment
@@ -1204,6 +1332,7 @@ impl ClassicGroupMember {
         response: JoinGroupResponse,
         now: Instant,
     ) -> Result<(), JoinFailure> {
+        log_unknown_error_codes(&self.config.group_id, "JoinGroup", [response.error_code]);
         match error_code(response.error_code) {
             ErrorCode::None => {
                 if protocol_type_is_inconsistent(response.protocol_type.as_deref()) {
@@ -1213,7 +1342,8 @@ impl ClassicGroupMember {
                     ));
                 }
 
-                if self.state != MemberState::PreparingRebalance {
+                // A member that leaves takes no new generation, as one that left already.
+                if self.state != MemberState::PreparingRebalance || self.is_leaving() {
                     return Err(JoinFailure {
                         exception: "UnjoinedGroupException",
                         retry: JoinRetry::AfterBackoff,
@@ -1369,7 +1499,9 @@ impl ClassicGroupMember {
                     Destination::AnyBroker,
                     request.into(),
                     self.config.request_timeout,
-                    Purpose::Metadata,
+                    Purpose::Metadata {
+                        generation_id: self.generation.generation_id,
+                    },
                     now,
                 ))
             }
@@ -1413,13 +1545,59 @@ impl ClassicGroupMember {
     /// Computes the leader's assignment from `metadata`, as Kafka's [`onLeaderElected`] does
     /// once it has fresh metadata.
     ///
+    /// A topic of the group that the leader may not read, or that is not valid, fails the join
+    /// with Kafka's `TopicAuthorizationException` or `InvalidTopicException`, instead of an
+    /// assignment without the topic: Kafka's leader refreshes its metadata before it assigns
+    /// ([`updateGroupSubscription`]), and the refresh throws the [first of the two] that the
+    /// metadata holds.
+    ///
     /// [`onLeaderElected`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L635-L673
-    fn on_metadata(&mut self, metadata: &MetadataResponse, now: Instant) {
+    /// [`updateGroupSubscription`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L550-L561
+    /// [first of the two]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/Metadata.java#L642-L649
+    fn on_metadata(&mut self, generation_id: i32, metadata: &MetadataResponse, now: Instant) {
         self.update_metadata(metadata);
+
+        // A response to the request of an election that the member left, and whose generation
+        // it joined again, serves no assignment: the new election waits for its own request.
+        if generation_id != self.generation.generation_id {
+            return;
+        }
 
         let JoinProgress::AwaitingMetadata(election) = mem::take(&mut self.join) else {
             return;
         };
+
+        let wanted = self.metadata_topics();
+        let mut unauthorized = BTreeSet::new();
+        let mut invalid = BTreeSet::new();
+        for topic in metadata.topics.as_deref().unwrap_or_default() {
+            let Some(name) = topic.name.as_ref().filter(|name| wanted.contains(*name)) else {
+                continue;
+            };
+            match error_code(topic.error_code) {
+                ErrorCode::TopicAuthorizationFailed => _ = unauthorized.insert(name.clone()),
+                ErrorCode::InvalidTopicException => _ = invalid.insert(name.clone()),
+                _ => {}
+            }
+        }
+
+        let failure = if !unauthorized.is_empty() {
+            Some(JoinFailure {
+                exception: "TopicAuthorizationException",
+                retry: JoinRetry::Never(MemberError::TopicAuthorization(unauthorized).into()),
+            })
+        } else if !invalid.is_empty() {
+            Some(JoinFailure {
+                exception: "InvalidTopicException",
+                retry: JoinRetry::Never(MemberError::InvalidTopics(invalid).into()),
+            })
+        } else {
+            None
+        };
+        if let Some(failure) = failure {
+            self.fail_join(failure, now);
+            return;
+        }
 
         let assignments = if election.skip_assignment {
             info!(
@@ -1456,17 +1634,26 @@ impl ClassicGroupMember {
         response: SyncGroupResponse,
         now: Instant,
     ) {
+        log_unknown_error_codes(&self.config.group_id, "SyncGroup", [response.error_code]);
         let failure = match error_code(response.error_code) {
             ErrorCode::None => {
                 if protocol_type_is_inconsistent(response.protocol_type.as_deref()) {
                     JoinFailure::fatal("SyncGroup", ErrorCode::InconsistentGroupProtocol)
-                } else if self.state != MemberState::CompletingRebalance {
+                } else if self.state != MemberState::CompletingRebalance || self.is_leaving() {
                     // Kafka also checks for a reset generation here. Each reset of the
-                    // generation also resets the state, so this check covers it.
-                    info!(
-                        group_id = self.config.group_id,
-                        "the generation was reset before the SyncGroup response"
-                    );
+                    // generation also resets the state, so this check covers it. A member that
+                    // leaves takes no assignment, as one that left already.
+                    if self.is_leaving() {
+                        info!(
+                            group_id = self.config.group_id,
+                            "the member started to leave before the SyncGroup response"
+                        );
+                    } else {
+                        info!(
+                            group_id = self.config.group_id,
+                            "the generation was reset before the SyncGroup response"
+                        );
+                    }
                     JoinFailure::of(ErrorCode::IllegalGeneration, JoinRetry::Immediately)
                 } else if response
                     .protocol_name
@@ -1553,22 +1740,28 @@ impl ClassicGroupMember {
             self.assignment_snapshot = None;
         }
 
-        _ = self.configured_assignor(self.generation.protocol_name.as_deref())?;
+        let assignor = self.configured_assignor(self.generation.protocol_name.as_deref())?;
 
         if encoded.len() < 2 {
             return Err(MemberError::AssignmentTooShort(encoded.len()).into());
         }
 
         let decoded = MemberAssignment::try_from(encoded.clone())?;
-        let assigned = Partition::ungroup(&decoded.assignment.assigned_partitions);
 
-        if assigned
+        // The topics are checked before the partitions are expanded, each with its own copy of
+        // the topic, so that an assignment that the member refuses costs no more than its
+        // encoding.
+        if decoded
+            .assignment
+            .assigned_partitions
             .iter()
-            .any(|partition| !self.subscription.contains(&partition.topic))
+            .any(|topic| !topic.partitions.is_empty() && !self.subscription.contains(&topic.topic))
         {
             self.request_rejoin("received assignment does not match the current subscription");
             return Ok(());
         }
+
+        let assigned = Partition::ungroup(&decoded.assignment.assigned_partitions);
 
         let added = assigned
             .difference(&self.assignment)
@@ -1589,10 +1782,13 @@ impl ClassicGroupMember {
             }
         }
 
-        self.last_assignment = Some(LastAssignment {
-            partitions: decoded.assignment.assigned_partitions,
-            generation_id: self.generation.generation_id,
-        });
+        _ = self.last_assignment.insert(
+            assignor,
+            LastAssignment {
+                partitions: decoded.assignment.assigned_partitions,
+                generation_id: self.generation.generation_id,
+            },
+        );
 
         info!(
             group_id = self.config.group_id,
@@ -1646,6 +1842,7 @@ impl ClassicGroupMember {
         response: &HeartbeatResponse,
         now: Instant,
     ) {
+        log_unknown_error_codes(&self.config.group_id, "Heartbeat", [response.error_code]);
         match error_code(response.error_code) {
             ErrorCode::None => self.heartbeat_received(now),
 
@@ -1748,14 +1945,22 @@ impl ClassicGroupMember {
 
             Purpose::Heartbeat { .. } => self.heartbeat_failed(&cause, now),
 
-            Purpose::Metadata => {
-                if let JoinProgress::AwaitingMetadata(election) = mem::take(&mut self.join) {
+            Purpose::Metadata { generation_id } => {
+                if generation_id == self.generation.generation_id
+                    && let JoinProgress::AwaitingMetadata(election) = mem::take(&mut self.join)
+                {
                     self.join = JoinProgress::MetadataNeeded(election);
                     self.metadata_not_before = Some(later(now, self.config.retry_backoff));
                 }
             }
 
-            Purpose::LeaveGroup => {}
+            Purpose::LeaveGroup { member_id } => info!(
+                group_id = self.config.group_id,
+                member_id,
+                cause,
+                "the LeaveGroup request failed; the coordinator removes the member after its \
+                 session timeout"
+            ),
         }
     }
 
@@ -1791,8 +1996,9 @@ impl ClassicGroupMember {
 
     /// Gives up the assignment before the member leaves, as Kafka's [`onLeavePrepare`] does.
     ///
-    /// [`onLeavePrepare`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L841-L868
     /// Returns whether the member raised an event that gave up partitions.
+    ///
+    /// [`onLeavePrepare`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L841-L868
     fn prepare_leave(&mut self) -> bool {
         if self.subscription.is_empty() || self.assignment.is_empty() {
             return false;
@@ -1870,6 +2076,11 @@ impl ClassicGroupMember {
             reason, reset_member_id, "resetting the generation"
         );
 
+        // A leader's metadata and SyncGroup steps belong to the generation that it leaves, so
+        // they end here, and the member rejoins instead of sending a SyncGroup request without
+        // a generation.
+        self.cancel_join_steps();
+
         self.state = MemberState::Unjoined;
         self.generation = if reset_member_id {
             Generation::NONE
@@ -1910,9 +2121,26 @@ impl ClassicGroupMember {
     }
 }
 
-/// Logs the outcome of a LeaveGroup request. A member leaves on a best effort, and resets its
-/// generation before the response, so the response changes nothing.
-fn on_leave_group(response: &LeaveGroupResponse) {
+/// Logs the outcome of the LeaveGroup request of `member_id`, a failure at error level, as
+/// Kafka's [`LeaveGroupResponseHandler`] does. A member leaves on a best effort, and resets its
+/// generation before the response, so the response changes nothing. After a coordinator error,
+/// the coordinator keeps the member until its session times out; after `UNKNOWN_MEMBER_ID` or
+/// `FENCED_INSTANCE_ID`, it no longer had the member.
+///
+/// [`LeaveGroupResponseHandler`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L1207-L1214
+fn on_leave_group(group_id: &str, member_id: &str, response: &LeaveGroupResponse) {
+    log_unknown_error_codes(
+        group_id,
+        "LeaveGroup",
+        std::iter::once(response.error_code).chain(
+            response
+                .members
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|member| member.error_code),
+        ),
+    );
     let error = error_code(response.error_code);
     let member_error = response
         .members
@@ -1922,7 +2150,17 @@ fn on_leave_group(response: &LeaveGroupResponse) {
         .map(|member| error_code(member.error_code))
         .find(|error| *error != ErrorCode::None);
 
-    debug!(?error, ?member_error, "left the group");
+    if error == ErrorCode::None && member_error.is_none() {
+        info!(group_id, member_id, "left the group");
+    } else {
+        tracing::error!(
+            group_id,
+            member_id,
+            error = error_name(error),
+            member_error = member_error.map(error_name),
+            "the coordinator refused the LeaveGroup request"
+        );
+    }
 }
 
 /// Returns the time `by` after `now`.
@@ -1937,9 +2175,30 @@ fn later(now: Instant, by: Duration) -> Instant {
 /// Returns the error of `code`, and [`ErrorCode::UnknownServerError`] for a code that Kafka
 /// does not define, as Kafka's [`Errors.forCode`] does.
 ///
-/// [`Errors.forCode`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/protocol/Errors.java#L452-L462
+/// Kafka also logs each code that it does not know. The member logs it with
+/// [`log_unknown_error_codes`], once for each response, because a response may hold the same
+/// code for many topics.
+///
+/// [`Errors.forCode`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/protocol/Errors.java#L498-L506
 fn error_code(code: i16) -> ErrorCode {
     ErrorCode::try_from(code).unwrap_or(ErrorCode::UnknownServerError)
+}
+
+/// Logs each of `codes` that Kafka does not define, once, for a response of `api`.
+fn log_unknown_error_codes(group_id: &str, api: &str, codes: impl IntoIterator<Item = i16>) {
+    let unknown = codes
+        .into_iter()
+        .filter(|code| ErrorCode::try_from(*code).is_err())
+        .collect::<BTreeSet<_>>();
+    if !unknown.is_empty() {
+        warn!(
+            group_id,
+            api,
+            ?unknown,
+            "the response carries error codes that Kafka does not define, which the member reads \
+             as UNKNOWN_SERVER_ERROR"
+        );
+    }
 }
 
 /// Returns whether Kafka's exception for `error` is a `RetriableException`, for each error that

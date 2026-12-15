@@ -53,8 +53,9 @@ pub const CONSUMER: &str = "consumer";
 pub enum RebalanceProtocol {
     /// The member revokes all its partitions before it joins.
     Eager,
-    /// The member keeps its partitions while it joins, and revokes only each partition that the
-    /// new assignment moves away from it.
+    /// The member keeps its partitions while it joins, and revokes two kinds of partition: before
+    /// it joins, those of a topic that it no longer subscribes to, and after the assignment, those
+    /// that the assignment moves away from it, after which it rejoins.
     Cooperative,
 }
 

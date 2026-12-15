@@ -23,10 +23,14 @@ use crate::{Error, consumer::member::Partition};
 ///
 /// The application acknowledges each [`MemberEvent::PartitionsRevoked`] and
 /// [`MemberEvent::PartitionsLost`] with [`ClassicGroupMember::revocation_complete`], once it
-/// has finished with the partitions, for example after it committed their offsets. Until
-/// then, the member sends no JoinGroup request, and no LeaveGroup request when it closes or
-/// unsubscribes. It waits at most the rebalance timeout before a join, and the close timeout
-/// before it leaves.
+/// has finished with the partitions. After a revocation, the member still owns the partitions,
+/// so the application may commit their offsets first. After a loss, another member may own
+/// them already, as Kafka's [`ConsumerRebalanceListener`] warns, so the application only
+/// cleans up, and commits nothing. Until the acknowledgement, the member sends no JoinGroup
+/// request, and no LeaveGroup request when it closes or unsubscribes. It waits at most the
+/// rebalance timeout before a join, and the close timeout before it leaves.
+///
+/// [`ConsumerRebalanceListener`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.java#L57-L65
 ///
 /// [`ClassicGroupMember::revocation_complete`]: crate::consumer::member::ClassicGroupMember::revocation_complete
 #[derive(Clone, Debug)]
@@ -46,7 +50,9 @@ pub enum MemberEvent {
         assignment: BTreeSet<Partition>,
     },
     /// The member stopped on an error that Kafka throws out of `poll`. The member keeps its
-    /// state, and continues after the next [`poll`].
+    /// state, and raises at most one such event until the next [`poll`], after which its join
+    /// continues. Work that Kafka does in its background thread goes on meanwhile: the member
+    /// may look up the coordinator, heartbeat, and reset its generation after an error.
     ///
     /// [`poll`]: crate::consumer::member::ClassicGroupMember::poll
     Fatal(Error),

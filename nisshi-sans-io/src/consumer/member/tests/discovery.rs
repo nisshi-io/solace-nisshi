@@ -292,3 +292,19 @@ fn repeated_fatal_lookups_raise_one_event_until_the_next_poll() -> Result<(), Er
     );
     Ok(())
 }
+
+/// A response that the driver delivers after its request's timeout, but before the member
+/// next expires its requests, still counts, as Kafka's client handles the responses that it
+/// read before it fails the requests that timed out.
+#[test]
+fn response_delivered_before_expiry_processing_counts() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut member = subscribed_member(eager(), &[TOPIC1], now)?;
+
+    let request = next_request_after_revocation(&mut member, now)?;
+    let late = now + request.timeout + Duration::from_millis(1);
+    member.on_response(request.id, Ok(found_coordinator(ErrorCode::None)), late);
+
+    assert!(member.coordinator().is_some());
+    Ok(())
+}
