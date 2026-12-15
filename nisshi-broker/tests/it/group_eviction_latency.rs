@@ -27,7 +27,9 @@
 //! of the storage integration suite do, with every storage call delayed by a fixed latency. The
 //! client sends one request at a time and heartbeats every third of its session timeout, so about
 //! one write wins per storage call, and the largest group that holds shrinks in proportion to the
-//! latency. The engine is the in-memory object store, whose conditional write is an e-tag put, on
+//! latency. A member sleeps a third of the session after its write wins, so the coordinator
+//! removes it when its next write waits more than about two thirds of the session, which puts
+//! the limit near 0.45 times the session timeout divided by the latency. The engine is the in-memory object store, whose conditional write is an e-tag put, on
 //! one coordinator. A SQL engine, or several coordinators that share one group, can hold a
 //! different number of members.
 //!
@@ -43,8 +45,8 @@
 //! Markdown table, and fail only when the harness fails, because a removed member is a result.
 //! An environment variable changes the sweep:
 //!
-//! - `NISSHI_GROUP_EVICTION_MEMBERS`: a comma-separated list of group sizes to run once each,
-//!   instead of the search.
+//! - `NISSHI_GROUP_EVICTION_MEMBERS`: a comma-separated list of group sizes to run once in each
+//!   scenario, instead of the search.
 //!
 //! [`handleHeartbeat`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L842-L889
 //! [`completeAndScheduleNextHeartbeatExpiration`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1282-L1293
@@ -53,7 +55,7 @@
 #![cfg(feature = "dynostore")]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fmt::{self, Display},
     time::Duration,
@@ -124,34 +126,47 @@ async fn members_held_at_250ms() -> Result<()> {
     sweep(Duration::from_millis(250)).await
 }
 
-/// Finds the largest steady group that holds at `latency`, then checks that a group of that size
-/// survives a member's clean leave.
+/// Finds the largest steady group that holds at `latency`, then checks whether groups of that
+/// size and of half of it survive a member's clean leave.
 ///
-/// The search doubles the group from [`FIRST_MEMBERS`] until a live member is removed, then
-/// halves the gap until it is at most an eighth of the size that held, and at least 4. It runs
-/// the two sizes at the boundary [`BOUNDARY_REPEATS`] more times, because one run is one draw of
-/// the race.
+/// The search doubles the group from [`FIRST_MEMBERS`] until a run does not hold, because a live
+/// member is removed or the group does not form. It then halves the gap until it is at most an
+/// eighth of the size that held, and at least 4. It runs the two sizes at the boundary
+/// [`BOUNDARY_REPEATS`] more times, because one run is one draw of the race. The leave check uses
+/// the largest size that held in every run.
 async fn sweep(latency: Duration) -> Result<()> {
     let session = SESSION_TIMEOUT;
     println!("{}", Point::HEADER);
 
     if let Some(sizes) = fixed_sizes()? {
         for members in sizes {
-            _ = run(Scenario::Steady, latency, session, members).await?;
+            for scenario in [Scenario::Steady, Scenario::Leave] {
+                _ = run(scenario, latency, session, members).await?;
+            }
         }
 
         return Ok(());
     }
+
+    // For each group size, whether every steady run of it held.
+    let mut always_held = BTreeMap::new();
+    let mut steady = async |members| -> Result<bool> {
+        let held = run(Scenario::Steady, latency, session, members)
+            .await?
+            .held();
+        _ = always_held
+            .entry(members)
+            .and_modify(|always| *always &= held)
+            .or_insert(held);
+        Ok(held)
+    };
 
     let mut held = None;
     let mut removed = None;
     let mut members = FIRST_MEMBERS;
 
     loop {
-        if run(Scenario::Steady, latency, session, members)
-            .await?
-            .held()
-        {
+        if steady(members).await? {
             held = Some(members);
 
             if members >= MAX_MEMBERS {
@@ -169,25 +184,25 @@ async fn sweep(latency: Duration) -> Result<()> {
         while high - low > (low / 8).max(4) {
             let middle = low + (high - low) / 2;
 
-            if run(Scenario::Steady, latency, session, middle)
-                .await?
-                .held()
-            {
+            if steady(middle).await? {
                 low = middle;
             } else {
                 high = middle;
             }
         }
 
-        held = Some(low);
-
         for _ in 0..BOUNDARY_REPEATS {
-            _ = run(Scenario::Steady, latency, session, low).await?;
-            _ = run(Scenario::Steady, latency, session, high).await?;
+            _ = steady(low).await?;
+            _ = steady(high).await?;
         }
     }
 
-    if let Some(held) = held {
+    let largest_always_held = always_held
+        .iter()
+        .rev()
+        .find_map(|(members, always)| always.then_some(*members));
+
+    if let Some(held) = largest_always_held {
         for members in [held, held / 2] {
             _ = run(Scenario::Leave, latency, session, members).await?;
         }

@@ -153,8 +153,8 @@ nextest *args:
 
 # measure how many members a consumer group holds at each storage latency before the
 # coordinator removes a live member, and print a Markdown table (each latency takes up to two
-# hours); `members` runs a comma-separated list of group sizes instead of the search, and
-# `latency` (50, 100 or 250) runs one latency.
+# hours); `members` runs a comma-separated list of group sizes in each scenario instead of
+# the search, and `latency` (50, 100 or 250) runs one latency.
 # --no-capture prints each row as it ends and runs one test at a time. The tests use the
 # in-memory engine, so NISSHI_WORKTREE_SERVICES=0 starts no service.
 measure-group-eviction members="" latency="":
