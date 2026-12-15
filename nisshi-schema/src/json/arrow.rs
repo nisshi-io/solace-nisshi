@@ -15,7 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{any::type_name_of_val, sync::Arc};
+use std::{any::type_name_of_val, collections::BTreeMap, sync::Arc};
 
 use crate::{
     ARROW_LIST_FIELD_NAME, AsArrow, Error, Result,
@@ -36,7 +36,7 @@ use chrono::{DateTime, Datelike};
 
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use nisshi_sans_io::record::inflated::Batch;
 use tracing::{debug, error, instrument};
@@ -137,17 +137,68 @@ impl Schema {
             .collect::<Result<Vec<_>>>()
             .map(sort_dedup)
             .inspect(|data_types| debug!(?data_types))
-            .and_then(|mut data_types| {
-                if data_types.len() > 1 {
-                    Err(Error::NoCommonType(data_types))
-                } else if let Some(data_type) = data_types.pop() {
-                    Ok(data_type)
-                } else {
-                    Ok(DataType::Null)
-                }
+            .and_then(|data_types| {
+                data_types
+                    .iter()
+                    .cloned()
+                    .try_fold(DataType::Null, |merged, data_type| {
+                        self.merge_data_types(path, merged, data_type)
+                    })
+                    .ok_or(Error::NoCommonType(data_types))
             })
             .inspect(|data_type| debug!(?path, ?data_type))
             .inspect_err(|err| error!(?err, ?path))
+    }
+
+    /// Returns the data type that holds every value of both data types, or `None` if no data
+    /// type does.
+    ///
+    /// Null merges into any data type, and an integer merges into a float. A merged struct
+    /// holds each field of either struct, in order of name, so that the order does not depend
+    /// on which value came first.
+    fn merge_data_types(&self, path: &[&str], left: DataType, right: DataType) -> Option<DataType> {
+        match (left, right) {
+            (left, right) if left == right => Some(left),
+
+            (DataType::Null, other) | (other, DataType::Null) => Some(other),
+
+            (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64) => {
+                Some(DataType::Float64)
+            }
+
+            (DataType::List(left), DataType::List(right)) => self
+                .merge_data_types(
+                    path,
+                    left.data_type().to_owned(),
+                    right.data_type().to_owned(),
+                )
+                .map(|element| DataType::List(FieldRef::new(self.new_list_field(path, element)))),
+
+            (DataType::Struct(left), DataType::Struct(right)) => {
+                let mut merged = BTreeMap::<&str, DataType>::new();
+
+                for field in left.iter().chain(right.iter()) {
+                    let data_type = match merged.remove(field.name().as_str()) {
+                        Some(previous) => self.merge_data_types(
+                            &append_path(path, field.name())[..],
+                            previous,
+                            field.data_type().to_owned(),
+                        )?,
+                        None => field.data_type().to_owned(),
+                    };
+                    _ = merged.insert(field.name(), data_type);
+                }
+
+                Some(DataType::Struct(
+                    merged
+                        .into_iter()
+                        .map(|(name, data_type)| self.new_field(path, name, data_type))
+                        .collect(),
+                ))
+            }
+
+            _ => None,
+        }
     }
 
     fn data_type_builder(&self, path: &[&str], data_type: &DataType) -> Box<dyn ArrayBuilder> {
@@ -201,255 +252,105 @@ fn append_path<'a>(path: &[&'a str], name: &'a str) -> Vec<&'a str> {
     path
 }
 
-fn append_list_builder(
-    element: Arc<Field>,
-    items: Vec<Value>,
-    builder: &mut ListBuilder<Box<dyn ArrayBuilder>>,
-) -> Result<()> {
-    let values = builder.values().as_any_mut();
+/// Appends a JSON value to a builder of the given data type.
+///
+/// If the value is null, or an object leaves out a field, the function appends a null. It
+/// appends an integer to a float builder as a float.
+fn append(data_type: &DataType, value: Value, builder: &mut dyn ArrayBuilder) -> Result<()> {
+    debug!(?data_type, builder = type_name_of_val(builder));
 
-    for item in items {
-        match (element.data_type(), item) {
-            (_, Value::Null) => values
-                .downcast_mut::<NullBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_null())?,
+    match (data_type, value) {
+        (data_type, Value::Null) => append_null(data_type, builder),
 
-            (_, Value::Bool(value)) => values
-                .downcast_mut::<BooleanBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_value(value))?,
-
-            (DataType::Int64, Value::Number(value)) if value.is_u64() => values
-                .downcast_mut::<Int64Builder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| {
-                    if let Some(value) = value.as_u64() {
-                        builder.append_value(value as i64)
-                    } else {
-                        builder.append_null()
-                    }
-                })
-                .inspect_err(|err| error!(?err))?,
-
-            (DataType::Int64, Value::Number(value)) if value.is_i64() => values
-                .downcast_mut::<Int64Builder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| {
-                    if let Some(value) = value.as_i64() {
-                        builder.append_value(value)
-                    } else {
-                        builder.append_null()
-                    }
-                })
-                .inspect_err(|err| error!(?err))?,
-
-            (DataType::Float64, Value::Number(value)) if value.is_f64() => values
-                .downcast_mut::<Float64Builder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| {
-                    if let Some(value) = value.as_f64() {
-                        builder.append_value(value)
-                    } else {
-                        builder.append_null()
-                    }
-                })
-                .inspect_err(|err| error!(?err))?,
-
-            (_, Value::String(value)) => values
-                .downcast_mut::<StringBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_value(value))?,
-
-            (DataType::List(element), Value::Array(items)) => values
-                .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
-                .ok_or(Error::Downcast)
-                .inspect_err(|err| error!(?err, ?element, items = items.len()))
-                .and_then(|builder| append_list_builder(element.to_owned(), items, builder))?,
-
-            (DataType::Struct(fields), Value::Object(object)) => values
-                .downcast_mut::<StructBuilder>()
-                .ok_or(Error::Downcast)
-                .inspect_err(|err| error!(?err, ?fields, object = object.len()))
-                .and_then(|builder| append_struct_builder(fields, object, builder))?,
-
-            (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-                data_type.to_owned(),
-                crate::json_kind(&value),
-            ))?,
+        (DataType::Boolean, Value::Bool(value)) => {
+            downcast::<BooleanBuilder>(builder).map(|builder| builder.append_value(value))
         }
-    }
 
-    builder.append(true);
-
-    Ok(())
-}
-
-fn append_struct_builder(
-    fields: &Fields,
-    mut object: Map<String, Value>,
-    builder: &mut StructBuilder,
-) -> Result<()> {
-    debug!(?fields, object = object.len());
-
-    for (index, field) in fields.iter().enumerate() {
-        if let Some(value) = object.remove(field.name()) {
-            match (field.data_type(), value) {
-                (_, Value::Null) => builder
-                    .field_builder::<NullBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_null())
-                    .inspect_err(|err| error!(?err))?,
-
-                (_, Value::Bool(value)) => builder
-                    .field_builder::<BooleanBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_value(value))
-                    .inspect_err(|err| error!(?err))?,
-
-                (DataType::Int64, Value::Number(value)) if value.is_u64() => builder
-                    .field_builder::<Int64Builder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| {
-                        if let Some(value) = value.as_u64() {
-                            builder.append_value(value as i64)
-                        } else {
-                            builder.append_null()
-                        }
-                    })
-                    .inspect_err(|err| error!(?field, ?err))?,
-
-                (DataType::Int64, Value::Number(value)) if value.is_i64() => builder
-                    .field_builder::<Int64Builder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| {
-                        if let Some(value) = value.as_i64() {
-                            builder.append_value(value)
-                        } else {
-                            builder.append_null()
-                        }
-                    })?,
-
-                (DataType::Float64, Value::Number(value)) if value.is_f64() => builder
-                    .field_builder::<Float64Builder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| {
-                        if let Some(value) = value.as_f64() {
-                            builder.append_value(value)
-                        } else {
-                            builder.append_null()
-                        }
-                    })?,
-
-                (DataType::Utf8, Value::String(value)) => builder
-                    .field_builder::<StringBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_value(value))
-                    .inspect_err(|err| error!(?err))?,
-
-                (DataType::List(element), Value::Array(items)) => builder
-                    .field_builder::<ListBuilder<Box<dyn ArrayBuilder>>>(index)
-                    .ok_or(Error::Downcast)
-                    .and_then(|builder| append_list_builder(element.to_owned(), items, builder))
-                    .inspect_err(|err| error!(?err))?,
-
-                (DataType::Struct(fields), Value::Object(object)) => builder
-                    .field_builder::<StructBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .and_then(|builder| append_struct_builder(fields, object, builder))
-                    .inspect_err(|err| error!(?err))?,
-
-                (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-                    data_type.to_owned(),
-                    crate::json_kind(&value),
-                ))?,
-            }
-        }
-    }
-
-    builder.append(true);
-
-    Ok(())
-}
-
-fn append(field: &Field, value: Value, builder: &mut dyn ArrayBuilder) -> Result<()> {
-    debug!(?field, builder = type_name_of_val(builder));
-
-    match (field.data_type(), value) {
-        (DataType::Null, _) => builder
-            .as_any_mut()
-            .downcast_mut::<NullBuilder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| builder.append_null()),
-
-        (DataType::Boolean, Value::Bool(value)) => builder
-            .as_any_mut()
-            .downcast_mut::<BooleanBuilder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| builder.append_value(value)),
-
-        (DataType::Int64, Value::Number(value)) if value.is_u64() => builder
-            .as_any_mut()
-            .downcast_mut::<Int64Builder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| {
-                if let Some(value) = value.as_u64() {
-                    builder.append_value(value as i64)
-                } else {
-                    builder.append_null()
-                }
+        // A u64 above i64::MAX wraps to a negative i64.
+        (DataType::Int64, Value::Number(value)) if !value.is_f64() => {
+            downcast::<Int64Builder>(builder).map(|builder| {
+                builder.append_option(
+                    value
+                        .as_i64()
+                        .or_else(|| value.as_u64().map(|value| value as i64)),
+                )
             })
-            .inspect_err(|err| error!(?field, ?err)),
+        }
 
-        (DataType::Int64, Value::Number(value)) if value.is_i64() => builder
-            .as_any_mut()
-            .downcast_mut::<Int64Builder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| {
-                if let Some(value) = value.as_i64() {
-                    builder.append_value(value)
-                } else {
-                    builder.append_null()
-                }
-            }),
+        (DataType::Float64, Value::Number(value)) => {
+            downcast::<Float64Builder>(builder).map(|builder| builder.append_option(value.as_f64()))
+        }
 
-        (DataType::Float64, Value::Number(value)) if value.is_f64() => builder
-            .as_any_mut()
-            .downcast_mut::<Float64Builder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| {
-                if let Some(value) = value.as_f64() {
-                    builder.append_value(value)
-                } else {
-                    builder.append_null()
-                }
-            }),
+        (DataType::Utf8, Value::String(value)) => {
+            downcast::<StringBuilder>(builder).map(|builder| builder.append_value(value))
+        }
 
-        (DataType::Utf8, Value::String(value)) => builder
-            .as_any_mut()
-            .downcast_mut::<StringBuilder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| builder.append_value(value)),
+        (DataType::List(element), Value::Array(items)) => {
+            let builder = downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
+            for item in items {
+                append(element.data_type(), item, builder.values().as_mut())?;
+            }
+            builder.append(true);
+            Ok(())
+        }
 
-        (DataType::List(element), Value::Array(items)) => builder
-            .as_any_mut()
-            .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
-            .ok_or(Error::Downcast)
-            .inspect_err(|err| error!(?err, ?element, items = items.len()))
-            .and_then(|builder| append_list_builder(element.to_owned(), items, builder)),
-
-        (DataType::Struct(fields), Value::Object(object)) => builder
-            .as_any_mut()
-            .downcast_mut::<StructBuilder>()
-            .ok_or(Error::Downcast)
-            .inspect_err(|err| error!(?err, ?fields, object = object.len()))
-            .and_then(|builder| append_struct_builder(fields, object, builder)),
+        (DataType::Struct(fields), Value::Object(mut object)) => {
+            let builder = downcast::<StructBuilder>(builder)?;
+            for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
+                append(
+                    field.data_type(),
+                    object.remove(field.name()).unwrap_or(Value::Null),
+                    field_builder.as_mut(),
+                )?;
+            }
+            builder.append(true);
+            Ok(())
+        }
 
         (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
             data_type.to_owned(),
             crate::json_kind(&value),
-        ))?,
+        )),
     }
+    .inspect_err(|err| error!(?err, ?data_type))
+}
+
+/// Appends a null to a builder of the given data type.
+fn append_null(data_type: &DataType, builder: &mut dyn ArrayBuilder) -> Result<()> {
+    match data_type {
+        DataType::Null => downcast::<NullBuilder>(builder).map(NullBuilder::append_null),
+        DataType::Boolean => downcast::<BooleanBuilder>(builder).map(BooleanBuilder::append_null),
+        DataType::Int64 => downcast::<Int64Builder>(builder).map(Int64Builder::append_null),
+        DataType::Float64 => downcast::<Float64Builder>(builder).map(Float64Builder::append_null),
+        DataType::Utf8 => downcast::<StringBuilder>(builder).map(StringBuilder::append_null),
+
+        DataType::List(_) => {
+            downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder).map(ListBuilder::append_null)
+        }
+
+        // Arrow requires each child of a struct array to hold one slot for each row of the
+        // struct, also for a null row.
+        DataType::Struct(fields) => {
+            let builder = downcast::<StructBuilder>(builder)?;
+            for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
+                append_null(field.data_type(), field_builder.as_mut())?;
+            }
+            builder.append_null();
+            Ok(())
+        }
+
+        data_type => Err(Error::UnsupportedSchemaRuntimeValue(
+            data_type.to_owned(),
+            crate::json_kind(&Value::Null),
+        )),
+    }
+}
+
+fn downcast<T: ArrayBuilder>(builder: &mut dyn ArrayBuilder) -> Result<&mut T> {
+    builder
+        .as_any_mut()
+        .downcast_mut::<T>()
+        .ok_or(Error::Downcast)
 }
 
 impl AsArrow for Schema {
@@ -576,14 +477,14 @@ impl AsArrow for Schema {
                 .next()
                 .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
             debug!(meta = %kv.meta, ?field);
-            append(field, kv.meta, builder)?;
+            append(field.data_type(), kv.meta, builder.as_mut())?;
 
             if let Some(key) = kv.key {
                 let (field, builder) = i
                     .next()
                     .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
                 debug!(?field);
-                append(field, key, builder)?;
+                append(field.data_type(), key, builder.as_mut())?;
             }
 
             if let Some(value) = kv.value {
@@ -591,7 +492,7 @@ impl AsArrow for Schema {
                     .next()
                     .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
                 debug!(?field);
-                append(field, value, builder)?;
+                append(field.data_type(), value, builder.as_mut())?;
             }
         }
 
@@ -1269,6 +1170,118 @@ mod tests {
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
+
+        Ok(())
+    }
+
+    /// Returns the `value` column of the batch that the schema makes from the given values,
+    /// formatted as a table.
+    async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
+        let schema = serde_json::to_vec(&schema)
+            .map_err(Into::into)
+            .map(Bytes::from)
+            .and_then(Schema::try_from)?;
+
+        let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
+        for value in values {
+            batch = batch.record(
+                Record::builder().value(serde_json::to_vec(value).map(Bytes::from)?.into()),
+            );
+        }
+        let batch = batch.build()?;
+
+        crate::Validator::validate(&schema, &batch)?;
+
+        let record_batch = schema
+            .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+            .await?;
+        let value = record_batch
+            .column_by_name(MessageKind::Value.as_ref())
+            .cloned()
+            .ok_or_else(|| Error::Message(String::from("value column")))?;
+
+        Ok(
+            arrow::util::pretty::pretty_format_columns(MessageKind::Value.as_ref(), &[value])?
+                .to_string()
+                .trim()
+                .lines()
+                .map(String::from)
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn objects_in_one_array_merge_their_properties() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "quantity": { "type": "number" },
+                            "location": { "type": ["string", "null"] }
+                        }
+                    }
+                }
+            }
+        });
+
+        let values = value_column(
+            schema,
+            &[json!([
+                { "quantity": 6 },
+                { "location": "abc" },
+                { "quantity": 1.5, "location": null }
+            ])],
+        )
+        .await?;
+
+        // Arrow prints a null as an empty string.
+        assert_eq!(
+            values,
+            [
+                "+-----------------------------------------------------------------------------------------+",
+                "| value                                                                                   |",
+                "+-----------------------------------------------------------------------------------------+",
+                "| [{location: , quantity: 6.0}, {location: abc, quantity: }, {location: , quantity: 1.5}] |",
+                "+-----------------------------------------------------------------------------------------+",
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn null_value_is_a_null_struct() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": ["object", "null"],
+                    "properties": { "name": { "type": "string" } }
+                }
+            }
+        });
+
+        let values = value_column(schema, &[json!({ "name": "abc" }), Value::Null]).await?;
+
+        assert_eq!(
+            values,
+            [
+                "+-------------+",
+                "| value       |",
+                "+-------------+",
+                "| {name: abc} |",
+                "|             |",
+                "+-------------+",
+            ]
+        );
 
         Ok(())
     }
