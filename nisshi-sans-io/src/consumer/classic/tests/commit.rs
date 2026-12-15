@@ -1011,3 +1011,133 @@ fn consumer_with_a_commit_in_flight_has_not_closed() -> Result<(), Error> {
     assert!(consumer.is_closed());
     Ok(())
 }
+
+/// A retry of a synchronous commit never overwrites a later commit: a commit after it waits
+/// until the retries end, as Kafka's `commitSync` blocks until then.
+#[test]
+fn later_commit_waits_for_an_earlier_commit_that_retries() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = idle(now)?;
+    _ = consumer.commit_sync(Some(offsets(&[(0, 5)])), None, now)?;
+
+    let (request, sent) = commit_request(&mut consumer, now)?;
+    assert_eq!(vec![(0, 5)], sent);
+    consumer.on_response(
+        request.id,
+        Ok(commit_response(&[(
+            0,
+            ErrorCode::CoordinatorLoadInProgress,
+        )])),
+        now,
+    );
+
+    _ = consumer.commit_async(Some(offsets(&[(0, 10)])), now)?;
+    assert_matches!(consumer.next_request(now), None);
+
+    let later = now + Duration::from_secs(1);
+    let (request, sent) = commit_request(&mut consumer, later)?;
+    assert_eq!(vec![(0, 5)], sent);
+    // The asynchronous commit waits while the retry is in flight too.
+    assert_matches!(consumer.next_request(later), None);
+    consumer.on_response(
+        request.id,
+        Ok(commit_response(&[(0, ErrorCode::None)])),
+        later,
+    );
+
+    let (_, sent) = commit_request(&mut consumer, later)?;
+    assert_eq!(vec![(0, 10)], sent);
+    Ok(())
+}
+
+/// The close timeout bounds every commit that has not ended, also an asynchronous one that
+/// the application sent before the close, so the consumer closes by then.
+#[test]
+fn close_timeout_bounds_earlier_commits() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut config = grouped();
+    config.member.close_timeout = Duration::from_secs(1);
+    let mut consumer = consuming(config, &[0], now)?;
+    consumer.pause([tp(0)])?;
+    let handle = consumer.commit_async(Some(offsets(&[(0, 1)])), now)?;
+    _ = commit_request(&mut consumer, now)?;
+
+    consumer.close(now);
+    _ = events(&mut consumer);
+
+    let deadline = now + Duration::from_secs(1);
+    assert_eq!(Some(deadline), consumer.next_deadline());
+    let requests = settle(&mut consumer, deadline);
+    assert_matches!(
+        requests.as_slice(),
+        [request] if matches!(request.body, Body::LeaveGroupRequest(_))
+    );
+    assert_matches!(
+        completed_commits(&events(&mut consumer)).as_slice(),
+        [(completed, Err(Error::Consumer(ConsumerError::TimedOut { operation: "commit", .. })))]
+            if *completed == handle
+    );
+    assert!(consumer.is_closed());
+    Ok(())
+}
+
+/// A lookup of committed offsets that has not ended when the consumer closes fails with
+/// `Closed`, so the application reads the outcome of each lookup before the consumer has
+/// closed.
+#[test]
+fn close_ends_the_lookups_of_committed_offsets() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = ClassicConsumer::new(grouped())?;
+    let lookup = consumer.committed([tp(0)], None, now)?;
+    _ = body::<FindCoordinatorRequest>(&next_request(&mut consumer, now)?)?;
+
+    consumer.close(now);
+
+    assert_matches!(
+        events(&mut consumer).as_slice(),
+        [ConsumerEvent::Committed {
+            handle,
+            result: Err(Error::Consumer(ConsumerError::Closed)),
+        }] if *handle == lookup
+    );
+    assert!(consumer.is_closed());
+    Ok(())
+}
+
+/// A timeout whose end the consumer cannot compute fails the call, instead of a deadline that
+/// has already passed.
+#[test]
+fn timeout_too_long_is_refused() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = idle(now)?;
+
+    assert_matches!(
+        consumer.commit_sync(Some(offsets(&[(0, 1)])), Some(Duration::MAX), now),
+        Err(Error::Consumer(ConsumerError::TimeoutTooLong(
+            Duration::MAX
+        )))
+    );
+    assert_matches!(
+        consumer.committed([tp(0)], Some(Duration::MAX), now),
+        Err(Error::Consumer(ConsumerError::TimeoutTooLong(
+            Duration::MAX
+        )))
+    );
+    assert_matches!(consumer.next_request(now), None);
+    Ok(())
+}
+
+/// The `Debug` of an offset writes the length of its metadata, which the application
+/// chooses, not the metadata.
+#[test]
+fn offset_debug_leaves_out_the_metadata() {
+    let offset = OffsetAndMetadata {
+        offset: 5,
+        leader_epoch: None,
+        metadata: "checkpoint-secret".into(),
+    };
+
+    let debug = format!("{offset:?}");
+    assert!(!debug.contains("secret"), "{debug}");
+    assert!(debug.contains("metadata_len: 17"), "{debug}");
+}

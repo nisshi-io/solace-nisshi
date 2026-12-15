@@ -85,7 +85,12 @@ pub struct ConsumerConfig {
     /// `metadata.max.age.ms`: the age at which the consumer refreshes its metadata, also when
     /// nothing else asks for a refresh.
     pub metadata_max_age: Duration,
-    /// `client.rack`.
+    /// `client.rack`, which must be empty.
+    ///
+    /// A broker with a `replica.selector.class` answers a fetch from a consumer in a rack with
+    /// the replica to read from instead, and Kafka's consumer then fetches from that replica.
+    /// This consumer always fetches from the leader, which then returns no records, so it
+    /// refuses a rack rather than stall.
     pub client_rack: String,
     /// `reconnect.backoff.ms`: how long the consumer sends nothing to a broker after a request
     /// to it failed, doubled with each failure.
@@ -96,7 +101,7 @@ pub struct ConsumerConfig {
 
 impl ConsumerConfig {
     /// Returns the configuration of a consumer in the group `group_id`, or of a consumer
-    /// without a group for `None`, with Kafka's defaults.
+    /// without a group for `None` or an empty id, with Kafka's defaults.
     ///
     /// The defaults are those of Kafka's [`ConsumerConfig`]. Without a group, auto-commit is
     /// off, as Kafka [turns it off].
@@ -104,6 +109,8 @@ impl ConsumerConfig {
     /// [`ConsumerConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerConfig.java#L403-L634
     /// [turns it off]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerConfig.java#L711-L722
     pub fn new(group_id: Option<String>) -> Self {
+        // An empty group id is no group, as `group_id` reads it, so auto-commit is off for it.
+        let group_id = group_id.filter(|group_id| !group_id.is_empty());
         let enable_auto_commit = group_id.is_some();
 
         Self {
@@ -162,6 +169,10 @@ impl ConsumerConfig {
             if value < 0 {
                 return Err(ConsumerError::NegativeSetting(name).into());
             }
+        }
+
+        if !self.client_rack.is_empty() {
+            return Err(ConsumerError::ClientRackUnsupported.into());
         }
 
         if self.max_poll_records == 0 {

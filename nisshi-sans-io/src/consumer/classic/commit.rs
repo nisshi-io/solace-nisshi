@@ -29,8 +29,9 @@ use crate::{
 
 /// An offset of a partition with its leader epoch and metadata: Kafka's `OffsetAndMetadata`.
 ///
-/// The consumer commits it, and an OffsetFetch response returns it.
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// The consumer commits it, and an OffsetFetch response returns it. `Debug` writes the length
+/// of `metadata`, not its content, which the application chooses and may not want in a log.
+#[derive(Clone, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OffsetAndMetadata {
     /// The offset of the next record that the application reads.
     pub offset: i64,
@@ -46,6 +47,16 @@ impl OffsetAndMetadata {
             offset,
             ..Self::default()
         }
+    }
+}
+
+impl fmt::Debug for OffsetAndMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OffsetAndMetadata")
+            .field("offset", &self.offset)
+            .field("leader_epoch", &self.leader_epoch)
+            .field("metadata_len", &self.metadata.len())
+            .finish()
     }
 }
 
@@ -81,23 +92,39 @@ pub(super) enum CommitKind {
     /// An auto-commit from `poll`: the consumer does not retry, and only logs the outcome.
     Auto,
     /// The auto-commit before a revocation: the consumer retries until the deadline, then passes
-    /// on the revocation, as Kafka's `onJoinPrepare` waits for its commit.
-    Revocation(ConsumerEvent),
+    /// on the revocation, as Kafka's `onJoinPrepare` waits for its commit, and each event that
+    /// the member raised after it, in order.
+    Revocation(Vec<ConsumerEvent>),
     /// The auto-commit of `close`: the consumer retries until the deadline, then closes the
     /// membership.
     Close,
 }
 
 impl CommitKind {
+    /// Returns the name of the kind, for a log line.
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Async => "async",
+            Self::Auto => "auto",
+            Self::Revocation(_) => "revocation",
+            Self::Close => "close",
+        }
+    }
+
     /// Returns whether the consumer retries a retriable error of the commit.
     pub(super) fn retries(&self) -> bool {
         matches!(self, Self::Sync | Self::Revocation(_) | Self::Close)
     }
 
-    /// Returns whether Kafka reports a failure of the commit as an asynchronous one, which
-    /// wraps a retriable error in `RetriableCommitFailedException`, and remembers a fencing.
-    pub(super) fn is_async(&self) -> bool {
-        matches!(self, Self::Async | Self::Auto)
+    /// Returns whether a `FENCED_INSTANCE_ID` failure of the commit fails every later poll and
+    /// commit. Kafka sends each of these commits asynchronously, and its callback remembers
+    /// the fencing, also for the auto-commit before a revocation, which [`onJoinPrepare`] sends
+    /// with `maybeAutoCommitOffsetsAsync` and then waits for.
+    ///
+    /// [`onJoinPrepare`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L721-L732
+    pub(super) fn remembers_fencing(&self) -> bool {
+        matches!(self, Self::Async | Self::Auto | Self::Revocation(_))
     }
 }
 

@@ -333,3 +333,55 @@ fn first_other_error_is_raised() -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// The consumer keeps a lookup of the end offset that the application asked for before it had
+/// the partition's leader, and sends it once the metadata names the leader.
+#[test]
+fn lag_asked_for_before_the_metadata_is_looked_up() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = ClassicConsumer::new(manual())?;
+    consumer.assign([tp(0)], now)?;
+    consumer.seek(&tp(0), 0)?;
+    consumer.pause([tp(0)])?;
+
+    assert_eq!(None, consumer.current_lag(&tp(0))?);
+    let request = next_request(&mut consumer, now)?;
+    _ = body::<MetadataRequest>(&request)?;
+    assert_matches!(consumer.next_request(now), None);
+
+    consumer.on_response(request.id, Ok(metadata(&[(TOPIC, 4)])), now);
+    _ = body::<ListOffsetsRequest>(&next_request(&mut consumer, now)?)?;
+    Ok(())
+}
+
+/// The consumer raises a topic name that the Metadata response refuses as invalid, and does
+/// not ask for its metadata again before its next periodic refresh.
+#[test]
+fn invalid_topic_in_metadata_is_raised_once() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = ClassicConsumer::new(manual())?;
+    let invalid = Partition::new("bad/name", 0);
+    consumer.assign([invalid.clone()], now)?;
+
+    let request = next_request(&mut consumer, now)?;
+    consumer.on_response(
+        request.id,
+        Ok(MetadataResponse::default()
+            .topics(Some(vec![
+                MetadataResponseTopic::default()
+                    .name(Some(invalid.topic.clone()))
+                    .error_code(ErrorCode::InvalidTopicException.into()),
+            ]))
+            .into()),
+        now,
+    );
+
+    assert_matches!(
+        consumer.poll(now),
+        Err(Error::Consumer(ConsumerError::InvalidTopics(topics)))
+            if topics == BTreeSet::from([invalid.topic.clone()])
+    );
+    assert!(consumer.poll(now)?.is_empty());
+    assert!(settle(&mut consumer, now + Duration::from_secs(1)).is_empty());
+    Ok(())
+}

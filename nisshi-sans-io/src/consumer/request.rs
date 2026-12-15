@@ -101,8 +101,17 @@ pub struct OutboundRequest {
 ///
 /// The driver connects to a broker that a response named with the security protocol and the
 /// SASL settings of the bootstrap brokers, and checks the TLS host name against `host`. A
-/// Metadata response can name any number of brokers, so the driver caps its connections, and
-/// caps the size of a response frame at about `fetch.max.bytes`.
+/// Metadata response can name any number of brokers, so the driver caps its connections.
+///
+/// The driver also caps the size of a response frame. A Fetch response fills up to
+/// `fetch.max.bytes`, and a broker returns the first batch of a fetch whole even beyond it, so
+/// that the consumer makes progress ([`ReplicaManager`]). So the cap is at least the larger of
+/// `fetch.max.bytes` and the largest batch that the cluster accepts (its `message.max.bytes`,
+/// or a topic's larger `max.message.bytes`), with the overhead of the response. A frame over
+/// the cap fails its request, and the consumer sends the same fetch again, so the driver logs
+/// such a frame with its size and the cap, for an operator to raise the cap.
+///
+/// [`ReplicaManager`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/ReplicaManager.scala#L1731-L1741
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Destination {

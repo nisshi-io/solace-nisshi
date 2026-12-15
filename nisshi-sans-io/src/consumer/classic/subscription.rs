@@ -115,6 +115,9 @@ pub(super) struct Subscriptions {
     order: VecDeque<Partition>,
     states: BTreeMap<Partition, PartitionState>,
     default_reset: Option<OffsetResetStrategy>,
+    /// Set while no partition is fetchable, because the member lost the generation that
+    /// assigned them.
+    suspended: bool,
 }
 
 impl Subscriptions {
@@ -176,6 +179,15 @@ impl Subscriptions {
         }
     }
 
+    /// Forgets `partitions` and their state. A partition that the consumer assigns again later
+    /// starts without a position.
+    pub(super) fn forget(&mut self, partitions: &BTreeSet<Partition>) {
+        self.states
+            .retain(|partition, _| !partitions.contains(partition));
+        self.order
+            .retain(|partition| !partitions.contains(partition));
+    }
+
     /// Drops the subscription, and keeps the partitions until the consumer has given them up.
     pub(super) fn drop_subscription(&mut self) {
         self.subscription_type = SubscriptionType::None;
@@ -222,9 +234,20 @@ impl Subscriptions {
     }
 
     pub(super) fn is_fetchable(&self, partition: &Partition) -> bool {
-        self.states
-            .get(partition)
-            .is_some_and(PartitionState::is_fetchable)
+        !self.suspended
+            && self
+                .states
+                .get(partition)
+                .is_some_and(PartitionState::is_fetchable)
+    }
+
+    pub(super) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Suspends, or resumes, the fetching and the records of every partition.
+    pub(super) fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
     }
 
     pub(super) fn has_valid_position(&self, partition: &Partition) -> bool {
