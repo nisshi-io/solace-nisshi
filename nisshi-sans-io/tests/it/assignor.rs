@@ -28,7 +28,10 @@ use std::{
 use bytes::Bytes;
 use nisshi_sans_io::{
     MetadataResponse,
-    consumer::{Assignor, ConsumerAssignor as _, MemberAssignment, MemberMetadata},
+    consumer::{
+        Assignor, ConsumerAssignor as _, ConsumerProtocolSubscription, MemberAssignment,
+        MemberMetadata,
+    },
     join_group_response::JoinGroupResponseMember,
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
 };
@@ -82,29 +85,37 @@ impl JavaCase {
             .parse::<Assignor>()
             .map_err(|error| format!("{error:?}"))?;
 
-        assignor
+        let mut assigned = BTreeMap::new();
+        for assignment in assignor
             .assign(&self.members, &self.metadata())
             .map_err(|error| format!("{error:?}"))?
-            .into_iter()
-            .map(|assignment| {
-                MemberAssignment::try_from(assignment.assignment)
-                    .map(|decoded| {
-                        let partitions = decoded
-                            .assignment
-                            .assigned_partitions
-                            .iter()
-                            .flat_map(|topic| {
-                                topic
-                                    .partitions
-                                    .iter()
-                                    .map(|partition| format!("{}-{partition}", topic.topic))
-                            })
-                            .collect();
-                        (assignment.member_id, partitions)
-                    })
-                    .map_err(|error| format!("{error:?}"))
-            })
-            .collect()
+        {
+            let decoded = MemberAssignment::try_from(assignment.assignment)
+                .map_err(|error| format!("{error:?}"))?;
+
+            // A map and a set would hide a member or a partition that the assignment repeats,
+            // so each is rejected as it is collected.
+            let mut partitions = BTreeSet::new();
+            for topic in &decoded.assignment.assigned_partitions {
+                for partition in &topic.partitions {
+                    let partition = format!("{}-{partition}", topic.topic);
+                    if !partitions.insert(partition.clone()) {
+                        return Err(format!(
+                            "{} is assigned {partition} twice",
+                            assignment.member_id
+                        ));
+                    }
+                }
+            }
+
+            if assigned
+                .insert(assignment.member_id.clone(), partitions)
+                .is_some()
+            {
+                return Err(format!("{} is assigned twice", assignment.member_id));
+            }
+        }
+        Ok(assigned)
     }
 }
 
@@ -535,4 +546,170 @@ fn sticky_assigns_like_kafka_does() {
 #[test]
 fn cooperative_sticky_assigns_like_kafka_does() {
     assigns_like_kafka_does("cooperative-sticky");
+}
+
+/// A member whose subscription matches no topic gets nothing from either sticky assignor,
+/// whether its member id comes first or not. Kafka 3.9.1 gives it another member's partition
+/// when it comes first, which the member rejects ([KAFKA-21606], fixed after 3.9.1).
+///
+/// [KAFKA-21606]: https://github.com/apache/kafka/commit/a1c6d68ef9fc89df8dc8943afc8ecb4da7959e7e
+#[test]
+fn sticky_assignors_give_an_empty_subscription_nothing() {
+    let subscribed = |topics: &[&str]| {
+        Bytes::try_from(
+            &MemberMetadata::default()
+                .version(ConsumerProtocolSubscription::V3)
+                .subscription(
+                    ConsumerProtocolSubscription::default()
+                        .topics(topics.iter().map(ToString::to_string)),
+                ),
+        )
+        .expect("a subscription encodes")
+    };
+    let metadata = JavaCase {
+        topics: vec![("t".to_owned(), 1)],
+        ..JavaCase::default()
+    }
+    .metadata();
+
+    for assignor in [Assignor::Sticky, Assignor::CooperativeSticky] {
+        for (empty, other) in [("a", "b"), ("b", "a")] {
+            let members = [(empty, subscribed(&[])), (other, subscribed(&["t"]))]
+                .into_iter()
+                .map(|(member_id, metadata)| {
+                    JoinGroupResponseMember::default()
+                        .member_id(member_id.to_owned())
+                        .metadata(metadata)
+                })
+                .collect::<Vec<_>>();
+
+            let assigned = assignor
+                .assign(&members, &metadata)
+                .expect("the assignor assigns")
+                .into_iter()
+                .map(|assignment| {
+                    let partitions = MemberAssignment::try_from(assignment.assignment)
+                        .expect("an assignment decodes")
+                        .assignment
+                        .assigned_partitions
+                        .into_iter()
+                        .flat_map(|topic| topic.partitions)
+                        .collect::<Vec<_>>();
+                    (assignment.member_id, partitions)
+                })
+                .collect::<BTreeMap<_, _>>();
+
+            assert_eq!(
+                BTreeMap::from([(empty.to_owned(), vec![]), (other.to_owned(), vec![0])]),
+                assigned,
+                "{} with the empty subscription on {empty}",
+                assignor.as_ref()
+            );
+        }
+    }
+}
+
+/// Returns the encoded subscription to `topics`, owning `owned` partitions of topic `t` in
+/// `generation`, in the field of the subscription that both sticky assignors read.
+fn subscription(topics: &[&str], owned: &[i32], generation: i32) -> Bytes {
+    Bytes::try_from(
+        &MemberMetadata::default()
+            .version(ConsumerProtocolSubscription::V3)
+            .subscription(
+                ConsumerProtocolSubscription::default()
+                    .topics(topics.iter().map(ToString::to_string))
+                    .owned_partitions(
+                        [nisshi_sans_io::consumer::TopicPartition {
+                            topic: "t".to_owned(),
+                            partitions: owned.to_vec(),
+                        }]
+                        .into_iter(),
+                    )
+                    .generation_id(Some(generation))
+                    .user_data(Some(sticky_user_data_bytes(owned, generation))),
+            ),
+    )
+    .expect("a subscription encodes")
+}
+
+/// Returns the user data of Kafka's `sticky` assignor, version 1, for `owned` partitions of
+/// topic `t` in `generation`.
+fn sticky_user_data_bytes(owned: &[i32], generation: i32) -> Bytes {
+    let mut bytes = Vec::new();
+    bytes.extend(1_i32.to_be_bytes());
+    bytes.extend(1_i16.to_be_bytes());
+    bytes.extend(b"t");
+    bytes.extend(
+        i32::try_from(owned.len())
+            .expect("few partitions")
+            .to_be_bytes(),
+    );
+    for partition in owned {
+        bytes.extend(partition.to_be_bytes());
+    }
+    bytes.extend(generation.to_be_bytes());
+    Bytes::from(bytes)
+}
+
+/// Returns the partitions of topic `t` that `assignor` gives each of `members`, a list of
+/// member ids and their subscriptions, in a group where `t` has `partitions` partitions.
+fn assign_t(
+    assignor: &Assignor,
+    partitions: i32,
+    members: &[(&str, Bytes)],
+) -> BTreeMap<String, Vec<i32>> {
+    let metadata = JavaCase {
+        topics: vec![("t".to_owned(), partitions), ("u".to_owned(), 1)],
+        ..JavaCase::default()
+    }
+    .metadata();
+    let members = members
+        .iter()
+        .map(|(member_id, metadata)| {
+            JoinGroupResponseMember::default()
+                .member_id((*member_id).to_owned())
+                .metadata(metadata.clone())
+        })
+        .collect::<Vec<_>>();
+
+    assignor
+        .assign(&members, &metadata)
+        .expect("the assignor assigns")
+        .into_iter()
+        .map(|assignment| {
+            let partitions = MemberAssignment::try_from(assignment.assignment)
+                .expect("an assignment decodes")
+                .assignment
+                .assigned_partitions
+                .into_iter()
+                .filter(|topic| topic.topic == "t")
+                .flat_map(|topic| topic.partitions)
+                .collect::<Vec<_>>();
+            (assignment.member_id, partitions)
+        })
+        .collect()
+}
+
+/// A claim of a partition that does not exist, or of one partition twice, changes nothing: a
+/// member that claims `[1, 1, -1, 2]` of a two-partition topic keeps partition 1, as it would
+/// if it claimed `[1]`. Kafka's consumer never sends either claim, so the oracle has no case of
+/// them.
+#[test]
+fn sticky_assignors_ignore_repeated_and_missing_claims() {
+    for assignor in [Assignor::Sticky, Assignor::CooperativeSticky] {
+        let assign = |claims: &[i32]| {
+            assign_t(
+                &assignor,
+                2,
+                &[
+                    ("a", subscription(&["t"], &[], 1)),
+                    ("b", subscription(&["t"], claims, 1)),
+                ],
+            )
+        };
+
+        let expected = assign(&[1]);
+        assert_eq!(vec![1], expected["b"], "{}", assignor.as_ref());
+        assert_eq!(expected, assign(&[1, 1, -1, 2]), "{}", assignor.as_ref());
+    }
 }

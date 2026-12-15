@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     Error, MetadataResponse,
@@ -41,7 +41,7 @@ pub(super) const DEFAULT_GENERATION: i32 = -1;
 /// What the sticky assignment reads from one member's subscription.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct StickyMember {
-    /// The topics that the member subscribes to.
+    /// The topics that the member subscribes to, each once, in the order of its subscription.
     pub(super) topics: Vec<String>,
 
     /// The partitions that the member owned in `generation`, as the assignor's member data
@@ -72,6 +72,9 @@ impl StickyGroup {
     ///
     /// `member_data` returns the owned partitions and their generation from a subscription.
     /// Each sticky assignor carries them in a different place.
+    ///
+    /// Each member subscribes to each of its topics once, as a Kafka consumer's subscription
+    /// does. A member that repeats a topic would otherwise count as several subscribers of it.
     ///
     /// Each member keeps only the owned partitions that exist in `metadata`, each one once.
     /// Kafka keeps a partition of a subscribed topic whatever its index, and a member that
@@ -109,7 +112,7 @@ impl StickyGroup {
                     subscription_generation: subscription
                         .generation_id
                         .filter(|generation| *generation >= 0),
-                    topics: subscription.topics,
+                    topics: distinct(subscription.topics),
                 };
                 (member_id, member)
             })
@@ -120,6 +123,15 @@ impl StickyGroup {
             members,
         })
     }
+}
+
+/// Returns each of `topics` once, in their order.
+fn distinct(topics: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    topics
+        .into_iter()
+        .filter(|topic| seen.insert(topic.clone()))
+        .collect()
 }
 
 /// Returns each partition of `claimed` that exists in `partitions_per_topic`, once, in the
@@ -180,22 +192,35 @@ impl StickyAssignment {
     }
 }
 
+/// Returns `assignment` keyed by owned member ids, as the assignment returns it.
+fn owned_assignment(assignment: BTreeMap<&str, Vec<Topition>>) -> BTreeMap<String, Vec<Topition>> {
+    assignment
+        .into_iter()
+        .map(|(member_id, partitions)| (member_id.to_owned(), partitions))
+        .collect()
+}
+
 /// Returns each partition of `topics`, in their order.
 fn topic_partitions<'a>(
-    partitions_per_topic: &'a BTreeMap<String, i32>,
-    topics: impl IntoIterator<Item = &'a String>,
+    partitions_per_topic: &BTreeMap<String, i32>,
+    topics: impl IntoIterator<Item = &'a str>,
 ) -> Vec<Topition> {
-    topics
-        .into_iter()
-        .flat_map(|topic| {
-            (0..partitions_per_topic.get(topic).copied().unwrap_or_default()).map(|partition| {
-                Topition {
-                    topic: topic.clone(),
-                    partition,
-                }
-            })
+    each_topic_partition(partitions_per_topic, topics).collect()
+}
+
+/// Returns each partition of `topics`, in their order, one at a time.
+fn each_topic_partition<'a>(
+    partitions_per_topic: &BTreeMap<String, i32>,
+    topics: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = Topition> {
+    topics.into_iter().flat_map(|topic| {
+        (0..partitions_per_topic.get(topic).copied().unwrap_or_default()).map(move |partition| {
+            Topition {
+                topic: topic.to_owned(),
+                partition,
+            }
         })
-        .collect()
+    })
 }
 
 /// The partitions that each member may keep, after the assignor settles conflicting claims.
@@ -204,14 +229,13 @@ fn topic_partitions<'a>(
 ///
 /// [`allSubscriptionsEqual`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L132-L210
 #[derive(Clone, Debug, Default)]
-struct OwnedPartitions {
-    /// Whether each member subscribes to the same topics as the first member that subscribes
-    /// to any topic.
+struct OwnedPartitions<'a> {
+    /// Whether each member subscribes to the same topics as the first member.
     all_subscriptions_equal: bool,
 
     /// The partitions of a subscribed topic that each member owned, without the partitions
     /// that another member claimed in a later generation or in the same generation.
-    by_member: BTreeMap<String, Vec<Topition>>,
+    by_member: BTreeMap<&'a str, Vec<Topition>>,
 
     /// The partitions that two members claimed in the same generation. Neither keeps them.
     claimed_by_many: BTreeSet<Topition>,
@@ -220,10 +244,10 @@ struct OwnedPartitions {
     max_generation: i32,
 }
 
-impl OwnedPartitions {
+impl<'a> OwnedPartitions<'a> {
     fn new(
         partitions_per_topic: &BTreeMap<String, i32>,
-        members: &BTreeMap<String, StickyMember>,
+        members: &'a BTreeMap<String, StickyMember>,
     ) -> Self {
         let mut claims = Self {
             all_subscriptions_equal: true,
@@ -231,86 +255,152 @@ impl OwnedPartitions {
             ..Self::default()
         };
 
-        let mut subscribed_topics = BTreeSet::new();
-        let mut owner_of = BTreeMap::<Topition, String>::new();
+        // The first member's subscription, even an empty one, is the one that every other
+        // member's is compared with. Kafka 3.9.1 takes the first non-empty one instead, so a
+        // member whose subscription matches no topic gets another member's partitions, which it
+        // rejects ([KAFKA-21606], fixed after 3.9.1).
+        //
+        // [KAFKA-21606]: https://github.com/apache/kafka/commit/a1c6d68ef9fc89df8dc8943afc8ecb4da7959e7e
+        let mut subscribed_topics = None;
+        let mut owner_of = BTreeMap::<&Topition, &str>::new();
+
+        // Each partition that a member claimed and lost to a later claim, with that member. The
+        // claims are filtered once at the end, so that resolving many conflicts takes one pass
+        // over each member's claims.
+        let mut lost = BTreeSet::<(&str, &Topition)>::new();
+
+        // The conflicts that a member's claims met, by the other member and the outcome, which
+        // the assignor logs once for each, as Kafka logs each one.
+        let mut conflicts = BTreeMap::<(&str, &str, Conflict), Conflicts<'_>>::new();
 
         for (member_id, member) in members {
-            let topics = member.topics.iter().cloned().collect::<BTreeSet<_>>();
-            if subscribed_topics.is_empty() {
-                subscribed_topics = topics;
-            } else if topics != subscribed_topics {
-                claims.all_subscriptions_equal = false;
+            let topics = member.topics.iter().collect::<BTreeSet<_>>();
+            match &subscribed_topics {
+                None => subscribed_topics = Some(topics),
+                Some(first) if *first != topics => claims.all_subscriptions_equal = false,
+                Some(_) => {}
             }
 
             let generation = member.generation.unwrap_or(DEFAULT_GENERATION);
             claims.max_generation = claims.max_generation.max(generation);
 
-            _ = claims.by_member.insert(member_id.clone(), Vec::new());
+            let claimed = claims.by_member.entry(member_id).or_default();
 
             for partition in member
                 .owned
                 .iter()
                 .filter(|partition| partitions_per_topic.contains_key(&partition.topic))
             {
-                let Some(other_id) = owner_of.get(partition).cloned() else {
-                    claims.add(member_id, partition);
-                    _ = owner_of.insert(partition.clone(), member_id.clone());
+                let Some(other_id) = owner_of.get(partition).copied() else {
+                    claimed.push(partition.clone());
+                    _ = owner_of.insert(partition, member_id);
                     continue;
                 };
 
                 let other_generation = members
-                    .get(&other_id)
+                    .get(other_id)
                     .and_then(|other| other.subscription_generation)
                     .unwrap_or(DEFAULT_GENERATION);
 
-                if generation == other_generation {
-                    error!(
-                        member_id,
-                        other_id,
-                        ?partition,
-                        generation,
-                        "two members claim one partition in the same generation"
-                    );
+                let conflict = if generation == other_generation {
                     _ = claims.claimed_by_many.insert(partition.clone());
-                    claims.remove(&other_id, partition);
-                    _ = owner_of.insert(partition.clone(), member_id.clone());
+                    _ = lost.insert((other_id, partition));
+                    _ = owner_of.insert(partition, member_id);
+                    Conflict::SameGeneration
                 } else if generation > other_generation {
-                    warn!(
-                        member_id,
-                        other_id,
-                        ?partition,
-                        generation,
-                        other_generation
-                    );
-                    claims.add(member_id, partition);
-                    claims.remove(&other_id, partition);
-                    _ = owner_of.insert(partition.clone(), member_id.clone());
+                    claimed.push(partition.clone());
+                    _ = lost.insert((other_id, partition));
+                    _ = owner_of.insert(partition, member_id);
+                    Conflict::Newer
                 } else {
-                    warn!(
-                        member_id,
-                        other_id,
-                        ?partition,
+                    Conflict::Older
+                };
+                let entry = conflicts
+                    .entry((member_id, other_id, conflict))
+                    .or_insert_with(|| Conflicts {
                         generation,
-                        other_generation
-                    );
+                        other_generation,
+                        ..Conflicts::default()
+                    });
+                entry.count += 1;
+                if entry.first.len() < Conflicts::LOGGED {
+                    entry.first.push(partition);
                 }
+            }
+        }
+
+        for ((member_id, other_id, conflict), found) in conflicts {
+            let Conflicts {
+                generation,
+                other_generation,
+                count,
+                first,
+            } = found;
+            match conflict {
+                Conflict::SameGeneration => error!(
+                    member_id,
+                    other_id,
+                    generation,
+                    count,
+                    ?first,
+                    "two members claim partitions in the same generation, and neither keeps them"
+                ),
+                Conflict::Newer => warn!(
+                    member_id,
+                    other_id,
+                    generation,
+                    other_generation,
+                    count,
+                    ?first,
+                    "a member claims partitions in a later generation than another, and keeps them"
+                ),
+                Conflict::Older => warn!(
+                    member_id,
+                    other_id,
+                    generation,
+                    other_generation,
+                    count,
+                    ?first,
+                    "a member claims partitions in an earlier generation than another, and loses \
+                     them"
+                ),
+            }
+        }
+
+        if !lost.is_empty() {
+            for (member_id, claimed) in &mut claims.by_member {
+                claimed.retain(|partition| !lost.contains(&(*member_id, partition)));
             }
         }
 
         claims
     }
+}
 
-    fn add(&mut self, member_id: &str, partition: &Topition) {
-        if let Some(owned) = self.by_member.get_mut(member_id) {
-            owned.push(partition.clone());
-        }
-    }
+/// The claims of one member that met another member's claims in one way: the two generations
+/// that decided them, how many partitions, and the first few.
+#[derive(Debug, Default)]
+struct Conflicts<'a> {
+    generation: i32,
+    other_generation: i32,
+    count: usize,
+    first: Vec<&'a Topition>,
+}
 
-    fn remove(&mut self, member_id: &str, partition: &Topition) {
-        if let Some(owned) = self.by_member.get_mut(member_id) {
-            owned.retain(|owned| owned != partition);
-        }
-    }
+impl Conflicts<'_> {
+    /// How many of the partitions a log line names.
+    const LOGGED: usize = 8;
+}
+
+/// How a member's claim of a partition compares with another member's earlier claim.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Conflict {
+    /// Both claim it in the same generation, so neither keeps it.
+    SameGeneration,
+    /// The member claims it in a later generation, and keeps it.
+    Newer,
+    /// The member claims it in an earlier generation, and does not keep it.
+    Older,
 }
 
 /// The assignment for a group whose members all subscribe to the same topics.
@@ -321,16 +411,16 @@ impl OwnedPartitions {
 /// [`ConstrainedAssignmentBuilder`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L585-L920
 struct ConstrainedAssignment<'a> {
     partitions_per_topic: &'a BTreeMap<String, i32>,
-    claims: OwnedPartitions,
+    claims: OwnedPartitions<'a>,
 
     /// Each owned partition that its owner does not keep, with that owner.
-    maybe_revoked: BTreeMap<Topition, String>,
+    maybe_revoked: BTreeMap<Topition, &'a str>,
 
     /// The members that have fewer than `min_quota` partitions.
-    under_min_quota: Vec<String>,
+    under_min_quota: Vec<&'a str>,
 
     /// The members that have exactly `min_quota` partitions, and may take one more.
-    exactly_min_quota: Vec<String>,
+    exactly_min_quota: Vec<&'a str>,
 
     min_quota: usize,
     max_quota: usize,
@@ -341,13 +431,13 @@ struct ConstrainedAssignment<'a> {
     /// How many members have `max_quota` partitions so far, when that is more than `min_quota`.
     current_over_min_quota: usize,
 
-    assignment: BTreeMap<String, Vec<Topition>>,
+    assignment: BTreeMap<&'a str, Vec<Topition>>,
     assigned: BTreeSet<Topition>,
-    transferring: BTreeMap<Topition, String>,
+    transferring: BTreeMap<Topition, &'a str>,
 }
 
 impl<'a> ConstrainedAssignment<'a> {
-    fn new(partitions_per_topic: &'a BTreeMap<String, i32>, claims: OwnedPartitions) -> Self {
+    fn new(partitions_per_topic: &'a BTreeMap<String, i32>, claims: OwnedPartitions<'a>) -> Self {
         let members = claims.by_member.len().max(1);
         let total = partitions_per_topic
             .values()
@@ -359,7 +449,7 @@ impl<'a> ConstrainedAssignment<'a> {
             assignment: claims
                 .by_member
                 .keys()
-                .map(|member_id| (member_id.clone(), Vec::new()))
+                .map(|member_id| (*member_id, Vec::new()))
                 .collect(),
             claims,
             maybe_revoked: BTreeMap::new(),
@@ -377,11 +467,13 @@ impl<'a> ConstrainedAssignment<'a> {
     fn build(mut self) -> Result<StickyAssignment, Error> {
         self.assign_owned_partitions();
 
-        let unassigned =
-            topic_partitions(self.partitions_per_topic, self.partitions_per_topic.keys())
-                .into_iter()
-                .filter(|partition| !self.assigned.contains(partition))
-                .collect::<Vec<_>>();
+        let unassigned = topic_partitions(
+            self.partitions_per_topic,
+            self.partitions_per_topic.keys().map(String::as_str),
+        )
+        .into_iter()
+        .filter(|partition| !self.assigned.contains(partition))
+        .collect::<Vec<_>>();
 
         self.under_min_quota.sort();
         self.exactly_min_quota.sort();
@@ -389,18 +481,21 @@ impl<'a> ConstrainedAssignment<'a> {
         self.assign_round_robin(&unassigned)?;
         self.verify_unfilled_members()?;
 
-        info!(assignment = ?self.assignment, "final sticky assignment");
-
         Ok(StickyAssignment {
-            assignment: self.assignment,
-            transferring: Some(self.transferring),
+            assignment: owned_assignment(self.assignment),
+            transferring: Some(
+                self.transferring
+                    .into_iter()
+                    .map(|(partition, member_id)| (partition, member_id.to_owned()))
+                    .collect(),
+            ),
         })
     }
 
     fn assign_owned_partitions(&mut self) {
         let by_member = std::mem::take(&mut self.claims.by_member);
 
-        for (member_id, owned) in &by_member {
+        for (&member_id, owned) in &by_member {
             // Kafka sorts the owned partitions by partition and then topic, so that a member
             // over its quota keeps the lowest partition of each topic first.
             let mut owned = owned.clone();
@@ -412,7 +507,7 @@ impl<'a> ConstrainedAssignment<'a> {
             owned.retain(|partition| !self.claims.claimed_by_many.contains(partition));
 
             let keep = if owned.len() < self.min_quota {
-                self.under_min_quota.push(member_id.clone());
+                self.under_min_quota.push(member_id);
                 owned.len()
             } else if owned.len() >= self.max_quota
                 && self.current_over_min_quota < self.expected_over_min_quota
@@ -424,15 +519,13 @@ impl<'a> ConstrainedAssignment<'a> {
                 self.max_quota
             } else {
                 if self.current_over_min_quota < self.expected_over_min_quota {
-                    self.exactly_min_quota.push(member_id.clone());
+                    self.exactly_min_quota.push(member_id);
                 }
                 self.min_quota
             };
 
             for partition in &owned[keep..] {
-                _ = self
-                    .maybe_revoked
-                    .insert(partition.clone(), member_id.clone());
+                _ = self.maybe_revoked.insert(partition.clone(), member_id);
             }
 
             self.assigned.extend(owned[..keep].iter().cloned());
@@ -456,7 +549,7 @@ impl<'a> ConstrainedAssignment<'a> {
 
             let member_id = if next < self.under_min_quota.len() {
                 next += 1;
-                self.under_min_quota[next - 1].clone()
+                self.under_min_quota[next - 1]
             } else if self.under_min_quota.is_empty() && self.exactly_min_quota.is_empty() {
                 error!(remaining = ?&unassigned[index..], "no unfilled member is left");
                 return Err(Error::Message(
@@ -466,10 +559,10 @@ impl<'a> ConstrainedAssignment<'a> {
                 self.exactly_min_quota.remove(0)
             } else {
                 next = 1;
-                self.under_min_quota[0].clone()
+                self.under_min_quota[0]
             };
 
-            let count = self.assign_new_partition(partition, &member_id);
+            let count = self.assign_new_partition(partition, member_id);
 
             // A member taken from `exactly_min_quota` already had `min_quota` partitions, so
             // only a member taken from `under_min_quota` can reach `min_quota` here.
@@ -490,17 +583,15 @@ impl<'a> ConstrainedAssignment<'a> {
         Ok(())
     }
 
-    fn assign_new_partition(&mut self, partition: &Topition, member_id: &str) -> usize {
+    fn assign_new_partition(&mut self, partition: &Topition, member_id: &'a str) -> usize {
         let moves = self
             .maybe_revoked
             .get(partition)
-            .is_some_and(|owner| owner != member_id)
+            .is_some_and(|owner| *owner != member_id)
             || self.claims.claimed_by_many.contains(partition);
 
         if moves {
-            _ = self
-                .transferring
-                .insert(partition.clone(), member_id.to_owned());
+            _ = self.transferring.insert(partition.clone(), member_id);
         }
 
         self.assignment
@@ -546,7 +637,7 @@ impl<'a> ConstrainedAssignment<'a> {
 /// assignment, so each change takes the key out of the set first and puts it back after.
 ///
 /// [`SubscriptionComparator`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L238-L253
-type BySize = (usize, String);
+type BySize<'a> = (usize, &'a str);
 
 /// The assignment for a group whose members subscribe to different topics.
 ///
@@ -562,33 +653,37 @@ struct GeneralAssignment<'a> {
     total_partitions: usize,
 
     /// The partitions of each member.
-    current: BTreeMap<String, Vec<Topition>>,
+    current: BTreeMap<&'a str, Vec<Topition>>,
 
     /// The members that subscribe to each topic.
-    topic_consumers: BTreeMap<String, Vec<String>>,
+    topic_consumers: BTreeMap<&'a str, Vec<&'a str>>,
 
     /// The topics with partitions that each member subscribes to.
-    member_topics: BTreeMap<String, Vec<String>>,
+    member_topics: BTreeMap<&'a str, Vec<&'a str>>,
 
     /// The member of each assigned partition.
-    partition_owner: BTreeMap<Topition, String>,
+    partition_owner: BTreeMap<Topition, &'a str>,
 
     /// Each partition, by topic with the fewest subscribers first.
     sorted_partitions: Vec<Topition>,
 
     /// The members in `current`, with the fewest partitions first.
-    by_size: BTreeSet<BySize>,
+    by_size: BTreeSet<BySize<'a>>,
 
     /// Whether a member must give up a partition of a topic that it no longer subscribes to.
     revocation_required: bool,
 
-    movements: PartitionMovements,
+    movements: PartitionMovements<'a>,
+
+    /// How many partitions of each topic each member in `current` has, kept while the
+    /// assignment moves partitions, so that [`Self::is_balanced`] need not visit partitions.
+    topic_counts: BTreeMap<(&'a str, &'a str), usize>,
 }
 
 /// The member that owned a partition in an earlier generation, and that generation.
 #[derive(Clone, Debug)]
-struct PreviousOwner {
-    member_id: String,
+struct PreviousOwner<'a> {
+    member_id: &'a str,
     generation: i32,
 }
 
@@ -596,11 +691,11 @@ impl<'a> GeneralAssignment<'a> {
     fn new(
         partitions_per_topic: &'a BTreeMap<String, i32>,
         members: &'a BTreeMap<String, StickyMember>,
-        claims: OwnedPartitions,
+        claims: OwnedPartitions<'a>,
     ) -> Self {
         let mut topic_consumers = partitions_per_topic
             .keys()
-            .map(|topic| (topic.clone(), Vec::new()))
+            .map(|topic| (topic.as_str(), Vec::new()))
             .collect::<BTreeMap<_, Vec<_>>>();
 
         let mut member_topics = BTreeMap::new();
@@ -611,17 +706,17 @@ impl<'a> GeneralAssignment<'a> {
                 .topics
                 .iter()
                 .filter(|topic| partitions_per_topic.contains_key(*topic))
-                .cloned()
+                .map(String::as_str)
                 .collect::<Vec<_>>();
 
             for topic in &topics {
                 if let Some(consumers) = topic_consumers.get_mut(topic) {
-                    consumers.push(member_id.clone());
+                    consumers.push(member_id.as_str());
                 }
             }
 
-            _ = member_topics.insert(member_id.clone(), topics);
-            _ = current.entry(member_id.clone()).or_default();
+            _ = member_topics.insert(member_id.as_str(), topics);
+            _ = current.entry(member_id.as_str()).or_default();
         }
 
         let partition_owner = current
@@ -629,11 +724,11 @@ impl<'a> GeneralAssignment<'a> {
             .flat_map(|(member_id, partitions)| {
                 partitions
                     .iter()
-                    .map(|partition| (partition.clone(), member_id.clone()))
+                    .map(|partition| (partition.clone(), *member_id))
             })
             .collect();
 
-        let mut sorted_topics = topic_consumers.keys().cloned().collect::<Vec<_>>();
+        let mut sorted_topics = topic_consumers.keys().copied().collect::<Vec<_>>();
         sorted_topics.sort_by(|a, b| {
             topic_consumers[a]
                 .len()
@@ -650,13 +745,17 @@ impl<'a> GeneralAssignment<'a> {
                 .map(|count| usize::try_from(*count).unwrap_or_default())
                 .sum(),
             current,
-            sorted_partitions: topic_partitions(partitions_per_topic, &sorted_topics),
+            sorted_partitions: topic_partitions(
+                partitions_per_topic,
+                sorted_topics.iter().copied(),
+            ),
             topic_consumers,
             member_topics,
             partition_owner,
             by_size: BTreeSet::new(),
             revocation_required: false,
             movements: PartitionMovements::default(),
+            topic_counts: BTreeMap::new(),
         }
     }
 
@@ -674,15 +773,13 @@ impl<'a> GeneralAssignment<'a> {
         self.by_size = self
             .current
             .iter()
-            .map(|(member_id, partitions)| (partitions.len(), member_id.clone()))
+            .map(|(member_id, partitions)| (partitions.len(), *member_id))
             .collect();
 
         self.balance(&previous, unassigned);
 
-        info!(assignment = ?self.current, "final sticky assignment");
-
         Ok(StickyAssignment {
-            assignment: self.current,
+            assignment: owned_assignment(self.current),
             transferring: None,
         })
     }
@@ -693,8 +790,8 @@ impl<'a> GeneralAssignment<'a> {
     /// as generation -1, when some member has a generation.
     ///
     /// [`prepopulateCurrentAssignments`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L1138-L1163
-    fn previous_owners(&self) -> BTreeMap<Topition, PreviousOwner> {
-        let mut previous = BTreeMap::<Topition, PreviousOwner>::new();
+    fn previous_owners(&self) -> BTreeMap<Topition, PreviousOwner<'a>> {
+        let mut previous = BTreeMap::<Topition, PreviousOwner<'a>>::new();
 
         for (member_id, member) in self.members {
             let generation = match member.generation {
@@ -712,7 +809,7 @@ impl<'a> GeneralAssignment<'a> {
                     _ = previous.insert(
                         partition.clone(),
                         PreviousOwner {
-                            member_id: member_id.clone(),
+                            member_id,
                             generation,
                         },
                     );
@@ -731,15 +828,18 @@ impl<'a> GeneralAssignment<'a> {
         for (member_id, partitions) in &mut self.current {
             let subscribed = self
                 .members
-                .get(member_id)
+                .get(*member_id)
                 .map(|member| member.topics.as_slice())
                 .unwrap_or_default();
 
             partitions.retain(|partition| {
-                if !self.topic_consumers.contains_key(&partition.topic) {
+                if !self.topic_consumers.contains_key(partition.topic.as_str()) {
                     _ = self.partition_owner.remove(partition);
                     false
                 } else if !subscribed.contains(&partition.topic) {
+                    // The partition is unassigned until the assignment gives it to a member
+                    // that subscribes to its topic.
+                    _ = self.partition_owner.remove(partition);
                     self.revocation_required = true;
                     false
                 } else {
@@ -759,7 +859,10 @@ impl<'a> GeneralAssignment<'a> {
     /// Returns whether no partition can move to a member with fewer partitions, without
     /// leaving its owner with fewer partitions than that member.
     ///
-    /// This is Kafka's [`isBalanced`].
+    /// This is Kafka's [`isBalanced`], which visits each partition of each member's topics. This
+    /// one compares members instead, from `topic_counts`: it answers the same, and its cost does
+    /// not grow with the number of partitions, which matters because the reassignment checks
+    /// the balance before it moves each partition.
     ///
     /// [`isBalanced`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L1170-L1220
     fn is_balanced(&self) -> bool {
@@ -782,18 +885,19 @@ impl<'a> GeneralAssignment<'a> {
                 continue;
             }
 
-            for partition in topic_partitions(self.partitions_per_topic, topics) {
-                if self.current[member_id].contains(&partition) {
-                    continue;
+            // A partition can move to this member from a member with at least two more
+            // partitions that has one of this member's topics. The members come from the
+            // largest down, so the search ends at the first one that is not that much larger.
+            for (other_count, other_id) in self.by_size.iter().rev() {
+                if *other_count <= count + 1 {
+                    break;
                 }
 
-                let other_count = self
-                    .partition_owner
-                    .get(&partition)
-                    .filter(|other| self.current.contains_key(*other))
-                    .map(|other| self.size_of(other));
-
-                if other_count.is_some_and(|other_count| count + 1 < other_count) {
+                if topics.iter().any(|topic| {
+                    self.topic_counts
+                        .get(&(*other_id, *topic))
+                        .is_some_and(|partitions| *partitions > 0)
+                }) {
                     return false;
                 }
             }
@@ -802,20 +906,36 @@ impl<'a> GeneralAssignment<'a> {
         true
     }
 
-    fn max_assignment_size(&self, topics: &[String]) -> usize {
+    /// Counts the partitions of each topic that each member in `current` has.
+    fn count_topics(&mut self) {
+        self.topic_counts.clear();
+        for (member_id, partitions) in &self.current {
+            for partition in partitions {
+                if let Some((topic, _)) = self.partitions_per_topic.get_key_value(&partition.topic)
+                {
+                    *self
+                        .topic_counts
+                        .entry((*member_id, topic.as_str()))
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+
+    fn max_assignment_size(&self, topics: &[&str]) -> usize {
         if topics.len() == self.partitions_per_topic.len() {
             self.total_partitions
         } else {
             topics
                 .iter()
-                .filter_map(|topic| self.partitions_per_topic.get(topic))
+                .filter_map(|topic| self.partitions_per_topic.get(*topic))
                 .map(|count| usize::try_from(*count).unwrap_or_default())
                 .sum()
         }
     }
 
     /// Returns the sum, over each pair of members, of the difference in their partition counts.
-    fn balance_score(assignment: &BTreeMap<String, Vec<Topition>>) -> usize {
+    fn balance_score(assignment: &BTreeMap<&str, Vec<Topition>>) -> usize {
         let sizes = assignment.values().map(Vec::len).collect::<Vec<_>>();
 
         sizes
@@ -829,25 +949,30 @@ impl<'a> GeneralAssignment<'a> {
             .sum()
     }
 
+    /// Returns whether `member_id` subscribes to `topic`.
+    fn subscribes(&self, member_id: &str, topic: &str) -> bool {
+        self.member_topics
+            .get(member_id)
+            .is_some_and(|topics| topics.contains(&topic))
+    }
+
     /// Gives the partition to the member with the fewest partitions that subscribes to its
     /// topic.
     fn assign_partition(&mut self, partition: &Topition) {
         let Some((count, member_id)) = self
             .by_size
             .iter()
-            .find(|(_, member_id)| self.member_topics[member_id].contains(&partition.topic))
-            .cloned()
+            .find(|(_, member_id)| self.subscribes(member_id, &partition.topic))
+            .copied()
         else {
             return;
         };
 
-        _ = self.by_size.remove(&(count, member_id.clone()));
-        if let Some(partitions) = self.current.get_mut(&member_id) {
+        _ = self.by_size.remove(&(count, member_id));
+        if let Some(partitions) = self.current.get_mut(member_id) {
             partitions.push(partition.clone());
         }
-        _ = self
-            .partition_owner
-            .insert(partition.clone(), member_id.clone());
+        _ = self.partition_owner.insert(partition.clone(), member_id);
         _ = self.by_size.insert((count + 1, member_id));
     }
 
@@ -863,7 +988,12 @@ impl<'a> GeneralAssignment<'a> {
             .get(member_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let max = self.max_assignment_size(&self.member_topics[member_id]);
+        let max = self.max_assignment_size(
+            self.member_topics
+                .get(member_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
 
         if partitions.len() > max {
             error!(member_id, "the member has more partitions than it can get");
@@ -877,7 +1007,7 @@ impl<'a> GeneralAssignment<'a> {
 
     fn balance(
         &mut self,
-        previous: &BTreeMap<Topition, PreviousOwner>,
+        previous: &BTreeMap<Topition, PreviousOwner<'a>>,
         mut unassigned: Vec<Topition>,
     ) {
         let initializing = self.by_size.last().is_none_or(|(count, _)| *count == 0);
@@ -885,7 +1015,7 @@ impl<'a> GeneralAssignment<'a> {
         for partition in &unassigned {
             if self
                 .topic_consumers
-                .get(&partition.topic)
+                .get(partition.topic.as_str())
                 .is_some_and(|consumers| !consumers.is_empty())
             {
                 self.assign_partition(partition);
@@ -895,27 +1025,28 @@ impl<'a> GeneralAssignment<'a> {
         let fixed_topics = self
             .topic_consumers
             .keys()
+            .copied()
             .filter(|topic| !self.can_topic_participate_in_reassignment(topic))
-            .cloned()
             .collect::<BTreeSet<_>>();
         self.sorted_partitions
-            .retain(|partition| !fixed_topics.contains(&partition.topic));
-        unassigned.retain(|partition| !fixed_topics.contains(&partition.topic));
+            .retain(|partition| !fixed_topics.contains(partition.topic.as_str()));
+        unassigned.retain(|partition| !fixed_topics.contains(partition.topic.as_str()));
 
         let fixed_members = self
             .member_topics
             .keys()
+            .copied()
             .filter(|member_id| !self.can_member_participate_in_reassignment(member_id))
-            .cloned()
             .collect::<Vec<_>>();
 
         let mut fixed_assignments = BTreeMap::new();
         for member_id in fixed_members {
-            let partitions = self.current.remove(&member_id).unwrap_or_default();
-            _ = self.by_size.remove(&(partitions.len(), member_id.clone()));
+            let partitions = self.current.remove(member_id).unwrap_or_default();
+            _ = self.by_size.remove(&(partitions.len(), member_id));
             _ = fixed_assignments.insert(member_id, partitions);
         }
 
+        self.count_topics();
         let pre_balance = self.current.clone();
         let pre_balance_owners = self.partition_owner.clone();
 
@@ -935,7 +1066,7 @@ impl<'a> GeneralAssignment<'a> {
         }
 
         for (member_id, partitions) in fixed_assignments {
-            _ = self.by_size.insert((partitions.len(), member_id.clone()));
+            _ = self.by_size.insert((partitions.len(), member_id));
             _ = self.current.insert(member_id, partitions);
         }
     }
@@ -949,7 +1080,7 @@ impl<'a> GeneralAssignment<'a> {
     fn perform_reassignments(
         &mut self,
         partitions: &[Topition],
-        previous: &BTreeMap<Topition, PreviousOwner>,
+        previous: &BTreeMap<Topition, PreviousOwner<'a>>,
     ) -> bool {
         let mut reassigned = false;
 
@@ -961,12 +1092,12 @@ impl<'a> GeneralAssignment<'a> {
                     break;
                 }
 
-                let Some(owner) = self.partition_owner.get(partition).cloned() else {
+                let Some(owner) = self.partition_owner.get(partition).copied() else {
                     error!(?partition, "the partition has no owner");
                     continue;
                 };
 
-                if !self.current.contains_key(&owner) {
+                if !self.current.contains_key(owner) {
                     continue;
                 }
 
@@ -979,21 +1110,22 @@ impl<'a> GeneralAssignment<'a> {
                 // fixed assignment, and gives a member a partition of a topic that it no longer
                 // subscribes to, which makes that member rejoin.
                 if let Some(previous_owner) = previous.get(partition).filter(|previous_owner| {
-                    self.member_topics
-                        .get(&previous_owner.member_id)
-                        .is_some_and(|topics| topics.contains(&partition.topic))
-                        && self.current.contains_key(&previous_owner.member_id)
-                }) && self.size_of(&owner) > self.size_of(&previous_owner.member_id) + 1
+                    self.subscribes(previous_owner.member_id, &partition.topic)
+                        && self.current.contains_key(previous_owner.member_id)
+                }) && self.size_of(owner) > self.size_of(previous_owner.member_id) + 1
                 {
-                    self.reassign_partition_to(partition, &previous_owner.member_id);
+                    self.reassign_partition_to(partition, previous_owner.member_id);
                     reassigned = true;
                     modified = true;
                     continue;
                 }
 
-                let owner_size = self.size_of(&owner);
-                let has_smaller_consumer = self.topic_consumers[&partition.topic]
-                    .iter()
+                let owner_size = self.size_of(owner);
+                let has_smaller_consumer = self
+                    .topic_consumers
+                    .get(partition.topic.as_str())
+                    .into_iter()
+                    .flatten()
                     .filter(|other| self.current.contains_key(*other))
                     .any(|other| owner_size > self.size_of(other) + 1);
 
@@ -1018,61 +1150,64 @@ impl<'a> GeneralAssignment<'a> {
         let new_owner = self
             .by_size
             .iter()
-            .find(|(_, member_id)| self.member_topics[member_id].contains(&partition.topic))
-            .map(|(_, member_id)| member_id.clone());
+            .find(|(_, member_id)| self.subscribes(member_id, &partition.topic))
+            .map(|(_, member_id)| *member_id);
 
         if let Some(new_owner) = new_owner {
-            self.reassign_partition_to(partition, &new_owner);
+            self.reassign_partition_to(partition, new_owner);
         }
     }
 
-    fn reassign_partition_to(&mut self, partition: &Topition, new_owner: &str) {
-        let Some(owner) = self.partition_owner.get(partition).cloned() else {
+    fn reassign_partition_to(&mut self, partition: &Topition, new_owner: &'a str) {
+        let Some(owner) = self.partition_owner.get(partition).copied() else {
             return;
         };
 
         let moving = self
             .movements
-            .partition_to_move(partition, &owner, new_owner);
+            .partition_to_move(partition, owner, new_owner);
         self.move_partition(&moving, new_owner);
     }
 
-    fn move_partition(&mut self, partition: &Topition, new_owner: &str) {
-        let Some(old_owner) = self.partition_owner.get(partition).cloned() else {
+    fn move_partition(&mut self, partition: &Topition, new_owner: &'a str) {
+        let Some(old_owner) = self.partition_owner.get(partition).copied() else {
             return;
         };
 
-        _ = self
-            .by_size
-            .remove(&(self.size_of(&old_owner), old_owner.clone()));
-        _ = self
-            .by_size
-            .remove(&(self.size_of(new_owner), new_owner.to_owned()));
+        _ = self.by_size.remove(&(self.size_of(old_owner), old_owner));
+        _ = self.by_size.remove(&(self.size_of(new_owner), new_owner));
 
-        self.movements.record(partition, &old_owner, new_owner);
+        self.movements.record(partition, old_owner, new_owner);
 
-        if let Some(partitions) = self.current.get_mut(&old_owner) {
-            partitions.retain(|owned| owned != partition);
+        if let Some(partitions) = self.current.get_mut(old_owner)
+            && let Some(position) = partitions.iter().position(|owned| owned == partition)
+        {
+            _ = partitions.remove(position);
         }
         if let Some(partitions) = self.current.get_mut(new_owner) {
             partitions.push(partition.clone());
         }
-        _ = self
-            .partition_owner
-            .insert(partition.clone(), new_owner.to_owned());
+        if let Some((topic, _)) = self.partitions_per_topic.get_key_value(&partition.topic) {
+            if let Some(count) = self.topic_counts.get_mut(&(old_owner, topic.as_str())) {
+                *count = count.saturating_sub(1);
+            }
+            *self
+                .topic_counts
+                .entry((new_owner, topic.as_str()))
+                .or_default() += 1;
+        }
+        _ = self.partition_owner.insert(partition.clone(), new_owner);
 
-        _ = self
-            .by_size
-            .insert((self.size_of(new_owner), new_owner.to_owned()));
-        _ = self.by_size.insert((self.size_of(&old_owner), old_owner));
+        _ = self.by_size.insert((self.size_of(new_owner), new_owner));
+        _ = self.by_size.insert((self.size_of(old_owner), old_owner));
     }
 }
 
 /// A move of partitions from one member, `source`, to another, `destination`.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct MemberPair {
-    source: String,
-    destination: String,
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct MemberPair<'a> {
+    source: &'a str,
+    destination: &'a str,
 }
 
 /// The partitions that the general assignment has moved so far, from the member that owned
@@ -1084,13 +1219,13 @@ struct MemberPair {
 ///
 /// [`PartitionMovements`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L260-L397
 #[derive(Clone, Debug, Default)]
-struct PartitionMovements {
-    by_topic: BTreeMap<String, BTreeMap<MemberPair, BTreeSet<Topition>>>,
-    by_partition: BTreeMap<Topition, MemberPair>,
+struct PartitionMovements<'a> {
+    by_topic: BTreeMap<String, BTreeMap<MemberPair<'a>, BTreeSet<Topition>>>,
+    by_partition: BTreeMap<Topition, MemberPair<'a>>,
 }
 
-impl PartitionMovements {
-    fn remove(&mut self, partition: &Topition) -> Option<MemberPair> {
+impl<'a> PartitionMovements<'a> {
+    fn remove(&mut self, partition: &Topition) -> Option<MemberPair<'a>> {
         let pair = self.by_partition.remove(partition)?;
 
         if let Some(pairs) = self.by_topic.get_mut(&partition.topic) {
@@ -1108,32 +1243,32 @@ impl PartitionMovements {
         Some(pair)
     }
 
-    fn add(&mut self, partition: &Topition, pair: MemberPair) {
+    fn add(&mut self, partition: &Topition, pair: MemberPair<'a>) {
         _ = self
             .by_topic
             .entry(partition.topic.clone())
             .or_default()
-            .entry(pair.clone())
+            .entry(pair)
             .or_default()
             .insert(partition.clone());
         _ = self.by_partition.insert(partition.clone(), pair);
     }
 
-    fn record(&mut self, partition: &Topition, old_owner: &str, new_owner: &str) {
+    fn record(&mut self, partition: &Topition, old_owner: &'a str, new_owner: &'a str) {
         let pair = match self.remove(partition) {
             // The partition moves on from a member that it moved to earlier, so the record
             // keeps the member that owned it first.
             Some(earlier) if earlier.source != new_owner => MemberPair {
                 source: earlier.source,
-                destination: new_owner.to_owned(),
+                destination: new_owner,
             },
 
             // The partition moves back to the member that owned it first.
             Some(_) => return,
 
             None => MemberPair {
-                source: old_owner.to_owned(),
-                destination: new_owner.to_owned(),
+                source: old_owner,
+                destination: new_owner,
             },
         };
 
@@ -1145,8 +1280,8 @@ impl PartitionMovements {
     fn partition_to_move(
         &self,
         partition: &Topition,
-        old_owner: &str,
-        new_owner: &str,
+        old_owner: &'a str,
+        new_owner: &'a str,
     ) -> Topition {
         let Some(pairs) = self.by_topic.get(&partition.topic) else {
             return partition.clone();
@@ -1155,12 +1290,12 @@ impl PartitionMovements {
         let source = self
             .by_partition
             .get(partition)
-            .map_or(old_owner, |pair| pair.source.as_str());
+            .map_or(old_owner, |pair| pair.source);
 
         pairs
             .get(&MemberPair {
-                source: new_owner.to_owned(),
-                destination: source.to_owned(),
+                source: new_owner,
+                destination: source,
             })
             .and_then(|partitions| partitions.first())
             .unwrap_or(partition)
@@ -1197,8 +1332,8 @@ mod tests {
 
         assert_eq!(
             Some(&MemberPair {
-                source: "a".into(),
-                destination: "c".into()
+                source: "a",
+                destination: "c"
             }),
             movements.by_partition.get(&partition("t", 0))
         );
@@ -1258,12 +1393,43 @@ mod tests {
     }
 
     #[test]
+    fn a_member_subscribes_to_a_repeated_topic_once() -> Result<(), Error> {
+        let metadata = MetadataResponse::default().topics(Some(
+            ["t", "u"]
+                .into_iter()
+                .map(|topic| {
+                    crate::metadata_response::MetadataResponseTopic::default()
+                        .name(Some(topic.into()))
+                        .partitions(Some(vec![
+                            crate::metadata_response::MetadataResponsePartition::default(),
+                        ]))
+                })
+                .collect(),
+        ));
+        let member = JoinGroupResponseMember::default()
+            .member_id("a".into())
+            .metadata(bytes::Bytes::try_from(
+                &MemberMetadata::default()
+                    .version(ConsumerProtocolSubscription::V3)
+                    .subscription(
+                        ConsumerProtocolSubscription::default()
+                            .topics(["u", "t", "u", "t"].map(String::from)),
+                    ),
+            )?);
+
+        let group = StickyGroup::new(&[member], &metadata, |_| (Vec::new(), None))?;
+
+        assert_eq!(vec!["u", "t"], group.members["a"].topics);
+        Ok(())
+    }
+
+    #[test]
     fn balance_score_sums_pairwise_differences() {
         let assignment = BTreeMap::from([
-            ("a".to_owned(), vec![partition("t", 0)]),
-            ("b".to_owned(), vec![]),
+            ("a", vec![partition("t", 0)]),
+            ("b", vec![]),
             (
-                "c".to_owned(),
+                "c",
                 vec![partition("t", 1), partition("t", 2), partition("t", 3)],
             ),
         ]);

@@ -79,19 +79,22 @@ impl ConsumerAssignor for CooperativeStickyAssignor {
 
         let mut withheld = BTreeMap::<String, BTreeSet<Topition>>::new();
         for (partition, member_id) in transferring {
-            info!(
-                ?partition,
-                member_id, "the partition stays unassigned until its owner revokes it and rejoins"
-            );
             _ = withheld.entry(member_id).or_default().insert(partition);
         }
 
-        for (member_id, partitions) in withheld {
-            if let Some(assigned) = assignment.get_mut(&member_id) {
+        for (new_owner, partitions) in withheld {
+            info!(
+                new_owner,
+                count = partitions.len(),
+                ?partitions,
+                "these partitions stay unassigned until their owners revoke them and rejoin"
+            );
+            if let Some(assigned) = assignment.get_mut(&new_owner) {
                 assigned.retain(|partition| !partitions.contains(partition));
             }
         }
 
+        super::log_assignment("cooperative-sticky", &assignment);
         super::sync_group_assignments(assignment)
     }
 }

@@ -123,6 +123,17 @@ fn partitions_per_topic<'a>(
         .collect()
 }
 
+/// Logs the partition count of each member of `assignment` at info, and the partitions at debug,
+/// because a group with many partitions would make one info line too long to read or to ship.
+fn log_assignment(assignor: &str, assignment: &BTreeMap<String, Vec<Topition>>) {
+    let counts = assignment
+        .iter()
+        .map(|(member_id, partitions)| (member_id.as_str(), partitions.len()))
+        .collect::<BTreeMap<_, _>>();
+    tracing::info!(assignor, ?counts, "final assignment");
+    tracing::debug!(assignor, ?assignment, "final assignment");
+}
+
 /// Encodes the partitions of each member as the assignment that a leader sends in its
 /// SyncGroup request.
 fn sync_group_assignments(

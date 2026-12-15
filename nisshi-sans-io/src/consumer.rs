@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
     str::FromStr,
@@ -23,7 +23,7 @@ use std::{
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, instrument};
+use tracing::{debug, info, instrument};
 
 use crate::{
     Body, Decoder, Encoder, Error, ErrorCode, HeartbeatRequest, HeartbeatResponse,
@@ -49,6 +49,7 @@ pub trait ConsumerAssignor {
     ) -> Result<Vec<SyncGroupRequestAssignment>, Error>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Assignor {
     Uniform,
@@ -64,6 +65,15 @@ impl Assignor {
     pub const ROUND_ROBIN: &str = "roundrobin";
     pub const STICKY: &str = "sticky";
     pub const UNIFORM: &str = "uniform";
+
+    /// Returns whether a group that chose this assignor rebalances cooperatively: a member gives
+    /// up only the partitions that move, and rejoins after it has, as Kafka's
+    /// [`CooperativeStickyAssignor`] declares in `supportedProtocols`.
+    ///
+    /// [`CooperativeStickyAssignor`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java#L66-L69
+    pub fn is_cooperative(self) -> bool {
+        matches!(self, Self::CooperativeSticky)
+    }
 }
 
 impl AsRef<str> for Assignor {
@@ -481,12 +491,24 @@ enum MemberState {
         generation_id: i32,
         member_id: String,
         member_assignment: Option<MemberAssignment>,
+        joined: Joined,
     },
     Leader {
         generation_id: i32,
         member_id: String,
         member_assignment: Option<MemberAssignment>,
+        joined: Joined,
     },
+}
+
+/// What a member knew when its join succeeded: the assignor that the group chose, if this
+/// consumer knows it, and the assignment that the member owned when it joined. The SyncGroup
+/// response tells from them which partitions a cooperative rebalance took from the member, and a
+/// failed SyncGroup rejoins with the partitions that the member still owns.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Joined {
+    assignor: Option<Assignor>,
+    owned: Option<MemberAssignment>,
 }
 
 impl MemberState {
@@ -531,6 +553,20 @@ impl MemberState {
             } => member_assignment.as_ref(),
         }
     }
+}
+
+/// Returns each partition of `assignment`, as its topic and index.
+fn partitions_of(assignment: Option<&MemberAssignment>) -> BTreeSet<(String, i32)> {
+    assignment
+        .into_iter()
+        .flat_map(|assignment| &assignment.assignment.assigned_partitions)
+        .flat_map(|topic| {
+            topic
+                .partitions
+                .iter()
+                .map(|partition| (topic.topic.clone(), *partition))
+        })
+        .collect()
 }
 
 pub struct GroupConsumer {
@@ -787,7 +823,10 @@ impl GroupConsumer {
             ),
 
             (
-                MemberState::Outsider { .. },
+                MemberState::Outsider {
+                    member_assignment: owned,
+                    ..
+                },
                 Some(Body::JoinGroupResponse(JoinGroupResponse {
                     error_code,
                     generation_id,
@@ -803,17 +842,23 @@ impl GroupConsumer {
                     .lock()
                     .map(|mut errors| *errors.entry(ErrorCode::None).or_default() += 1)?;
 
+                let assignor = protocol_name
+                    .as_deref()
+                    .and_then(|name| name.parse::<Assignor>().ok());
+
                 self.member_state = MemberState::Leader {
                     generation_id,
                     member_id,
                     member_assignment: None,
+                    joined: Joined {
+                        assignor,
+                        owned: owned.take(),
+                    },
                 };
 
                 debug!(?self.member_state);
 
-                protocol_name
-                    .as_deref()
-                    .and_then(|name| name.parse::<Assignor>().ok())
+                assignor
                     .map_or_else(
                         || Box::new(RangeAssignor) as Box<dyn ConsumerAssignor>,
                         |assignor| Box::new(assignor) as Box<dyn ConsumerAssignor>,
@@ -842,7 +887,10 @@ impl GroupConsumer {
             }
 
             (
-                MemberState::Outsider { .. },
+                MemberState::Outsider {
+                    member_assignment: owned,
+                    ..
+                },
                 Some(Body::JoinGroupResponse(JoinGroupResponse {
                     error_code,
                     generation_id,
@@ -860,6 +908,12 @@ impl GroupConsumer {
                     generation_id,
                     member_id: member_id.clone(),
                     member_assignment: None,
+                    joined: Joined {
+                        assignor: protocol_name
+                            .as_deref()
+                            .and_then(|name| name.parse::<Assignor>().ok()),
+                        owned: owned.take(),
+                    },
                 };
 
                 debug!(?self.member_state);
@@ -881,11 +935,13 @@ impl GroupConsumer {
                     member_assignment,
                     generation_id,
                     member_id,
+                    joined,
                 }
                 | MemberState::Follower {
                     member_assignment,
                     generation_id,
                     member_id,
+                    joined,
                 },
                 Some(Body::SyncGroupResponse(SyncGroupResponse {
                     error_code,
@@ -903,7 +959,48 @@ impl GroupConsumer {
                 _ = member_assignment.replace(ma.clone());
 
                 if let Some(on_assignment) = self.on_assignment.as_ref() {
-                    on_assignment(self.group_id.clone(), ma)
+                    on_assignment(self.group_id.clone(), ma.clone())
+                }
+
+                // A cooperative rebalance assigns a partition that moves only once its owner has
+                // given it up, so a member that this assignment revoked partitions from rejoins at
+                // once, as Kafka's consumer does after it revokes them ([`onJoinComplete`]), and
+                // the next rebalance assigns them to their new owner.
+                //
+                // [`onJoinComplete`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L382-L408
+                //
+                // A member that another member's claims take all its partitions from rejoins at
+                // once too, as in Kafka, so a hostile member can keep a cooperative group
+                // rebalancing. Any member can already do that by rejoining, and Kafka's consumer
+                // has the same trade-off.
+                let revoked = partitions_of(joined.owned.as_ref())
+                    .difference(&partitions_of(Some(&ma)))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                if joined.assignor.is_some_and(Assignor::is_cooperative) && !revoked.is_empty() {
+                    info!(
+                        group_id = self.group_id,
+                        member_id,
+                        generation_id,
+                        ?revoked,
+                        "need to revoke partitions as indicated by the current assignment and \
+                         re-join"
+                    );
+                    let generation_id = Some(*generation_id);
+                    let member_id = Some(member_id.clone());
+                    self.member_state = MemberState::Outsider {
+                        generation_id,
+                        member_id: member_id.clone(),
+                        member_assignment: Some(ma.clone()),
+                    };
+                    return self
+                        .join_request(
+                            generation_id,
+                            member_id,
+                            Some(ma),
+                            "need to revoke partitions and re-join",
+                        )
+                        .map(Into::into);
                 }
 
                 Ok(HeartbeatRequest::default()
@@ -917,13 +1014,13 @@ impl GroupConsumer {
                 MemberState::Leader {
                     generation_id,
                     member_id,
-                    member_assignment,
+                    joined,
                     ..
                 }
                 | MemberState::Follower {
                     generation_id,
                     member_id,
-                    member_assignment,
+                    joined,
                     ..
                 },
                 Some(Body::SyncGroupResponse(SyncGroupResponse {
@@ -938,9 +1035,16 @@ impl GroupConsumer {
 
                 assert!(assignment.is_empty());
 
-                let generation_id = None;
+                // The member received no assignment, so it still owns what it owned when it
+                // joined, and rejoins with those partitions and the generation that it joined, as
+                // Kafka's consumer does ([`SyncGroupResponseHandler`]). Rejoining with none would
+                // let a cooperative leader give them to another member while this one still
+                // consumes them.
+                //
+                // [`SyncGroupResponseHandler`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L866-L869
+                let generation_id = Some(*generation_id);
                 let member_id = Some(member_id.to_owned());
-                let member_assignment = member_assignment.to_owned();
+                let member_assignment = joined.owned.clone();
 
                 self.member_state = MemberState::Outsider {
                     generation_id,
@@ -995,11 +1099,13 @@ impl GroupConsumer {
                     generation_id,
                     member_id,
                     member_assignment,
+                    ..
                 }
                 | MemberState::Follower {
                     generation_id,
                     member_id,
                     member_assignment,
+                    ..
                 },
                 Some(Body::HeartbeatResponse(HeartbeatResponse { error_code, .. })),
             ) if error_code == i16::from(ErrorCode::RebalanceInProgress) => {

@@ -53,7 +53,9 @@ impl ConsumerAssignor for StickyAssignor {
             (user_data.partitions, user_data.generation)
         })?;
 
-        super::sync_group_assignments(StickyAssignment::build(&group)?.assignment)
+        let assignment = StickyAssignment::build(&group)?.assignment;
+        super::log_assignment("sticky", &assignment);
+        super::sync_group_assignments(assignment)
     }
 }
 
