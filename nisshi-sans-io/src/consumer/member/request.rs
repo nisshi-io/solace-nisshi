@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use crate::Body;
 
@@ -28,6 +31,27 @@ impl fmt::Display for RequestId {
     }
 }
 
+/// The shortest time that a request waits for its response before it times out.
+const MIN_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// Returns how long a request with the configured `timeout` waits for its response: at least
+/// a millisecond. Kafka counts in milliseconds and expires a request once more than its timeout
+/// has passed ([`InFlightRequests`]), so with a timeout of zero it waits for the next
+/// millisecond, and a retry with no backoff does not follow at the same instant.
+///
+/// [`InFlightRequests`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/InFlightRequests.java#L155-L162
+pub(crate) fn effective_timeout(timeout: Duration) -> Duration {
+    timeout.max(MIN_TIMEOUT)
+}
+
+/// Returns when a request times out if the sender sent it at `sent_at` with the configured
+/// `timeout`: [`effective_timeout`] later, or at `sent_at` if that instant overflows.
+pub(crate) fn expiry(sent_at: Instant, timeout: Duration) -> Instant {
+    sent_at
+        .checked_add(effective_timeout(timeout))
+        .unwrap_or(sent_at)
+}
+
 /// A request that a member asks its driver to send.
 ///
 /// The driver chooses the API version and the request header. It reports the outcome with the
@@ -37,8 +61,9 @@ pub struct OutboundRequest {
     pub id: RequestId,
     pub destination: Destination,
     pub body: Body,
-    /// How long the member waits for the response. The member treats a request without a
-    /// response after this time as [`RequestFailure::TimedOut`], when the driver next calls
+    /// How long the member waits for the response: the configured timeout, and at least a
+    /// millisecond. The member treats a request without a response after this time as
+    /// [`RequestFailure::TimedOut`], when the driver next calls
     /// [`ClassicGroupMember::next_request`]: a response that the driver delivers before that
     /// call still counts, even after the timeout, as Kafka's client handles the responses that
     /// it read before it expires requests ([`NetworkClient.poll`]).

@@ -223,6 +223,13 @@ fn metadata(topics: &[(&str, i32)]) -> MetadataResponse {
     ))
 }
 
+/// Passes `metadata` to `member` as the response to a Metadata request that the driver sent
+/// itself, at this point.
+fn driver_metadata(member: &mut ClassicGroupMember, metadata: &MetadataResponse) {
+    let id = member.new_request_id();
+    member.update_metadata(id, metadata);
+}
+
 /// The metadata of a member that subscribes to `topics`, as a JoinGroup response lists it.
 fn subscription(member_id: &str, topics: &[&str]) -> Result<JoinGroupResponseMember, Error> {
     Bytes::try_from(
