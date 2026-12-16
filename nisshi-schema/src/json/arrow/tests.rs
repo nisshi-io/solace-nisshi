@@ -1031,3 +1031,122 @@ async fn integer_that_a_float_rounds_is_an_error_in_a_number_column() -> Result<
 
     Ok(())
 }
+
+/// The number of `integer` properties in the schema of [`batch_of_empty_objects`], chosen so that
+/// [`MAX_VALUES`] is a whole number of records.
+const PROPERTIES: usize = 10_233;
+
+/// The values that one record of [`batch_of_empty_objects`] takes: a slot for each property, one
+/// for the value's struct, and six for the meta struct and its partition, timestamp, year, month
+/// and day.
+const VALUES_PER_RECORD: usize = PROPERTIES + 1 + 6;
+
+/// Returns the batch of `records` empty objects, as Arrow, for a schema of [`PROPERTIES`] optional
+/// `integer` properties. Each record leaves out every property, so each takes a null slot for each.
+async fn batch_of_empty_objects(records: usize) -> Result<RecordBatch> {
+    let properties = (0..PROPERTIES)
+        .map(|property| (format!("p{property}"), json!({ "type": "integer" })))
+        .collect::<serde_json::Map<_, _>>();
+
+    let schema = serde_json::to_vec(&json!({
+        "type": "object",
+        "properties": { "value": { "type": "object", "properties": properties } }
+    }))
+    .map_err(Into::into)
+    .map(Bytes::from)
+    .and_then(Schema::try_from)?;
+
+    let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
+    for _ in 0..records {
+        batch = batch.record(Record::builder().value(Bytes::from_static(b"{}").into()));
+    }
+    let batch = batch.build()?;
+
+    crate::Validator::validate(&schema, &batch)?;
+
+    schema
+        .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+        .await
+}
+
+#[tokio::test]
+async fn batch_within_the_value_limit_is_converted() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    assert_eq!(MAX_VALUES % VALUES_PER_RECORD, 0);
+    let records = MAX_VALUES / VALUES_PER_RECORD;
+
+    let record_batch = batch_of_empty_objects(records).await?;
+
+    assert_eq!(record_batch.num_rows(), records);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_over_the_value_limit_is_an_error() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let records = MAX_VALUES / VALUES_PER_RECORD + 1;
+
+    let result = batch_of_empty_objects(records).await;
+
+    assert_matches!(
+        result,
+        Err(Error::TooManyArrowValues { limit }) if limit == MAX_VALUES
+    );
+
+    Ok(())
+}
+
+/// Returns the values left in a budget of `MAX_VALUES` after the value of one record is appended
+/// to the `value` column of the schema.
+fn values_taken(schema: Value, value: Value) -> Result<usize> {
+    let schema =
+        serde_json::to_vec(&json!({ "type": "object", "properties": { "value": schema } }))
+            .map_err(Into::into)
+            .map(Bytes::from)
+            .and_then(Schema::try_from)?;
+    let column = schema
+        .columns
+        .value
+        .as_ref()
+        .ok_or_else(|| Error::Message(String::from("value column")))?;
+
+    let mut budget = Budget(MAX_VALUES);
+    append(column, value, builder(column).as_mut(), &mut budget)?;
+    Ok(MAX_VALUES - budget.0)
+}
+
+#[test]
+fn each_value_takes_one_from_the_budget() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "scores": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "address": {
+                "type": ["object", "null"],
+                "properties": { "city": { "type": "string" }, "zip": { "type": "string" } }
+            }
+        }
+    });
+
+    // The object, its list and its two items, its map and its key and value, and its null
+    // address and the address's two properties.
+    assert_eq!(
+        values_taken(
+            schema.clone(),
+            json!({ "tags": ["a", "b"], "scores": { "x": 1 }, "address": null })
+        )?,
+        1 + 3 + 3 + 3
+    );
+
+    // The null object, and a null for each property and for each property nested in one: tags,
+    // scores, address, city and zip.
+    assert_eq!(values_taken(schema, Value::Null)?, 1 + 5);
+
+    Ok(())
+}

@@ -42,26 +42,56 @@ use chrono::{DateTime, Datelike, NaiveDate};
 
 use serde_json::{Value, json};
 
-use nisshi_sans_io::record::inflated::Batch;
+use nisshi_sans_io::record::{MAX_DECODED_BATCH_BYTES, inflated::Batch};
 use tracing::{error, instrument};
 
 type JsonMapBuilder = MapBuilder<StringBuilder, Box<dyn ArrayBuilder>>;
 
+/// The most values that the Arrow arrays of one batch hold, null slots included.
+///
+/// A record takes a slot for each column that the schema declares, also for a property that it
+/// leaves out, and for each property nested in that one. So a batch of small records, with a
+/// schema of many properties, would build arrays many times larger than the batch. A value takes
+/// at most 8 bytes in a fixed-width array, so this limit keeps the values in those arrays within
+/// [`MAX_DECODED_BATCH_BYTES`], the most that a decoded batch may take. An array can reserve up
+/// to twice the space of its values as it grows. The bytes of a string come from the record, so
+/// the batch's own limit already bounds them.
+const MAX_VALUES: usize = MAX_DECODED_BATCH_BYTES / size_of::<i64>();
+
+/// The number of values that the conversion of a batch may still append, out of [`MAX_VALUES`].
+struct Budget(usize);
+
+impl Budget {
+    /// Takes one value from the budget, or returns [`Error::TooManyArrowValues`] if none is left,
+    /// so that the conversion stops before its arrays grow past the limit.
+    fn take(&mut self) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or(Error::TooManyArrowValues { limit: MAX_VALUES })?;
+        Ok(())
+    }
+}
+
 /// Returns an empty builder for the column's values.
+///
+/// A builder reserves no space before its first value, because a schema of many columns would
+/// otherwise reserve space for 1,024 values in each, before the batch has any.
 fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
     match &column.kind {
-        ColumnKind::Boolean => Box::new(BooleanBuilder::new()),
-        ColumnKind::Integer => Box::new(Int64Builder::new()),
-        ColumnKind::Number => Box::new(Float64Builder::new()),
-        ColumnKind::String | ColumnKind::Json => Box::new(StringBuilder::new()),
+        ColumnKind::Boolean => Box::new(BooleanBuilder::with_capacity(0)),
+        ColumnKind::Integer => Box::new(Int64Builder::with_capacity(0)),
+        ColumnKind::Number => Box::new(Float64Builder::with_capacity(0)),
+        ColumnKind::String | ColumnKind::Json => Box::new(StringBuilder::with_capacity(0, 0)),
         ColumnKind::Timestamp => Box::new(
-            TimestampMicrosecondBuilder::new().with_data_type(column.field.data_type().to_owned()),
+            TimestampMicrosecondBuilder::with_capacity(0)
+                .with_data_type(column.field.data_type().to_owned()),
         ),
-        ColumnKind::Date => Box::new(Date32Builder::new()),
+        ColumnKind::Date => Box::new(Date32Builder::with_capacity(0)),
 
-        ColumnKind::List(element) => {
-            Box::new(ListBuilder::new(builder(element)).with_field(element.field.clone()))
-        }
+        ColumnKind::List(element) => Box::new(
+            ListBuilder::with_capacity(builder(element), 0).with_field(element.field.clone()),
+        ),
 
         ColumnKind::Struct(fields) => Box::new(StructBuilder::new(
             fields
@@ -72,14 +102,15 @@ fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
         )),
 
         ColumnKind::Map { key, value } => Box::new(
-            MapBuilder::new(
+            MapBuilder::with_capacity(
                 Some(MapFieldNames {
                     entry: MAP_ENTRIES.to_owned(),
                     key: key.name().to_owned(),
                     value: value.field.name().to_owned(),
                 }),
-                StringBuilder::new(),
+                StringBuilder::with_capacity(0, 0),
                 builder(value),
+                0,
             )
             .with_keys_field(key.clone())
             .with_values_field(value.field.clone()),
@@ -90,9 +121,18 @@ fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
 /// Appends a JSON value to the builder of the column.
 ///
 /// The function appends a null for a null value, and for a property that an object leaves out.
-fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Result<()> {
+fn append(
+    column: &Column,
+    value: Value,
+    builder: &mut dyn ArrayBuilder,
+    budget: &mut Budget,
+) -> Result<()> {
+    if !value.is_null() {
+        budget.take()?;
+    }
+
     match (&column.kind, value) {
-        (_, Value::Null) => append_null(column, builder),
+        (_, Value::Null) => append_null(column, builder, budget),
 
         (ColumnKind::Boolean, Value::Bool(value)) => {
             downcast::<BooleanBuilder>(builder).map(|builder| builder.append_value(value))
@@ -131,7 +171,7 @@ fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Resu
         (ColumnKind::List(element), Value::Array(items)) => {
             let builder = downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
             for item in items {
-                append(element, item, builder.values().as_mut())?;
+                append(element, item, builder.values().as_mut(), budget)?;
             }
             builder.append(true);
             Ok(())
@@ -144,6 +184,7 @@ fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Resu
                     field,
                     object.remove(field.field.name()).unwrap_or(Value::Null),
                     field_builder.as_mut(),
+                    budget,
                 )?;
             }
             builder.append(true);
@@ -159,8 +200,9 @@ fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Resu
         ) => {
             let builder = downcast::<JsonMapBuilder>(builder)?;
             for (key, value) in object {
+                budget.take()?;
                 builder.keys().append_value(key);
-                append(value_column, value, builder.values().as_mut())?;
+                append(value_column, value, builder.values().as_mut(), budget)?;
             }
             builder.append(true).map_err(Into::into)
         }
@@ -241,7 +283,9 @@ fn days_since_epoch(value: &str) -> Result<i32> {
         })
 }
 
-fn append_null(column: &Column, builder: &mut dyn ArrayBuilder) -> Result<()> {
+fn append_null(column: &Column, builder: &mut dyn ArrayBuilder, budget: &mut Budget) -> Result<()> {
+    budget.take()?;
+
     match &column.kind {
         ColumnKind::Boolean => downcast::<BooleanBuilder>(builder).map(BooleanBuilder::append_null),
         ColumnKind::Integer => downcast::<Int64Builder>(builder).map(Int64Builder::append_null),
@@ -262,7 +306,7 @@ fn append_null(column: &Column, builder: &mut dyn ArrayBuilder) -> Result<()> {
         ColumnKind::Struct(fields) => {
             let builder = downcast::<StructBuilder>(builder)?;
             for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
-                append_null(field, field_builder.as_mut())?;
+                append_null(field, field_builder.as_mut(), budget)?;
             }
             builder.append_null();
             Ok(())
@@ -330,19 +374,31 @@ impl AsArrow for Schema {
             .as_ref()
             .map(|column| (column, builder(column)));
 
+        let mut budget = Budget(MAX_VALUES);
         for record in &batch.records {
             append(
                 meta_column,
                 meta(partition, batch.record_timestamp(record)),
                 meta_builder.as_mut(),
+                &mut budget,
             )?;
 
             if let Some((column, builder)) = &mut key {
-                append(column, parse(record.key.as_ref())?, builder.as_mut())?;
+                append(
+                    column,
+                    parse(record.key.as_ref())?,
+                    builder.as_mut(),
+                    &mut budget,
+                )?;
             }
 
             if let Some((column, builder)) = &mut value {
-                append(column, parse(record.value.as_ref())?, builder.as_mut())?;
+                append(
+                    column,
+                    parse(record.value.as_ref())?,
+                    builder.as_mut(),
+                    &mut budget,
+                )?;
             }
         }
 

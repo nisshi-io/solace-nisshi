@@ -132,6 +132,12 @@ pub enum Error {
 
     Downcast,
 
+    /// The Arrow arrays of a batch would hold more than `limit` values, null slots included.
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    TooManyArrowValues {
+        limit: usize,
+    },
+
     FromUtf8(#[from] FromUtf8Error),
 
     #[cfg(feature = "iceberg")]
