@@ -156,6 +156,7 @@ const ENGINE_DOES_NOT_MATTER: &[&str] = &[
     "metadata_empty_topics",
     "metadata_null_topics",
     "metadata_topic_ids",
+    "offset_fetch_all_topics",
     "pre_authentication_frame_size",
     "sasl_handshake",
     "sasl_scram_enforcement",

@@ -2017,6 +2017,31 @@ where
         }
     }
 
+    /// Reads the offsets of `group_id` that `OffsetFetch` answers: those of
+    /// `topitions`, or every offset that the group has committed when
+    /// `topitions` is `None`, as Kafka does for a request whose `topics` is
+    /// null. A returned partition is unstable if [`Self::unstable_offsets`]
+    /// includes it.
+    async fn read_offsets(
+        &self,
+        group_id: Option<&str>,
+        topitions: Option<&[Topition]>,
+        require_stable: Option<bool>,
+    ) -> nisshi_storage::Result<BTreeMap<Topition, (CommittedOffset, ErrorCode)>> {
+        let unstable = self.unstable_offsets(group_id, require_stable).await?;
+
+        match (group_id, topitions) {
+            (_, Some(topitions)) => {
+                self.storage
+                    .offset_fetch(group_id, topitions, require_stable)
+                    .await
+            }
+            (Some(group_id), None) => self.storage.committed_offset_topitions(group_id).await,
+            (None, None) => Ok(BTreeMap::new()),
+        }
+        .map(|offsets| fetched_offsets(offsets, &unstable))
+    }
+
     async fn fetch_offset(
         &mut self,
         group_id: Option<&str>,
@@ -2026,67 +2051,52 @@ where
     ) -> Result<Body> {
         debug!(?group_id, ?topics, ?groups, ?require_stable);
 
-        let topics = if let Some(topics) = topics {
-            let topics: Vec<Topition> = topics
-                .iter()
-                .flat_map(|topic| {
-                    topic
-                        .partition_indexes
-                        .as_ref()
-                        .map(|partition_indexes| {
-                            partition_indexes
-                                .iter()
-                                .map(|partition_index| {
-                                    Topition::new(topic.name.clone(), *partition_index)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default()
-                })
-                .collect();
+        // Versions 0 to 7 name the group at the top level, and from version 2 a
+        // null `topics` asks for every committed offset of the group. Version 8
+        // and later leave both out and name each group in `groups`.
+        let topics = if group_id.is_some() || topics.is_some() {
+            let topics: Option<Vec<Topition>> = topics.map(|topics| {
+                topics
+                    .iter()
+                    .flat_map(|topic| {
+                        topic
+                            .partition_indexes
+                            .as_ref()
+                            .map(|partition_indexes| {
+                                partition_indexes
+                                    .iter()
+                                    .map(|partition_index| {
+                                        Topition::new(topic.name.clone(), *partition_index)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            });
 
-            let unstable = self.unstable_offsets(group_id, require_stable).await?;
-
-            self.storage
-                .offset_fetch(group_id, topics.deref(), require_stable)
-                .await
-                .map(|offsets| fetched_offsets(offsets, &unstable))
-                .map(|offsets| {
-                    offsets
-                        .iter()
-                        .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                            _ = topics.insert(topition.topic());
-                            topics
-                        })
-                        .iter()
-                        .map(|topic_name| {
-                            OffsetFetchResponseTopic::default()
-                                .name((*topic_name).into())
-                                .partitions(Some(
-                                    offsets
-                                        .iter()
-                                        .filter_map(|(topition, (committed, error_code))| {
-                                            if topition.topic() == *topic_name {
-                                                Some(
-                                                    OffsetFetchResponsePartition::default()
-                                                        .partition_index(topition.partition())
-                                                        .committed_offset(committed.offset)
-                                                        .committed_leader_epoch(Some(
-                                                            fetched_leader_epoch(committed),
-                                                        ))
-                                                        .metadata(Some(fetched_metadata(committed)))
-                                                        .error_code((*error_code).into()),
-                                                )
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect(),
-                                ))
-                        })
-                        .collect()
-                })
-                .map(Some)?
+            let offsets = self
+                .read_offsets(group_id, topics.as_deref(), require_stable)
+                .await?;
+            let partitions =
+                partitions_by_topic(offsets, |partition_index, (committed, error_code)| {
+                    OffsetFetchResponsePartition::default()
+                        .partition_index(partition_index)
+                        .committed_offset(committed.offset)
+                        .committed_leader_epoch(Some(fetched_leader_epoch(&committed)))
+                        .metadata(Some(fetched_metadata(&committed)))
+                        .error_code(error_code.into())
+                });
+            Some(
+                partitions
+                    .into_iter()
+                    .map(|(name, partitions)| {
+                        OffsetFetchResponseTopic::default()
+                            .name(name)
+                            .partitions(Some(partitions))
+                    })
+                    .collect(),
+            )
         } else {
             None
         };
@@ -2117,83 +2127,49 @@ where
                         .collect::<Vec<_>>()
                 });
 
-                let response = async {
-                    let unstable = self
-                        .unstable_offsets(Some(group.group_id.as_str()), require_stable)
-                        .await?;
-
-                    if let Some(topics) = topics {
-                        self.storage
-                            .offset_fetch(
-                                Some(group.group_id.as_str()),
-                                topics.deref(),
-                                require_stable,
-                            )
-                            .await
-                    } else {
-                        self.storage
-                            .committed_offset_topitions(&group.group_id)
-                            .await
-                    }
-                    .map(|offsets| fetched_offsets(offsets, &unstable))
-                }
-                .await
-                .inspect(|offsets| debug!(?offsets))
-                .inspect_err(|err| error!(?err, ?group))
-                .map(|offsets| {
-                    OffsetFetchResponseGroup::default()
-                        .group_id(group.group_id.clone())
-                        .topics(Some(
-                            offsets
-                                .iter()
-                                .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                                    _ = topics.insert(topition.topic());
-                                    topics
-                                })
-                                .iter()
-                                .map(|topic_name| {
-                                    OffsetFetchResponseTopics::default()
-                                        .name((*topic_name).into())
-                                        .partitions(Some(
-                                            offsets
-                                                .iter()
-                                                .filter_map(
-                                                    |(topition, (committed, error_code))| {
-                                                        if topition.topic() == *topic_name {
-                                                            Some(
-                                                            OffsetFetchResponsePartitions::default(
-                                                            )
-                                                            .partition_index(topition.partition())
-                                                            .committed_offset(committed.offset)
-                                                            .committed_leader_epoch(
-                                                                fetched_leader_epoch(committed),
-                                                            )
-                                                            .metadata(Some(fetched_metadata(
-                                                                committed,
-                                                            )))
-                                                            .error_code((*error_code).into()),
-                                                        )
-                                                        } else {
-                                                            None
-                                                        }
-                                                    },
-                                                )
-                                                .collect(),
-                                        ))
-                                })
-                                .collect(),
-                        ))
-                        .error_code(ErrorCode::None.into())
-                })
-                // Kafka reports an error per group from version 8, so a group
-                // whose offsets the storage can't read fails alone, and the
-                // other groups still get their offsets.
-                .unwrap_or_else(|error| {
-                    OffsetFetchResponseGroup::default()
-                        .group_id(group.group_id.clone())
-                        .topics(Some([].into()))
-                        .error_code(group_error_code(&error.into()).into())
-                });
+                let response = self
+                    .read_offsets(
+                        Some(group.group_id.as_str()),
+                        topics.as_deref(),
+                        require_stable,
+                    )
+                    .await
+                    .inspect(|offsets| debug!(?offsets))
+                    .inspect_err(|err| error!(?err, ?group))
+                    .map(|offsets| {
+                        let partitions = partitions_by_topic(
+                            offsets,
+                            |partition_index, (committed, error_code)| {
+                                OffsetFetchResponsePartitions::default()
+                                    .partition_index(partition_index)
+                                    .committed_offset(committed.offset)
+                                    .committed_leader_epoch(fetched_leader_epoch(&committed))
+                                    .metadata(Some(fetched_metadata(&committed)))
+                                    .error_code(error_code.into())
+                            },
+                        );
+                        let topics = partitions
+                            .into_iter()
+                            .map(|(name, partitions)| {
+                                OffsetFetchResponseTopics::default()
+                                    .name(name)
+                                    .partitions(Some(partitions))
+                            })
+                            .collect();
+                        OffsetFetchResponseGroup::default()
+                            .group_id(group.group_id.clone())
+                            .topics(Some(topics))
+                            .error_code(ErrorCode::None.into())
+                    })
+                    // Kafka reports an error per group from version 8, so a group
+                    // whose offsets the storage can't read fails alone, and the
+                    // other groups still get their offsets.
+                    .unwrap_or_else(|error| {
+                        OffsetFetchResponseGroup::default()
+                            .group_id(group.group_id.clone())
+                            .topics(Some([].into()))
+                            .error_code(group_error_code(&error.into()).into())
+                    });
 
                 responses.push(response);
             }
@@ -3916,6 +3892,21 @@ where
     iter.into_iter().all(|x| uniq.insert(x))
 }
 
+/// Sorts topics by name and keeps the input order of the partitions within each topic.
+fn partitions_by_topic<T, P>(
+    offsets: impl IntoIterator<Item = (Topition, T)>,
+    partition_response: impl Fn(i32, T) -> P,
+) -> BTreeMap<String, Vec<P>> {
+    let mut topics = BTreeMap::<String, Vec<P>>::new();
+    for (topition, offset) in offsets {
+        topics
+            .entry(topition.topic)
+            .or_default()
+            .push(partition_response(topition.partition, offset));
+    }
+    topics
+}
+
 fn offset_commit_response(detail: &OffsetCommit<'_>, error_code: ErrorCode) -> Body {
     OffsetCommitResponse::default()
         .throttle_time_ms(Some(0))
@@ -4150,6 +4141,27 @@ fn offset_fetch_error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitions_by_topic_sorts_topics_and_keeps_partition_order() {
+        let offsets = [
+            (Topition::new("b", 2), ErrorCode::None),
+            (Topition::new("a", 3), ErrorCode::None),
+            (Topition::new("b", 1), ErrorCode::OffsetMetadataTooLarge),
+        ];
+        let topics = partitions_by_topic(offsets, |index, error| (index, error));
+
+        assert_eq!(
+            vec![
+                ("a".to_owned(), vec![(3, ErrorCode::None)]),
+                (
+                    "b".to_owned(),
+                    vec![(2, ErrorCode::None), (1, ErrorCode::OffsetMetadataTooLarge)]
+                ),
+            ],
+            topics.into_iter().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn forming_without_a_protocol_has_no_leader() {
