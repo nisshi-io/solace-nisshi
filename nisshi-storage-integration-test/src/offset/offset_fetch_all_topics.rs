@@ -28,7 +28,7 @@ use nisshi_sans_io::{
     ErrorCode, OffsetFetchResponse,
     offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopic},
 };
-use nisshi_storage::{OffsetCommitRequest, Storage};
+use nisshi_storage::{OffsetCommitRequest, Storage, Topition};
 
 const OFFSET: i64 = 10;
 const OTHER_OFFSET: i64 = 20;
@@ -40,7 +40,7 @@ async fn fetch_by_topic<G>(
     controller: &Controller<G>,
     group_id: &str,
     topics: Option<&[OffsetFetchRequestTopic]>,
-) -> Result<BTreeMap<(String, i32), i64>>
+) -> Result<BTreeMap<Topition, i64>>
 where
     G: Storage + Clone,
 {
@@ -59,7 +59,7 @@ where
             assert_eq!(
                 None,
                 offsets.insert(
-                    (topic.name.clone(), partition.partition_index),
+                    Topition::new(&topic.name, partition.partition_index),
                     partition.committed_offset,
                 )
             );
@@ -74,7 +74,7 @@ where
 async fn fetch_all_by_group<G>(
     controller: &Controller<G>,
     group_id: &str,
-) -> Result<BTreeMap<(String, i32), i64>>
+) -> Result<BTreeMap<Topition, i64>>
 where
     G: Storage + Clone,
 {
@@ -104,7 +104,7 @@ where
             assert_eq!(
                 None,
                 offsets.insert(
-                    (topic.name.clone(), partition.partition_index),
+                    Topition::new(&topic.name, partition.partition_index),
                     partition.committed_offset,
                 )
             );
@@ -114,8 +114,8 @@ where
     Ok(offsets)
 }
 
-/// A null `topics` returns the offset of each topic that the group committed,
-/// and leaves out a topic that it did not commit.
+/// A null `topics` list returns each partition's committed offset for the group
+/// and omits topics with no commits.
 pub async fn null_topics_returns_every_committed_offset<G>(
     cluster_id: impl Into<String>,
     broker_id: i32,
@@ -153,12 +153,12 @@ where
 
     assert_eq!(
         BTreeMap::from([
-            ((topic.clone(), PARTITION), OFFSET),
-            ((other.clone(), PARTITION), OTHER_OFFSET),
+            (Topition::new(topic, PARTITION), OFFSET),
+            (Topition::new(other, PARTITION), OTHER_OFFSET),
         ]),
         all
     );
-    assert!(!all.keys().any(|(name, _)| *name == uncommitted));
+    assert!(!all.keys().any(|topition| topition.topic() == uncommitted));
 
     assert_eq!(all, fetch_all_by_group(&controller, &group_id).await?);
 

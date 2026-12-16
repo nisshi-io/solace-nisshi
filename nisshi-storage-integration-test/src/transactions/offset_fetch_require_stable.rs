@@ -102,17 +102,17 @@ enum Shape {
 
     /// Versions 2 to 7: the group at the top level, with a null `topics` that
     /// asks for every committed offset.
-    AllTopics,
+    AllTopicsAtTopLevel,
 
     /// Version 8 and later: each group asks for every committed offset.
-    AllPartitions,
+    AllTopicsPerGroup,
 }
 
 const SHAPES: [Shape; 4] = [
     Shape::ByTopic,
     Shape::ByGroup,
-    Shape::AllTopics,
-    Shape::AllPartitions,
+    Shape::AllTopicsAtTopLevel,
+    Shape::AllTopicsPerGroup,
 ];
 
 /// Registers a broker and creates a topic with two partitions, returning the
@@ -181,13 +181,13 @@ where
                 .await
         }
 
-        Shape::AllTopics => {
+        Shape::AllTopicsAtTopLevel => {
             controller
                 .offset_fetch(Some(group_id), None, None, require_stable)
                 .await
         }
 
-        Shape::ByGroup | Shape::AllPartitions => {
+        Shape::ByGroup | Shape::AllTopicsPerGroup => {
             controller
                 .offset_fetch(None, None, Some(&groups), require_stable)
                 .await
@@ -197,7 +197,7 @@ where
 
     let mut fetched = BTreeMap::new();
 
-    if let Shape::ByTopic | Shape::AllTopics = shape {
+    if let Shape::ByTopic | Shape::AllTopicsAtTopLevel = shape {
         assert_eq!(Some(i16::from(ErrorCode::None)), response.error_code);
 
         for response_topic in response.topics.unwrap_or_default() {
@@ -562,7 +562,7 @@ where
         );
     }
 
-    for shape in [Shape::AllTopics, Shape::AllPartitions] {
+    for shape in [Shape::AllTopicsAtTopLevel, Shape::AllTopicsPerGroup] {
         assert_eq!(
             BTreeMap::new(),
             fetch(storage.clone(), &group_id, &topic, shape, Some(true)).await?,

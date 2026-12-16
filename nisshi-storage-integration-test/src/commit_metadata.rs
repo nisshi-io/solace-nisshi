@@ -53,6 +53,25 @@ impl Committed {
             metadata: Some(metadata.into()),
         }
     }
+
+    fn from_single_partition(response: OffsetFetchResponse, topic: &str) -> Self {
+        assert_eq!(Some(i16::from(ErrorCode::None)), response.error_code);
+
+        let topics = response.topics.unwrap_or_default();
+        assert_eq!(1, topics.len());
+        assert_eq!(topic, topics[0].name);
+
+        let partitions = topics[0].partitions.as_deref().unwrap_or_default();
+        assert_eq!(1, partitions.len());
+        assert_eq!(PARTITION, partitions[0].partition_index);
+        assert_eq!(i16::from(ErrorCode::None), partitions[0].error_code);
+
+        Self {
+            offset: partitions[0].committed_offset,
+            leader_epoch: partitions[0].committed_leader_epoch,
+            metadata: partitions[0].metadata.clone(),
+        }
+    }
 }
 
 /// Registers a broker and creates a topic with one partition, returning the
@@ -106,22 +125,7 @@ where
         .await
         .and_then(|body| OffsetFetchResponse::try_from(body).map_err(Into::into))?;
 
-    assert_eq!(Some(i16::from(ErrorCode::None)), response.error_code);
-
-    let topics = response.topics.unwrap_or_default();
-    assert_eq!(1, topics.len());
-    assert_eq!(topic, topics[0].name);
-
-    let partitions = topics[0].partitions.as_deref().unwrap_or_default();
-    assert_eq!(1, partitions.len());
-    assert_eq!(PARTITION, partitions[0].partition_index);
-    assert_eq!(i16::from(ErrorCode::None), partitions[0].error_code);
-
-    Ok(Committed {
-        offset: partitions[0].committed_offset,
-        leader_epoch: partitions[0].committed_leader_epoch,
-        metadata: partitions[0].metadata.clone(),
-    })
+    Ok(Committed::from_single_partition(response, topic))
 }
 
 /// Fetches the committed offset of the partition with an `OffsetFetch` in the
@@ -140,22 +144,7 @@ where
         .await
         .and_then(|body| OffsetFetchResponse::try_from(body).map_err(Into::into))?;
 
-    assert_eq!(Some(i16::from(ErrorCode::None)), response.error_code);
-
-    let topics = response.topics.unwrap_or_default();
-    assert_eq!(1, topics.len());
-    assert_eq!(topic, topics[0].name);
-
-    let partitions = topics[0].partitions.as_deref().unwrap_or_default();
-    assert_eq!(1, partitions.len());
-    assert_eq!(PARTITION, partitions[0].partition_index);
-    assert_eq!(i16::from(ErrorCode::None), partitions[0].error_code);
-
-    Ok(Committed {
-        offset: partitions[0].committed_offset,
-        leader_epoch: partitions[0].committed_leader_epoch,
-        metadata: partitions[0].metadata.clone(),
-    })
+    Ok(Committed::from_single_partition(response, topic))
 }
 
 /// Fetches the committed offset of the partition with an `OffsetFetch` in the

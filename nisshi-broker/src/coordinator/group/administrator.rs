@@ -2020,8 +2020,8 @@ where
     /// Reads the offsets of `group_id` that `OffsetFetch` answers: those of
     /// `topitions`, or every offset that the group has committed when
     /// `topitions` is `None`, as Kafka does for a request whose `topics` is
-    /// null. A partition that [`Self::unstable_offsets`] returns is answered as
-    /// unstable.
+    /// null. A returned partition is unstable if [`Self::unstable_offsets`]
+    /// includes it.
     async fn read_offsets(
         &self,
         group_id: Option<&str>,
@@ -2075,44 +2075,28 @@ where
                     .collect()
             });
 
-            self.read_offsets(group_id, topics.as_deref(), require_stable)
-                .await
-                .map(|offsets| {
-                    offsets
-                        .iter()
-                        .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                            _ = topics.insert(topition.topic());
-                            topics
-                        })
-                        .iter()
-                        .map(|topic_name| {
-                            OffsetFetchResponseTopic::default()
-                                .name((*topic_name).into())
-                                .partitions(Some(
-                                    offsets
-                                        .iter()
-                                        .filter_map(|(topition, (committed, error_code))| {
-                                            if topition.topic() == *topic_name {
-                                                Some(
-                                                    OffsetFetchResponsePartition::default()
-                                                        .partition_index(topition.partition())
-                                                        .committed_offset(committed.offset)
-                                                        .committed_leader_epoch(Some(
-                                                            fetched_leader_epoch(committed),
-                                                        ))
-                                                        .metadata(Some(fetched_metadata(committed)))
-                                                        .error_code((*error_code).into()),
-                                                )
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect(),
-                                ))
-                        })
-                        .collect()
-                })
-                .map(Some)?
+            let offsets = self
+                .read_offsets(group_id, topics.as_deref(), require_stable)
+                .await?;
+            let partitions =
+                partitions_by_topic(offsets, |partition_index, (committed, error_code)| {
+                    OffsetFetchResponsePartition::default()
+                        .partition_index(partition_index)
+                        .committed_offset(committed.offset)
+                        .committed_leader_epoch(Some(fetched_leader_epoch(&committed)))
+                        .metadata(Some(fetched_metadata(&committed)))
+                        .error_code(error_code.into())
+                });
+            Some(
+                partitions
+                    .into_iter()
+                    .map(|(name, partitions)| {
+                        OffsetFetchResponseTopic::default()
+                            .name(name)
+                            .partitions(Some(partitions))
+                    })
+                    .collect(),
+            )
         } else {
             None
         };
@@ -2153,48 +2137,28 @@ where
                     .inspect(|offsets| debug!(?offsets))
                     .inspect_err(|err| error!(?err, ?group))
                     .map(|offsets| {
+                        let partitions = partitions_by_topic(
+                            offsets,
+                            |partition_index, (committed, error_code)| {
+                                OffsetFetchResponsePartitions::default()
+                                    .partition_index(partition_index)
+                                    .committed_offset(committed.offset)
+                                    .committed_leader_epoch(fetched_leader_epoch(&committed))
+                                    .metadata(Some(fetched_metadata(&committed)))
+                                    .error_code(error_code.into())
+                            },
+                        );
+                        let topics = partitions
+                            .into_iter()
+                            .map(|(name, partitions)| {
+                                OffsetFetchResponseTopics::default()
+                                    .name(name)
+                                    .partitions(Some(partitions))
+                            })
+                            .collect();
                         OffsetFetchResponseGroup::default()
                             .group_id(group.group_id.clone())
-                            .topics(Some(
-                                offsets
-                                    .iter()
-                                    .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                                        _ = topics.insert(topition.topic());
-                                        topics
-                                    })
-                                    .iter()
-                                    .map(|topic_name| {
-                                        OffsetFetchResponseTopics::default()
-                                            .name((*topic_name).into())
-                                            .partitions(Some(
-                                                offsets
-                                                    .iter()
-                                                    .filter_map(
-                                                        |(topition, (committed, error_code))| {
-                                                            if topition.topic() == *topic_name {
-                                                                Some(
-                                                            OffsetFetchResponsePartitions::default(
-                                                            )
-                                                            .partition_index(topition.partition())
-                                                            .committed_offset(committed.offset)
-                                                            .committed_leader_epoch(
-                                                                fetched_leader_epoch(committed),
-                                                            )
-                                                            .metadata(Some(fetched_metadata(
-                                                                committed,
-                                                            )))
-                                                            .error_code((*error_code).into()),
-                                                        )
-                                                            } else {
-                                                                None
-                                                            }
-                                                        },
-                                                    )
-                                                    .collect(),
-                                            ))
-                                    })
-                                    .collect(),
-                            ))
+                            .topics(Some(topics))
                             .error_code(ErrorCode::None.into())
                     })
                     // Kafka reports an error per group from version 8, so a group
@@ -3928,6 +3892,21 @@ where
     iter.into_iter().all(|x| uniq.insert(x))
 }
 
+/// Sorts topics by name and keeps the input order of the partitions within each topic.
+fn partitions_by_topic<T, P>(
+    offsets: impl IntoIterator<Item = (Topition, T)>,
+    partition_response: impl Fn(i32, T) -> P,
+) -> BTreeMap<String, Vec<P>> {
+    let mut topics = BTreeMap::<String, Vec<P>>::new();
+    for (topition, offset) in offsets {
+        topics
+            .entry(topition.topic)
+            .or_default()
+            .push(partition_response(topition.partition, offset));
+    }
+    topics
+}
+
 fn offset_commit_response(detail: &OffsetCommit<'_>, error_code: ErrorCode) -> Body {
     OffsetCommitResponse::default()
         .throttle_time_ms(Some(0))
@@ -4162,6 +4141,27 @@ fn offset_fetch_error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitions_by_topic_sorts_topics_and_keeps_partition_order() {
+        let offsets = [
+            (Topition::new("b", 2), ErrorCode::None),
+            (Topition::new("a", 3), ErrorCode::None),
+            (Topition::new("b", 1), ErrorCode::OffsetMetadataTooLarge),
+        ];
+        let topics = partitions_by_topic(offsets, |index, error| (index, error));
+
+        assert_eq!(
+            vec![
+                ("a".to_owned(), vec![(3, ErrorCode::None)]),
+                (
+                    "b".to_owned(),
+                    vec![(2, ErrorCode::None), (1, ErrorCode::OffsetMetadataTooLarge)]
+                ),
+            ],
+            topics.into_iter().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn forming_without_a_protocol_has_no_leader() {
