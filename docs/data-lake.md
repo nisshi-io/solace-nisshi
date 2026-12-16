@@ -61,6 +61,19 @@ A schema has no single type, and its column holds JSON text, when it is any of t
 - a property without a `type`, `enum` or `const`
 - a `$ref` to itself or to another file
 
+A produce to the topic fails, although the batch is valid for the schema, when the batch holds:
+
+- an integer outside the range of a signed 64-bit integer, in an `integer` column. Neither lake
+  has an unsigned 64-bit type.
+- an integer that a 64-bit float would round, in a `number` column, such as 2^53 + 1. A float
+  holds every integer up to 2^53 exactly. An integer beyond the range of a 64-bit integer is
+  stored rounded, because the broker reads it as a float.
+- more than 13,107,200 values in all. Each object, array and map is a value, and so is each
+  property, item, map key and map value in it. A property that a record leaves out is a null
+  value, and so is each property nested in it. Each record's metadata is six values. A batch of
+  small records, with a schema of many properties, would otherwise take far more memory than the
+  batch.
+
 A table keeps the column types of the schema that created it. If a later schema gives a column
 another type, each produce to the topic fails, and the broker's debug log names the column. The
 broker does not migrate a table: drop the table, or write to a new one. A table that an earlier
