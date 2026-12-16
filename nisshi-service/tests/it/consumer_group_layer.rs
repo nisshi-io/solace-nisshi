@@ -108,9 +108,13 @@ async fn first_join(layer: ConsumerGroupLayer) -> Result<(i16, JoinGroupRequest)
     Ok((api_version, request))
 }
 
-/// Makes the consumer a follower, then returns how long it waits after a Heartbeat reply
-/// before it returns, which is when it is free to send the next Heartbeat.
-async fn wait_after_heartbeat(layer: ConsumerGroupLayer) -> Result<Duration, Error> {
+/// How many Heartbeat replies each pacing test serves.
+const HEARTBEATS: usize = 3;
+
+/// Makes the consumer a follower, then serves it [`HEARTBEATS`] Heartbeat replies, each the
+/// answer to its previous Heartbeat. Returns how long it waits after each reply before it
+/// returns, which is when it is free to send the next Heartbeat.
+async fn waits_after_heartbeats(layer: ConsumerGroupLayer) -> Result<Vec<Duration>, Error> {
     let (consumer, recorder) = consumer(layer);
 
     _ = consumer
@@ -126,24 +130,32 @@ async fn wait_after_heartbeat(layer: ConsumerGroupLayer) -> Result<Duration, Err
         ))
         .await?;
 
-    let start = Instant::now();
-    _ = consumer
-        .serve(Some(
-            HeartbeatResponse::default()
-                .error_code(ErrorCode::None.into())
-                .into(),
-        ))
-        .await?;
-    let waited = start.elapsed();
+    let mut reply: Body = HeartbeatResponse::default()
+        .error_code(ErrorCode::None.into())
+        .into();
+    let mut waits = Vec::with_capacity(HEARTBEATS);
+    for _ in 0..HEARTBEATS {
+        let start = Instant::now();
+        reply = consumer.serve(Some(reply)).await?;
+        waits.push(start.elapsed());
+    }
 
     let sent = recorder
         .requests()
         .iter()
         .map(Frame::api_key)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(vec![SyncGroupRequest::KEY, HeartbeatRequest::KEY], sent);
+    assert_eq!(
+        vec![
+            SyncGroupRequest::KEY,
+            HeartbeatRequest::KEY,
+            HeartbeatRequest::KEY,
+            HeartbeatRequest::KEY
+        ],
+        sent
+    );
 
-    Ok(waited)
+    Ok(waits)
 }
 
 #[tokio::test]
@@ -181,22 +193,22 @@ async fn join_group_carries_the_defaults_when_no_timeout_is_set() -> Result<(), 
 
 #[tokio::test(start_paused = true)]
 async fn heartbeats_are_paced_by_the_interval_it_is_given() -> Result<(), Error> {
-    let waited = wait_after_heartbeat(
+    let waits = waits_after_heartbeats(
         layer()
             .session_timeout(Some(Duration::from_secs(45)))
             .heartbeat_interval(Some(Duration::from_secs(3))),
     )
     .await?;
 
-    assert_eq!(Duration::from_secs(3), waited);
+    assert_eq!(vec![Duration::from_secs(3); HEARTBEATS], waits);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn heartbeats_wait_a_third_of_the_session_when_no_interval_is_set() -> Result<(), Error> {
-    let waited =
-        wait_after_heartbeat(layer().session_timeout(Some(Duration::from_secs(45)))).await?;
+    let waits =
+        waits_after_heartbeats(layer().session_timeout(Some(Duration::from_secs(45)))).await?;
 
-    assert_eq!(Duration::from_secs(15), waited);
+    assert_eq!(vec![Duration::from_secs(15); HEARTBEATS], waits);
     Ok(())
 }
