@@ -29,7 +29,8 @@ use std::{
 };
 
 use nisshi_client::consumer::{
-    ConsumerRecord, OffsetAndMetadata, Partition, PollStep, RebalanceEvent, Wait,
+    ConsumerRecord, OffsetAndMetadata, Partition, PollStep, Rebalance as ClientRebalance,
+    RebalanceEvent, Wait,
 };
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
@@ -297,8 +298,8 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                     Step::Message(BorrowedMessage::new(record))
                 }))
             }
-            Ok(PollStep::Rebalance(event)) => {
-                self.rebalance(event);
+            Ok(PollStep::Rebalance(step)) => {
+                self.rebalance(&step);
                 Ok(Step::Rebalanced)
             }
             Ok(PollStep::WouldBlock(wait)) => Ok(Step::Wait(Some(wait))),
@@ -315,13 +316,14 @@ impl<C: ConsumerContext> BaseConsumer<C> {
 
     /// Runs `event` with the context's callbacks: `pre_rebalance`, then the change of the
     /// partitions, then `post_rebalance`, as librdkafka's default rebalance does.
-    fn rebalance(&self, event: RebalanceEvent) {
-        let (partitions, lost) = match &event {
+    fn rebalance(&self, step: &ClientRebalance) {
+        let event = step.event();
+        let (partitions, lost) = match event {
             RebalanceEvent::Assigned(partitions) => (partitions, false),
             RebalanceEvent::Revoked(partitions) => (partitions, false),
             RebalanceEvent::Lost(partitions) => (partitions, true),
             _ => {
-                _ = self.complete_rebalance();
+                _ = self.complete_rebalance(step);
                 return;
             }
         };
@@ -338,17 +340,18 @@ impl<C: ConsumerContext> BaseConsumer<C> {
 
         let context = self.context();
         context.pre_rebalance(self, &rebalance);
-        if self.complete_rebalance() {
+        if self.complete_rebalance(step) {
             context.post_rebalance(self, &rebalance);
         }
     }
 
-    /// Tells the consumer that the callbacks of its rebalance ran, so that it gives up the
-    /// revoked partitions. Returns `false` when an unsubscribe or a close runs, which then
-    /// runs the rebalance itself, with the listener.
-    fn complete_rebalance(&self) -> bool {
-        match self.inner.consumer.complete_rebalance() {
-            Ok(()) => true,
+    /// Tells the consumer that the callbacks of its rebalance `step` ran, so that it gives up
+    /// the revoked partitions. Returns `false` when another call completed the step, or when
+    /// an unsubscribe or a close runs, which then runs the rebalance itself, with the
+    /// listener.
+    fn complete_rebalance(&self, step: &ClientRebalance) -> bool {
+        match self.inner.consumer.complete_rebalance(step) {
+            Ok(completed) => completed,
             Err(error) => {
                 debug!(%error, "the rebalance is completed by another call");
                 false
@@ -588,6 +591,14 @@ impl<C: ConsumerContext> BaseConsumer<C> {
             )));
         }
 
+        // An empty assignment unsubscribes, and runs the rebalance callbacks of a subscription
+        // that it ends before it returns, as for an empty subscription.
+        if partitions.is_empty() {
+            self.unsubscribe();
+            self.inner.assignment_lost.store(false, Ordering::Release);
+            return Ok(());
+        }
+
         self.inner
             .consumer
             .assign(partitions)
@@ -614,6 +625,14 @@ impl<C: ConsumerContext> Consumer<C> for BaseConsumer<C> {
     }
 
     fn subscribe(&self, topics: &[&str]) -> KafkaResult<()> {
+        // An empty subscription unsubscribes, and runs the rebalance callbacks before it
+        // returns, as librdkafka's does, where `nisshi_client`'s synchronous `subscribe`
+        // would leave them to the next poll.
+        if topics.is_empty() {
+            self.unsubscribe();
+            return Ok(());
+        }
+
         if let Some(pattern) = topics.iter().find(|topic| topic.starts_with('^')) {
             return Err(KafkaError::Subscription(format!(
                 "{pattern} is a pattern, and the consumer subscribes only to topics by name"
