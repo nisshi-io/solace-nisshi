@@ -23,7 +23,7 @@ use std::sync::Arc;
 use crate::{
     AsArrow, Error, Result, Unstorable,
     json::{
-        Schema,
+        MessageKind, Schema,
         declared::{Column, ColumnKind, MAP_ENTRIES},
     },
     lake::LakeHouseType,
@@ -359,6 +359,87 @@ fn meta(partition: i32, timestamp: i64) -> Value {
             })
         },
     )
+}
+
+/// Returns [`Unstorable::Undeclared`] for a property of the value that no column holds, with the
+/// path of the object that holds it.
+fn check_declared(column: &Column, value: &Value) -> Result<()> {
+    match (&column.kind, value) {
+        (ColumnKind::Struct(fields), Value::Object(object)) => {
+            if object
+                .keys()
+                .any(|key| !fields.iter().any(|field| field.field.name() == key))
+            {
+                Err(Error::unstorable(Unstorable::Undeclared))
+            } else {
+                fields.iter().try_for_each(|field| {
+                    object
+                        .get(field.field.name())
+                        .map_or(Ok(()), |value| check_declared(field, value))
+                })
+            }
+        }
+
+        (ColumnKind::List(element), Value::Array(items)) => items
+            .iter()
+            .try_for_each(|item| check_declared(element, item)),
+
+        (ColumnKind::Map { value: column, .. }, Value::Object(object)) => object
+            .values()
+            .try_for_each(|value| check_declared(column, value)),
+
+        _ => Ok(()),
+    }
+    .map_err(|err| err.within(column.field.name()))
+}
+
+impl Schema {
+    /// Checks that the lake of `lake_type` can store the batch, as
+    /// [`Registry::validate_for_lake`](crate::Registry::validate_for_lake) describes, by
+    /// converting it to the lake's columns.
+    ///
+    /// With `sink`, the lake holds the only copy of the records, so the function also refuses a
+    /// record with a key or a value that the schema has no column for, or with a property that
+    /// its struct does not declare.
+    pub(crate) async fn check_lake(
+        &self,
+        batch: &Batch,
+        lake_type: LakeHouseType,
+        sink: bool,
+    ) -> Result<()> {
+        _ = self.as_arrow("", 0, batch, lake_type).await?;
+
+        if !sink {
+            return Ok(());
+        }
+
+        let columns = if lake_type.is_iceberg() {
+            &self.iceberg_columns
+        } else {
+            &self.columns
+        };
+
+        for record in &batch.records {
+            for (column, encoded, side) in [
+                (&columns.key, record.key.as_ref(), MessageKind::Key),
+                (&columns.value, record.value.as_ref(), MessageKind::Value),
+            ] {
+                match (column, encoded) {
+                    (None, Some(_)) => {
+                        return Err(
+                            Error::unstorable(Unstorable::Undeclared).within(side.as_ref())
+                        );
+                    }
+                    (Some(column), Some(encoded)) => {
+                        check_declared(column, &parse(Some(encoded))?)?;
+                    }
+                    (_, None) => (),
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl AsArrow for Schema {

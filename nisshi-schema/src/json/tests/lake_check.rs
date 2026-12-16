@@ -1,0 +1,296 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The check, before storage reserves a batch's offsets, that the lake can store the batch.
+
+use nisshi_sans_io::ErrorCode;
+
+use super::*;
+use crate::{Unstorable, lake::LakeHouseType};
+
+/// The topic of each test, whose key is a string and whose value is an object with an integer
+/// `id`.
+const TOPIC: &str = "abc";
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "key": { "type": "string" },
+            "value": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } }
+            }
+        }
+    })
+}
+
+/// Returns a batch of one record of each pair of encoded key and value.
+fn batch(records: &[(Option<&str>, Option<&str>)]) -> Result<Batch> {
+    records
+        .iter()
+        .fold(
+            Batch::builder().base_timestamp(1_234_567_890 * 1_000),
+            |batch, (key, value)| {
+                let mut record = Record::builder();
+                if let Some(key) = key {
+                    record = record.key(Bytes::from(key.to_string()).into());
+                }
+                if let Some(value) = value {
+                    record = record.value(Bytes::from(value.to_string()).into());
+                }
+                batch.record(record)
+            },
+        )
+        .build()
+        .map_err(Into::into)
+}
+
+async fn validate_for_lake(
+    schema: &Value,
+    lake: LakeHouseType,
+    records: &[(Option<&str>, Option<&str>)],
+    sink: bool,
+) -> Result<()> {
+    registry_with(TOPIC, schema)
+        .await?
+        .with_lake(lake)
+        .validate_for_lake(TOPIC, &batch(records)?, sink)
+        .await
+}
+
+#[tokio::test]
+async fn value_that_its_column_cannot_store_is_an_invalid_record() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let result = validate_for_lake(
+        &schema(),
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some(r#"{"id": 9223372036854775808}"#))],
+        false,
+    )
+    .await;
+
+    assert_matches!(result, Err(Error::Api(ErrorCode::InvalidRecord)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_without_a_lake_only_validates() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    validate_for_lake(
+        &schema(),
+        LakeHouseType::None,
+        &[(Some(r#""a""#), Some(r#"{"id": 9223372036854775808}"#))],
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn record_that_breaks_the_schema_is_an_invalid_record() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let result = validate_for_lake(
+        &schema(),
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some(r#"{"id": "one"}"#))],
+        false,
+    )
+    .await;
+
+    assert_matches!(result, Err(Error::Api(ErrorCode::InvalidRecord)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_over_the_value_limit_is_too_large() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    // A value of 1,000 properties that a record leaves out takes 1,001 values, 1 for the struct
+    // and 1 for each null, and the record takes 6 more for its metadata and 1 for its key. So
+    // 13,004 records take more than the limit of 13,107,200 values.
+    let wide = json!({
+        "type": "object",
+        "properties": {
+            "key": { "type": "string" },
+            "value": {
+                "type": "object",
+                "properties": (0..1_000)
+                    .map(|property| (property.to_string(), json!({ "type": "integer" })))
+                    .collect::<Map<_, _>>()
+            }
+        }
+    });
+    let records = vec![(Some(r#""a""#), Some("{}")); 13_004];
+
+    let result = validate_for_lake(&wide, LakeHouseType::Delta, &records, false).await;
+
+    assert_matches!(result, Err(Error::Api(ErrorCode::MessageTooLarge)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sink_refuses_a_side_that_the_schema_does_not_declare() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let key_only = json!({
+        "type": "object",
+        "properties": { "key": { "type": "string" } }
+    });
+
+    let result = validate_for_lake(
+        &key_only,
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some("42"))],
+        true,
+    )
+    .await;
+
+    assert_matches!(result, Err(Error::Api(ErrorCode::InvalidRecord)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sink_refuses_a_property_that_no_column_holds() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let result = validate_for_lake(
+        &schema(),
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some(r#"{"id": 1, "direction": "north"}"#))],
+        true,
+    )
+    .await;
+
+    assert_matches!(result, Err(Error::Api(ErrorCode::InvalidRecord)));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sink_stores_a_record_that_its_columns_hold_whole() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    validate_for_lake(
+        &schema(),
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some(r#"{"id": 1}"#)), (Some(r#""b""#), Some("{}"))],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn topic_that_keeps_its_log_stores_the_declared_properties_only() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    validate_for_lake(
+        &schema(),
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some(r#"{"id": 1, "direction": "north"}"#))],
+        false,
+    )
+    .await
+}
+
+/// Returns the column and the reason of the error that a sink topic's check gives a record with
+/// `value` under a value of `value_schema`.
+async fn sink_refusal(value_schema: Value, value: &str) -> Result<(String, Unstorable)> {
+    let schema = serde_json::to_vec(&json!({
+        "type": "object",
+        "properties": { "key": { "type": "string" }, "value": value_schema }
+    }))
+    .map(Bytes::from)
+    .map_err(Error::from)
+    .and_then(Schema::try_from)?;
+
+    match schema
+        .check_lake(
+            &batch(&[(Some(r#""a""#), Some(value))])?,
+            LakeHouseType::Delta,
+            true,
+        )
+        .await
+    {
+        Err(Error::UnstorableValue { column, reason }) => Ok((column, reason)),
+        otherwise => Err(Error::Message(format!("{otherwise:?}"))),
+    }
+}
+
+#[tokio::test]
+async fn sink_refuses_an_undeclared_property_in_a_nested_struct() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let refusal = sink_refusal(
+        json!({
+            "type": "object",
+            "properties": {
+                "order": { "type": "object", "properties": { "id": { "type": "integer" } } }
+            }
+        }),
+        r#"{"order": {"id": 1, "note": "x"}}"#,
+    )
+    .await?;
+
+    assert_matches!(refusal, (column, Unstorable::Undeclared) if column == "value.order");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sink_refuses_an_undeclared_property_in_a_list_item() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let refusal = sink_refusal(
+        json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": { "type": "object", "properties": { "id": { "type": "integer" } } }
+                }
+            }
+        }),
+        r#"{"items": [{"id": 1}, {"id": 2, "note": "x"}]}"#,
+    )
+    .await?;
+
+    assert_matches!(refusal, (column, Unstorable::Undeclared) if column == "value.items.element");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sink_refuses_an_undeclared_property_in_a_map_value() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let refusal = sink_refusal(
+        json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } }
+            }
+        }),
+        r#"{"alice": {"id": 1, "note": "x"}}"#,
+    )
+    .await?;
+
+    assert_matches!(refusal, (column, Unstorable::Undeclared) if column == "value.value");
+    Ok(())
+}

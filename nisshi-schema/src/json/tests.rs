@@ -778,3 +778,6 @@ fn value_schema_that_does_not_compile_is_an_error() {
         Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
     );
 }
+
+#[cfg(feature = "delta")]
+mod lake_check;

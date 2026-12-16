@@ -95,14 +95,14 @@ where
         // storage moves the high watermark, so that a batch rejected here leaves no state behind.
         // Storage does not validate the schema, because it would decode the batch a second time.
         //
-        // A topic with a lake sink validates whatever its `schema.validation` is. The lake sink
-        // converts the records through the schema, after storage has reserved the batch's
-        // offsets, and a record that breaks the schema fails that conversion and leaves the
-        // reserved offsets empty.
+        // A topic with a lake sink validates whatever its `schema.validation` is. The lake
+        // converts the records through the schema after storage has reserved the batch's
+        // offsets, so the registry also checks here that the lake can store the batch, before
+        // the batcher merges it with other producers' batches.
         if let Some(schemas) = &self.schemas
             && request.configuration.validates_schema()
             && let Err(error) = schemas
-                .validate(&request.topic, &inflated)
+                .validate_for_lake(&request.topic, &inflated, request.configuration.lake_sink())
                 .await
                 .inspect(|validation| debug!(?validation))
                 .inspect_err(|err| debug!(?err))

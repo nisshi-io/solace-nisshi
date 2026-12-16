@@ -67,7 +67,7 @@ use parquet::errors::ParquetError;
 use nisshi_sans_io::{ErrorCode, record::inflated::Batch};
 use rhai::EvalAltResult;
 use serde_json::Value;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 use tracing_subscriber::filter::ParseError;
 use url::Url;
 
@@ -237,6 +237,11 @@ pub enum Unstorable {
     /// The value is a `date-time` or a `date` outside the range that its column holds, or a
     /// string that is not one.
     DateTime,
+
+    /// A record holds a key, a value or an object property that no column holds, on a topic
+    /// whose lake holds the only copy of its records. The error's column is the side or the
+    /// object that holds it.
+    Undeclared,
 
     /// The value is of a JSON kind, such as `string`, that the column, of the Arrow `column` type,
     /// does not hold.
@@ -484,6 +489,10 @@ pub struct Registry {
     object_store: Arc<DynObjectStore>,
     schemas: SchemaCache,
     cache_expiry_after: Option<Duration>,
+
+    /// The lake that the broker writes each validated batch to, which
+    /// [`Registry::validate_for_lake`] checks the batch against.
+    lake: lake::LakeHouseType,
 }
 
 impl FromStr for Registry {
@@ -554,6 +563,7 @@ impl From<Builder> for Registry {
             object_store: builder.object_store,
             schemas: Arc::new(Mutex::new(BTreeMap::new())),
             cache_expiry_after: builder.cache_expiry_after,
+            lake: lake::LakeHouseType::None,
         }
     }
 }
@@ -613,6 +623,12 @@ impl Registry {
 
     pub fn builder_try_from_url(url: &Url) -> Result<Builder> {
         Builder::try_from(url)
+    }
+
+    /// Returns the registry, sharing its cache, that checks each batch against the columns of
+    /// `lake` in [`Registry::validate_for_lake`].
+    pub fn with_lake(self, lake: lake::LakeHouseType) -> Self {
+        Self { lake, ..self }
     }
 
     #[instrument(skip(self))]
@@ -698,12 +714,61 @@ impl Registry {
 
     #[instrument(skip(self, batch))]
     pub async fn validate(&self, topic: &str, batch: &Batch) -> Result<()> {
-        let validation_start = SystemTime::now();
-
         let Some(schema) = self.schema(topic).await? else {
             debug!(no_schema_for_topic = %topic);
             return Ok(());
         };
+
+        Self::validate_with(topic, &schema, batch)
+    }
+
+    /// Validates the batch as [`Registry::validate`] does, and then checks that the lake of
+    /// [`Registry::with_lake`] can store it, before storage reserves the batch's offsets. The
+    /// lake writes the batch after storage has reserved them, so a batch that it refused there
+    /// would leave them empty, and, merged with other producers' batches, would fail theirs too.
+    ///
+    /// The check converts a JSON Schema topic's batch to the lake's columns. It returns
+    /// [`Error::Api`] with:
+    ///
+    /// - `INVALID_RECORD` for a value that its column can't store, such as an integer outside the
+    ///   range of `i64`, and, on a topic whose lake holds the only copy of its records (`sink`),
+    ///   for a key, value or property that no column holds;
+    /// - `MESSAGE_TOO_LARGE` for a batch whose columns would hold too many values. The Java
+    ///   producer splits a batch that fails with it, and sends each half again.
+    ///
+    /// A broker without a lake, and a topic of another schema type, only validate.
+    #[instrument(skip(self, batch))]
+    pub async fn validate_for_lake(&self, topic: &str, batch: &Batch, sink: bool) -> Result<()> {
+        let Some(schema) = self.schema(topic).await? else {
+            debug!(no_schema_for_topic = %topic);
+            return Ok(());
+        };
+
+        Self::validate_with(topic, &schema, batch)?;
+
+        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+        if let Schema::Json(schema) = &schema
+            && self.lake != lake::LakeHouseType::None
+        {
+            schema
+                .check_lake(batch, self.lake, sink)
+                .await
+                .inspect_err(|err| warn!(%topic, ?err))
+                .map_err(|err| match err {
+                    Error::UnstorableValue { .. } => Error::Api(ErrorCode::InvalidRecord),
+                    Error::TooManyArrowValues { .. } => Error::Api(ErrorCode::MessageTooLarge),
+                    other => other,
+                })?;
+        }
+
+        #[cfg(not(any(feature = "parquet", feature = "iceberg", feature = "delta")))]
+        let _ = (sink, self.lake);
+
+        Ok(())
+    }
+
+    fn validate_with(topic: &str, schema: &Schema, batch: &Batch) -> Result<()> {
+        let validation_start = SystemTime::now();
 
         schema
             .validate(batch)

@@ -77,6 +77,13 @@ A produce to the topic fails, although the batch is valid for the schema, when t
   small records, with a schema of many properties, would otherwise take far more memory than the
   batch.
 
+The broker checks these before it reserves the batch's offsets, and before it merges the batch
+with other producers' batches, so a refused batch takes no offsets and fails no other producer.
+It answers a batch with one of these values with `INVALID_RECORD`, and a batch with too many
+values with `MESSAGE_TOO_LARGE`. The Java producer splits a batch that fails with
+`MESSAGE_TOO_LARGE`, and sends each half again. The broker's log names the column of a refused
+value, such as `value.order.amount`, and the reason.
+
 A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1`: a
 number written with a fraction or an exponent, such as `9007199254740993.0`, which it stores as
 2^53, and an integer beyond the range of a 64-bit integer.
@@ -95,7 +102,10 @@ retention and compaction, as [Topic configuration](compatibility.md#topic-config
 describes.
 
 A topic with `nisshi.lake.sink=true` stores its records only in the table, so the table holds
-the only copy of them.
+the only copy of them. The broker refuses, with `INVALID_RECORD`, a record of a JSON Schema
+topic that the table would not hold whole: a key or a value that the schema has no `key` or
+`value` property for, or an object property that the schema does not declare. Declare every
+property, or set `additionalProperties` to `false`, on such a topic.
 
 ## Removing data from a table
 
