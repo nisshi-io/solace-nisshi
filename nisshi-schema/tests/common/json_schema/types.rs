@@ -1,0 +1,338 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Cases for each type: <https://json-schema.org/understanding-json-schema/reference/type>.
+
+use serde_json::json;
+
+use super::{Case, Expected};
+
+pub(crate) fn array_of_strings() -> Case {
+    Case::new(
+        json!({ "type": "array", "items": { "type": "string" } }),
+        vec![vec![json!(["a", "b"]), json!([])]],
+        Expected::Stored {
+            data_type: "List(Utf8, field: 'element')",
+            rows: &[
+                "+--------+",
+                "| value  |",
+                "+--------+",
+                "| [a, b] |",
+                "| []     |",
+                "+--------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn boolean() -> Case {
+    Case::new(
+        json!({ "type": "boolean" }),
+        vec![vec![json!(true), json!(false)]],
+        Expected::Stored {
+            data_type: "Boolean",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| true  |",
+                "| false |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn integer() -> Case {
+    Case::new(
+        json!({ "type": "integer" }),
+        vec![vec![json!(42), json!(-1), json!(i64::MAX)]],
+        Expected::Stored {
+            data_type: "Int64",
+            rows: &[
+                "+---------------------+",
+                "| value               |",
+                "+---------------------+",
+                "| 42                  |",
+                "| -1                  |",
+                "| 9223372036854775807 |",
+                "+---------------------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn number_with_fractions() -> Case {
+    Case::new(
+        json!({ "type": "number" }),
+        vec![vec![json!(5.5), json!(2.99792458e8)]],
+        Expected::Stored {
+            data_type: "Float64",
+            rows: &[
+                "+-------------+",
+                "| value       |",
+                "+-------------+",
+                "| 5.5         |",
+                "| 299792458.0 |",
+                "+-------------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn object() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "number": { "type": "integer" },
+                "street_name": { "type": "string" }
+            }
+        }),
+        vec![vec![
+            json!({ "number": 1600, "street_name": "Pennsylvania" }),
+            json!({ "number": 24, "street_name": "Sussex" }),
+        ]],
+        Expected::Stored {
+            data_type: "Struct(\"number\": Int64, \"street_name\": Utf8)",
+            rows: &[
+                "+-------------------------------------------+",
+                "| value                                     |",
+                "+-------------------------------------------+",
+                "| {number: 1600, street_name: Pennsylvania} |",
+                "| {number: 24, street_name: Sussex}         |",
+                "+-------------------------------------------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn object_in_array() -> Case {
+    Case::new(
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": { "quantity": { "type": "integer" } }
+            }
+        }),
+        vec![vec![json!([{ "quantity": 6 }, { "quantity": 11 }])]],
+        Expected::Stored {
+            data_type: "List(Struct(\"quantity\": Int64), field: 'element')",
+            rows: &[
+                "+---------------------------------+",
+                "| value                           |",
+                "+---------------------------------+",
+                "| [{quantity: 6}, {quantity: 11}] |",
+                "+---------------------------------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn string() -> Case {
+    Case::new(
+        json!({ "type": "string" }),
+        vec![vec![json!("Déjà vu"), json!("")]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+---------+",
+                "| value   |",
+                "+---------+",
+                "| Déjà vu |",
+                "|         |",
+                "+---------+",
+            ],
+        },
+    )
+}
+
+/// A property that is always null is a column of JSON text that holds nulls, because neither lake
+/// has a type for nulls alone.
+pub(crate) fn null_type() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": { "nothing": { "type": "null" }, "id": { "type": "integer" } }
+        }),
+        vec![vec![json!({"nothing": null, "id": 1})]],
+        Expected::Stored {
+            data_type: "Struct(\"id\": Int64, \"nothing\": Utf8)",
+            rows: &[
+                "+--------------------+",
+                "| value              |",
+                "+--------------------+",
+                "| {id: 1, nothing: } |",
+                "+--------------------+",
+            ],
+        },
+    )
+}
+
+/// JSON Schema counts `1.0` as an integer, so an `integer` column stores it as 1.
+pub(crate) fn integer_with_a_zero_fraction() -> Case {
+    Case::new(
+        json!({ "type": "integer" }),
+        vec![vec![json!(1.0), json!(-1), json!(42)]],
+        Expected::Stored {
+            data_type: "Int64",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 1     |",
+                "| -1    |",
+                "| 42    |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+/// A number with a fraction is not an integer.
+pub(crate) fn float_in_an_integer_property() -> Case {
+    Case::new(
+        json!({ "type": "integer" }),
+        vec![vec![json!(2.5)]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// A string is not a number, even when it holds digits.
+pub(crate) fn string_in_a_number_property() -> Case {
+    Case::new(
+        json!({ "type": "number" }),
+        vec![vec![json!("42")]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// A type list of a type and `null` is that type, and a null is stored as a null.
+pub(crate) fn nullable_integer() -> Case {
+    Case::new(
+        json!({ "type": ["integer", "null"] }),
+        vec![vec![json!(7), json!(null)]],
+        Expected::Stored {
+            data_type: "Int64",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 7     |",
+                "|       |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+/// A type list of a string and a number has no single type, so the column holds JSON text.
+pub(crate) fn string_or_number() -> Case {
+    Case::new(
+        json!({ "type": ["number", "string"] }),
+        vec![vec![json!(42), json!("Life, the universe, and everything")]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+--------------------------------------+",
+                "| value                                |",
+                "+--------------------------------------+",
+                "| 42                                   |",
+                "| \"Life, the universe, and everything\" |",
+                "+--------------------------------------+",
+            ],
+        },
+    )
+}
+
+/// An empty schema accepts any value, so the column holds JSON text.
+pub(crate) fn any_value() -> Case {
+    Case::new(
+        json!({}),
+        vec![vec![
+            json!(1),
+            json!("two"),
+            json!({"three": 3}),
+            json!([4]),
+            json!(null),
+        ]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-------------+",
+                "| value       |",
+                "+-------------+",
+                "| 1           |",
+                "| \"two\"       |",
+                "| {\"three\":3} |",
+                "| [4]         |",
+                "|             |",
+                "+-------------+",
+            ],
+        },
+    )
+}
+
+/// The schema `true` accepts any value, as an empty schema does.
+pub(crate) fn boolean_schema_true() -> Case {
+    Case::new(
+        json!(true),
+        vec![vec![json!(false), json!(0.5)]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| false |",
+                "| 0.5   |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+/// A string is not a boolean, even `"true"`.
+pub(crate) fn string_that_is_not_a_boolean() -> Case {
+    Case::new(
+        json!({ "type": "boolean" }),
+        vec![vec![json!("true")]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// A list in an object is a list field of the struct.
+pub(crate) fn object_with_a_list() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+        vec![vec![json!({ "name": "Elizabeth", "tags": ["queen"] })]],
+        Expected::Stored {
+            data_type: "Struct(\"name\": Utf8, \"tags\": List(Utf8, field: 'element'))",
+            rows: &[
+                "+----------------------------------+",
+                "| value                            |",
+                "+----------------------------------+",
+                "| {name: Elizabeth, tags: [queen]} |",
+                "+----------------------------------+",
+            ],
+        },
+    )
+}

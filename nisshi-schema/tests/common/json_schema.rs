@@ -19,6 +19,47 @@
 //! the table that the lake must hold after it stores those batches in order. The `delta` and
 //! `berg` test targets each run every case through [`json_schema_cases`], so both lakes give one
 //! expected result.
+//!
+//! Each module holds the cases of one page of the JSON Schema reference
+//! (<https://json-schema.org/understanding-json-schema/reference>). A value that breaks its
+//! schema fails the produce with `INVALID_RECORD`, so the cases that check a keyword's
+//! constraint stop there. The others check the column type that the keyword gives:
+//!
+//! | Schema | Column |
+//! | --- | --- |
+//! | `boolean`, `integer`, `number`, `string` | `Boolean`, `Int64`, `Float64`, `Utf8` |
+//! | `string` of `format` `date-time` | `Timestamp(µs, UTC)`, an offset converted to UTC |
+//! | `string` of `format` `date` | `Date32` |
+//! | `string` of any other `format`, `enum` or `const` of strings | `Utf8` |
+//! | a type and `null`, in a type list or in `oneOf` or `anyOf` | the type |
+//! | `object` with `properties` | `Struct` of the declared properties only |
+//! | `object` with only `additionalProperties` | `Map` from `Utf8` keys |
+//! | `array` with `items` | `List` of the items |
+//! | `allOf` | the merged type; `Struct` of the properties of each |
+//! | `anyOf`, `oneOf` of compatible types | the common type, e.g. `Float64` for numbers |
+//! | `dependentSchemas`, `then`, `else` | their properties added to the `Struct` |
+//! | `$ref` to `#`, `#/$defs/...`, `#/definitions/...` or an `$anchor` | the referenced type |
+//! | annotations, `contentEncoding`, `contentMediaType` | no change |
+//! | anything else | `Utf8` of JSON text |
+//!
+//! Anything else covers a schema with no single type: an empty schema or `true`, `null` alone,
+//! `not`, a type list or `anyOf` of incompatible types, a tuple (`prefixItems`, or a draft 7
+//! `items` array), `patternProperties`, an object without `properties` or `additionalProperties`,
+//! `additionalProperties` or `unevaluatedProperties` other than `false` beside `properties`, a
+//! property with no `type`, a `$ref` that recurses, and a remote `$ref`.
+
+pub(crate) mod annotations;
+pub(crate) mod array;
+pub(crate) mod between_batches;
+pub(crate) mod composition;
+pub(crate) mod conditionals;
+pub(crate) mod enum_const;
+pub(crate) mod formats;
+pub(crate) mod numeric;
+pub(crate) mod object;
+pub(crate) mod string;
+pub(crate) mod structuring;
+pub(crate) mod types;
 
 use std::{assert_matches, sync::Arc};
 
@@ -239,360 +280,182 @@ fn without_metadata(data_type: &DataType) -> DataType {
     }
 }
 
-/// Defines a test for each case in this module, that runs the case through the given function.
+/// Defines a test module for each module of cases, with a test for each case, that runs the case
+/// through the given function.
 ///
 /// The function stores the batches of a case in one lake, as [`check`] describes. Each lake's
 /// test target calls this macro once, so every lake runs every case.
 #[macro_export]
 macro_rules! json_schema_cases {
-    ($store_and_select:path) => {
+    ($store_and_select:ident) => {
         $crate::json_schema_cases!(
-            $store_and_select;
-            array_of_strings,
-            boolean,
-            date,
-            date_time_in_utc,
-            email_that_is_not_an_email,
-            integer,
+            @module $store_and_select;
+            annotations;
+            annotations,
+            content_encoding,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            array;
+            any_items,
+            contains,
+            contains_nothing_that_matches,
+            item_beyond_the_tuple,
+            item_of_the_wrong_type,
+            items,
+            length,
+            min_and_max_contains,
+            prefix_items,
+            prefix_items_with_items_false,
+            repeated_item,
+            unevaluated_items_false,
+            unique_items,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            between_batches;
             integer_property_that_becomes_a_number,
             integers_then_floats_in_a_number_property,
-            invalid_date_time,
             null_then_string_in_a_nullable_property,
+            optional_property_left_out_then_present,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            composition;
+            all_of,
+            all_of_breaks_one,
+            all_of_objects,
+            any_of_breaks_all,
+            any_of_string_or_number,
+            not,
+            not_breaks,
+            one_of_a_type_or_null,
+            one_of_matches_both,
+            one_of_numbers,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            conditionals;
+            dependent_required,
+            dependent_required_left_out,
+            dependent_schemas,
+            else_breaks,
+            if_then_else,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            enum_const;
+            const_string,
+            enum_of_mixed_types,
+            enum_of_strings,
+            value_other_than_the_const,
+            value_outside_the_enum,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            formats;
+            date,
+            date_time_in_utc,
+            date_time_or_any_string,
+            email_that_is_not_an_email,
+            invalid_date_time,
+            nullable_date_time,
+            other_formats_are_strings,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            numeric;
+            at_the_exclusive_maximum,
+            multiple_of,
+            not_a_multiple,
+            range,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            object;
+            additional_properties_alone,
+            additional_properties_beside_properties,
+            additional_properties_false,
+            additional_property_when_forbidden,
+            pattern_properties,
+            pattern_property_of_the_wrong_type,
+            properties,
+            property_name_that_breaks_the_pattern,
+            property_names,
+            property_of_the_wrong_type,
+            required,
+            required_property_left_out,
+            size,
+            undeclared_property_is_dropped,
+            unevaluated_properties_false,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            string;
+            length,
+            pattern,
+            pattern_mismatch,
+            too_short,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            structuring;
+            draft_7_definitions,
+            draft_7_tuple,
+            recursion,
+            ref_to_an_anchor,
+            ref_to_defs,
+        );
+
+        $crate::json_schema_cases!(
+            @module $store_and_select;
+            types;
+            any_value,
+            array_of_strings,
+            boolean,
+            boolean_schema_true,
+            float_in_an_integer_property,
+            integer,
+            integer_with_a_zero_fraction,
+            null_type,
+            nullable_integer,
             number_with_fractions,
             object,
             object_in_array,
-            optional_property_left_out_then_present,
+            object_with_a_list,
             string,
+            string_in_a_number_property,
+            string_or_number,
+            string_that_is_not_a_boolean,
         );
     };
 
-    ($store_and_select:path; $($case:ident),* $(,)?) => {
-        $(
-            #[tokio::test]
-            async fn $case() -> nisshi_schema::Result<()> {
-                _ = dotenv::dotenv().ok();
-                let _guard = $crate::common::init_tracing()?;
-                let topic = $crate::common::alphanumeric_string(8);
-                $crate::common::json_schema::check(
-                    $store_and_select,
-                    &topic,
-                    $crate::common::json_schema::$case(),
-                )
-                .await
-            }
-        )*
+    (@module $store_and_select:ident; $module:ident; $($case:ident),* $(,)?) => {
+        mod $module {
+            $(
+                #[tokio::test]
+                async fn $case() -> nisshi_schema::Result<()> {
+                    _ = dotenv::dotenv().ok();
+                    let _guard = $crate::common::init_tracing()?;
+                    let topic = $crate::common::alphanumeric_string(8);
+                    $crate::common::json_schema::check(
+                        super::$store_and_select,
+                        &topic,
+                        $crate::common::json_schema::$module::$case(),
+                    )
+                    .await
+                }
+            )*
+        }
     };
-}
-
-pub(crate) fn string() -> Case {
-    Case::new(
-        json!({ "type": "string" }),
-        vec![vec![json!("Déjà vu"), json!("")]],
-        Expected::Stored {
-            data_type: "Utf8",
-            rows: &[
-                "+---------+",
-                "| value   |",
-                "+---------+",
-                "| Déjà vu |",
-                "|         |",
-                "+---------+",
-            ],
-        },
-    )
-}
-
-pub(crate) fn integer() -> Case {
-    Case::new(
-        json!({ "type": "integer" }),
-        vec![vec![json!(42), json!(-1), json!(i64::MAX)]],
-        Expected::Stored {
-            data_type: "Int64",
-            rows: &[
-                "+---------------------+",
-                "| value               |",
-                "+---------------------+",
-                "| 42                  |",
-                "| -1                  |",
-                "| 9223372036854775807 |",
-                "+---------------------+",
-            ],
-        },
-    )
-}
-
-pub(crate) fn number_with_fractions() -> Case {
-    Case::new(
-        json!({ "type": "number" }),
-        vec![vec![json!(5.5), json!(2.99792458e8)]],
-        Expected::Stored {
-            data_type: "Float64",
-            rows: &[
-                "+-------------+",
-                "| value       |",
-                "+-------------+",
-                "| 5.5         |",
-                "| 299792458.0 |",
-                "+-------------+",
-            ],
-        },
-    )
-}
-
-pub(crate) fn boolean() -> Case {
-    Case::new(
-        json!({ "type": "boolean" }),
-        vec![vec![json!(true), json!(false)]],
-        Expected::Stored {
-            data_type: "Boolean",
-            rows: &[
-                "+-------+",
-                "| value |",
-                "+-------+",
-                "| true  |",
-                "| false |",
-                "+-------+",
-            ],
-        },
-    )
-}
-
-pub(crate) fn object() -> Case {
-    Case::new(
-        json!({
-            "type": "object",
-            "properties": {
-                "number": { "type": "integer" },
-                "street_name": { "type": "string" }
-            }
-        }),
-        vec![vec![
-            json!({ "number": 1600, "street_name": "Pennsylvania" }),
-            json!({ "number": 24, "street_name": "Sussex" }),
-        ]],
-        Expected::Stored {
-            data_type: "Struct(\"number\": Int64, \"street_name\": Utf8)",
-            rows: &[
-                "+-------------------------------------------+",
-                "| value                                     |",
-                "+-------------------------------------------+",
-                "| {number: 1600, street_name: Pennsylvania} |",
-                "| {number: 24, street_name: Sussex}         |",
-                "+-------------------------------------------+",
-            ],
-        },
-    )
-}
-
-pub(crate) fn array_of_strings() -> Case {
-    Case::new(
-        json!({ "type": "array", "items": { "type": "string" } }),
-        vec![vec![json!(["a", "b"]), json!([])]],
-        Expected::Stored {
-            data_type: "List(Utf8, field: 'element')",
-            rows: &[
-                "+--------+",
-                "| value  |",
-                "+--------+",
-                "| [a, b] |",
-                "| []     |",
-                "+--------+",
-            ],
-        },
-    )
-}
-
-pub(crate) fn object_in_array() -> Case {
-    Case::new(
-        json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": { "quantity": { "type": "integer" } }
-            }
-        }),
-        vec![vec![json!([{ "quantity": 6 }, { "quantity": 11 }])]],
-        Expected::Stored {
-            data_type: "List(Struct(\"quantity\": Int64), field: 'element')",
-            rows: &[
-                "+---------------------------------+",
-                "| value                           |",
-                "+---------------------------------+",
-                "| [{quantity: 6}, {quantity: 11}] |",
-                "+---------------------------------+",
-            ],
-        },
-    )
-}
-
-/// A later schema declares a property as a `number` where the table holds it as an integer. The
-/// lake refuses the batch, instead of storing a float in an integer column.
-pub(crate) fn integer_property_that_becomes_a_number() -> Case {
-    let score = |score_type: &str| {
-        json!({
-            "type": "object",
-            "properties": { "score": { "type": score_type } }
-        })
-    };
-
-    Case {
-        versions: vec![
-            Version {
-                value_schema: score("integer"),
-                batches: vec![vec![json!({ "score": 40 })]],
-            },
-            Version {
-                value_schema: score("number"),
-                batches: vec![vec![json!({ "score": 40.5 })]],
-            },
-        ],
-        expected: Expected::ColumnTypeMismatch {
-            column: "value.score",
-        },
-    }
-}
-
-/// A batch of integers, then a batch with a float, in a `number` property. Both batches store the
-/// property as a float, so the second batch matches the table that the first one created.
-pub(crate) fn integers_then_floats_in_a_number_property() -> Case {
-    Case::new(
-        json!({ "type": "object", "properties": { "score": { "type": "number" } } }),
-        vec![
-            vec![json!({ "score": 40 }), json!({ "score": 41 })],
-            vec![json!({ "score": 40.5 })],
-        ],
-        Expected::Stored {
-            data_type: "Struct(\"score\": Float64)",
-            rows: &[
-                "+---------------+",
-                "| value         |",
-                "+---------------+",
-                "| {score: 40.0} |",
-                "| {score: 41.0} |",
-                "| {score: 40.5} |",
-                "+---------------+",
-            ],
-        },
-    )
-}
-
-/// A batch that holds only nulls in a nullable property, then a batch with a string. The first
-/// batch already gives the property the string type that its schema declares.
-pub(crate) fn null_then_string_in_a_nullable_property() -> Case {
-    Case::new(
-        json!({
-            "type": "object",
-            "properties": { "name": { "type": ["string", "null"] } }
-        }),
-        vec![
-            vec![json!({ "name": null })],
-            vec![json!({ "name": "alice" })],
-        ],
-        Expected::Stored {
-            data_type: "Struct(\"name\": Utf8)",
-            rows: &[
-                "+---------------+",
-                "| value         |",
-                "+---------------+",
-                "| {name: }      |",
-                "| {name: alice} |",
-                "+---------------+",
-            ],
-        },
-    )
-}
-
-/// A batch whose values leave out an optional property, then a batch that holds it. The first
-/// batch already has a column for the property, holding nulls.
-pub(crate) fn optional_property_left_out_then_present() -> Case {
-    Case::new(
-        json!({
-            "type": "object",
-            "properties": {
-                "name": { "type": "string" },
-                "email": { "type": "string" }
-            },
-            "required": ["name"]
-        }),
-        vec![
-            vec![json!({ "name": "alice" })],
-            vec![json!({ "name": "bob", "email": "bob@example.com" })],
-        ],
-        Expected::Stored {
-            data_type: "Struct(\"email\": Utf8, \"name\": Utf8)",
-            rows: &[
-                "+-------------------------------------+",
-                "| value                               |",
-                "+-------------------------------------+",
-                "| {email: , name: alice}              |",
-                "| {email: bob@example.com, name: bob} |",
-                "+-------------------------------------+",
-            ],
-        },
-    )
-}
-
-/// A `date-time` is a timestamp in UTC. The lake converts an offset to UTC, drops digits after the
-/// microsecond, and stores a leap second as the first microsecond of the next minute.
-pub(crate) fn date_time_in_utc() -> Case {
-    Case::new(
-        json!({ "type": "string", "format": "date-time" }),
-        vec![vec![
-            json!("2009-02-13T23:31:30Z"),
-            json!("2009-02-13T23:31:30+05:30"),
-            json!("2009-02-13T23:31:30.123456789Z"),
-            json!("2016-12-31T23:59:60Z"),
-        ]],
-        Expected::Stored {
-            data_type: "Timestamp(µs, \"UTC\")",
-            rows: &[
-                "+-----------------------------+",
-                "| value                       |",
-                "+-----------------------------+",
-                "| 2009-02-13T23:31:30Z        |",
-                "| 2009-02-13T18:01:30Z        |",
-                "| 2009-02-13T23:31:30.123456Z |",
-                "| 2017-01-01T00:00:00Z        |",
-                "+-----------------------------+",
-            ],
-        },
-    )
-}
-
-/// A `date` is a date, also before the epoch.
-pub(crate) fn date() -> Case {
-    Case::new(
-        json!({ "type": "string", "format": "date" }),
-        vec![vec![json!("2009-02-13"), json!("1969-12-31")]],
-        Expected::Stored {
-            data_type: "Date32",
-            rows: &[
-                "+------------+",
-                "| value      |",
-                "+------------+",
-                "| 2009-02-13 |",
-                "| 1969-12-31 |",
-                "+------------+",
-            ],
-        },
-    )
-}
-
-/// The validator checks `format`, so a `date-time` that is not one fails the produce, instead of
-/// the store into the lake.
-pub(crate) fn invalid_date_time() -> Case {
-    Case::new(
-        json!({ "type": "string", "format": "date-time" }),
-        vec![vec![json!("yesterday")]],
-        Expected::InvalidRecord,
-    )
-}
-
-/// The validator checks every `format`, also one that the lake stores as a string.
-pub(crate) fn email_that_is_not_an_email() -> Case {
-    Case::new(
-        json!({ "type": "string", "format": "email" }),
-        vec![vec![json!("not an email")]],
-        Expected::InvalidRecord,
-    )
 }

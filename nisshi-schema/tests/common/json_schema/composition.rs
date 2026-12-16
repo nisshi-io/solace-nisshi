@@ -1,0 +1,181 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Cases for `allOf`, `anyOf`, `oneOf` and `not`:
+//! <https://json-schema.org/understanding-json-schema/reference/combining>.
+
+use serde_json::json;
+
+use super::{Case, Expected};
+
+/// `allOf` of a string and a length is a string.
+pub(crate) fn all_of() -> Case {
+    Case::new(
+        json!({ "allOf": [{ "type": "string" }, { "maxLength": 5 }] }),
+        vec![vec![json!("short")]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| short |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+/// A value that breaks one schema of `allOf` is invalid.
+pub(crate) fn all_of_breaks_one() -> Case {
+    Case::new(
+        json!({ "allOf": [{ "type": "string" }, { "maxLength": 5 }] }),
+        vec![vec![json!("too long")]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// `allOf` of objects is a struct with the properties of each.
+pub(crate) fn all_of_objects() -> Case {
+    Case::new(
+        json!({
+            "allOf": [
+                { "type": "object", "properties": { "city": { "type": "string" } } },
+                { "properties": { "zip": { "type": "integer" } } }
+            ]
+        }),
+        vec![vec![json!({"city": "Washington", "zip": 20500})]],
+        Expected::Stored {
+            data_type: "Struct(\"city\": Utf8, \"zip\": Int64)",
+            rows: &[
+                "+--------------------------------+",
+                "| value                          |",
+                "+--------------------------------+",
+                "| {city: Washington, zip: 20500} |",
+                "+--------------------------------+",
+            ],
+        },
+    )
+}
+
+/// `anyOf` of a string and a number has no single type, so the column holds JSON text.
+pub(crate) fn any_of_string_or_number() -> Case {
+    Case::new(
+        json!({
+            "anyOf": [{ "type": "string", "maxLength": 5 }, { "type": "number", "minimum": 0 }]
+        }),
+        vec![vec![json!("short"), json!(12)]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+---------+",
+                "| value   |",
+                "+---------+",
+                "| \"short\" |",
+                "| 12      |",
+                "+---------+",
+            ],
+        },
+    )
+}
+
+/// A value that breaks every schema of `anyOf` is invalid.
+pub(crate) fn any_of_breaks_all() -> Case {
+    Case::new(
+        json!({
+            "anyOf": [{ "type": "string", "maxLength": 5 }, { "type": "number", "minimum": 0 }]
+        }),
+        vec![vec![json!(-5)]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// `oneOf` of two numbers is a number.
+pub(crate) fn one_of_numbers() -> Case {
+    Case::new(
+        json!({
+            "oneOf": [{ "type": "number", "multipleOf": 5 }, { "type": "number", "multipleOf": 3 }]
+        }),
+        vec![vec![json!(10), json!(9)]],
+        Expected::Stored {
+            data_type: "Float64",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 10.0  |",
+                "| 9.0   |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+/// A value that matches more than one schema of `oneOf` is invalid.
+pub(crate) fn one_of_matches_both() -> Case {
+    Case::new(
+        json!({
+            "oneOf": [{ "type": "number", "multipleOf": 5 }, { "type": "number", "multipleOf": 3 }]
+        }),
+        vec![vec![json!(15)]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// `oneOf` of a type and `null` is that type, as a nullable column.
+pub(crate) fn one_of_a_type_or_null() -> Case {
+    Case::new(
+        json!({ "oneOf": [{ "type": "string" }, { "type": "null" }] }),
+        vec![vec![json!("a"), json!(null)]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| a     |",
+                "|       |",
+                "+-------+",
+            ],
+        },
+    )
+}
+
+/// `not` says what a value is not, so the column holds JSON text.
+pub(crate) fn not() -> Case {
+    Case::new(
+        json!({ "not": { "type": "string" } }),
+        vec![vec![json!(42), json!({"key": "value"})]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-----------------+",
+                "| value           |",
+                "+-----------------+",
+                "| 42              |",
+                "| {\"key\":\"value\"} |",
+                "+-----------------+",
+            ],
+        },
+    )
+}
+
+/// A value that matches the schema of `not` is invalid.
+pub(crate) fn not_breaks() -> Case {
+    Case::new(
+        json!({ "not": { "type": "string" } }),
+        vec![vec![json!("I am a string")]],
+        Expected::InvalidRecord,
+    )
+}
