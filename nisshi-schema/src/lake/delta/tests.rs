@@ -1176,22 +1176,10 @@ mod proto {
                         .build()
                 })?;
 
-        // "date" is a legitimate generated column. "evil" is an
-        // attacker-controlled topic-config value (topic config can
-        // currently be set by any connected client) that is
-        // syntactically a valid `CAST(... AS INTEGER)` expression, so
-        // it is not rejected by the schema-building validation, but
-        // its inner expression is not a plain column reference.
-        // Pre-fix, this raw string is spliced verbatim into the SQL
-        // text executed by `write_with_datafusion`'s DataFusion
-        // `ctx.sql()` call, so `1/0` is actually evaluated and the
-        // write fails with a runtime divide-by-zero error, proving
-        // the injected expression executes. Post-fix, the expression
-        // grammar validator requires the CAST's inner expression to
-        // be a plain (optionally dotted) column reference, so the
-        // malicious entry is dropped before it ever reaches SQL
-        // text, and the write proceeds using only the legitimate
-        // "date" column.
+        // Any connected client can set a topic config. "date" is a generated column that casts
+        // a column, so the lake accepts it. "evil" casts `1/0`, which is not a column, so the
+        // lake drops it before it builds any SQL, and writes the batch with "date" alone. If the
+        // lake ran it, the write would fail with a divide-by-zero error.
         let config = DescribeConfigsResult::default()
             .error_code(ErrorCode::None.into())
             .error_message(None)
