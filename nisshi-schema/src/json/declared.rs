@@ -29,7 +29,7 @@ use crate::{ARROW_LIST_FIELD_NAME, Result};
 
 use super::MessageKind;
 
-pub(crate) const MAP_ENTRIES: &str = "entries";
+pub(crate) const MAP_ENTRIES: &str = "key_value";
 const MAP_KEY: &str = "key";
 const MAP_VALUE: &str = "value";
 
