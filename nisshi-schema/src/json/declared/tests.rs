@@ -95,6 +95,35 @@ fn field_ids_number_the_columns_then_the_fields_of_each() -> Result<()> {
 }
 
 #[test]
+fn every_field_of_a_struct_takes_its_id_before_the_fields_nested_in_them() -> Result<()> {
+    let columns = Columns::declared(
+        None,
+        Some(&json!({
+            "type": "object",
+            "properties": {
+                "children": { "type": "array", "items": { "type": "string" } },
+                "name": { "type": "string" }
+            }
+        })),
+        UTC,
+    )?;
+
+    // The metadata takes ids 1 and 3 to 7, and the value 2.
+    let Some(ColumnKind::Struct(value)) = columns.value.as_ref().map(|value| &value.kind) else {
+        panic!("value is not a struct");
+    };
+    let ColumnKind::List(element) = &value[0].kind else {
+        panic!("children is not a list");
+    };
+    assert_eq!(
+        [field_id(&value[0]), field_id(&value[1]), field_id(element)],
+        [Some("8"), Some("9"), Some("10")]
+    );
+
+    Ok(())
+}
+
+#[test]
 fn a_number_is_a_float_whatever_the_values() -> Result<()> {
     assert_eq!(value_kind(json!({ "type": "number" }))?, "number");
     Ok(())

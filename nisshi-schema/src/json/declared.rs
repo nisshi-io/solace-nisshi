@@ -82,8 +82,10 @@ impl Columns {
     /// Returns the columns that the schemas of a record's key and value declare, after the column
     /// of the record's metadata.
     ///
-    /// Field ids count from 1: first the columns themselves, then the nested fields of each column
-    /// in turn, each field before the fields nested in it.
+    /// Field ids count from 1, in the order in which Iceberg numbers the fields of a new table:
+    /// every field of a struct before the fields nested in any of them, and so first the columns
+    /// themselves. Iceberg keeps none of the ids that a batch gives a new table, so a batch whose
+    /// ids follow another order names other fields than the table's.
     ///
     /// A `date-time` column has the given name for the UTC time zone, because each lake accepts
     /// one name only: Delta accepts [`UTC`], and Iceberg's Parquet writer accepts [`ICEBERG_UTC`].
@@ -160,12 +162,12 @@ impl Column {
             }
 
             Shape::Struct(properties) => {
+                // Every field of the struct takes its id before the fields nested in any of them.
+                let field_ids = properties.keys().map(|_| ids.next()).collect::<Vec<_>>();
                 let fields = properties
                     .into_iter()
-                    .map(|(name, shape)| {
-                        let id = ids.next();
-                        Self::new(&name, id, shape, ids)
-                    })
+                    .zip(field_ids)
+                    .map(|((name, shape), id)| Self::new(&name, id, shape, ids))
                     .collect::<Vec<_>>();
                 let data_type = DataType::Struct(
                     fields
