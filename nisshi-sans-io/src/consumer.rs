@@ -555,17 +555,29 @@ impl MemberState {
     }
 }
 
-/// Returns each partition of `assignment`, as its topic and index.
-fn partitions_of(assignment: Option<&MemberAssignment>) -> BTreeSet<(String, i32)> {
+/// Returns each partition of `assignment`, as its topic and its index.
+fn partitions_of(assignment: &MemberAssignment) -> impl Iterator<Item = (&str, i32)> {
     assignment
-        .into_iter()
-        .flat_map(|assignment| &assignment.assignment.assigned_partitions)
+        .assignment
+        .assigned_partitions
+        .iter()
         .flat_map(|topic| {
             topic
                 .partitions
                 .iter()
-                .map(|partition| (topic.topic.clone(), *partition))
+                .map(|partition| (topic.topic.as_str(), *partition))
         })
+}
+
+/// Returns the partitions of `owned` that `assigned` does not hold, each once, with their topic
+/// names borrowed from `owned`.
+fn revoked<'a>(
+    owned: &'a MemberAssignment,
+    assigned: &MemberAssignment,
+) -> BTreeSet<(&'a str, i32)> {
+    let assigned = partitions_of(assigned).collect::<BTreeSet<_>>();
+    partitions_of(owned)
+        .filter(|partition| !assigned.contains(partition))
         .collect()
 }
 
@@ -641,15 +653,14 @@ impl GroupConsumer {
         generation_id: Option<i32>,
         member_assignment: Option<&MemberAssignment>,
     ) -> Result<JoinGroupRequestProtocol, Error> {
+        // The member always sends a version 3 subscription, as Kafka's [`ConsumerProtocol`]
+        // does. An older version drops the owned partitions (0), the generation (1) or the
+        // rack (2), so the next leader would not leave the member its partitions.
+        //
+        // [`ConsumerProtocol`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerProtocol.java#L68-L74
         Bytes::try_from(
             &MemberMetadata::default()
-                .version(
-                    member_assignment
-                        .as_ref()
-                        .map_or(ConsumerProtocolSubscription::V3, |member_assignment| {
-                            member_assignment.version
-                        }),
-                )
+                .version(ConsumerProtocolSubscription::V3)
                 .subscription(
                     ConsumerProtocolSubscription::default()
                         .topics(self.topics.clone())
@@ -973,12 +984,28 @@ impl GroupConsumer {
                 // once too, as in Kafka, so a hostile member can keep a cooperative group
                 // rebalancing. Any member can already do that by rejoining, and Kafka's consumer
                 // has the same trade-off.
-                let revoked = partitions_of(joined.owned.as_ref())
-                    .difference(&partitions_of(Some(&ma)))
-                    .cloned()
-                    .collect::<BTreeSet<_>>();
-                if joined.assignor.is_some_and(Assignor::is_cooperative) && !revoked.is_empty() {
+                //
+                // An eager member gives up its partitions before it joins, so only a cooperative
+                // member that owned partitions has any to compare.
+                let revoked = match (joined.assignor, joined.owned.as_ref()) {
+                    (Some(assignor), Some(owned)) if assignor.is_cooperative() => {
+                        revoked(owned, &ma)
+                    }
+                    _ => BTreeSet::new(),
+                };
+                if !revoked.is_empty() {
+                    // The info line logs only the number of revoked partitions, because a group
+                    // with many partitions makes one info line too long to read or to ship. The
+                    // debug line lists them.
                     info!(
+                        group_id = self.group_id,
+                        member_id,
+                        generation_id,
+                        revoked_count = revoked.len(),
+                        "need to revoke partitions as indicated by the current assignment and \
+                         re-join"
+                    );
+                    debug!(
                         group_id = self.group_id,
                         member_id,
                         generation_id,
@@ -1160,5 +1187,45 @@ impl GroupConsumer {
             //
             (state, input) => todo!("state: {state:?}, input: {input:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assignment(partitions: impl IntoIterator<Item = (&'static str, i32)>) -> MemberAssignment {
+        MemberAssignment::default().assignment(
+            ConsumerProtocolAssignment::default().assigned_partitions(
+                partitions
+                    .into_iter()
+                    .map(|(topic, partition)| TopicPartition {
+                        topic: topic.into(),
+                        partitions: vec![partition],
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        )
+    }
+
+    /// The owned assignment holds partitions 0-999 of one topic, and the new one holds partition
+    /// 7. Each of the 999 revoked entries borrows the owned assignment's topic name, so no entry
+    /// copies it. `revoked`'s signature already requires the borrow; the test keeps it from
+    /// changing to an owned name unnoticed.
+    #[test]
+    fn revoked_partitions_borrow_the_owned_topic_names() {
+        let owned = MemberAssignment::default().assignment(
+            ConsumerProtocolAssignment::default().assigned_partitions([TopicPartition {
+                topic: "a-long-topic-name".into(),
+                partitions: (0..1_000).collect(),
+            }]),
+        );
+        let name = owned.assignment.assigned_partitions[0].topic.as_ptr();
+
+        let revoked = revoked(&owned, &assignment([("a-long-topic-name", 7)]));
+
+        assert_eq!(999, revoked.len());
+        assert!(!revoked.contains(&("a-long-topic-name", 7)));
+        assert!(revoked.iter().all(|(topic, _)| topic.as_ptr() == name));
     }
 }

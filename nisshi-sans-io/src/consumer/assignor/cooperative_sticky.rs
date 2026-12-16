@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     Topition,
-    sticky_assignment::{DEFAULT_GENERATION, StickyAssignment, StickyGroup, StickyMember},
+    sticky_assignment::{DEFAULT_GENERATION, StickyAssignment, StickyGroup},
 };
 
 /// Kafka's `cooperative-sticky` assignor: the sticky assignment, without each partition that
@@ -34,7 +34,8 @@ use super::{
 /// in this rebalance, and its owner revokes it. Its owner then rejoins, and the next rebalance
 /// assigns the partition.
 ///
-/// This is Kafka's [`CooperativeStickyAssignor`].
+/// This is Kafka's [`CooperativeStickyAssignor`], except that it withholds a partition from
+/// every member but its only latest claimant (see `latest_claimants`).
 ///
 /// [`CooperativeStickyAssignor`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java
 #[derive(Clone, Default, Eq, Hash, Debug, Ord, PartialEq, PartialOrd)]
@@ -69,17 +70,19 @@ impl ConsumerAssignor for CooperativeStickyAssignor {
             (owned, generation)
         })?;
 
-        let StickyAssignment {
-            mut assignment,
-            transferring,
-        } = StickyAssignment::build(&group)?;
+        let StickyAssignment { mut assignment } = StickyAssignment::build(&group)?;
 
-        let transferring =
-            transferring.unwrap_or_else(|| partitions_changing_owner(&group.members, &assignment));
-
+        let claimants = latest_claimants(&group);
         let mut withheld = BTreeMap::<String, BTreeSet<Topition>>::new();
-        for (partition, member_id) in transferring {
-            _ = withheld.entry(member_id).or_default().insert(partition);
+        for (member_id, partitions) in &assignment {
+            for partition in partitions {
+                if !may_take_at_once(claimants.get(partition), member_id) {
+                    _ = withheld
+                        .entry(member_id.clone())
+                        .or_default()
+                        .insert(partition.clone());
+                }
+            }
         }
 
         for (new_owner, partitions) in withheld {
@@ -99,41 +102,59 @@ impl ConsumerAssignor for CooperativeStickyAssignor {
     }
 }
 
-/// Returns each partition that `assignment` gives to a member that did not own it, while
-/// another member owned it, with the member that it goes to.
+/// Returns whether `member_id` may take a partition at once: when no member claims it, or when
+/// `member_id` is its only latest claimant. Otherwise the partition waits until each claimant
+/// has given it up.
+fn may_take_at_once(claimants: Option<&BTreeSet<&str>>, member_id: &str) -> bool {
+    claimants.is_none_or(|claimants| claimants.len() == 1 && claimants.contains(member_id))
+}
+
+/// Returns the latest claimants of each claimed partition: the members that claim it in the
+/// highest generation that any member claims it in, by the generation of each member's own
+/// claim.
 ///
-/// This is Kafka's [`computePartitionsTransferringOwnership`].
+/// The sticky assignment resolves conflicting claims as Kafka does
+/// (`OwnedPartitions::new`), comparing one member's generation with the other member's
+/// subscription generation, to decide who keeps a partition. That choice only shapes the
+/// assignment. Whether a partition may move at once depends on who still holds it, and each
+/// member's own claim says that, so this reads the claims again.
+///
+/// Kafka withholds a partition from every claimant of a tie in the assignment for equal
+/// subscriptions. In the general assignment its [`computePartitionsTransferringOwnership`]
+/// counts any member's claim, also one in an earlier generation than another member's, so a
+/// former owner can get a partition before its current owner gives it up, and a claimant of a
+/// tie gets the partition at once. Both of Kafka's assignments withhold it from a member that
+/// never claimed it.
+///
+/// franz-go ([`AdjustCooperative`]) ignores a claim in an earlier generation, as this assignor
+/// does, but lets a claimant of a tie keep a partition that the plan gives it. This assignor
+/// withholds a tie from every claimant in both assignments: the claimants' positions may
+/// disagree, and once both have given the partition up, its next owner starts from the
+/// committed offset rather than from one claimant's position.
 ///
 /// [`computePartitionsTransferringOwnership`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java#L131-L155
-fn partitions_changing_owner(
-    members: &BTreeMap<String, StickyMember>,
-    assignment: &BTreeMap<String, Vec<Topition>>,
-) -> BTreeMap<Topition, String> {
-    let mut added = BTreeMap::new();
-    let mut revoked = BTreeSet::new();
+/// [`AdjustCooperative`]: https://github.com/twmb/franz-go/blob/v1.22.2/pkg/kgo/group_balancer.go#L1195-L1242
+fn latest_claimants(group: &StickyGroup) -> BTreeMap<&Topition, BTreeSet<&str>> {
+    let mut claimants = BTreeMap::<&Topition, (i32, BTreeSet<&str>)>::new();
 
-    for (member_id, assigned) in assignment {
-        let owned = members
-            .get(member_id)
-            .map(|member| member.owned.iter().collect::<BTreeSet<_>>())
-            .unwrap_or_default();
-        let assigned_set = assigned.iter().collect::<BTreeSet<_>>();
-
-        for partition in assigned
-            .iter()
-            .filter(|partition| !owned.contains(partition))
-        {
-            _ = added.insert(partition.clone(), member_id.clone());
+    for (member_id, member) in &group.members {
+        let generation = member.generation.unwrap_or(DEFAULT_GENERATION);
+        for partition in &member.owned {
+            let (latest, members) = claimants
+                .entry(partition)
+                .or_insert_with(|| (generation, BTreeSet::new()));
+            if generation > *latest {
+                *latest = generation;
+                members.clear();
+            }
+            if generation == *latest {
+                _ = members.insert(member_id.as_str());
+            }
         }
-
-        revoked.extend(
-            owned
-                .into_iter()
-                .filter(|partition| !assigned_set.contains(partition))
-                .cloned(),
-        );
     }
 
-    added.retain(|partition, _| revoked.contains(partition));
-    added
+    claimants
+        .into_iter()
+        .map(|(partition, (_, members))| (partition, members))
+        .collect()
 }

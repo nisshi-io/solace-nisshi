@@ -1219,16 +1219,18 @@ fn assigned_partitions(body: Body) -> Result<BTreeMap<String, Vec<i32>>, Error> 
 
 /// Returns the SyncGroup response that gives the consumer `partitions` of [`TOPIC`].
 fn sync_with(partitions: &[i32]) -> Result<Body, Error> {
-    let assignment = Bytes::try_from(
-        &MemberAssignment::default()
-            .version(ConsumerProtocolSubscription::V3)
-            .assignment(ConsumerProtocolAssignment::default().assigned_partitions([
-                TopicPartition {
-                    topic: TOPIC.into(),
-                    partitions: partitions.to_vec(),
-                },
-            ])),
-    )?;
+    sync_with_version(ConsumerProtocolSubscription::V3, partitions)
+}
+
+/// Returns the SyncGroup response that gives the consumer `partitions` of [`TOPIC`] in an
+/// assignment of `version`.
+fn sync_with_version(version: i16, partitions: &[i32]) -> Result<Body, Error> {
+    let assignment = Bytes::try_from(&MemberAssignment::default().version(version).assignment(
+        ConsumerProtocolAssignment::default().assigned_partitions([TopicPartition {
+            topic: TOPIC.into(),
+            partitions: partitions.to_vec(),
+        }]),
+    ))?;
     Ok(Body::SyncGroupResponse(
         SyncGroupResponse::default()
             .error_code(i16::from(ErrorCode::None))
@@ -1458,6 +1460,93 @@ fn a_failed_sync_rejoins_with_the_owned_partitions() -> Result<(), Error> {
             }]),
             metadata.subscription.owned_partitions,
             "leader: {leader_id}"
+        );
+    }
+
+    Ok(())
+}
+
+/// A member assigned partition 1 in generation 2, by an assignment of version 0, 1 or 2,
+/// rejoins with a version 3 subscription that claims partition 1. After a heartbeat it claims
+/// it in generation 2, and after the SyncGroup of generation 3 fails, in generation 3.
+#[test]
+fn rejoin_after_an_older_assignment_carries_ownership() -> Result<(), Error> {
+    let _guard = init_tracing()?;
+
+    for version in [0, 1, 2] {
+        let mut consumer = GroupConsumer::builder(GROUP_ID)
+            .topics([TOPIC])
+            .metadata(make_metadata(&[(TOPIC, 2)]))
+            .build();
+        let Body::JoinGroupRequest(join) = consumer.next_action(None)? else {
+            panic!("expected a JoinGroup request");
+        };
+        _ = consumer.next_action(Some(join_response(
+            Assignor::COOPERATIVE_STICKY,
+            2,
+            OTHER_MEMBER_ID,
+            &join,
+        )?))?;
+        assert_matches!(
+            consumer.next_action(Some(sync_with_version(version, &[1])?))?,
+            Body::HeartbeatRequest(_)
+        );
+
+        let Body::JoinGroupRequest(rejoin) =
+            consumer.next_action(Some(Body::HeartbeatResponse(
+                HeartbeatResponse::default().error_code(i16::from(ErrorCode::RebalanceInProgress)),
+            )))?
+        else {
+            panic!("expected a JoinGroup request, version: {version}");
+        };
+        let owned = Some(vec![TopicPartition {
+            topic: TOPIC.into(),
+            partitions: vec![1],
+        }]);
+        let metadata = MemberMetadata::try_from(cooperative_metadata(&rejoin))?;
+        assert_eq!(
+            ConsumerProtocolSubscription::V3,
+            metadata.version,
+            "version: {version}"
+        );
+        assert_eq!(
+            Some(2),
+            metadata.subscription.generation_id,
+            "version: {version}"
+        );
+        assert_eq!(
+            owned, metadata.subscription.owned_partitions,
+            "version: {version}"
+        );
+
+        _ = consumer.next_action(Some(join_response(
+            Assignor::COOPERATIVE_STICKY,
+            3,
+            OTHER_MEMBER_ID,
+            &rejoin,
+        )?))?;
+        let Body::JoinGroupRequest(again) = consumer.next_action(Some(Body::SyncGroupResponse(
+            SyncGroupResponse::default()
+                .error_code(i16::from(ErrorCode::RebalanceInProgress))
+                .assignment(Bytes::new()),
+        )))?
+        else {
+            panic!("expected a JoinGroup request, version: {version}");
+        };
+        let metadata = MemberMetadata::try_from(cooperative_metadata(&again))?;
+        assert_eq!(
+            ConsumerProtocolSubscription::V3,
+            metadata.version,
+            "version: {version}"
+        );
+        assert_eq!(
+            Some(3),
+            metadata.subscription.generation_id,
+            "version: {version}"
+        );
+        assert_eq!(
+            owned, metadata.subscription.owned_partitions,
+            "version: {version}"
         );
     }
 

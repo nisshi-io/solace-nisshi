@@ -166,13 +166,6 @@ fn existing_partitions(
 pub(super) struct StickyAssignment {
     /// The partitions of each member.
     pub(super) assignment: BTreeMap<String, Vec<Topition>>,
-
-    /// Each partition that the assignment moves away from a member that owns it, with the
-    /// member that it moves to.
-    ///
-    /// The assignment for a group with equal subscriptions records these moves as it makes
-    /// them. The general assignment does not, and leaves this `None`.
-    pub(super) transferring: Option<BTreeMap<Topition, String>>,
 }
 
 impl StickyAssignment {
@@ -413,9 +406,6 @@ struct ConstrainedAssignment<'a> {
     partitions_per_topic: &'a BTreeMap<String, i32>,
     claims: OwnedPartitions<'a>,
 
-    /// Each owned partition that its owner does not keep, with that owner.
-    maybe_revoked: BTreeMap<Topition, &'a str>,
-
     /// The members that have fewer than `min_quota` partitions.
     under_min_quota: Vec<&'a str>,
 
@@ -433,7 +423,6 @@ struct ConstrainedAssignment<'a> {
 
     assignment: BTreeMap<&'a str, Vec<Topition>>,
     assigned: BTreeSet<Topition>,
-    transferring: BTreeMap<Topition, &'a str>,
 }
 
 impl<'a> ConstrainedAssignment<'a> {
@@ -452,7 +441,6 @@ impl<'a> ConstrainedAssignment<'a> {
                 .map(|member_id| (*member_id, Vec::new()))
                 .collect(),
             claims,
-            maybe_revoked: BTreeMap::new(),
             under_min_quota: Vec::new(),
             exactly_min_quota: Vec::new(),
             min_quota: total / members,
@@ -460,7 +448,6 @@ impl<'a> ConstrainedAssignment<'a> {
             expected_over_min_quota: total % members,
             current_over_min_quota: 0,
             assigned: BTreeSet::new(),
-            transferring: BTreeMap::new(),
         }
     }
 
@@ -483,12 +470,6 @@ impl<'a> ConstrainedAssignment<'a> {
 
         Ok(StickyAssignment {
             assignment: owned_assignment(self.assignment),
-            transferring: Some(
-                self.transferring
-                    .into_iter()
-                    .map(|(partition, member_id)| (partition, member_id.to_owned()))
-                    .collect(),
-            ),
         })
     }
 
@@ -523,10 +504,6 @@ impl<'a> ConstrainedAssignment<'a> {
                 }
                 self.min_quota
             };
-
-            for partition in &owned[keep..] {
-                _ = self.maybe_revoked.insert(partition.clone(), member_id);
-            }
 
             self.assigned.extend(owned[..keep].iter().cloned());
             if let Some(assignment) = self.assignment.get_mut(member_id) {
@@ -584,16 +561,6 @@ impl<'a> ConstrainedAssignment<'a> {
     }
 
     fn assign_new_partition(&mut self, partition: &Topition, member_id: &'a str) -> usize {
-        let moves = self
-            .maybe_revoked
-            .get(partition)
-            .is_some_and(|owner| *owner != member_id)
-            || self.claims.claimed_by_many.contains(partition);
-
-        if moves {
-            _ = self.transferring.insert(partition.clone(), member_id);
-        }
-
         self.assignment
             .get_mut(member_id)
             .map(|assignment| {
@@ -780,7 +747,6 @@ impl<'a> GeneralAssignment<'a> {
 
         Ok(StickyAssignment {
             assignment: owned_assignment(self.current),
-            transferring: None,
         })
     }
 
@@ -862,7 +828,7 @@ impl<'a> GeneralAssignment<'a> {
     /// This is Kafka's [`isBalanced`], which visits each partition of each member's topics. This
     /// one compares members instead, from `topic_counts`: it answers the same, and its cost does
     /// not grow with the number of partitions, which matters because the reassignment checks
-    /// the balance before it moves each partition.
+    /// the balance again after it moves each partition.
     ///
     /// [`isBalanced`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractStickyAssignor.java#L1170-L1220
     fn is_balanced(&self) -> bool {
@@ -1087,8 +1053,16 @@ impl<'a> GeneralAssignment<'a> {
         loop {
             let mut modified = false;
 
+            // Kafka checks the balance before each partition. In a balanced group no member has
+            // two partitions fewer than the owner of a partition of one of its topics, so
+            // neither move below applies, and the check only saves time. Only a move changes
+            // the balance, so this loop checks it once per pass and again after each move,
+            // instead of before each partition of a balanced topic while another topic is
+            // unbalanced. `benches/assignor_bench.rs` measures this.
+            let mut balanced = self.is_balanced();
+
             for partition in partitions {
-                if self.is_balanced() {
+                if balanced {
                     break;
                 }
 
@@ -1109,39 +1083,46 @@ impl<'a> GeneralAssignment<'a> {
                 // previous owner: it throws a NullPointerException when that owner keeps a
                 // fixed assignment, and gives a member a partition of a topic that it no longer
                 // subscribes to, which makes that member rejoin.
-                if let Some(previous_owner) = previous.get(partition).filter(|previous_owner| {
-                    self.subscribes(previous_owner.member_id, &partition.topic)
-                        && self.current.contains_key(previous_owner.member_id)
-                }) && self.size_of(owner) > self.size_of(previous_owner.member_id) + 1
-                {
-                    self.reassign_partition_to(partition, previous_owner.member_id);
-                    reassigned = true;
-                    modified = true;
-                    continue;
-                }
+                let moved =
+                    if let Some(previous_owner) = previous.get(partition).filter(|previous_owner| {
+                        self.subscribes(previous_owner.member_id, &partition.topic)
+                            && self.current.contains_key(previous_owner.member_id)
+                    }) && self.size_of(owner) > self.size_of(previous_owner.member_id) + 1
+                    {
+                        self.reassign_partition_to(partition, previous_owner.member_id);
+                        true
+                    } else if self.has_smaller_consumer(partition, owner) {
+                        self.reassign_partition(partition);
+                        true
+                    } else {
+                        false
+                    };
 
-                let owner_size = self.size_of(owner);
-                let has_smaller_consumer = self
-                    .topic_consumers
-                    .get(partition.topic.as_str())
-                    .into_iter()
-                    .flatten()
-                    .filter(|other| self.current.contains_key(*other))
-                    .any(|other| owner_size > self.size_of(other) + 1);
-
-                if has_smaller_consumer {
-                    self.reassign_partition(partition);
-                    reassigned = true;
+                if moved {
                     modified = true;
+                    balanced = self.is_balanced();
                 }
             }
 
+            reassigned |= modified;
             if !modified {
                 break;
             }
         }
 
         reassigned
+    }
+
+    /// Returns whether another member that takes part in the reassignment and subscribes to
+    /// the topic of `partition` has at least two partitions fewer than `owner`.
+    fn has_smaller_consumer(&self, partition: &Topition, owner: &str) -> bool {
+        let owner_size = self.size_of(owner);
+        self.topic_consumers
+            .get(partition.topic.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|other| self.current.contains_key(*other))
+            .any(|other| owner_size > self.size_of(other) + 1)
     }
 
     /// Moves the partition to the member with the fewest partitions that subscribes to its
