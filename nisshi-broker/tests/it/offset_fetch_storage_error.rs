@@ -50,6 +50,7 @@ use nisshi_storage::{
     ReadEnd, ScramCredential, Storage, TopicId, Topition, TxnAddPartitionsRequest,
     TxnAddPartitionsResponse, TxnOffsetCommitRequest, UpdateError, Version,
 };
+use tokio::sync::{mpsc, oneshot};
 use tracing::instrument;
 use url::Url;
 use uuid::Uuid;
@@ -67,15 +68,17 @@ const HEALTHY: &str = "healthy";
 /// `UNKNOWN_SERVER_ERROR` for [`CORRUPT`], fails [`UNPARSABLE`] with an error
 /// that a retry can't clear, and returns
 /// [`OFFSET`] for every partition of any other group.
-#[derive(Clone, Debug, Default, Hash)]
+#[derive(Clone, Debug, Default)]
 struct FailingOffsets {
     failing: BTreeSet<String>,
+    delayed_reads: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
 }
 
 impl FailingOffsets {
     fn new(failing: &[&str]) -> Self {
         Self {
             failing: failing.iter().map(|group| (*group).to_owned()).collect(),
+            delayed_reads: None,
         }
     }
 
@@ -328,6 +331,42 @@ async fn permanent_storage_error_is_unknown_server_error() -> Result<()> {
 }
 
 #[tokio::test]
+async fn group_reads_overlap_with_a_limit_and_keep_request_order() -> Result<()> {
+    let _guard = init_tracing()?;
+    let (delayed_reads, mut reads) = mpsc::unbounded_channel();
+    let controller = Controller::with_storage(FailingOffsets {
+        delayed_reads: Some(delayed_reads),
+        ..FailingOffsets::new(&[FAILING])
+    })?;
+    let groups = [FAILING, "b", "c", "d", "e"].map(request_group);
+
+    // Storage holds each read until we drop its sender.
+    let mut fetch = controller.offset_fetch(None, None, Some(&groups), Some(true));
+    assert!(futures::poll!(&mut fetch).is_pending());
+    assert_eq!(4, reads.len());
+
+    // Let later groups finish before the first one reports its error.
+    let first_read = reads.try_recv().expect("the first read");
+    drop(reads);
+    assert!(futures::poll!(&mut fetch).is_pending());
+    drop(first_read);
+
+    let response = OffsetFetchResponse::try_from(fetch.await?)?;
+    let responses = response.groups.expect("group responses");
+    assert_eq!(groups.len(), responses.len());
+    for (request, response) in groups.iter().zip(responses) {
+        assert_eq!(request.group_id, response.group_id);
+        let expected = if request.group_id == FAILING {
+            ErrorCode::CoordinatorNotAvailable
+        } else {
+            ErrorCode::None
+        };
+        assert_eq!(i16::from(expected), response.error_code);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn each_group_reports_its_own_error() -> Result<()> {
     let _guard = init_tracing()?;
 
@@ -477,6 +516,12 @@ impl Storage for FailingOffsets {
         topics: &[Topition],
         _require_stable: Option<bool>,
     ) -> nisshi_storage::Result<BTreeMap<Topition, CommittedOffset>> {
+        if let Some(delayed_reads) = &self.delayed_reads {
+            let (release, released) = oneshot::channel();
+            if delayed_reads.send(release).is_ok() {
+                _ = released.await;
+            }
+        }
         self.offsets(group_id.unwrap_or_default(), topics)
     }
 

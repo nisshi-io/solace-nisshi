@@ -3737,18 +3737,25 @@ impl Storage for Delegate {
 
         debug!(cluster = self.cluster, ?group_id, ?topics, ?require_stable);
 
-        let c = self.connection().await?;
+        // Resolving a name with a slash checks out a connection. If each group
+        // already holds one for its offsets, the groups can exhaust the pool
+        // and wait for each other.
+        let mut base_topics = Vec::with_capacity(topics.len());
+        for topic in topics {
+            base_topics.push(self.base_topic(topic.topic()).await?);
+        }
 
+        let c = self.connection().await?;
         let mut offsets = BTreeMap::new();
 
-        for topic in topics {
+        for (topic, base_topic) in topics.iter().zip(base_topics) {
             let mut rows = c
                 .query_rows(
                     sql::consumer_offset_select::QUERY,
                     (
                         self.cluster.as_str(),
                         group_id,
-                        self.base_topic(topic.topic()).await?,
+                        base_topic,
                         topic.partition(),
                     ),
                 )
@@ -5608,6 +5615,7 @@ mod tests {
     use nisshi_storage::fetched::FetchUntilLimit as _;
 
     mod offset_commit_in_generation;
+    mod offset_fetch;
 
     fn init_tracing() -> Result<DefaultGuard> {
         use std::{fs::File, sync::Arc, thread};

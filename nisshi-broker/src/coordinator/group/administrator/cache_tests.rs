@@ -298,7 +298,7 @@ async fn stored_group_wakes_a_waiting_subscription() -> Result<()> {
     tokio::pin!(changed);
     _ = changed.as_mut().enable();
 
-    let group = Wrapper::Forming(Inner::new(controller.storage.clone()));
+    let group = Wrapper::Forming(Inner::new());
     assert!(
         controller
             .store_group("group", &group, None, "test")
