@@ -4712,21 +4712,23 @@ impl Storage for Postgres {
     ) -> Result<BTreeMap<Topition, CommittedOffset>> {
         debug!(cluster = self.cluster, ?group_id, ?topics, ?require_stable);
 
-        let c = self.connection().await?;
+        // Resolving a name with a slash checks out a connection. If each group
+        // already holds one for its offsets, the groups can exhaust the pool
+        // and wait for each other.
+        let mut base_topics = Vec::with_capacity(topics.len());
+        for topic in topics {
+            base_topics.push(self.base_topic(topic.topic()).await?);
+        }
 
+        let c = self.connection().await?;
         let mut offsets = BTreeMap::new();
 
-        for topic in topics {
+        for (topic, base_topic) in topics.iter().zip(base_topics) {
             let committed = self
                 .prepare_query_optional_row(
                     &c,
                     sql::consumer_offset_select::QUERY,
-                    &[
-                        &self.cluster,
-                        &group_id,
-                        &self.base_topic(topic.topic()).await?,
-                        &topic.partition(),
-                    ],
+                    &[&self.cluster, &group_id, &base_topic, &topic.partition()],
                 )
                 .await
                 .map(|row| {
@@ -14199,6 +14201,44 @@ pub(crate) mod tests {
             .await?;
 
         Ok(Topition::new(format!("{}/key-a", topition.topic()), 0))
+    }
+
+    #[tokio::test]
+    async fn concurrent_offset_fetches_use_one_connection_per_group() -> Result<()> {
+        let Some((storage, base)) = storage_with_empty_topic().await? else {
+            return Ok(());
+        };
+        let keyed = keyed_view(&storage, &base).await?;
+        for (group, offset) in [("group-a", 17), ("group-b", 23)] {
+            let commit = OffsetCommitRequest::default().offset(offset);
+            assert_eq!(
+                vec![(base.clone(), ErrorCode::None)],
+                storage
+                    .offset_commit(group, None, &[(base.clone(), commit)])
+                    .await?
+            );
+        }
+
+        let storage = Postgres::builder(&format!("{}?pool_max_size=2", *CONNECTION))?
+            .cluster(storage.cluster.clone())
+            .node(storage.node)
+            .build();
+        // If a group waits for a new connection to open, the other group can
+        // finish both reads before the pool fills.
+        drop((storage.connection().await?, storage.connection().await?));
+        assert_eq!(2, storage.pool.status().available);
+
+        let topics = [Topition::new("ordinary", 0), keyed];
+        let (group_a, group_b) = tokio::try_join!(
+            storage.offset_fetch(Some("group-a"), &topics, Some(false)),
+            storage.offset_fetch(Some("group-b"), &topics, Some(false)),
+        )?;
+
+        for (offsets, offset) in [(group_a, 17), (group_b, 23)] {
+            assert_eq!(CommittedOffset::uncommitted(), offsets[&topics[0]]);
+            assert_eq!(offset, offsets[&topics[1]].offset);
+        }
+        Ok(())
     }
 
     /// A topic and its keyed view each hold 3 records with a 200-byte value. Under a hard limit of
