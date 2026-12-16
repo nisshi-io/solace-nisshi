@@ -38,6 +38,11 @@ pub enum MemberError {
          has left"
     )]
     Leaving,
+    /// `close` has been called: the member has closed, or closes once the application completes
+    /// the revocation of its close. The member refuses every subscription then, as Kafka
+    /// refuses every call after `close`.
+    #[error("the member is closed or closing")]
+    Closed,
     #[error("not authorized to access topics {0:?}")]
     TopicAuthorization(std::collections::BTreeSet<String>),
     #[error("invalid topics {0:?}")]

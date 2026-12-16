@@ -48,6 +48,7 @@ use crate::{
     join_group_response::JoinGroupResponseMember,
     leave_group_request::MemberIdentity,
     metadata_request::MetadataRequestTopic,
+    metadata_response::MetadataResponseTopic,
     sync_group_request::SyncGroupRequestAssignment,
 };
 
@@ -144,6 +145,9 @@ pub struct ClassicGroupMember {
     /// sends back in its user data, as Kafka calls `onAssignment` only on the chosen assignor.
     last_assignment: BTreeMap<Assignor, LastAssignment>,
     metadata_snapshot: MetadataSnapshot,
+    /// The id of the Metadata request whose response last set each topic of
+    /// `metadata_snapshot`.
+    metadata_set_by: BTreeMap<String, RequestId>,
     /// The metadata of the last assignment that this member computed as leader.
     assignment_snapshot: Option<MetadataSnapshot>,
     metadata_not_before: Option<Instant>,
@@ -161,6 +165,8 @@ pub struct ClassicGroupMember {
     awaiting_poll: bool,
     /// The revocation or loss of partitions that the application has not acknowledged yet.
     pending_revocation: Option<PendingRevocation>,
+    /// The partitions of each revocation and loss that the application has not acknowledged.
+    unacknowledged: BTreeSet<Partition>,
     /// The error of the last heartbeat that failed, until a heartbeat succeeds.
     last_heartbeat_error: Option<String>,
     closed: bool,
@@ -169,11 +175,19 @@ pub struct ClassicGroupMember {
 /// Events that gave up partitions, which the application has not acknowledged with
 /// [`ClassicGroupMember::revocation_complete`], and the step that waits for it.
 ///
-/// Kafka runs its rebalance listener inside `poll`, and commits offsets before it revokes, so
-/// it sends no JoinGroup or LeaveGroup request until both end. The member waits at most until
-/// `deadline`, as Kafka's [`joinPrepareTimer`] and close timeout bound that wait.
+/// Kafka runs its rebalance listener inside `poll`, to its end, before it sends the next
+/// JoinGroup request, and before the LeaveGroup request of `close`. Its [`joinPrepareTimer`]
+/// bounds only the offset commit before a join, and its [close] timeout only the commit and
+/// LeaveGroup requests, not the listener.
+///
+/// The member waits for the application at most until `deadline`, and then goes on without it
+/// and raises [`MemberEvent::RevocationTimedOut`]. It cannot tell a slow application from one
+/// that never acknowledges, and the coordinator removes a member that does not join within the
+/// rebalance timeout in any case. Another member may then own the partitions while the
+/// application still handles them.
 ///
 /// [`joinPrepareTimer`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L713-L763
+/// [close]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L976-L989
 #[derive(Clone, Copy, Debug)]
 struct PendingRevocation {
     deadline: Instant,
@@ -226,7 +240,8 @@ struct LeaderElection {
 #[derive(Clone, Debug)]
 struct InFlight {
     purpose: Purpose,
-    deadline: Instant,
+    /// When the request times out, from [`request::expiry`].
+    expires_at: Instant,
 }
 
 /// What a request is for, with the generation that a coordinator request carried, which the
@@ -368,6 +383,7 @@ impl ClassicGroupMember {
             assignment: BTreeSet::new(),
             last_assignment: BTreeMap::new(),
             metadata_snapshot: MetadataSnapshot::new(),
+            metadata_set_by: BTreeMap::new(),
             assignment_snapshot: None,
             metadata_not_before: None,
             coordinator: None,
@@ -381,6 +397,7 @@ impl ClassicGroupMember {
             events: VecDeque::new(),
             awaiting_poll: false,
             pending_revocation: None,
+            unacknowledged: BTreeSet::new(),
             last_heartbeat_error: None,
             closed: false,
         })
@@ -393,11 +410,15 @@ impl ClassicGroupMember {
     /// [`MemberError::BlankTopic`], and keeps the subscription, when a topic is empty or only
     /// whitespace, as Kafka refuses it.
     ///
-    /// Kafka's `unsubscribe` and `close` return only after their rebalance listener, so the
-    /// next `subscribe` comes after the member left. A member that still waits for
-    /// [`ClassicGroupMember::revocation_complete`] before it leaves returns
-    /// [`MemberError::Leaving`], and changes nothing: the caller, which owns the subscription,
-    /// subscribes again once the member has left.
+    /// A member that has closed, or that closes once the application completes the revocation
+    /// of its close, returns [`MemberError::Closed`] and changes nothing, also for an empty
+    /// subscription, as Kafka refuses every call after `close`.
+    ///
+    /// Kafka's `unsubscribe` returns only after its rebalance listener, so the next `subscribe`
+    /// comes after the member left. A member whose unsubscribe still waits for
+    /// [`ClassicGroupMember::revocation_complete`] returns [`MemberError::Leaving`], and changes
+    /// nothing: the caller, which owns the subscription, subscribes again once the member has
+    /// left.
     ///
     /// [`subscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L454-L467
     pub fn subscribe(
@@ -405,8 +426,13 @@ impl ClassicGroupMember {
         topics: impl IntoIterator<Item = String>,
         now: Instant,
     ) -> Result<(), Error> {
-        let topics = topics.into_iter().collect::<BTreeSet<_>>();
+        // Kafka refuses every call after `close`, before it reads the topics, so a closed
+        // member neither unsubscribes nor leaves through an empty list.
+        if self.is_closing() {
+            return Err(MemberError::Closed.into());
+        }
 
+        let topics = topics.into_iter().collect::<BTreeSet<_>>();
         if topics.iter().any(|topic| topic.trim().is_empty()) {
             return Err(MemberError::BlankTopic.into());
         }
@@ -416,7 +442,7 @@ impl ClassicGroupMember {
             return Ok(());
         }
 
-        if self.is_leaving() || self.closed {
+        if self.is_leaving() {
             return Err(MemberError::Leaving.into());
         }
 
@@ -428,11 +454,13 @@ impl ClassicGroupMember {
     ///
     /// When the member gives up partitions, it waits for
     /// [`ClassicGroupMember::revocation_complete`] before it leaves, as
-    /// [`ClassicGroupMember::close`] does, and keeps its subscription until then.
+    /// [`ClassicGroupMember::close`] does, and keeps its subscription until then. A member that
+    /// already leaves, or that has closed or closes, changes nothing.
     ///
     /// [`unsubscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L543-L556
     pub fn unsubscribe(&mut self, now: Instant) {
-        if self.is_leaving() {
+        // A closed member, or one that closes once its revocation ends, changes nothing.
+        if self.is_leaving() || self.is_closing() {
             return;
         }
 
@@ -495,11 +523,20 @@ impl ClassicGroupMember {
 
         if !self.config.leave_group_on_close {
             match self.pending_revocation.as_mut() {
-                Some(pending) if pending.then == AfterRevocation::Unsubscribe => {
+                // A close, also a second one, keeps an unsubscribe that waits for its
+                // revocation, so that the member still leaves once the application calls
+                // `revocation_complete`.
+                Some(pending)
+                    if matches!(
+                        pending.then,
+                        AfterRevocation::Unsubscribe | AfterRevocation::UnsubscribeThenClose
+                    ) =>
+                {
                     pending.then = AfterRevocation::UnsubscribeThenClose;
                 }
                 _ => {
                     self.pending_revocation = None;
+                    self.unacknowledged.clear();
                     self.finish_close();
                 }
             }
@@ -520,6 +557,7 @@ impl ClassicGroupMember {
     /// [`ClassicGroupMember::close`] or [`ClassicGroupMember::unsubscribe`], only after this
     /// call or after the wait times out.
     pub fn revocation_complete(&mut self) {
+        self.unacknowledged.clear();
         match self.pending_revocation.take().map(|pending| pending.then) {
             Some(AfterRevocation::Close) => self.finish_close(),
             Some(AfterRevocation::Unsubscribe) => self.finish_unsubscribe(),
@@ -531,16 +569,24 @@ impl ClassicGroupMember {
         }
     }
 
-    /// Updates the metadata that the member compares with the metadata of its last assignment.
+    /// Updates the metadata that the member compares with the metadata of its last assignment,
+    /// from the response to the Metadata request `id`.
     ///
     /// A leader notices a change of a topic's partitions only through this method, so the
-    /// driver passes every Metadata response that it receives, and asks for at least
-    /// [`ClassicGroupMember::metadata_topics`]. A topic that `metadata` does not name keeps its
-    /// partitions, and a topic with an error has none. A leader rejoins when the partitions of a
-    /// topic change, as Kafka's [leader] does.
+    /// driver passes the response to each Metadata request that it sends itself, and asks for
+    /// at least [`ClassicGroupMember::metadata_topics`]. It takes the id of such a request from
+    /// [`ClassicGroupMember::new_request_id`]. The member reads the responses to its own
+    /// requests through [`ClassicGroupMember::on_response`]. A leader rejoins when the
+    /// partitions of a topic change, as Kafka's [leader] does.
+    ///
+    /// A topic that `metadata` does not name keeps its partitions, and a topic with an error has
+    /// none. A topic that the response to a later request has set keeps that response's
+    /// partitions. Kafka sends one Metadata request at a time ([`hasFetchInProgress`]), so its
+    /// responses never arrive out of order, while the driver's and the member's requests can.
     ///
     /// [leader]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L873-L896
-    pub fn update_metadata(&mut self, metadata: &MetadataResponse) {
+    /// [`hasFetchInProgress`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/NetworkClient.java#L1127-L1134
+    pub fn update_metadata(&mut self, id: RequestId, metadata: &MetadataResponse) {
         log_unknown_error_codes(
             &self.config.group_id,
             "Metadata",
@@ -554,27 +600,33 @@ impl ClassicGroupMember {
         let topics = self.metadata_topics();
         self.metadata_snapshot
             .retain(|topic, _| topics.contains(topic));
+        self.metadata_set_by
+            .retain(|topic, _| topics.contains(topic));
 
         for topic in metadata.topics.as_deref().unwrap_or_default() {
             let Some(name) = topic.name.as_ref().filter(|name| topics.contains(*name)) else {
                 continue;
             };
 
-            if error_code(topic.error_code) == ErrorCode::None {
-                _ = self.metadata_snapshot.insert(
-                    name.clone(),
-                    topic
-                        .partitions
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|partition| partition.partition_index)
-                        .collect(),
-                );
-            } else {
-                _ = self.metadata_snapshot.remove(name);
+            if self
+                .metadata_set_by
+                .get(name)
+                .is_some_and(|set_by| *set_by > id)
+            {
+                continue;
             }
+            _ = self.metadata_set_by.insert(name.clone(), id);
+            set_partitions(&mut self.metadata_snapshot, name, topic);
         }
+    }
+
+    /// Returns a new id from the sequence of the member's own requests, for a Metadata request
+    /// that the driver sends itself, so that [`ClassicGroupMember::update_metadata`] can order
+    /// the responses to the driver's requests and the member's.
+    pub fn new_request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        id
     }
 
     /// Returns the topics whose metadata the member needs: its own, and, for a leader, those of
@@ -596,10 +648,16 @@ impl ClassicGroupMember {
             .pending_revocation
             .is_some_and(|pending| now >= pending.deadline)
         {
+            let partitions = mem::take(&mut self.unacknowledged);
             warn!(
                 group_id = self.config.group_id,
+                ?partitions,
                 "the application did not complete the revocation in time, so the member goes on"
             );
+            // The member reports the timeout even for an empty eager revocation, because the
+            // application was asked to acknowledge that event too.
+            self.events
+                .push_back(MemberEvent::RevocationTimedOut(partitions));
             self.revocation_complete();
         }
 
@@ -668,7 +726,7 @@ impl ClassicGroupMember {
                 self.on_heartbeat(&sent_generation, &response, now)
             }
             (Purpose::Metadata { generation_id }, Ok(Body::MetadataResponse(response))) => {
-                self.on_metadata(generation_id, &response, now)
+                self.on_metadata(id, generation_id, &response, now)
             }
             (Purpose::LeaveGroup { member_id }, Ok(Body::LeaveGroupResponse(response))) => {
                 on_leave_group(&self.config.group_id, &member_id, &response)
@@ -700,7 +758,7 @@ impl ClassicGroupMember {
             return self
                 .in_flight
                 .values()
-                .map(|in_flight| in_flight.deadline)
+                .map(|in_flight| in_flight.expires_at)
                 .min();
         }
 
@@ -713,7 +771,7 @@ impl ClassicGroupMember {
 
         self.in_flight
             .values()
-            .map(|in_flight| in_flight.deadline)
+            .map(|in_flight| in_flight.expires_at)
             .chain(heartbeat)
             .chain(self.discovery_not_before)
             .chain(self.join_not_before)
@@ -781,14 +839,15 @@ impl ClassicGroupMember {
         purpose: Purpose,
         now: Instant,
     ) -> OutboundRequest {
-        let id = RequestId(self.next_request_id);
-        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let id = self.new_request_id();
+        // The driver times the request out when the member does, never sooner.
+        let timeout = request::effective_timeout(timeout);
 
         _ = self.in_flight.insert(
             id,
             InFlight {
                 purpose,
-                deadline: later(now, timeout),
+                expires_at: request::expiry(now, timeout),
             },
         );
 
@@ -812,13 +871,14 @@ impl ClassicGroupMember {
         ))
     }
 
-    /// Fails each request that has had no outcome before its deadline, as Kafka's client does
-    /// when it closes the connection of a request that timed out.
+    /// Fails each request that has had no outcome by the time it expires
+    /// ([`request::expiry`]), as Kafka's client does when it closes the connection of a request
+    /// that timed out.
     fn expire_requests(&mut self, now: Instant) {
         let expired = self
             .in_flight
             .iter()
-            .filter(|(_, in_flight)| now >= in_flight.deadline)
+            .filter(|(_, in_flight)| now >= in_flight.expires_at)
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
 
@@ -1132,14 +1192,7 @@ impl ClassicGroupMember {
     }
 
     /// Waits for the application to complete the revocation before the next JoinGroup
-    /// request, for at most the rebalance timeout.
-    ///
-    /// Kafka's `joinPrepareTimer` bounds only its wait for the offset commit, and then runs
-    /// the rebalance listener to its end before it joins. This member cannot wait for code it
-    /// does not run. It has already taken the partitions out of
-    /// [`ClassicGroupMember::assignment`], and after the timeout it joins while the
-    /// application may still be handling them, so the rebalance that follows may give them to
-    /// another member at the same time.
+    /// request, for at most the rebalance timeout, as [`PendingRevocation`] describes.
     fn await_revocation(&mut self, now: Instant) {
         if self.pending_revocation.is_none() {
             self.pending_revocation = Some(PendingRevocation {
@@ -1147,6 +1200,18 @@ impl ClassicGroupMember {
                 then: AfterRevocation::Join,
             });
         }
+    }
+
+    /// Returns whether `close` has been called: the member has closed, or closes once the
+    /// application completes the revocation of its close.
+    fn is_closing(&self) -> bool {
+        self.closed
+            || self.pending_revocation.is_some_and(|pending| {
+                matches!(
+                    pending.then,
+                    AfterRevocation::Close | AfterRevocation::UnsubscribeThenClose
+                )
+            })
     }
 
     fn is_leaving(&self) -> bool {
@@ -1221,6 +1286,7 @@ impl ClassicGroupMember {
             ?revoked,
             "revoking partitions"
         );
+        self.unacknowledged.extend(revoked.iter().cloned());
         self.events
             .push_back(MemberEvent::PartitionsRevoked(revoked));
     }
@@ -1232,6 +1298,7 @@ impl ClassicGroupMember {
             ?lost,
             "the member lost its partitions, because it is no longer in the generation"
         );
+        self.unacknowledged.extend(lost.iter().cloned());
         self.events.push_back(MemberEvent::PartitionsLost(lost));
     }
 
@@ -1495,6 +1562,12 @@ impl ClassicGroupMember {
 
                 self.join = JoinProgress::AwaitingMetadata(election);
 
+                // The election waits only for its own Metadata request. The response to an
+                // earlier one, of an election that the member left, would otherwise complete
+                // this election with older metadata.
+                self.in_flight
+                    .retain(|_, in_flight| !matches!(in_flight.purpose, Purpose::Metadata { .. }));
+
                 Some(self.send(
                     Destination::AnyBroker,
                     request.into(),
@@ -1554,8 +1627,14 @@ impl ClassicGroupMember {
     /// [`onLeaderElected`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L635-L673
     /// [`updateGroupSubscription`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L550-L561
     /// [first of the two]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/Metadata.java#L642-L649
-    fn on_metadata(&mut self, generation_id: i32, metadata: &MetadataResponse, now: Instant) {
-        self.update_metadata(metadata);
+    fn on_metadata(
+        &mut self,
+        id: RequestId,
+        generation_id: i32,
+        metadata: &MetadataResponse,
+        now: Instant,
+    ) {
+        self.update_metadata(id, metadata);
 
         // A response to the request of an election that the member left, and whose generation
         // it joined again, serves no assignment: the new election waits for its own request.
@@ -1621,7 +1700,16 @@ impl ClassicGroupMember {
             }
         };
 
-        self.assignment_snapshot = Some(self.metadata_snapshot.clone());
+        // The leader compares its metadata with the metadata that the assignment used, which is
+        // older than the member's for each topic that a later Metadata response has set. It
+        // then rejoins, as Kafka's leader does when its metadata changes after it assigns.
+        let mut assigned_from = self.metadata_snapshot.clone();
+        for topic in metadata.topics.as_deref().unwrap_or_default() {
+            if let Some(name) = topic.name.as_ref().filter(|name| wanted.contains(*name)) {
+                set_partitions(&mut assigned_from, name, topic);
+            }
+        }
+        self.assignment_snapshot = Some(assigned_from);
         self.join = JoinProgress::SyncNeeded(self.sync_group_request(assignments));
     }
 
@@ -2160,6 +2248,25 @@ fn on_leave_group(group_id: &str, member_id: &str, response: &LeaveGroupResponse
             member_error = member_error.map(error_name),
             "the coordinator refused the LeaveGroup request"
         );
+    }
+}
+
+/// Sets the partitions of `name` in `snapshot` from `topic` of a Metadata response: none, for a
+/// topic with an error.
+fn set_partitions(snapshot: &mut MetadataSnapshot, name: &str, topic: &MetadataResponseTopic) {
+    if error_code(topic.error_code) == ErrorCode::None {
+        _ = snapshot.insert(
+            name.to_owned(),
+            topic
+                .partitions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|partition| partition.partition_index)
+                .collect(),
+        );
+    } else {
+        _ = snapshot.remove(name);
     }
 }
 

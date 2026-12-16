@@ -18,7 +18,8 @@ use crate::{Error, consumer::member::Partition};
 
 /// What a member tells its application, in the order in which it happens.
 ///
-/// Kafka's consumer calls a `ConsumerRebalanceListener` for the first three, and throws the
+/// Kafka's consumer calls a `ConsumerRebalanceListener` for [`MemberEvent::PartitionsRevoked`],
+/// [`MemberEvent::PartitionsLost`] and [`MemberEvent::PartitionsAssigned`], and throws the
 /// error of [`MemberEvent::Fatal`] out of `poll`.
 ///
 /// The application acknowledges each [`MemberEvent::PartitionsRevoked`] and
@@ -28,7 +29,8 @@ use crate::{Error, consumer::member::Partition};
 /// them already, as Kafka's [`ConsumerRebalanceListener`] warns, so the application only
 /// cleans up, and commits nothing. Until the acknowledgement, the member sends no JoinGroup
 /// request, and no LeaveGroup request when it closes or unsubscribes. It waits at most the
-/// rebalance timeout before a join, and the close timeout before it leaves.
+/// rebalance timeout before a join, and the close timeout before it leaves, and then raises
+/// [`MemberEvent::RevocationTimedOut`].
 ///
 /// [`ConsumerRebalanceListener`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.java#L57-L65
 ///
@@ -43,6 +45,13 @@ pub enum MemberEvent {
     /// The member gave up these partitions after it left its generation, so another member may
     /// own them already. Kafka calls `onPartitionsLost`. The application acknowledges the event.
     PartitionsLost(BTreeSet<Partition>),
+    /// The application did not acknowledge a revocation or loss in time, and the member went
+    /// on without it: it joins or leaves the group, which may give these partitions to another
+    /// member. The application stops using them and commits no offset for them. The set is
+    /// empty when the application did not acknowledge an empty eager revocation. Kafka has no
+    /// such event, because it runs its rebalance listener to its end. The application does not
+    /// acknowledge this event.
+    RevocationTimedOut(BTreeSet<Partition>),
     /// The member received an assignment. `added` holds the partitions that it did not own
     /// before. Kafka calls `onPartitionsAssigned(added)`, also when `added` is empty.
     PartitionsAssigned {

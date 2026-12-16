@@ -159,7 +159,7 @@ fn static_leader_that_skipped_the_assignment_watches_the_metadata() -> Result<()
     let sync = next_request_after_revocation(&mut member, now)?;
     member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0)])?), now);
 
-    member.update_metadata(&metadata(&[(TOPIC2, 2)]));
+    driver_metadata(&mut member, &metadata(&[(TOPIC2, 2)]));
 
     let join = body::<JoinGroupRequest>(&next_request_after_revocation(&mut member, now)?)?;
     assert_eq!(Some("cached metadata has changed".into()), join.reason);

@@ -207,6 +207,14 @@ fn unsubscribe_leaves_after_the_close_timeout_without_the_revocation() -> Result
     );
     _ = body::<LeaveGroupRequest>(&next_request(&mut member, timeout)?)?;
     assert!(member.subscription().is_empty());
+    let revoked = partitions(&[(TOPIC1, 0)]);
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [
+            MemberEvent::PartitionsRevoked(_),
+            MemberEvent::RevocationTimedOut(timed_out),
+        ] if *timed_out == revoked
+    );
     Ok(())
 }
 
@@ -547,11 +555,59 @@ fn close_during_an_unsubscribe_keeps_its_leave_without_leave_on_close() -> Resul
     let mut member = stable_member(config, &[TOPIC1], &[(TOPIC1, 0)], now)?;
     member.unsubscribe(now);
     member.close(now);
+    // A second close keeps the unsubscribe.
+    member.close(now);
     assert_matches!(member.next_request(now), None);
 
     member.revocation_complete();
     _ = body::<LeaveGroupRequest>(&next_request(&mut member, now)?)?;
     assert_matches!(member.next_request(now), None);
+    Ok(())
+}
+
+/// A closed member refuses every subscription with `Closed`, an empty one too, and an
+/// unsubscribe changes nothing, as Kafka refuses every call after `close`: none of them sends a
+/// LeaveGroup request that the close did not send.
+#[test]
+fn closed_member_refuses_subscriptions_and_ignores_unsubscribe() -> Result<(), Error> {
+    let now = Instant::now();
+    let config = MemberConfig {
+        leave_group_on_close: false,
+        ..eager()
+    };
+    let mut member = stable_member(config, &[TOPIC1], &[(TOPIC1, 0)], now)?;
+    member.close(now);
+
+    for topics in [vec![], vec![TOPIC1.to_owned()], vec![String::new()]] {
+        assert_matches!(
+            member.subscribe(topics, now),
+            Err(Error::Member(MemberError::Closed))
+        );
+    }
+    member.unsubscribe(now);
+    // Nothing waits for the revocation, so the member stays closed without a LeaveGroup.
+    member.revocation_complete();
+    assert_matches!(member.next_request(now), None);
+    Ok(())
+}
+
+/// A member that closes once the application completes the revocation of its close also
+/// refuses every subscription with `Closed`, before the revocation completes.
+#[test]
+fn closing_member_refuses_subscriptions_before_its_revocation() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut member = stable_member(eager(), &[TOPIC1], &[(TOPIC1, 0)], now)?;
+    member.close(now);
+
+    for topics in [vec![], vec![TOPIC1.to_owned()]] {
+        assert_matches!(
+            member.subscribe(topics, now),
+            Err(Error::Member(MemberError::Closed))
+        );
+    }
+
+    member.revocation_complete();
+    _ = body::<LeaveGroupRequest>(&next_request(&mut member, now)?)?;
     Ok(())
 }
 

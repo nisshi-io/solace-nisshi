@@ -1487,6 +1487,7 @@ fn a_failed_sync_rejoins_with_the_owned_partitions() -> Result<(), Error> {
 /// A member assigned partition 1 in generation 2, by an assignment of version 0, 1 or 2,
 /// rejoins with a version 3 subscription that claims partition 1. After a heartbeat it claims
 /// it in generation 2, and after the SyncGroup of generation 3 fails, in generation 3.
+#[allow(deprecated)]
 #[test]
 fn rejoin_after_an_older_assignment_carries_ownership() -> Result<(), Error> {
     let _guard = init_tracing()?;

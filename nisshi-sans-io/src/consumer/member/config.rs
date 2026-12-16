@@ -49,9 +49,11 @@ pub struct MemberConfig {
     pub retry_backoff_max: Duration,
     /// `request.timeout.ms`.
     pub request_timeout: Duration,
-    /// The timeout of the consumer's `close`. The member waits for the application to
-    /// complete the revocation before it leaves for at most the shorter of this and
-    /// `request_timeout`, as Kafka does.
+    /// The timeout of the consumer's `close`. Before it leaves, the member waits for the
+    /// application to complete the revocation for at most the shorter of this and
+    /// `request_timeout`, and then leaves without it. Kafka's `close` runs the rebalance
+    /// listener to its end before it leaves, so a closing Kafka consumer never leaves while the
+    /// application still handles the partitions, and this member can.
     pub close_timeout: Duration,
     /// `partition.assignment.strategy`, in the order of preference that the member sends to the
     /// coordinator, each once.
@@ -142,10 +144,12 @@ impl MemberConfig {
             return Err(MemberError::DuplicateAssignor(duplicate.as_ref().into()).into());
         }
 
+        // `validate` reports the first timeout that does not fit the protocol's milliseconds, in
+        // the order of the settings, and keeps the two that the member sends.
+        let session_timeout_ms = milliseconds("session.timeout.ms", self.session_timeout)?;
+        _ = milliseconds("heartbeat.interval.ms", self.heartbeat_interval)?;
+        let rebalance_timeout_ms = milliseconds("max.poll.interval.ms", self.max_poll_interval)?;
         for (name, duration) in [
-            ("session.timeout.ms", self.session_timeout),
-            ("heartbeat.interval.ms", self.heartbeat_interval),
-            ("max.poll.interval.ms", self.max_poll_interval),
             ("retry.backoff.ms", self.retry_backoff),
             ("retry.backoff.max.ms", self.retry_backoff_max),
             ("request.timeout.ms", self.request_timeout),
@@ -156,8 +160,8 @@ impl MemberConfig {
 
         Ok(Validated {
             protocol: self.rebalance_protocol()?,
-            session_timeout_ms: milliseconds("session.timeout.ms", self.session_timeout)?,
-            rebalance_timeout_ms: milliseconds("max.poll.interval.ms", self.max_poll_interval)?,
+            session_timeout_ms,
+            rebalance_timeout_ms,
         })
     }
 }

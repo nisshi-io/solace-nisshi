@@ -35,9 +35,9 @@ fn leader_joined(
         .into()
 }
 
-/// Returns a member that subscribes to [`TOPIC1`], is the leader of generation 1 with another
-/// member that subscribes to both topics, and has its Metadata request in flight.
-fn electing(now: Instant) -> Result<(ClassicGroupMember, OutboundRequest), Error> {
+/// Returns a member that subscribes to [`TOPIC1`], and is the leader of generation 1 with
+/// another member that subscribes to both topics, before it asks for metadata.
+fn elected(now: Instant) -> Result<ClassicGroupMember, Error> {
     let mut member = subscribed_member(eager(), &[TOPIC1], now)?;
     discover(&mut member, now)?;
     let join = next_request_after_revocation(&mut member, now)?;
@@ -53,6 +53,12 @@ fn electing(now: Instant) -> Result<(ClassicGroupMember, OutboundRequest), Error
         )),
         now,
     );
+    Ok(member)
+}
+
+/// Returns a member that [`elected`] returns, with its Metadata request in flight.
+fn electing(now: Instant) -> Result<(ClassicGroupMember, OutboundRequest), Error> {
+    let mut member = elected(now)?;
     let request = next_request_after_revocation(&mut member, now)?;
     _ = body::<MetadataRequest>(&request)?;
     Ok((member, request))
@@ -179,10 +185,10 @@ fn metadata_change_rejoins_the_leader() -> Result<(), Error> {
         let now = Instant::now();
         let mut member = stable_leader(now)?;
 
-        member.update_metadata(&metadata(&[(TOPIC1, 2), (TOPIC2, 2)]));
+        driver_metadata(&mut member, &metadata(&[(TOPIC1, 2), (TOPIC2, 2)]));
         assert_matches!(member.next_request(now), None);
 
-        member.update_metadata(&changed);
+        driver_metadata(&mut member, &changed);
         let join = body::<JoinGroupRequest>(&next_request_after_revocation(&mut member, now)?)?;
         assert_eq!(Some("cached metadata has changed".into()), join.reason);
     }
@@ -197,8 +203,8 @@ fn follower_ignores_a_metadata_change() -> Result<(), Error> {
     let now = Instant::now();
     let mut member = stable_member(eager(), &[TOPIC1], &[(TOPIC1, 0)], now)?;
 
-    member.update_metadata(&metadata(&[(TOPIC1, 2)]));
-    member.update_metadata(&metadata(&[(TOPIC1, 5)]));
+    driver_metadata(&mut member, &metadata(&[(TOPIC1, 2)]));
+    driver_metadata(&mut member, &metadata(&[(TOPIC1, 5)]));
 
     assert_matches!(member.next_request(now), None);
     assert_eq!(
@@ -223,7 +229,7 @@ fn metadata_change_during_the_rebalance_rejoins_after_it() -> Result<(), Error> 
     );
     let sync = next_request_after_revocation(&mut member, now)?;
 
-    member.update_metadata(&metadata(&[(TOPIC1, 3), (TOPIC2, 2)]));
+    driver_metadata(&mut member, &metadata(&[(TOPIC1, 3), (TOPIC2, 2)]));
     member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0)])?), now);
 
     assert_matches!(
@@ -417,5 +423,111 @@ fn metadata_of_an_earlier_election_is_not_used() -> Result<(), Error> {
         due,
     );
     _ = body::<SyncGroupRequest>(&next_request(&mut member, due)?)?;
+    Ok(())
+}
+
+/// When the Metadata response of an election that the member left arrives after the next
+/// election assigned, the member keeps the newer metadata, so the leader neither rejoins nor
+/// gives up its assignment.
+#[test]
+fn late_metadata_of_an_earlier_election_is_ignored() -> Result<(), Error> {
+    let now = Instant::now();
+    let (mut member, first) = electing(now)?;
+
+    let due = now + Duration::from_secs(3);
+    let heartbeat = next_request(&mut member, due)?;
+    member.on_response(
+        heartbeat.id,
+        Ok(heartbeat_response(ErrorCode::UnknownMemberId)),
+        due,
+    );
+
+    member.poll(due);
+    let join = next_request_after_revocation(&mut member, due)?;
+    member.on_response(
+        join.id,
+        Ok(leader_joined(
+            2,
+            Assignor::RANGE,
+            vec![
+                subscription(MEMBER_ID, &[TOPIC1])?,
+                subscription(OTHER_MEMBER_ID, &[TOPIC1, TOPIC2])?,
+            ],
+        )),
+        due,
+    );
+    let second = next_request(&mut member, due)?;
+    member.on_response(
+        second.id,
+        Ok(metadata(&[(TOPIC1, 2), (TOPIC2, 2)]).into()),
+        due,
+    );
+    let sync = next_request_after_revocation(&mut member, due)?;
+    member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0), (TOPIC1, 1)])?), due);
+    assert_eq!(MemberState::Stable, member.state());
+    _ = events(&mut member);
+
+    member.on_response(first.id, Ok(metadata(&[(TOPIC1, 1)]).into()), due);
+    member.poll(due);
+    assert_eq!(MemberState::Stable, member.state());
+    assert_eq!(
+        BTreeSet::from([Partition::new(TOPIC1, 0), Partition::new(TOPIC1, 1)]),
+        *member.assignment()
+    );
+    assert_matches!(member.next_request(due), None);
+    assert!(events(&mut member).is_empty());
+    Ok(())
+}
+
+/// When the response to an earlier Metadata request of the driver arrives after the election
+/// assigned, the member keeps the election's metadata: the leader assigned from 4 partitions of
+/// [`TOPIC1`], and does not rejoin for the driver's 2.
+#[test]
+fn late_metadata_of_the_driver_is_ignored() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut member = elected(now)?;
+    let earlier = member.new_request_id();
+    let request = next_request_after_revocation(&mut member, now)?;
+    member.on_response(
+        request.id,
+        Ok(metadata(&[(TOPIC1, 4), (TOPIC2, 2)]).into()),
+        now,
+    );
+    let sync = next_request_after_revocation(&mut member, now)?;
+    member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0), (TOPIC1, 1)])?), now);
+    assert_eq!(MemberState::Stable, member.state());
+    _ = events(&mut member);
+
+    member.update_metadata(earlier, &metadata(&[(TOPIC1, 2), (TOPIC2, 2)]));
+    member.poll(now);
+
+    assert_matches!(member.next_request(now), None);
+    assert!(events(&mut member).is_empty());
+    assert_eq!(MemberState::Stable, member.state());
+    Ok(())
+}
+
+/// When a later Metadata response of the driver gives [`TOPIC1`] 4 partitions before the
+/// election's response gives it 2, the leader assigns from the election's 2, and rejoins once
+/// the rebalance completes, so that the next assignment covers all 4.
+#[test]
+fn assignment_from_older_metadata_than_the_drivers_rejoins() -> Result<(), Error> {
+    let now = Instant::now();
+    let (mut member, request) = electing(now)?;
+    driver_metadata(&mut member, &metadata(&[(TOPIC1, 4), (TOPIC2, 2)]));
+    member.on_response(
+        request.id,
+        Ok(metadata(&[(TOPIC1, 2), (TOPIC2, 2)]).into()),
+        now,
+    );
+    let sync = next_request_after_revocation(&mut member, now)?;
+    member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0)])?), now);
+
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::PartitionsAssigned { .. }]
+    );
+    let join = body::<JoinGroupRequest>(&next_request_after_revocation(&mut member, now)?)?;
+    assert_eq!(Some("cached metadata has changed".into()), join.reason);
     Ok(())
 }

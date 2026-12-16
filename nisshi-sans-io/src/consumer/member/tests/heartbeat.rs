@@ -231,6 +231,7 @@ fn illegal_generation_rejoins_with_the_member_id_and_loses_the_partitions() -> R
 
     assert_eq!(MemberState::Unjoined, member.state());
     assert_eq!(None, member.generation_if_stable());
+    assert_eq!(&partitions(&[(TOPIC1, 0)]), member.assignment());
     let join = body::<JoinGroupRequest>(&next_request_after_revocation(&mut member, due)?)?;
     assert_eq!(MEMBER_ID, join.member_id);
     assert_eq!(
@@ -240,6 +241,38 @@ fn illegal_generation_rejoins_with_the_member_id_and_loses_the_partitions() -> R
     assert_matches!(
         events(&mut member).as_slice(),
         [MemberEvent::PartitionsLost(lost)] if *lost == partitions(&[(TOPIC1, 0)])
+    );
+    assert!(member.assignment().is_empty());
+    Ok(())
+}
+
+/// The member waits for the application to acknowledge a loss as it waits for a revocation,
+/// and names the lost partition in [`MemberEvent::RevocationTimedOut`] when the wait ends.
+#[test]
+fn loss_that_the_application_does_not_acknowledge_times_out() -> Result<(), Error> {
+    let rebalance_timeout = Duration::from_secs(10);
+    let (mut member, due) = heartbeating(MemberConfig {
+        max_poll_interval: rebalance_timeout,
+        ..eager()
+    })?;
+    let heartbeat = send_heartbeat(&mut member, due)?;
+    member.on_response(
+        heartbeat.id,
+        Ok(heartbeat_response(ErrorCode::IllegalGeneration)),
+        due,
+    );
+    assert_matches!(member.next_request(due), None);
+
+    let timeout = due + rebalance_timeout;
+    member.poll(timeout);
+    _ = body::<JoinGroupRequest>(&next_request(&mut member, timeout)?)?;
+    let lost = partitions(&[(TOPIC1, 0)]);
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [
+            MemberEvent::PartitionsLost(_),
+            MemberEvent::RevocationTimedOut(timed_out),
+        ] if *timed_out == lost
     );
     Ok(())
 }
@@ -270,7 +303,8 @@ fn unknown_member_id_rejoins_without_a_member_id_and_loses_the_partitions() -> R
 }
 
 /// Kafka's [`testHeartbeatRequestWithFencedInstanceIdException`]: a fenced static member
-/// resets its generation, and the error is raised out of `poll`.
+/// resets its generation, and the error is raised out of `poll`. This test also checks that,
+/// once the application polls again, the member reports its partitions lost and joins.
 ///
 /// [`testHeartbeatRequestWithFencedInstanceIdException`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/test/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinatorTest.java#L1022-L1044
 #[test]
@@ -288,6 +322,8 @@ fn fenced_instance_id_is_fatal() -> Result<(), Error> {
     );
 
     assert_eq!(&Generation::NONE, member.generation());
+    // The member keeps its partitions until the application polls again after the error.
+    assert_eq!(&partitions(&[(TOPIC1, 0)]), member.assignment());
     assert_matches!(
         events(&mut member).as_slice(),
         [MemberEvent::Fatal(Error::Member(MemberError::Response {
@@ -296,6 +332,19 @@ fn fenced_instance_id_is_fatal() -> Result<(), Error> {
         }))]
     );
     assert_matches!(member.next_request(due), None);
+
+    // The next poll goes on with the join, which reports the partitions lost first.
+    member.poll(due);
+    assert_matches!(member.next_request(due), None);
+    assert!(member.assignment().is_empty());
+    let lost = partitions(&[(TOPIC1, 0)]);
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::PartitionsLost(partitions)] if *partitions == lost
+    );
+
+    member.revocation_complete();
+    _ = body::<JoinGroupRequest>(&next_request(&mut member, due)?)?;
     Ok(())
 }
 
@@ -479,6 +528,9 @@ fn poll_timeout_leaves_the_group() -> Result<(), Error> {
         leave.members.as_deref().unwrap_or_default()[0].reason
     );
     assert_eq!(MemberState::Unjoined, member.state());
+    // The member keeps its partitions, for the application to stop processing, until the
+    // next join reports them lost.
+    assert_eq!(&partitions(&[(TOPIC1, 0)]), member.assignment());
     assert!(events(&mut member).is_empty());
     assert_matches!(member.next_request(expired), None);
 
@@ -495,6 +547,7 @@ fn poll_timeout_leaves_the_group() -> Result<(), Error> {
         events(&mut member).as_slice(),
         [MemberEvent::PartitionsLost(lost)] if *lost == partitions(&[(TOPIC1, 0)])
     );
+    assert!(member.assignment().is_empty());
     Ok(())
 }
 

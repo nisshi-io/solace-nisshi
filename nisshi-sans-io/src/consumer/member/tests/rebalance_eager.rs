@@ -83,6 +83,45 @@ fn eager_member_revokes_an_empty_assignment() -> Result<(), Error> {
     Ok(())
 }
 
+/// An empty eager revocation that the application does not acknowledge within the maximum
+/// poll interval times out like any other: the member reports `RevocationTimedOut` with no
+/// partitions, and then joins.
+#[test]
+fn empty_revocation_that_the_application_does_not_acknowledge_times_out() -> Result<(), Error> {
+    let now = Instant::now();
+    let max_poll_interval = Duration::from_secs(10);
+    let mut member = stable_member(
+        MemberConfig {
+            max_poll_interval,
+            ..eager()
+        },
+        &[TOPIC1],
+        &[],
+        now,
+    )?;
+
+    member.enforce_rebalance(None);
+    assert_matches!(member.next_request(now), None);
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::PartitionsRevoked(revoked)] if revoked.is_empty()
+    );
+
+    // The application polls, but does not complete the revocation.
+    poll_without_acknowledging(&mut member, now, now + max_poll_interval)?;
+
+    let deadline = now + max_poll_interval;
+    member.poll(deadline);
+    let join = std::iter::from_fn(|| member.next_request(deadline))
+        .find_map(|request| body::<JoinGroupRequest>(&request).ok());
+    assert!(join.is_some());
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::RevocationTimedOut(partitions)] if partitions.is_empty()
+    );
+    Ok(())
+}
+
 /// Kafka's [`testOutdatedCoordinatorAssignment`]: an assignment of a topic that the member no
 /// longer subscribes to does not apply, and the member rejoins with its subscription.
 ///
@@ -193,10 +232,9 @@ fn join_waits_for_the_revocation() -> Result<(), Error> {
     Ok(())
 }
 
-/// Kafka's [`joinPrepareTimer`] lets the join go on after the rebalance timeout, also without
-/// the end of the revocation.
-///
-/// [`joinPrepareTimer`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L728-L763
+/// The member joins after the rebalance timeout without the end of the revocation, and
+/// raises [`MemberEvent::RevocationTimedOut`] for the partition that it revoked.
+/// [`PendingRevocation`] compares this with Kafka.
 #[test]
 fn join_goes_on_after_the_rebalance_timeout_without_the_revocation() -> Result<(), Error> {
     let now = Instant::now();
@@ -214,19 +252,81 @@ fn join_goes_on_after_the_rebalance_timeout_without_the_revocation() -> Result<(
     assert_matches!(member.next_request(now), None);
 
     // The application polls, but does not complete the revocation.
-    let mut at = now;
-    while at < now + rebalance_timeout - Duration::from_secs(1) {
-        at += Duration::from_secs(1);
-        member.poll(at);
-        while let Some(request) = member.next_request(at) {
-            _ = body::<HeartbeatRequest>(&request)?;
-        }
-    }
+    poll_without_acknowledging(&mut member, now, now + rebalance_timeout)?;
 
     let timeout = now + rebalance_timeout;
     member.poll(timeout);
     let join = std::iter::from_fn(|| member.next_request(timeout))
         .find_map(|request| body::<JoinGroupRequest>(&request).ok());
     assert!(join.is_some());
+    let revoked = partitions(&[(TOPIC1, 0)]);
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [
+            MemberEvent::PartitionsRevoked(first),
+            MemberEvent::RevocationTimedOut(timed_out),
+        ] if *first == revoked && *timed_out == revoked
+    );
+    Ok(())
+}
+
+/// A revocation that times out names only the partitions that the application has not
+/// acknowledged: partition 0, revoked and acknowledged in the first rebalance, is left out of
+/// the second's [`MemberEvent::RevocationTimedOut`].
+#[test]
+fn revocation_timeout_names_only_the_unacknowledged_partitions() -> Result<(), Error> {
+    let now = Instant::now();
+    let rebalance_timeout = Duration::from_secs(10);
+    let mut member = stable_member(
+        MemberConfig {
+            max_poll_interval: rebalance_timeout,
+            heartbeat_interval: Duration::from_secs(20),
+            session_timeout: Duration::from_secs(30),
+            ..eager()
+        },
+        &[TOPIC1],
+        &[(TOPIC1, 0)],
+        now,
+    )?;
+    member.enforce_rebalance(None);
+    assert_matches!(member.next_request(now), None);
+    member.revocation_complete();
+    join_as_follower(&mut member, now, 2, MEMBER_ID, &[(TOPIC1, 1)])?;
+    _ = events(&mut member);
+
+    member.enforce_rebalance(None);
+    assert_matches!(member.next_request(now), None);
+    let timeout = now + rebalance_timeout;
+    member.poll(timeout);
+    let join = std::iter::from_fn(|| member.next_request(timeout))
+        .find_map(|request| body::<JoinGroupRequest>(&request).ok());
+    assert!(join.is_some());
+
+    let revoked = partitions(&[(TOPIC1, 1)]);
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [
+            MemberEvent::PartitionsRevoked(_),
+            MemberEvent::RevocationTimedOut(timed_out),
+        ] if *timed_out == revoked
+    );
+    Ok(())
+}
+
+/// Polls once a second from `from` until a second before `until`, and sends each request, a
+/// heartbeat, without acknowledging the member's revocation.
+fn poll_without_acknowledging(
+    member: &mut ClassicGroupMember,
+    from: Instant,
+    until: Instant,
+) -> Result<(), Error> {
+    let mut at = from;
+    while at < until - Duration::from_secs(1) {
+        at += Duration::from_secs(1);
+        member.poll(at);
+        while let Some(request) = member.next_request(at) {
+            _ = body::<HeartbeatRequest>(&request)?;
+        }
+    }
     Ok(())
 }

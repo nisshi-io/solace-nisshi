@@ -56,6 +56,34 @@ fn one_lookup_at_a_time() -> Result<(), Error> {
     Ok(())
 }
 
+/// A lookup with a request timeout and a retry backoff of zero does not expire at the instant
+/// that it was sent, so the member sends no second lookup at that instant, and waits for the
+/// response, as Kafka expires a request only once more time than its timeout has passed.
+#[test]
+fn zero_timeouts_send_one_lookup_at_an_instant() -> Result<(), Error> {
+    let now = Instant::now();
+    let config = MemberConfig {
+        request_timeout: Duration::ZERO,
+        retry_backoff: Duration::ZERO,
+        retry_backoff_max: Duration::ZERO,
+        ..eager()
+    };
+    let mut member = subscribed_member(config, &[TOPIC1], now)?;
+
+    let request = next_request_after_revocation(&mut member, now)?;
+    // The driver sees the same millisecond, so it does not time the lookup out sooner.
+    assert_eq!(Duration::from_millis(1), request.timeout);
+    assert_matches!(member.next_request(now), None);
+    // A real clock moves on between two steps of a driver; the request still waits for its
+    // millisecond.
+    assert_matches!(member.next_request(now + Duration::from_micros(100)), None);
+    assert_eq!(Some(now + Duration::from_millis(1)), member.next_deadline());
+
+    member.on_response(request.id, Ok(found_coordinator(ErrorCode::None)), now);
+    assert!(member.coordinator().is_some());
+    Ok(())
+}
+
 /// Kafka's [`testCoordinatorDiscoveryExponentialBackoff`]: retries at 10, 20, 40 and 80 ms,
 /// each within the jitter.
 ///
