@@ -27,6 +27,13 @@ use rama::{Layer, Service, extensions::Extensions};
 use tokio::time::sleep;
 use tracing::debug;
 
+/// Configures a consumer group and its heartbeats.
+///
+/// The service needs a Tokio runtime with time enabled, even with a custom inner service.
+/// Without a timer, the first heartbeat wait panics.
+///
+/// The service rejects either JoinGroup timeout before sending a request if the number of
+/// whole milliseconds exceeds [`i32::MAX`].
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConsumerGroupLayer {
     group_id: String,
@@ -53,13 +60,11 @@ impl ConsumerGroupLayer {
         }
     }
 
-    /// Sets the rebalance timeout that each JoinGroup carries: how long the coordinator waits
-    /// for every member to rejoin. `None` sends 60 s.
+    /// Sets the rebalance timeout this member requests in JoinGroup. `None` sends 60 s.
     ///
-    /// When the layer sends through this crate's connection pool, the client stops waiting for a
-    /// JoinGroup answer after the longer of the request timeout and
-    /// [`max_request_wait`][`crate::Builder::max_request_wait`] plus a margin. A longer
-    /// rebalance timeout lets the coordinator hold a JoinGroup after the client stops waiting.
+    /// With the defaults, the connection pool waits 65 s for a JoinGroup reply. See
+    /// [`crate::Builder::request_timeout`] for how the pool caps the wait. The coordinator
+    /// can still be waiting for members to rejoin when the pool times out.
     pub fn rebalance_timeout(self, rebalance_timeout: Option<Duration>) -> Self {
         Self {
             rebalance_timeout,
@@ -67,8 +72,11 @@ impl ConsumerGroupLayer {
         }
     }
 
-    /// Sets the session timeout that each JoinGroup carries: how long the coordinator keeps the
-    /// member without a Heartbeat. `None` sends 10 s.
+    /// Sets the session timeout this member requests in JoinGroup. `None` sends 10 s.
+    ///
+    /// Nisshi keeps the first member's session timeout for the whole group across rebalances.
+    /// During a rolling upgrade, keep the [heartbeat interval][Self::heartbeat_interval] below
+    /// the existing timeout even if this member requests a longer session.
     pub fn session_timeout(self, session_timeout: Option<Duration>) -> Self {
         Self {
             session_timeout,
@@ -76,13 +84,19 @@ impl ConsumerGroupLayer {
         }
     }
 
-    /// Sets how long the service waits after each SyncGroup or Heartbeat reply before it sends
-    /// the next Heartbeat. `None` waits a third of the session timeout, in whole milliseconds.
+    /// Sets the heartbeat interval. The service waits this long after a successful SyncGroup
+    /// or Heartbeat reply before sending the next Heartbeat. `None` waits a third of the
+    /// requested session timeout, rounded down to whole milliseconds.
     ///
-    /// Kafka's Java consumer waits `heartbeat.interval.ms`, 3 s by default, whatever its
-    /// session timeout. Set 3 s here to heartbeat at that pace. The Java consumer also rejects
-    /// an interval that is not below the session timeout. This layer accepts it, and the
-    /// coordinator then removes the member when its session expires.
+    /// [Kafka's Java consumer] starts the interval when it sends a Heartbeat. This service
+    /// waits for the reply before starting the interval to avoid sending heartbeats back to
+    /// back after a slow reply. A 1 s reply and a 3 s interval put sends 4 s apart.
+    ///
+    /// Before joining, the service rejects an interval at or above the requested session
+    /// timeout in whole milliseconds. Leave time for the reply within the session and for
+    /// both a Heartbeat and a JoinGroup within the group's rebalance timeout.
+    ///
+    /// [Kafka's Java consumer]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Heartbeat.java#L79-L107
     pub fn heartbeat_interval(self, heartbeat_interval: Option<Duration>) -> Self {
         Self {
             heartbeat_interval,
@@ -151,6 +165,15 @@ where
     type Error = S::Error;
 
     async fn serve(&self, _: ()) -> Result<Self::Output, Self::Error> {
+        if self.heartbeat_interval.as_millis()
+            >= self.consumer.lock()?.session_timeout().as_millis()
+        {
+            return Err(nisshi_sans_io::Error::Message(
+                "heartbeat interval must be shorter than the session timeout".into(),
+            )
+            .into());
+        }
+
         let mut input = None;
 
         loop {
@@ -167,8 +190,8 @@ where
                             .map_err(Into::into)
                     })?;
 
-            // Only a Heartbeat waits. A rejoin after a Heartbeat error goes at once, as the Java
-            // consumer's does, because the group's rebalance is already waiting for it.
+            // After REBALANCE_IN_PROGRESS, delaying JoinGroup would use up time the
+            // member has left to rejoin.
             let api_key = body.api_key();
             if api_key == HeartbeatRequest::KEY {
                 sleep(self.heartbeat_interval).await;

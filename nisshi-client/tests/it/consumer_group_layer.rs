@@ -16,10 +16,11 @@
 //! its heartbeats by the interval that it is given.
 //!
 //! Each request passes through [`FrameBytesLayer`] and is decoded again by [`Recorder`], so the
-//! tests read what a broker reads at the version that the layer sends. The service loops until
-//! its inner service fails, so [`Recorder`] fails with [`STOP`] once a test has what it needs.
+//! tests read what a broker reads at the version that the layer sends. [`Recorder`] fails with
+//! [`STOP`] to end the loop when the consumer would keep sending requests.
 
 use std::{
+    assert_matches,
     collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
@@ -55,6 +56,8 @@ struct Received {
 struct Recorder {
     received: Arc<Mutex<Vec<Received>>>,
     joins: Arc<Mutex<usize>>,
+    join_error: ErrorCode,
+    heartbeat_reply_delay: Duration,
     heartbeats: Arc<Mutex<VecDeque<ErrorCode>>>,
 }
 
@@ -63,6 +66,8 @@ impl Recorder {
         Self {
             received: Default::default(),
             joins: Arc::new(Mutex::new(joins)),
+            join_error: ErrorCode::None,
+            heartbeat_reply_delay: Duration::ZERO,
             heartbeats: Arc::new(Mutex::new(heartbeats.into_iter().collect())),
         }
     }
@@ -80,7 +85,7 @@ impl Recorder {
 
         Ok(JoinGroupResponse::default()
             .throttle_time_ms(Some(0))
-            .error_code(ErrorCode::None.into())
+            .error_code(self.join_error.into())
             .generation_id(1)
             .protocol_type(Some("consumer".into()))
             .protocol_name(Some("range".into()))
@@ -136,7 +141,13 @@ impl Service<BytesInput> for Recorder {
         let body = match api_key {
             JoinGroupRequest::KEY => self.join_reply()?,
             SyncGroupRequest::KEY => Self::sync_reply()?,
-            HeartbeatRequest::KEY => self.heartbeat_reply()?,
+            HeartbeatRequest::KEY => {
+                let reply = self.heartbeat_reply()?;
+                if !self.heartbeat_reply_delay.is_zero() {
+                    tokio::time::sleep(self.heartbeat_reply_delay).await;
+                }
+                reply
+            }
             other => return Err(Error::Message(format!("unexpected api key {other}"))),
         };
 
@@ -160,10 +171,7 @@ async fn run(layer: ConsumerGroupLayer, recorder: Recorder) -> Result<Vec<Receiv
         .into_layer(recorder.clone())
         .serve(())
         .await;
-    assert!(
-        matches!(&outcome, Err(Error::Message(message)) if message == STOP),
-        "{outcome:?}"
-    );
+    assert_matches!(outcome, Err(Error::Message(message)) if message == STOP);
     recorder.received()
 }
 
@@ -180,7 +188,6 @@ async fn first_join(layer: ConsumerGroupLayer) -> Result<(i16, JoinGroupRequest)
 }
 
 /// The API key of each request in `received`, and how long after the previous request it came.
-/// The recorder answers at once, so each gap is the time the consumer waited after a reply.
 fn gaps(received: &[Received]) -> Result<Vec<(i16, Duration)>, Error> {
     received
         .windows(2)
@@ -247,16 +254,113 @@ async fn join_group_carries_the_defaults_when_no_timeout_is_set() -> Result<(), 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_rejected_session_timeout_returns_the_error_after_one_join() -> Result<(), Error> {
+    let recorder = Recorder {
+        join_error: ErrorCode::InvalidSessionTimeout,
+        ..Recorder::new(1, [])
+    };
+    let outcome = (
+        layer().session_timeout(Some(Duration::from_secs(31 * 60))),
+        FrameBytesLayer,
+    )
+        .into_layer(recorder.clone())
+        .serve(())
+        .await;
+
+    assert_matches!(
+        outcome,
+        Err(Error::Protocol(nisshi_sans_io::Error::ApiError(
+            ErrorCode::InvalidSessionTimeout
+        )))
+    );
+    let received = recorder.received()?;
+    assert_eq!(1, received.len());
+    assert_eq!(JoinGroupRequest::KEY, received[0].frame.api_key()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_timeouts_fail_before_join_group() -> Result<(), Error> {
+    let overflow = Duration::from_millis(i32::MAX as u64 + 1);
+    for layer in [
+        layer().session_timeout(Some(overflow)),
+        layer().rebalance_timeout(Some(overflow)),
+    ] {
+        let recorder = Recorder::new(0, []);
+        let outcome = (layer, FrameBytesLayer)
+            .into_layer(recorder.clone())
+            .serve(())
+            .await;
+
+        assert_matches!(
+            outcome,
+            Err(Error::Protocol(nisshi_sans_io::Error::TryFromInt(_)))
+        );
+        assert!(recorder.received()?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interval_at_or_above_the_session_fails_before_join_group() -> Result<(), Error> {
+    for layer in [
+        layer().heartbeat_interval(Some(Duration::from_secs(15))),
+        layer()
+            .session_timeout(Some(Duration::from_secs(6)))
+            .heartbeat_interval(Some(Duration::from_secs(6))),
+        // JoinGroup drops the fractional millisecond, leaving exactly 6 s for the session.
+        layer()
+            .session_timeout(Some(Duration::from_micros(6_000_500)))
+            .heartbeat_interval(Some(Duration::from_secs(6))),
+    ] {
+        let recorder = Recorder::new(0, []);
+        let outcome = (layer, FrameBytesLayer)
+            .into_layer(recorder.clone())
+            .serve(())
+            .await;
+
+        assert_matches!(
+            outcome,
+            Err(Error::Protocol(nisshi_sans_io::Error::Message(_)))
+        );
+        assert!(recorder.received()?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_heartbeat_interval_starts_after_the_reply() -> Result<(), Error> {
+    let received = run(
+        layer().heartbeat_interval(Some(Duration::from_secs(3))),
+        Recorder {
+            heartbeat_reply_delay: Duration::from_secs(1),
+            ..Recorder::new(1, [ErrorCode::None])
+        },
+    )
+    .await?;
+
+    assert_eq!(
+        vec![
+            (SyncGroupRequest::KEY, Duration::ZERO),
+            (HeartbeatRequest::KEY, Duration::from_secs(3)),
+            (HeartbeatRequest::KEY, Duration::from_secs(4)),
+        ],
+        gaps(&received)?
+    );
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn heartbeats_are_paced_by_the_interval_it_is_given() -> Result<(), Error> {
     let waits = waits_before_heartbeats(
         layer()
             .session_timeout(Some(Duration::from_secs(45)))
-            .heartbeat_interval(Some(Duration::from_secs(3))),
+            .heartbeat_interval(Some(Duration::from_millis(1_250))),
     )
     .await?;
 
-    assert_eq!(vec![Duration::from_secs(3); 4], waits);
+    assert_eq!(vec![Duration::from_millis(1_250); 4], waits);
     Ok(())
 }
 
