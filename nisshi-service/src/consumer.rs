@@ -34,6 +34,7 @@ pub struct ConsumerGroupLayer {
     metadata: MetadataResponse,
     rebalance_timeout: Option<Duration>,
     session_timeout: Option<Duration>,
+    heartbeat_interval: Option<Duration>,
     on_assignment: Option<Arc<DynConsumerAssignment>>,
 }
 
@@ -45,6 +46,7 @@ impl fmt::Debug for ConsumerGroupLayer {
             .field("metadata", &self.metadata)
             .field("rebalance_timeout", &self.rebalance_timeout)
             .field("session_timeout", &self.session_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
             .finish_non_exhaustive()
     }
 }
@@ -61,6 +63,7 @@ impl ConsumerGroupLayer {
             metadata,
             rebalance_timeout: Default::default(),
             session_timeout: Default::default(),
+            heartbeat_interval: Default::default(),
             on_assignment: Default::default(),
         }
     }
@@ -75,6 +78,18 @@ impl ConsumerGroupLayer {
     pub fn session_timeout(self, session_timeout: Option<Duration>) -> Self {
         Self {
             session_timeout,
+            ..self
+        }
+    }
+
+    /// Sets how long the service waits after each Heartbeat reply before it sends the next
+    /// Heartbeat. `None` waits a third of the session timeout.
+    ///
+    /// Kafka's Java consumer rejects an interval that is not below the session timeout. This
+    /// layer accepts it, and the coordinator then removes the member when its session expires.
+    pub fn heartbeat_interval(self, heartbeat_interval: Option<Duration>) -> Self {
+        Self {
+            heartbeat_interval,
             ..self
         }
     }
@@ -98,6 +113,8 @@ impl<S> Layer<S> for ConsumerGroupLayer {
             GroupConsumer::builder(self.group_id.clone())
                 .topics(self.topics.clone())
                 .metadata(self.metadata.clone())
+                .rebalance_timeout(self.rebalance_timeout)
+                .session_timeout(self.session_timeout)
                 .on_assignment(self.on_assignment.clone())
                 .build(),
         ));
@@ -105,6 +122,7 @@ impl<S> Layer<S> for ConsumerGroupLayer {
         Self::Service {
             inner,
             consumer,
+            heartbeat_interval: self.heartbeat_interval,
             heartbeats: Default::default(),
             extensions: Extensions::default(),
         }
@@ -115,6 +133,7 @@ impl<S> Layer<S> for ConsumerGroupLayer {
 pub struct ConsumerGroupService<S> {
     inner: S,
     consumer: Arc<Mutex<GroupConsumer>>,
+    heartbeat_interval: Option<Duration>,
     heartbeats: Arc<Mutex<Option<usize>>>,
     extensions: Extensions,
 }
@@ -222,13 +241,12 @@ where
                 .lock()
                 .map(|mut heartbeats| *heartbeats.get_or_insert_default() += 1)?;
 
-            // 1/3 of session timeout, otherwise 3 seconds
-            sleep(
+            sleep(self.heartbeat_interval.unwrap_or_else(|| {
                 self.session_timeout()
                     .ok()
                     .and_then(|session_timeout| session_timeout.checked_div(3))
-                    .unwrap_or_else(|| Duration::from_secs(3)),
-            )
+                    .unwrap_or_else(|| Duration::from_secs(3))
+            }))
             .await
         } else {
             _ = self
