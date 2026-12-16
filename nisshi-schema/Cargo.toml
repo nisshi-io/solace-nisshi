@@ -72,3 +72,7 @@ rand.workspace = true
 [[test]]
 name = "berg"
 required-features = ["iceberg"]
+
+[[test]]
+name = "delta"
+required-features = ["delta"]

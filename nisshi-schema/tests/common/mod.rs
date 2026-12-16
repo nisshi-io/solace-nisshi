@@ -15,6 +15,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod json_schema;
+
 use nisshi_schema::{Error, Result};
 use rand::{distr::Alphanumeric, prelude::*, rng};
 use tracing::subscriber::DefaultGuard;
