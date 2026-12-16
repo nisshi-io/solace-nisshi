@@ -104,7 +104,8 @@ fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Resu
         }
 
         (ColumnKind::Number, Value::Number(value)) => {
-            downcast::<Float64Builder>(builder).map(|builder| builder.append_option(value.as_f64()))
+            let value = number(&value)?;
+            downcast::<Float64Builder>(builder).map(|builder| builder.append_value(value))
         }
 
         (ColumnKind::String, Value::String(value)) => {
@@ -195,6 +196,29 @@ fn integer(value: &serde_json::Number) -> Result<i64> {
                 "number",
             ))
     }
+}
+
+/// Returns a JSON number of a `number` column as an `f64`.
+///
+/// A float holds every integer up to 2^53 exactly, but rounds some larger ones, such as
+/// 2^53 + 1 to 2^53. The function rejects an integer in the range of `i64` or `u64` that the
+/// float would round, so that the lake never holds a different integer from the record's. serde_json
+/// parses any other number as a float, so the function stores it as it is: a number written with
+/// a fraction or an exponent, and an integer outside both ranges, which serde_json has already
+/// rounded.
+fn number(value: &serde_json::Number) -> Result<f64> {
+    let integer = value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from));
+
+    value
+        .as_f64()
+        .filter(|float| integer.is_none_or(|integer| *float as i128 == integer))
+        .ok_or(Error::UnsupportedSchemaRuntimeValue(
+            DataType::Float64,
+            "integer",
+        ))
 }
 
 /// Returns an RFC 3339 `date-time` as microseconds since the epoch, in UTC.

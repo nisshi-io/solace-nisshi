@@ -960,3 +960,70 @@ async fn integer_above_i64_max_is_an_error() -> Result<()> {
 
     Ok(())
 }
+
+/// 2^53, the largest power of two below which a float holds every integer.
+const TWO_TO_THE_53: i64 = 1 << 53;
+
+#[tokio::test]
+async fn integers_that_a_float_holds_exactly_are_stored_in_a_number_column() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "number" } }
+    });
+
+    // A float holds 2^53 + 2 exactly, but not 2^53 + 1.
+    let values = value_column(
+        schema,
+        &[
+            json!(-TWO_TO_THE_53),
+            json!(TWO_TO_THE_53),
+            json!(TWO_TO_THE_53 + 2),
+            json!(0.5),
+        ],
+    )
+    .await?;
+
+    assert_eq!(
+        values,
+        [
+            "+---------------------+",
+            "| value               |",
+            "+---------------------+",
+            "| -9007199254740992.0 |",
+            "| 9007199254740992.0  |",
+            "| 9007199254740994.0  |",
+            "| 0.5                 |",
+            "+---------------------+",
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn integer_that_a_float_rounds_is_an_error_in_a_number_column() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "number" } }
+    });
+
+    for value in [
+        json!(TWO_TO_THE_53 + 1),
+        json!(-TWO_TO_THE_53 - 1),
+        json!(u64::MAX),
+    ] {
+        let result = value_column(schema.clone(), &[json!(0.5), value.clone()]).await;
+
+        assert_matches!(
+            result,
+            Err(Error::UnsupportedSchemaRuntimeValue(DataType::Float64, "integer")),
+            "{value}"
+        );
+    }
+
+    Ok(())
+}
