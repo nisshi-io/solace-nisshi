@@ -636,14 +636,17 @@ impl GroupConsumer {
         member_assignment: Option<MemberAssignment>,
         reason: &str,
     ) -> Result<JoinGroupRequest, Error> {
+        let rebalance_timeout_ms = i32::try_from(self.rebalance_timeout.as_millis())?;
+        let session_timeout_ms = i32::try_from(self.session_timeout.as_millis())?;
+
         self.join_protocols(generation_id, member_assignment.as_ref())
             .map(Some)
             .map(|protocols| {
                 JoinGroupRequest::default()
                     .group_id(self.group_id.clone())
                     .protocol_type(CONSUMER.into())
-                    .rebalance_timeout_ms(Some(self.rebalance_timeout.as_millis() as i32))
-                    .session_timeout_ms(self.session_timeout.as_millis() as i32)
+                    .rebalance_timeout_ms(Some(rebalance_timeout_ms))
+                    .session_timeout_ms(session_timeout_ms)
                     .member_id(member_id.to_owned().unwrap_or_default())
                     .reason(Some(reason.into()))
                     .protocols(protocols)
@@ -707,6 +710,16 @@ impl GroupConsumer {
 
             // Join
             //
+            (
+                MemberState::Outsider { .. },
+                Some(Body::JoinGroupResponse(JoinGroupResponse { error_code, .. })),
+            ) if error_code == i16::from(ErrorCode::InvalidSessionTimeout) => {
+                self.errors.lock().map(|mut errors| {
+                    *errors.entry(ErrorCode::InvalidSessionTimeout).or_default() += 1
+                })?;
+                Err(Error::ApiError(ErrorCode::InvalidSessionTimeout))
+            }
+
             (
                 MemberState::Outsider {
                     generation_id,
