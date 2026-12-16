@@ -57,7 +57,7 @@ use tracing::{debug, error, warn};
 use url::Url;
 use uuid::Uuid;
 
-use super::House;
+use super::{House, nested_column};
 
 fn env_mapping(k: &str) -> Option<&str> {
     match k {
@@ -348,7 +348,7 @@ fn check_column_types(table: &StructType, batch: &StructType) -> Result<()> {
 /// struct, or `None` for the table's top level.
 fn check_fields(parent: Option<&str>, table: &StructType, batch: &StructType) -> Result<()> {
     let path =
-        |name: &str| parent.map_or_else(|| name.to_owned(), |parent| format!("{parent}.{name}"));
+        |name: &str| parent.map_or_else(|| name.to_owned(), |parent| nested_column(parent, name));
 
     let (table_fields, batch_fields) = (table.fields(), batch.fields());
     for position in 0..table_fields.len().max(batch_fields.len()) {
@@ -380,8 +380,11 @@ fn check_fields(parent: Option<&str>, table: &StructType, batch: &StructType) ->
 
 /// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` differs
 /// from the batch's type, comparing each nested field that both types hold.
+///
+/// Primitive types must be equal: a `long` column refuses an `int` batch, although it could hold
+/// its values.
 fn check_column_type(column: &str, table: &Type, batch: &Type) -> Result<()> {
-    let nested = |name: &str| format!("{column}.{name}");
+    let nested = |name: &str| nested_column(column, name);
 
     match (table, batch) {
         (Type::Struct(table), Type::Struct(batch)) => check_fields(Some(column), table, batch),

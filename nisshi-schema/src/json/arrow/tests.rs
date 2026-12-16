@@ -1258,8 +1258,7 @@ async fn batch_over_the_value_limit_is_an_error() -> Result<()> {
     Ok(())
 }
 
-/// Returns the values left in a budget of `MAX_VALUES` after the value of one record is appended
-/// to the `value` column of the schema.
+/// Returns the number of Arrow values that one record's `value` column takes from the budget.
 fn values_taken(schema: Value, value: Value) -> Result<usize> {
     let schema =
         serde_json::to_vec(&json!({ "type": "object", "properties": { "value": schema } }))

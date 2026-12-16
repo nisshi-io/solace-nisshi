@@ -150,6 +150,13 @@ pub trait LakeHouse: Clone + Debug + Send + Sync + 'static {
     async fn lake_type(&self) -> Result<LakeHouseType>;
 }
 
+/// Returns the path of the field `name` of the column at `column`, as a
+/// [`crate::Error::ColumnTypeMismatch`] names it.
+#[cfg(any(feature = "iceberg", feature = "delta"))]
+fn nested_column(column: &str, name: &str) -> String {
+    format!("{column}.{name}")
+}
+
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 pub(crate) static AS_ARROW_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     METER

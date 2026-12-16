@@ -75,8 +75,9 @@ impl Budget {
 
 /// Returns an empty builder for the column's values.
 ///
-/// A builder reserves no space before its first value, because a schema of many columns would
-/// otherwise reserve space for 1,024 values in each, before the batch has any.
+/// Each builder starts with a capacity of 0, because a schema of many columns would otherwise
+/// reserve space for 1,024 values in each, before the batch has any. A list, map or string
+/// builder still reserves its first offset.
 fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
     match &column.kind {
         ColumnKind::Boolean => Box::new(BooleanBuilder::with_capacity(0)),
@@ -278,7 +279,7 @@ fn number(value: &serde_json::Number) -> Result<f64> {
 /// Returns an RFC 3339 `date-time` as microseconds since the epoch, in UTC.
 ///
 /// The lakes store a timestamp in microseconds, so the function drops any digits after them. A
-/// leap second, such as `23:59:60Z`, is the first microsecond of the next minute.
+/// leap second carries into the next minute: `23:59:60.5Z` is `00:00:00.5Z` of the next day.
 fn timestamp_micros(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
         .ok()

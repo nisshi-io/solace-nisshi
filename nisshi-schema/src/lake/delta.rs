@@ -59,7 +59,7 @@ use parquet::file::properties::WriterProperties;
 use tracing::{debug, instrument, warn};
 use url::Url;
 
-use super::{House, LakeHouse};
+use super::{House, LakeHouse, nested_column};
 
 #[derive(Clone, Debug, Default)]
 pub struct Builder<L = PhantomData<Url>, R = PhantomData<Registry>> {
@@ -788,10 +788,13 @@ impl LakeHouse for Delta {
     }
 }
 
-/// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` cannot
-/// hold the batch's type, comparing each nested field that both types hold.
+/// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` differs
+/// from the batch's type, comparing each nested field that both types hold.
+///
+/// Primitive types must be equal: a `long` column refuses an `integer` batch, although it could
+/// hold its values.
 fn check_column_type(column: &str, table: &DeltaDataType, batch: &DeltaDataType) -> Result<()> {
-    let nested = |name: &str| format!("{column}.{name}");
+    let nested = |name: &str| nested_column(column, name);
 
     match (table, batch) {
         (DeltaDataType::Struct(table), DeltaDataType::Struct(batch)) => {

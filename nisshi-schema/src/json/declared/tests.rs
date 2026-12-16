@@ -130,7 +130,13 @@ fn every_field_of_a_struct_takes_its_id_before_the_fields_nested_in_them() -> Re
 
 #[test]
 fn a_number_is_a_float_whatever_the_values() -> Result<()> {
-    assert_eq!(value_kind(json!({ "type": "number" }))?, "number");
+    let value_schema = json!({ "type": "number" });
+    let columns = Columns::declared(&Shapes::of(None, Some(&value_schema))?, UTC);
+
+    assert_eq!(
+        columns.value.map(|column| column.field.data_type().clone()),
+        Some(DataType::Float64)
+    );
     Ok(())
 }
 
