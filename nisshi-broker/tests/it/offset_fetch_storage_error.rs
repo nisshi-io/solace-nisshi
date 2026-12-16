@@ -201,6 +201,60 @@ async fn single_group_without_error() -> Result<()> {
     Ok(())
 }
 
+/// A request for every committed offset of one group, with a null `topics` in
+/// versions 2 to 7, reports a failed read at the top level, with no topics.
+#[tokio::test]
+async fn single_group_all_topics_reports_error_at_top_level() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let controller = Controller::with_storage(FailingOffsets::new(&[FAILING]))?;
+
+    for (group_id, error_code) in [
+        (FAILING, ErrorCode::CoordinatorNotAvailable),
+        (UNPARSABLE, ErrorCode::UnknownServerError),
+    ] {
+        let response = controller
+            .offset_fetch(Some(group_id), None, None, Some(false))
+            .await
+            .and_then(|body| OffsetFetchResponse::try_from(body).map_err(Into::into))?;
+
+        assert_eq!(
+            Some(i16::from(error_code)),
+            response.error_code,
+            "{group_id}"
+        );
+        assert!(response.topics.unwrap_or_default().is_empty(), "{group_id}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_group_all_topics_without_error() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let controller = Controller::with_storage(FailingOffsets::new(&[FAILING]))?;
+
+    let response = controller
+        .offset_fetch(Some(HEALTHY), None, None, Some(false))
+        .await
+        .and_then(|body| OffsetFetchResponse::try_from(body).map_err(Into::into))?;
+
+    assert_eq!(Some(i16::from(ErrorCode::None)), response.error_code);
+
+    let topics = response.topics.unwrap_or_default();
+    assert_eq!(1, topics.len());
+    assert_eq!(TOPIC, topics[0].name);
+
+    let partitions = topics[0].partitions.as_deref().unwrap_or_default();
+    assert_eq!(1, partitions.len());
+    assert_eq!(0, partitions[0].partition_index);
+    assert_eq!(OFFSET, partitions[0].committed_offset);
+    assert_eq!(i16::from(ErrorCode::None), partitions[0].error_code);
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn storage_error_code_is_kept() -> Result<()> {
     let _guard = init_tracing()?;

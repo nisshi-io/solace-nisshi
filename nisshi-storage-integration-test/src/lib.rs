@@ -39,9 +39,10 @@
 //! # fn main() {}
 //! ```
 //!
-//! The crate isn't published. Its API and its test names may change in any commit. A file that
-//! moves, splits or is renamed also changes which cases a `without` name leaves out. A caller
-//! updates its call and its skip list when it moves to a newer Nisshi.
+//! The suite isn't API-stable. The macro, the areas, the files and the test names may change in any
+//! release, including a patch release. A file that moves, splits or is renamed also changes which
+//! cases a `without` name leaves out. A caller updates its call and its skip list when it moves to
+//! a newer Nisshi.
 
 // The cases are tests, and a test fails on an unexpected value, as nisshi-broker's tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -325,6 +326,15 @@ macro_rules! __area_offset {
                     offset_commit_stores_offsets_with_the_default_commit_timestamp(
                         cluster_id, broker_id, storage
                     ),
+                ], $config);
+
+                $crate::__file!(offset, offset_fetch_all_topics, [
+                    [not_on_slatedb]
+                    null_topics_returns_every_committed_offset(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    null_topics_of_a_group_without_commits_returns_no_offsets(storage),
+                    [not_on_slatedb]
+                    empty_topics_returns_no_offsets(cluster_id, broker_id, storage),
                 ], $config);
 
                 $crate::__file!(offset, offset_fetch_commit_metadata, [
@@ -646,6 +656,11 @@ macro_rules! __unless_listed {
     (
         @search offset_commit_v1_timestamp;
         [offset_commit_v1_timestamp $(, $rest:ident)*];
+        $($item:tt)*
+    ) => {};
+    (
+        @search offset_fetch_all_topics;
+        [offset_fetch_all_topics $(, $rest:ident)*];
         $($item:tt)*
     ) => {};
     (

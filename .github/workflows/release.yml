@@ -81,8 +81,9 @@ jobs:
           esac
 
   # Fails a tag whose version differs from the tagged commit's Cargo.toml
-  # version, and a stable tag whose CHANGELOG.md section is missing or empty.
-  # See .github/scripts/check-release-tag.sh.
+  # version, a stable tag whose CHANGELOG.md section is missing or empty, and
+  # a tag that would publish a crate that is not on crates.io yet. See
+  # .github/scripts/check-release-tag.sh and check-crates-registered.sh.
   release-tag:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -91,6 +92,15 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/check-release-tag.sh "${GITHUB_REF_NAME}"
+      # The runner's stable cargo lists the packages, instead of the channel
+      # that rust-toolchain.toml pins, so that the job installs no toolchain.
+      # `--no-deps` reads only the manifests, which any recent cargo can.
+      - run: |
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish == null) | .name' \
+            | bash .github/scripts/check-crates-registered.sh
+        env:
+          RUSTUP_TOOLCHAIN: stable
 
   # The Guardian scan of the tag, in trunk mode: FOSSA and Prisma upload under
   # the tag's version, then the Guardian gate blocks on its verdict. It waits
