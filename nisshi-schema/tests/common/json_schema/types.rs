@@ -421,3 +421,23 @@ pub(crate) fn nullable_object() -> Case {
         },
     )
 }
+
+/// serde_json reads 40 as an integer and 40.5 as a float, and `number` accepts both, so one batch
+/// can hold both in a float column.
+pub(crate) fn integer_and_float_in_a_number_property() -> Case {
+    Case::new(
+        json!({ "type": "object", "properties": { "score": { "type": "number" } } }),
+        vec![vec![json!({ "score": 40 }), json!({ "score": 40.5 })]],
+        Expected::Stored {
+            data_type: "Struct(\"score\": Float64)",
+            rows: &[
+                "+---------------+",
+                "| value         |",
+                "+---------------+",
+                "| {score: 40.0} |",
+                "| {score: 40.5} |",
+                "+---------------+",
+            ],
+        },
+    )
+}

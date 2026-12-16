@@ -257,3 +257,47 @@ pub(crate) fn length() -> Case {
         },
     )
 }
+
+pub(crate) fn list_of_lists() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "matrix": {
+                    "type": "array",
+                    "items": { "type": "array", "items": { "type": "integer" } }
+                }
+            }
+        }),
+        vec![vec![json!({ "matrix": [[1, 2], [3]] })]],
+        Expected::Stored {
+            data_type: "Struct(\"matrix\": List(List(Int64, field: 'element'), field: 'element'))",
+            rows: &[
+                "+-------------------------+",
+                "| value                   |",
+                "+-------------------------+",
+                "| {matrix: [[1, 2], [3]]} |",
+                "+-------------------------+",
+            ],
+        },
+    )
+}
+
+/// Items that may be of several types are each the JSON text of the item, so a string keeps its
+/// quotes.
+pub(crate) fn items_of_several_types() -> Case {
+    Case::new(
+        json!({ "type": "array", "items": { "type": ["integer", "string"] } }),
+        vec![vec![json!([1, "abc"])]],
+        Expected::Stored {
+            data_type: "List(Utf8, field: 'element')",
+            rows: &[
+                "+------------+",
+                "| value      |",
+                "+------------+",
+                "| [1, \"abc\"] |",
+                "+------------+",
+            ],
+        },
+    )
+}
