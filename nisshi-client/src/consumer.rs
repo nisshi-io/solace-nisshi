@@ -56,7 +56,8 @@ impl ConsumerGroupLayer {
     /// Sets the rebalance timeout that each JoinGroup carries: how long the coordinator waits
     /// for every member to rejoin. `None` sends 60 s.
     ///
-    /// The client waits for a JoinGroup answer at most for the connection manager's
+    /// When the layer sends through this crate's connection pool, the client stops waiting for a
+    /// JoinGroup answer after the longer of the request timeout and
     /// [`max_request_wait`][`crate::Builder::max_request_wait`] plus a margin. A longer
     /// rebalance timeout lets the coordinator hold a JoinGroup after the client stops waiting.
     pub fn rebalance_timeout(self, rebalance_timeout: Option<Duration>) -> Self {
