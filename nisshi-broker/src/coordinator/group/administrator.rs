@@ -1914,6 +1914,31 @@ where
         }
     }
 
+    /// Reads the offsets of `group_id` that `OffsetFetch` answers: those of
+    /// `topitions`, or every offset that the group has committed when
+    /// `topitions` is `None`, as Kafka does for a request whose `topics` is
+    /// null. A returned partition is unstable if [`Self::unstable_offsets`]
+    /// includes it.
+    async fn read_offsets(
+        &self,
+        group_id: Option<&str>,
+        topitions: Option<&[Topition]>,
+        require_stable: Option<bool>,
+    ) -> nisshi_storage::Result<BTreeMap<Topition, (CommittedOffset, ErrorCode)>> {
+        let unstable = self.unstable_offsets(group_id, require_stable).await?;
+
+        match (group_id, topitions) {
+            (_, Some(topitions)) => {
+                self.storage
+                    .offset_fetch(group_id, topitions, require_stable)
+                    .await
+            }
+            (Some(group_id), None) => self.storage.committed_offset_topitions(group_id).await,
+            (None, None) => Ok(BTreeMap::new()),
+        }
+        .map(|offsets| fetched_offsets(offsets, &unstable))
+    }
+
     async fn read_group_offsets(
         &self,
         group_id: Option<&str>,
@@ -1923,42 +1948,42 @@ where
     ) -> Result<Body> {
         debug!(?group_id, ?topics, ?groups, ?require_stable);
 
-        let topics = if let Some(topics) = topics {
-            let topics: Vec<Topition> = topics
-                .iter()
-                .flat_map(|topic| {
-                    topic
-                        .partition_indexes
-                        .as_ref()
-                        .map(|partition_indexes| {
-                            partition_indexes
-                                .iter()
-                                .map(|partition_index| {
-                                    Topition::new(topic.name.clone(), *partition_index)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default()
-                })
-                .collect();
-
-            let unstable = self.unstable_offsets(group_id, require_stable).await?;
+        // Versions 0 to 7 name the group at the top level, and from version 2 a
+        // null `topics` asks for every committed offset of the group. Version 8
+        // and later leave both out and name each group in `groups`.
+        let topics = if group_id.is_some() || topics.is_some() {
+            let topics: Option<Vec<Topition>> = topics.map(|topics| {
+                topics
+                    .iter()
+                    .flat_map(|topic| {
+                        topic
+                            .partition_indexes
+                            .as_ref()
+                            .map(|partition_indexes| {
+                                partition_indexes
+                                    .iter()
+                                    .map(|partition_index| {
+                                        Topition::new(topic.name.clone(), *partition_index)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            });
 
             let offsets = self
-                .storage
-                .offset_fetch(group_id, &topics, require_stable)
+                .read_offsets(group_id, topics.as_deref(), require_stable)
                 .await?;
-            let partitions = partitions_by_topic(
-                fetched_offsets(offsets, &unstable),
-                |partition_index, (committed, error_code)| {
+            let partitions =
+                partitions_by_topic(offsets, |partition_index, (committed, error_code)| {
                     OffsetFetchResponsePartition::default()
                         .partition_index(partition_index)
                         .committed_offset(committed.offset)
                         .committed_leader_epoch(Some(fetched_leader_epoch(&committed)))
                         .metadata(Some(fetched_metadata(&committed)))
                         .error_code(error_code.into())
-                },
-            );
+                });
             Some(
                 partitions
                     .into_iter()
@@ -2001,31 +2026,25 @@ where
     ) -> OffsetFetchResponseGroup {
         debug!(?group);
 
-        let group_id = group.group_id.as_str();
-        let offsets: nisshi_storage::Result<_> = async {
-            let unstable = self
-                .unstable_offsets(Some(group_id), require_stable)
-                .await?;
-            let offsets = if let Some(topics) = &group.topics {
-                let partitions = topics
-                    .iter()
-                    .flat_map(|topic| {
-                        topic
-                            .partition_indexes
-                            .iter()
-                            .flatten()
-                            .map(|index| Topition::new(&topic.name, *index))
-                    })
-                    .collect::<Vec<_>>();
-                self.storage
-                    .offset_fetch(Some(group_id), &partitions, require_stable)
-                    .await?
-            } else {
-                self.storage.committed_offset_topitions(group_id).await?
-            };
-            Ok(fetched_offsets(offsets, &unstable))
-        }
-        .await;
+        let topics = group.topics.as_ref().map(|topics| {
+            topics
+                .iter()
+                .flat_map(|topic| {
+                    topic
+                        .partition_indexes
+                        .iter()
+                        .flatten()
+                        .map(|index| Topition::new(&topic.name, *index))
+                })
+                .collect::<Vec<_>>()
+        });
+        let offsets = self
+            .read_offsets(
+                Some(group.group_id.as_str()),
+                topics.as_deref(),
+                require_stable,
+            )
+            .await;
 
         let response = OffsetFetchResponseGroup::default().group_id(group.group_id.clone());
         match offsets {

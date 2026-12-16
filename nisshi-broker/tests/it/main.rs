@@ -70,6 +70,7 @@ pub mod metadata_known_topics;
 pub mod metadata_null_topics;
 pub mod metadata_topic_ids;
 pub mod offset_commit_unknown_partition;
+pub mod offset_fetch_all_topics;
 pub mod offset_fetch_storage_error;
 pub mod person;
 pub mod pg_init_producer;
