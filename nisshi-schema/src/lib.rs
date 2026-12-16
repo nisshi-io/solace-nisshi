@@ -124,6 +124,10 @@ pub enum Error {
     /// A batch holds a column with a type that differs from the column's type in the lake's
     /// table. `column` is the column's path, such as `value.score`, and `table` and `batch` are
     /// the two types, in the lake's own names for them.
+    ///
+    /// An Iceberg table also refuses a batch whose fields differ from its own in name or in
+    /// order. Then `table` and `batch` each describe the field that holds the position, as
+    /// `name: type`, or are `no field`.
     ColumnTypeMismatch {
         column: String,
         table: String,

@@ -34,7 +34,7 @@ use iceberg::{
         S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
         S3_SESSION_TOKEN,
     },
-    spec::{DataFileFormat, Schema, StructType, Type},
+    spec::{DataFileFormat, NestedFieldRef, Schema, StructType, Type},
     table::Table,
     transaction::{ApplyTransactionAction, Transaction},
     writer::{
@@ -330,15 +330,49 @@ impl Iceberg {
     }
 }
 
-/// Returns [`Error::ColumnTypeMismatch`] for the first column that the table and the batch both
-/// hold, with different types.
+/// Returns [`Error::ColumnTypeMismatch`] unless the table and the batch hold the same columns, in
+/// the same order, each of the same type.
 ///
-/// A column or a nested field that only one of them holds is not a mismatch. Field ids and
-/// whether a field is required take no part in the comparison.
+/// Iceberg's writer takes the table's schema, and pairs the batch's fields with the table's by
+/// their position, not by their name. So the table refuses a batch whose fields differ from its
+/// own in name or in order, at any level, as well as in type: a renamed field would otherwise
+/// store its values in the column of the field that the table holds at that position. The broker
+/// does not evolve an Iceberg table's schema. Field ids and whether a field is required take no
+/// part in the comparison.
 fn check_column_types(table: &StructType, batch: &StructType) -> Result<()> {
-    for field in batch.fields() {
-        if let Some(existing) = table.field_by_name(&field.name) {
-            check_column_type(&field.name, &existing.field_type, &field.field_type)?;
+    check_fields(None, table, batch)
+}
+
+/// Returns [`Error::ColumnTypeMismatch`] for the first position at which the structs of the
+/// table and of the batch hold fields of different names or types. `parent` is the path of the
+/// struct, or `None` for the table's top level.
+fn check_fields(parent: Option<&str>, table: &StructType, batch: &StructType) -> Result<()> {
+    let path =
+        |name: &str| parent.map_or_else(|| name.to_owned(), |parent| format!("{parent}.{name}"));
+
+    let (table_fields, batch_fields) = (table.fields(), batch.fields());
+    for position in 0..table_fields.len().max(batch_fields.len()) {
+        match (table_fields.get(position), batch_fields.get(position)) {
+            (Some(existing), Some(field)) if existing.name == field.name => {
+                check_column_type(&path(&field.name), &existing.field_type, &field.field_type)?
+            }
+
+            (existing, field) => {
+                let described = |field: Option<&NestedFieldRef>| {
+                    field.map_or_else(
+                        || String::from("no field"),
+                        |field| format!("{}: {}", field.name, field.field_type),
+                    )
+                };
+
+                return Err(Error::ColumnTypeMismatch {
+                    column: field
+                        .or(existing)
+                        .map_or_else(String::new, |field| path(&field.name)),
+                    table: described(existing),
+                    batch: described(field),
+                });
+            }
         }
     }
     Ok(())
@@ -350,18 +384,7 @@ fn check_column_type(column: &str, table: &Type, batch: &Type) -> Result<()> {
     let nested = |name: &str| format!("{column}.{name}");
 
     match (table, batch) {
-        (Type::Struct(table), Type::Struct(batch)) => {
-            for field in batch.fields() {
-                if let Some(existing) = table.field_by_name(&field.name) {
-                    check_column_type(
-                        &nested(&field.name),
-                        &existing.field_type,
-                        &field.field_type,
-                    )?;
-                }
-            }
-            Ok(())
-        }
+        (Type::Struct(table), Type::Struct(batch)) => check_fields(Some(column), table, batch),
 
         (Type::List(table), Type::List(batch)) => check_column_type(
             &nested(ARROW_LIST_FIELD_NAME),
@@ -1002,6 +1025,232 @@ mod tests {
             lake.load_or_create_table(&table_name, race_schema()?).await,
             Err(Error::Iceberg(err)) if err.kind() == ErrorKind::TableAlreadyExists
         );
+
+        Ok(())
+    }
+
+    /// Returns an in-memory catalog that the lakes of one test share, as the restarts of a broker
+    /// with a new schema share the catalog.
+    async fn memory_catalog() -> Result<Arc<dyn Catalog>> {
+        MemoryCatalogBuilder::default()
+            .load(
+                "memory",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    String::from("memory://warehouse"),
+                )]),
+            )
+            .await
+            .map(|catalog| Arc::new(catalog) as Arc<dyn Catalog>)
+            .map_err(Into::into)
+    }
+
+    /// Returns a lake in `catalog` for a topic whose value has `value_schema`.
+    async fn lake_with(
+        catalog: Arc<dyn Catalog>,
+        namespace: &str,
+        topic: &str,
+        value_schema: serde_json::Value,
+    ) -> Result<Iceberg> {
+        use object_store::{ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path};
+
+        let object_store = InMemory::new();
+        _ = object_store
+            .put(
+                &Path::from(format!("{topic}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "type": "object",
+                    "properties": { "value": value_schema }
+                }))
+                .map(bytes::Bytes::from)
+                .map(PutPayload::from)?,
+            )
+            .await?;
+
+        Ok(Iceberg {
+            catalog,
+            namespace: namespace.to_owned(),
+            tables: Arc::default(),
+            schema_registry: Registry::new(object_store),
+        })
+    }
+
+    /// Stores a batch of one record with `value` in the lake, at `offset`.
+    async fn store_value(
+        lake: &Iceberg,
+        topic: &str,
+        offset: i64,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        let batch = Batch::builder()
+            .base_timestamp(1_234_567_890 * 1_000)
+            .record(
+                nisshi_sans_io::record::Record::builder()
+                    .value(serde_json::to_vec(&value).map(bytes::Bytes::from)?.into()),
+            )
+            .build()?;
+
+        lake.store(topic, 0, offset, &batch, DescribeConfigsResult::default())
+            .await
+    }
+
+    /// Returns the id of the current snapshot of the topic's table.
+    async fn current_snapshot(
+        catalog: &dyn Catalog,
+        namespace: &str,
+        topic: &str,
+    ) -> Result<Option<i64>> {
+        catalog
+            .load_table(&TableIdent::new(
+                NamespaceIdent::new(namespace.to_owned()),
+                topic.to_owned(),
+            ))
+            .await
+            .map(|table| table.metadata().current_snapshot_id())
+            .map_err(Into::into)
+    }
+
+    /// Stores a value of `first` and then one of `second` in the topic's table, and returns the
+    /// result of the second store, with whether it left the table's snapshot as the first store
+    /// made it.
+    async fn store_two_versions(
+        first: (serde_json::Value, serde_json::Value),
+        second: (serde_json::Value, serde_json::Value),
+    ) -> Result<(Result<()>, bool)> {
+        let catalog = memory_catalog().await?;
+        let namespace = alphanumeric_string(5);
+        let topic = alphanumeric_string(5);
+
+        let (schema, value) = first;
+        store_value(
+            &lake_with(catalog.clone(), &namespace, &topic, schema).await?,
+            &topic,
+            0,
+            value,
+        )
+        .await?;
+        let snapshot = current_snapshot(catalog.as_ref(), &namespace, &topic).await?;
+
+        let (schema, value) = second;
+        let stored = store_value(
+            &lake_with(catalog.clone(), &namespace, &topic, schema).await?,
+            &topic,
+            1,
+            value,
+        )
+        .await;
+
+        Ok((
+            stored,
+            snapshot == current_snapshot(catalog.as_ref(), &namespace, &topic).await?,
+        ))
+    }
+
+    fn strings(names: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": names
+                .iter()
+                .map(|name| (name.to_string(), serde_json::json!({ "type": "string" })))
+                .collect::<serde_json::Map<_, _>>()
+        })
+    }
+
+    #[tokio::test]
+    async fn renamed_field_is_refused_and_leaves_the_table_unchanged() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let (stored, unchanged) = store_two_versions(
+            (strings(&["city"]), serde_json::json!({ "city": "Ottawa" })),
+            (
+                strings(&["country"]),
+                serde_json::json!({ "country": "Canada" }),
+            ),
+        )
+        .await?;
+
+        assert_matches!(
+            stored,
+            Err(Error::ColumnTypeMismatch { column, table, batch })
+                if column == "value.country"
+                    && table == "city: string"
+                    && batch == "country: string"
+        );
+        assert!(unchanged);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn field_at_another_position_is_refused() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        // The schema orders properties by name, so `a` takes the position that `b` had.
+        let (stored, unchanged) = store_two_versions(
+            (
+                strings(&["b", "c"]),
+                serde_json::json!({ "b": "1", "c": "2" }),
+            ),
+            (
+                strings(&["a", "b"]),
+                serde_json::json!({ "a": "10", "b": "20" }),
+            ),
+        )
+        .await?;
+
+        assert_matches!(
+            stored,
+            Err(Error::ColumnTypeMismatch { column, .. }) if column == "value.a"
+        );
+        assert!(unchanged);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renamed_nested_field_is_refused() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let address = |names: &[&str]| {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "address": strings(names) }
+            })
+        };
+
+        let (stored, unchanged) = store_two_versions(
+            (
+                address(&["city"]),
+                serde_json::json!({ "address": { "city": "Ottawa" } }),
+            ),
+            (
+                address(&["town"]),
+                serde_json::json!({ "address": { "town": "Perth" } }),
+            ),
+        )
+        .await?;
+
+        assert_matches!(
+            stored,
+            Err(Error::ColumnTypeMismatch { column, .. }) if column == "value.address.town"
+        );
+        assert!(unchanged);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_of_the_same_fields_is_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let (stored, unchanged) = store_two_versions(
+            (strings(&["city"]), serde_json::json!({ "city": "Ottawa" })),
+            (strings(&["city"]), serde_json::json!({ "city": "Perth" })),
+        )
+        .await?;
+
+        stored?;
+        assert!(!unchanged);
 
         Ok(())
     }

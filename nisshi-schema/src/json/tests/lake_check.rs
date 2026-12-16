@@ -191,7 +191,10 @@ async fn sink_stores_a_record_that_its_columns_hold_whole() -> Result<()> {
     validate_for_lake(
         &schema(),
         LakeHouseType::Delta,
-        &[(Some(r#""a""#), Some(r#"{"id": 1}"#)), (Some(r#""b""#), Some("{}"))],
+        &[
+            (Some(r#""a""#), Some(r#"{"id": 1}"#)),
+            (Some(r#""b""#), Some("{}")),
+        ],
         true,
     )
     .await

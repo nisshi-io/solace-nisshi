@@ -163,8 +163,7 @@ fn append_to_column(
         }
 
         (ColumnKind::Timestamp, Value::String(value)) => {
-            let micros =
-                timestamp_micros(&value).ok_or(Error::unstorable(Unstorable::DateTime))?;
+            let micros = timestamp_micros(&value).ok_or(Error::unstorable(Unstorable::DateTime))?;
             downcast::<TimestampMicrosecondBuilder>(builder)
                 .map(|builder| builder.append_value(micros))
         }
@@ -426,9 +425,7 @@ impl Schema {
             ] {
                 match (column, encoded) {
                     (None, Some(_)) => {
-                        return Err(
-                            Error::unstorable(Unstorable::Undeclared).within(side.as_ref())
-                        );
+                        return Err(Error::unstorable(Unstorable::Undeclared).within(side.as_ref()));
                     }
                     (Some(column), Some(encoded)) => {
                         check_declared(column, &parse(Some(encoded))?)?;

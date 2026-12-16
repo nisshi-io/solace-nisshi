@@ -707,10 +707,7 @@ async fn value_array(schema: Value, encoded: &[&str]) -> Result<arrow::array::Ar
 /// Returns the `value` column of the batch that the schema makes from the given values,
 /// formatted as a table, with a null as `NULL` so that it differs from an empty string or list.
 async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
-    let encoded = values
-        .iter()
-        .map(Value::to_string)
-        .collect::<Vec<_>>();
+    let encoded = values.iter().map(Value::to_string).collect::<Vec<_>>();
     let value = value_array(
         schema,
         &encoded.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1171,8 +1168,8 @@ async fn integer_that_a_float_rounds_is_an_error_in_a_number_column() -> Result<
 }
 
 #[tokio::test]
-async fn number_written_with_a_fraction_or_an_exponent_is_stored_as_the_nearest_float()
--> Result<()> {
+async fn number_written_with_a_fraction_or_an_exponent_is_stored_as_the_nearest_float() -> Result<()>
+{
     let _guard = init_tracing()?;
 
     let schema = json!({
