@@ -286,3 +286,57 @@ fn backoff_of_a_broker_grows_until_a_request_succeeds() -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// With a request timeout and a retry backoff of zero, the consumer sends a Metadata request at
+/// 0 µs and waits for its millisecond, so it sends nothing at 100 µs. The response comes at
+/// 200 µs, and the consumer then sends a second Metadata request, which the reset asked for
+/// while the first was in flight, and one ListOffsets request to reset the partition. It
+/// resends neither at 300 µs. The driver sees the same millisecond as each request's timeout.
+#[test]
+fn zero_timeouts_resend_no_request_within_its_millisecond() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut config = manual();
+    config.member.request_timeout = Duration::ZERO;
+    config.member.retry_backoff = Duration::ZERO;
+    config.member.retry_backoff_max = Duration::ZERO;
+    let mut consumer = ClassicConsumer::new(config)?;
+    consumer.assign([tp(0)], now)?;
+
+    let request = next_request(&mut consumer, now)?;
+    _ = body::<MetadataRequest>(&request)?;
+    assert_eq!(Duration::from_millis(1), request.timeout);
+    assert_matches!(consumer.next_request(now), None);
+    // A real clock moves on between two steps of a driver; the request still waits for its
+    // millisecond.
+    assert_matches!(
+        consumer.next_request(now + Duration::from_micros(100)),
+        None
+    );
+    assert_eq!(
+        Some(now + Duration::from_millis(1)),
+        consumer.next_deadline()
+    );
+
+    let answered = now + Duration::from_micros(200);
+    consumer.on_response(request.id, Ok(metadata(&[(TOPIC, 1)])), answered);
+    let requests = std::iter::from_fn(|| consumer.next_request(answered))
+        .take(10)
+        .collect::<Vec<_>>();
+    assert_matches!(
+        requests.as_slice(),
+        [metadata, reset]
+            if body::<MetadataRequest>(metadata).is_ok()
+                && body::<ListOffsetsRequest>(reset).is_ok(),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.timeout == Duration::from_millis(1))
+    );
+    assert_matches!(
+        consumer.next_request(answered + Duration::from_micros(100)),
+        None
+    );
+    Ok(())
+}

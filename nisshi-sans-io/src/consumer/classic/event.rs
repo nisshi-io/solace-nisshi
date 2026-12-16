@@ -24,13 +24,21 @@ use crate::{
 
 /// What a consumer tells its application, in the order in which it happens.
 ///
-/// Kafka's consumer calls its `ConsumerRebalanceListener` for the first three. The application
-/// acknowledges each [`ConsumerEvent::PartitionsRevoked`] and [`ConsumerEvent::PartitionsLost`]
-/// with [`ClassicConsumer::revocation_complete`], as Kafka's listener returns. The consumer
-/// keeps the positions of those partitions until then, so that the application can still read
-/// them, and it returns no more records of them.
+/// Kafka's consumer calls its `ConsumerRebalanceListener` for
+/// [`ConsumerEvent::PartitionsRevoked`], [`ConsumerEvent::PartitionsLost`] and
+/// [`ConsumerEvent::PartitionsAssigned`]. The application acknowledges each
+/// [`ConsumerEvent::PartitionsRevoked`] and [`ConsumerEvent::PartitionsLost`] with
+/// [`ClassicConsumer::revocation_complete`], as Kafka's listener returns.
+///
+/// The consumer returns no more records of those partitions. It keeps them and their
+/// positions, so that the application can still read them, until the application acknowledges
+/// the event or the member stops waiting for it, as [`MemberEvent::RevocationTimedOut`]
+/// describes. In the second case the consumer forgets the partitions without an event of its
+/// own, so they leave [`ClassicConsumer::assignment`].
 ///
 /// [`ClassicConsumer::revocation_complete`]: crate::consumer::classic::ClassicConsumer::revocation_complete
+/// [`ClassicConsumer::assignment`]: crate::consumer::classic::ClassicConsumer::assignment
+/// [`MemberEvent::RevocationTimedOut`]: crate::consumer::member::MemberEvent::RevocationTimedOut
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ConsumerEvent {

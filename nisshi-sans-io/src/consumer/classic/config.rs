@@ -138,9 +138,10 @@ impl ConsumerConfig {
     ///
     /// Kafka decompresses a batch as a stream, so its memory does not grow with the ratio of
     /// the compression. This consumer decodes a whole batch at once, so it bounds that
-    /// memory instead, and refuses a batch that decodes to more. A batch whose encoding alone
-    /// exceeds the bound still decodes, so that a fetch of one large batch, which Kafka's
-    /// broker returns beyond `max.partition.fetch.bytes`, makes progress.
+    /// memory instead, and refuses a batch that decodes to more. A batch whose record data
+    /// alone exceeds the bound can still decode, because the consumer raises the bound to 16
+    /// times the batch's record data, so that a fetch of one large batch, which Kafka's broker
+    /// returns beyond `max.partition.fetch.bytes`, makes progress.
     pub(super) fn max_decoded_batch_bytes(&self) -> usize {
         usize::try_from(self.max_partition_fetch_bytes)
             .unwrap_or_default()

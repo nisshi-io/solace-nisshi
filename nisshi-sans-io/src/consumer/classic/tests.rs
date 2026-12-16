@@ -463,6 +463,44 @@ fn join_group(
     Err(Error::Message("the consumer did not settle".into()))
 }
 
+/// Returns the JoinGroup response that makes the consumer under test lead `generation_id`,
+/// alone, subscribed to [`TOPIC`].
+fn leading(generation_id: i32) -> Result<Body, Error> {
+    let subscription = Bytes::try_from(
+        &crate::consumer::MemberMetadata::default()
+            .version(ConsumerProtocolSubscription::V3)
+            .subscription(ConsumerProtocolSubscription::default().topics([TOPIC.to_owned()])),
+    )?;
+    Ok(JoinGroupResponse::default()
+        .generation_id(generation_id)
+        .protocol_type(Some(CONSUMER.into()))
+        .protocol_name(Some(Assignor::RANGE.into()))
+        .leader(MEMBER_ID.into())
+        .member_id(MEMBER_ID.into())
+        .members(Some(vec![
+            crate::join_group_response::JoinGroupResponseMember::default()
+                .member_id(MEMBER_ID.into())
+                .metadata(subscription),
+        ]))
+        .into())
+}
+
+/// Returns the topics of each Metadata request among `requests`.
+fn requested_topics(requests: &[OutboundRequest]) -> Result<Vec<Vec<String>>, Error> {
+    requests
+        .iter()
+        .filter(|request| matches!(request.body, Body::MetadataRequest(_)))
+        .map(|request| {
+            Ok(body::<MetadataRequest>(request)?
+                .topics
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|topic| topic.name)
+                .collect())
+        })
+        .collect()
+}
+
 /// Returns a consumer of `config` that subscribes to [`TOPIC`], and is stable in generation 1
 /// with `partitions`, with its events read. Returns the first request after the join.
 fn joined(
