@@ -272,15 +272,16 @@ fn append(data_type: &DataType, value: Value, builder: &mut dyn ArrayBuilder) ->
             downcast::<BooleanBuilder>(builder).map(|builder| builder.append_value(value))
         }
 
-        // A u64 above i64::MAX wraps to a negative i64.
+        // The conversion rejects an integer above i64::MAX, instead of storing it as a float
+        // or in an unsigned column, because a float loses precision, and Delta and Iceberg
+        // have no unsigned 64-bit type.
         (DataType::Int64, Value::Number(value)) if !value.is_f64() => {
-            downcast::<Int64Builder>(builder).map(|builder| {
-                builder.append_option(
-                    value
-                        .as_i64()
-                        .or_else(|| value.as_u64().map(|value| value as i64)),
-                )
-            })
+            let value = value
+                .as_i64()
+                .map(Ok)
+                .or_else(|| value.as_u64().map(i64::try_from))
+                .transpose()?;
+            downcast::<Int64Builder>(builder).map(|builder| builder.append_option(value))
         }
 
         (DataType::Float64, Value::Number(value)) => {
@@ -517,6 +518,8 @@ impl AsArrow for Schema {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[cfg(feature = "iceberg")]
@@ -1417,6 +1420,48 @@ mod tests {
                 .map(i32::to_string)
                 .as_ref()
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integers_at_the_i64_limits_are_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": { "value": { "type": "integer" } }
+        });
+
+        let values = value_column(schema, &[json!(i64::MIN), json!(i64::MAX)]).await?;
+
+        assert_eq!(
+            values,
+            [
+                "+----------------------+",
+                "| value                |",
+                "+----------------------+",
+                "| -9223372036854775808 |",
+                "| 9223372036854775807  |",
+                "+----------------------+",
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integer_above_i64_max_is_an_error() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = json!({
+            "type": "object",
+            "properties": { "value": { "type": "integer" } }
+        });
+
+        let result = value_column(schema, &[json!(i64::MAX as u64 + 1)]).await;
+
+        assert_matches!(result, Err(Error::TryFromInt(_)));
 
         Ok(())
     }
