@@ -33,11 +33,8 @@
 //! request-handler loop (which holds a request until the group's phase ends,
 //! with real `tokio` waits, which TraceForge cannot fork the search on, so
 //! exhaustive `verify()` would just run the loop to completion instead of
-//! exploring its interleavings). Each member is pre-assigned a member id, so
-//! the separate empty-member-id round trip (`MemberIdRequired`) isn't
-//! exercised here; that path has no shared mutable state and isn't part of
-//! this hazard. Each test stores the member ids as pending member ids, as
-//! `MemberIdRequired` would, before the members join with them.
+//! exploring its interleavings). Each test starts with the member IDs stored
+//! as pending, so it skips the initial join that returns `MemberIdRequired`.
 //!
 //! The invariant checked is not just "exactly one leader" (the code trivially
 //! enforces that per call) but "the leader is always whichever member's join

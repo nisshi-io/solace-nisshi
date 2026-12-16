@@ -316,6 +316,8 @@ macro_rules! __area_offset {
                     [not_on_slatedb]
                     member_commit_passes_the_generation_of_the_group_it_wrote(storage),
                     [not_on_slatedb]
+                    commit_that_expires_the_last_member_passes_the_new_generation(storage),
+                    [not_on_slatedb]
                     commit_to_an_empty_group_passes_its_stored_generation(storage),
                     [not_on_slatedb]
                     commit_to_a_new_group_passes_the_generation_it_wrote(storage),

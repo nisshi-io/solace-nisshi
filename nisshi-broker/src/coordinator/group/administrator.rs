@@ -32,7 +32,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt::{self, Debug},
     hash::{Hash, Hasher},
-    marker::PhantomData,
     ops::Deref,
     sync::{Arc, LazyLock, Mutex},
     time::{Instant, SystemTime},
@@ -40,6 +39,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::{StreamExt, stream};
 use nisshi_sans_io::{
     Body, DeleteGroupsResponse, ErrorCode,
     consumer::{MemberAssignment, MemberMetadata},
@@ -89,6 +89,12 @@ use subscription::{ChangeMap, Subscription};
 // session.timeout.ms as low as 5000. The actual bug class is non-positive
 // values, so the floor here is simply "greater than zero".
 const MAX_SESSION_TIMEOUT_MS: i32 = 1_800_000;
+
+/// [Kafka] starts a read for every group and answers in request order. Limit concurrent reads
+/// per request to bound the number of storage connections one batch can hold.
+///
+/// [Kafka]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1521-L1552
+const OFFSET_FETCH_GROUP_CONCURRENCY: usize = 4;
 
 /// The session timeout that the coordinator uses for a group stored with a session timeout that
 /// is not positive. `JoinGroup` rejects such a timeout, but a group stored by an older broker can
@@ -331,40 +337,40 @@ impl From<&Wrapper> for GroupDetail {
 }
 
 impl Wrapper {
-    pub fn from_group_detail(gd: GroupDetail) -> Self {
+    pub fn from_group_detail(group_detail: GroupDetail) -> Self {
         let GroupRebalance {
             join_phase,
             pending_sync,
             pending_members,
-        } = *gd.rebalance;
+        } = *group_detail.rebalance;
 
-        match gd.state {
+        match group_detail.state {
             GroupState::Forming {
                 protocol_type,
                 protocol_name,
                 mut leader,
             } => {
                 if let Some(ref leader_id) = leader
-                    && !gd.members.contains_key(leader_id)
+                    && !group_detail.members.contains_key(leader_id)
                 {
                     _ = leader.take();
                 }
 
                 let mut inner = Inner {
-                    session_timeout_ms: gd.session_timeout_ms,
-                    rebalance_timeout_ms: gd.rebalance_timeout_ms,
-                    members: gd
+                    session_timeout_ms: group_detail.session_timeout_ms,
+                    rebalance_timeout_ms: group_detail.rebalance_timeout_ms,
+                    members: group_detail
                         .members
                         .iter()
                         .map(|(member_id, member)| (member_id.clone(), member.into()))
                         .collect(),
-                    generation_id: gd.generation_id,
+                    generation_id: group_detail.generation_id,
                     state: Forming {
                         join_phase,
                         ..Forming::from_parts(protocol_type, protocol_name, leader)
                     },
-                    skip_assignment: gd.skip_assignment,
-                    inception: gd.inception,
+                    skip_assignment: group_detail.skip_assignment,
+                    inception: group_detail.inception,
                     pending_members,
                     pending_sync,
                 };
@@ -400,22 +406,22 @@ impl Wrapper {
                 leader,
                 assignments,
             } => Self::Formed(Inner {
-                session_timeout_ms: gd.session_timeout_ms,
-                rebalance_timeout_ms: gd.rebalance_timeout_ms,
-                members: gd
+                session_timeout_ms: group_detail.session_timeout_ms,
+                rebalance_timeout_ms: group_detail.rebalance_timeout_ms,
+                members: group_detail
                     .members
                     .iter()
                     .map(|(member_id, member)| (member_id.clone(), member.into()))
                     .collect(),
-                generation_id: gd.generation_id,
+                generation_id: group_detail.generation_id,
                 state: Formed {
                     protocol_type,
                     protocol_name,
                     leader,
                     assignments,
                 },
-                skip_assignment: gd.skip_assignment,
-                inception: gd.inception,
+                skip_assignment: group_detail.skip_assignment,
+                inception: group_detail.inception,
                 pending_members,
                 pending_sync,
             }),
@@ -1314,7 +1320,7 @@ where
                     Some(error_code) => offset_commit_response(&offset_commit, error_code),
 
                     None => {
-                        self.commit_offset(wrapper.generation_id(), &offset_commit)
+                        self.store_group_offsets(wrapper.generation_id(), &offset_commit)
                             .await?
                     }
                 });
@@ -1391,7 +1397,7 @@ where
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "offset_fetch")]);
 
         Ok(self
-            .fetch_offset(group_id, topics, groups, require_stable)
+            .read_group_offsets(group_id, topics, groups, require_stable)
             .await
             .unwrap_or_else(|error| {
                 warn!(group_id, ?topics, ?error);
@@ -1761,7 +1767,7 @@ impl fmt::Display for Formed {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Inner<S> {
     /// The session timeout of the member that formed the group. Kafka keeps a session timeout for
     /// each member. Nisshi applies one to the whole group, as it did before it stored rebalances.
@@ -1795,43 +1801,15 @@ where
     }
 }
 
-impl<S> PartialEq for Inner<S>
-where
-    S: PartialEq,
-{
-    fn eq(&self, other: &Self) -> bool {
-        self.session_timeout_ms == other.session_timeout_ms
-            && self.rebalance_timeout_ms == other.rebalance_timeout_ms
-            && self.members == other.members
-            && self.generation_id == other.generation_id
-            && self.state == other.state
-            && self.skip_assignment == other.skip_assignment
-            && self.inception == other.inception
-            && self.pending_members == other.pending_members
-            && self.pending_sync == other.pending_sync
+impl Default for Inner<Forming> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-impl<S> Hash for Inner<S>
-where
-    S: Hash,
-{
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.session_timeout_ms.hash(state);
-        self.rebalance_timeout_ms.hash(state);
-        self.members.hash(state);
-        self.generation_id.hash(state);
-        self.state.hash(state);
-        self.skip_assignment.hash(state);
-        self.inception.hash(state);
-        self.pending_members.hash(state);
-        self.pending_sync.hash(state);
-    }
-}
-
-impl Inner<PhantomData<Forming>> {
-    pub fn new() -> Inner<Forming> {
-        Inner {
+impl Inner<Forming> {
+    pub fn new() -> Self {
+        Self {
             session_timeout_ms: Default::default(),
             rebalance_timeout_ms: Default::default(),
             members: Default::default(),
@@ -1936,7 +1914,7 @@ where
         }
     }
 
-    async fn fetch_offset(
+    async fn read_group_offsets(
         &self,
         group_id: Option<&str>,
         topics: Option<&[OffsetFetchRequestTopic]>,
@@ -1966,158 +1944,44 @@ where
 
             let unstable = self.unstable_offsets(group_id, require_stable).await?;
 
-            self.storage
-                .offset_fetch(group_id, topics.deref(), require_stable)
-                .await
-                .map(|offsets| fetched_offsets(offsets, &unstable))
-                .map(|offsets| {
-                    offsets
-                        .iter()
-                        .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                            _ = topics.insert(topition.topic());
-                            topics
-                        })
-                        .iter()
-                        .map(|topic_name| {
-                            OffsetFetchResponseTopic::default()
-                                .name((*topic_name).into())
-                                .partitions(Some(
-                                    offsets
-                                        .iter()
-                                        .filter_map(|(topition, (committed, error_code))| {
-                                            if topition.topic() == *topic_name {
-                                                Some(
-                                                    OffsetFetchResponsePartition::default()
-                                                        .partition_index(topition.partition())
-                                                        .committed_offset(committed.offset)
-                                                        .committed_leader_epoch(Some(
-                                                            fetched_leader_epoch(committed),
-                                                        ))
-                                                        .metadata(Some(fetched_metadata(committed)))
-                                                        .error_code((*error_code).into()),
-                                                )
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect(),
-                                ))
-                        })
-                        .collect()
-                })
-                .map(Some)?
+            let offsets = self
+                .storage
+                .offset_fetch(group_id, &topics, require_stable)
+                .await?;
+            let partitions = partitions_by_topic(
+                fetched_offsets(offsets, &unstable),
+                |partition_index, (committed, error_code)| {
+                    OffsetFetchResponsePartition::default()
+                        .partition_index(partition_index)
+                        .committed_offset(committed.offset)
+                        .committed_leader_epoch(Some(fetched_leader_epoch(&committed)))
+                        .metadata(Some(fetched_metadata(&committed)))
+                        .error_code(error_code.into())
+                },
+            );
+            Some(
+                partitions
+                    .into_iter()
+                    .map(|(name, partitions)| {
+                        OffsetFetchResponseTopic::default()
+                            .name(name)
+                            .partitions(Some(partitions))
+                    })
+                    .collect(),
+            )
         } else {
             None
         };
 
         let groups = if let Some(groups) = groups {
-            let mut responses = vec![];
-
-            for group in groups {
-                debug!(?group);
-
-                let topics = group.topics.as_ref().map(|topics| {
-                    topics
-                        .iter()
-                        .flat_map(|topic| {
-                            topic
-                                .partition_indexes
-                                .as_ref()
-                                .map(|partition_indexes| {
-                                    partition_indexes
-                                        .iter()
-                                        .map(|partition_index| {
-                                            Topition::new(topic.name.clone(), *partition_index)
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect::<Vec<_>>()
-                });
-
-                let response = async {
-                    let unstable = self
-                        .unstable_offsets(Some(group.group_id.as_str()), require_stable)
-                        .await?;
-
-                    if let Some(topics) = topics {
-                        self.storage
-                            .offset_fetch(
-                                Some(group.group_id.as_str()),
-                                topics.deref(),
-                                require_stable,
-                            )
-                            .await
-                    } else {
-                        self.storage
-                            .committed_offset_topitions(&group.group_id)
-                            .await
-                    }
-                    .map(|offsets| fetched_offsets(offsets, &unstable))
-                }
-                .await
-                .inspect(|offsets| debug!(?offsets))
-                .inspect_err(|err| error!(?err, ?group))
-                .map(|offsets| {
-                    OffsetFetchResponseGroup::default()
-                        .group_id(group.group_id.clone())
-                        .topics(Some(
-                            offsets
-                                .iter()
-                                .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                                    _ = topics.insert(topition.topic());
-                                    topics
-                                })
-                                .iter()
-                                .map(|topic_name| {
-                                    OffsetFetchResponseTopics::default()
-                                        .name((*topic_name).into())
-                                        .partitions(Some(
-                                            offsets
-                                                .iter()
-                                                .filter_map(
-                                                    |(topition, (committed, error_code))| {
-                                                        if topition.topic() == *topic_name {
-                                                            Some(
-                                                            OffsetFetchResponsePartitions::default(
-                                                            )
-                                                            .partition_index(topition.partition())
-                                                            .committed_offset(committed.offset)
-                                                            .committed_leader_epoch(
-                                                                fetched_leader_epoch(committed),
-                                                            )
-                                                            .metadata(Some(fetched_metadata(
-                                                                committed,
-                                                            )))
-                                                            .error_code((*error_code).into()),
-                                                        )
-                                                        } else {
-                                                            None
-                                                        }
-                                                    },
-                                                )
-                                                .collect(),
-                                        ))
-                                })
-                                .collect(),
-                        ))
-                        .error_code(ErrorCode::None.into())
-                })
-                // Kafka reports an error per group from version 8, so a group
-                // whose offsets the storage can't read fails alone, and the
-                // other groups still get their offsets.
-                .unwrap_or_else(|error| {
-                    OffsetFetchResponseGroup::default()
-                        .group_id(group.group_id.clone())
-                        .topics(Some([].into()))
-                        .error_code(group_error_code(&error.into()).into())
-                });
-
-                responses.push(response);
-            }
-
-            Some(responses)
+            // Mapping borrowed groups would make the request future fail its `Send` bound.
+            Some(
+                stream::iter(0..groups.len())
+                    .map(|index| self.offset_fetch_group_response(&groups[index], require_stable))
+                    .buffered(OFFSET_FETCH_GROUP_CONCURRENCY)
+                    .collect()
+                    .await,
+            )
         } else {
             None
         };
@@ -2130,9 +1994,76 @@ where
             .into())
     }
 
+    async fn offset_fetch_group_response(
+        &self,
+        group: &OffsetFetchRequestGroup,
+        require_stable: Option<bool>,
+    ) -> OffsetFetchResponseGroup {
+        debug!(?group);
+
+        let group_id = group.group_id.as_str();
+        let offsets: nisshi_storage::Result<_> = async {
+            let unstable = self
+                .unstable_offsets(Some(group_id), require_stable)
+                .await?;
+            let offsets = if let Some(topics) = &group.topics {
+                let partitions = topics
+                    .iter()
+                    .flat_map(|topic| {
+                        topic
+                            .partition_indexes
+                            .iter()
+                            .flatten()
+                            .map(|index| Topition::new(&topic.name, *index))
+                    })
+                    .collect::<Vec<_>>();
+                self.storage
+                    .offset_fetch(Some(group_id), &partitions, require_stable)
+                    .await?
+            } else {
+                self.storage.committed_offset_topitions(group_id).await?
+            };
+            Ok(fetched_offsets(offsets, &unstable))
+        }
+        .await;
+
+        let response = OffsetFetchResponseGroup::default().group_id(group.group_id.clone());
+        match offsets {
+            Ok(offsets) => {
+                debug!(?offsets);
+                let partitions =
+                    partitions_by_topic(offsets, |partition_index, (committed, error_code)| {
+                        OffsetFetchResponsePartitions::default()
+                            .partition_index(partition_index)
+                            .committed_offset(committed.offset)
+                            .committed_leader_epoch(fetched_leader_epoch(&committed))
+                            .metadata(Some(fetched_metadata(&committed)))
+                            .error_code(error_code.into())
+                    });
+                let topics = partitions
+                    .into_iter()
+                    .map(|(name, partitions)| {
+                        OffsetFetchResponseTopics::default()
+                            .name(name)
+                            .partitions(Some(partitions))
+                    })
+                    .collect();
+                response
+                    .topics(Some(topics))
+                    .error_code(ErrorCode::None.into())
+            }
+            Err(error) => {
+                error!(?error, ?group);
+                response
+                    .topics(Some(vec![]))
+                    .error_code(group_error_code(&error.into()).into())
+            }
+        }
+    }
+
     /// Stores the offsets of `detail`, a commit that [`Group::check_offset_commit`] accepted for
     /// the group at `stored_generation_id`, and returns the response.
-    async fn commit_offset(
+    async fn store_group_offsets(
         &self,
         stored_generation_id: i32,
         detail: &OffsetCommit<'_>,
@@ -2176,35 +2107,21 @@ where
                     offsets.deref(),
                 )
                 .await
-                .map(|mut value| {
-                    value.append(&mut too_large);
-
-                    let topics = value
-                        .iter()
-                        .fold(BTreeSet::new(), |mut topics, (topition, _)| {
-                            _ = topics.insert(topition.topic());
-                            topics
-                        })
-                        .iter()
-                        .map(|topic_name| {
+                .map(|committed| {
+                    let partitions = partitions_by_topic(
+                        committed.into_iter().chain(too_large),
+                        |partition_index, error_code| {
+                            OffsetCommitResponsePartition::default()
+                                .partition_index(partition_index)
+                                .error_code(error_code.into())
+                        },
+                    );
+                    let topics = partitions
+                        .into_iter()
+                        .map(|(name, partitions)| {
                             OffsetCommitResponseTopic::default()
-                                .name((*topic_name).into())
-                                .partitions(Some(
-                                    value
-                                        .iter()
-                                        .filter_map(|(topition, error_code)| {
-                                            if topition.topic() == *topic_name {
-                                                Some(
-                                                    OffsetCommitResponsePartition::default()
-                                                        .partition_index(topition.partition())
-                                                        .error_code(i16::from(*error_code)),
-                                                )
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect(),
-                                ))
+                                .name(name)
+                                .partitions(Some(partitions))
                         })
                         .collect();
 
@@ -3780,6 +3697,21 @@ where
     iter.into_iter().all(|x| uniq.insert(x))
 }
 
+/// Sorts topics by name and keeps the input order of the partitions within each topic.
+fn partitions_by_topic<T, P>(
+    offsets: impl IntoIterator<Item = (Topition, T)>,
+    partition_response: impl Fn(i32, T) -> P,
+) -> BTreeMap<String, Vec<P>> {
+    let mut topics = BTreeMap::<String, Vec<P>>::new();
+    for (topition, offset) in offsets {
+        topics
+            .entry(topition.topic)
+            .or_default()
+            .push(partition_response(topition.partition, offset));
+    }
+    topics
+}
+
 fn offset_commit_response(detail: &OffsetCommit<'_>, error_code: ErrorCode) -> Body {
     OffsetCommitResponse::default()
         .throttle_time_ms(Some(0))
@@ -4014,6 +3946,27 @@ fn offset_fetch_error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitions_by_topic_sorts_topics_and_keeps_partition_order() {
+        let offsets = [
+            (Topition::new("b", 2), ErrorCode::None),
+            (Topition::new("a", 3), ErrorCode::None),
+            (Topition::new("b", 1), ErrorCode::OffsetMetadataTooLarge),
+        ];
+        let topics = partitions_by_topic(offsets, |index, error| (index, error));
+
+        assert_eq!(
+            vec![
+                ("a".to_owned(), vec![(3, ErrorCode::None)]),
+                (
+                    "b".to_owned(),
+                    vec![(2, ErrorCode::None), (1, ErrorCode::OffsetMetadataTooLarge)]
+                ),
+            ],
+            topics.into_iter().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn forming_without_a_protocol_has_no_leader() {

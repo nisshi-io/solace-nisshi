@@ -99,11 +99,11 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new() -> Result<Self> {
-        Ok(Self {
+    fn new() -> Self {
+        Self {
             group: Some(Wrapper::Forming(Inner::new())),
             rebalance_timeout_ms: REBALANCE_TIMEOUT_MS,
-        })
+        }
     }
 
     fn group(&self) -> &Wrapper {
@@ -332,7 +332,7 @@ impl Harness {
 
 #[tokio::test]
 async fn initial_join_phase_is_extended_by_new_members_up_to_the_rebalance_timeout() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 7_000;
 
     let (first, reply) = harness.add_member(at(0)).await;
@@ -369,7 +369,7 @@ async fn initial_join_phase_is_extended_by_new_members_up_to_the_rebalance_timeo
 
 #[tokio::test]
 async fn initial_join_phase_ends_after_one_delay_without_new_members() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
 
     let (member_id, _) = harness.add_member(at(0)).await;
     assert_eq!(held(&member_id), harness.join(at(2_999), &member_id).await);
@@ -382,7 +382,7 @@ async fn initial_join_phase_ends_after_one_delay_without_new_members() -> Result
 
 #[tokio::test]
 async fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(1, &[]).await;
 
     harness.leave(at(5_000), &members[0]).await;
@@ -410,7 +410,7 @@ async fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() ->
 
 #[tokio::test]
 async fn rebalance_ends_once_every_member_has_rejoined() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
     let (leader, follower) = (&members[0], &members[1]);
 
@@ -438,7 +438,7 @@ async fn rebalance_ends_once_every_member_has_rejoined() -> Result<()> {
 
 #[tokio::test]
 async fn rebalance_waits_for_a_pending_member_id() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
 
     let pending = harness.new_member_id(at(10_000)).await;
@@ -462,7 +462,7 @@ async fn rebalance_waits_for_a_pending_member_id() -> Result<()> {
 #[tokio::test]
 async fn rebalance_timeout_removes_dynamic_members_that_did_not_rejoin_and_keeps_static_ones()
 -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &["instance"]).await;
     let leader = &members[0];
 
@@ -501,7 +501,7 @@ async fn rebalance_timeout_removes_dynamic_members_that_did_not_rejoin_and_keeps
 #[tokio::test]
 async fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_rebalance_ends()
 -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
     let members = harness.stable_group(2, &[]).await;
     let (leader, crashed) = (&members[0], &members[1]);
@@ -520,7 +520,7 @@ async fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_reba
 
 #[tokio::test]
 async fn leave_during_a_rebalance_ends_it_when_every_remaining_member_has_rejoined() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(3, &[]).await;
 
     _ = harness.join(at(10_000), &members[0]).await;
@@ -537,7 +537,7 @@ async fn leave_during_a_rebalance_ends_it_when_every_remaining_member_has_rejoin
 
 #[tokio::test]
 async fn pending_member_that_leaves_lets_the_join_phase_end() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
 
     let pending = harness.new_member_id(at(10_000)).await;
@@ -553,7 +553,7 @@ async fn pending_member_that_leaves_lets_the_join_phase_end() -> Result<()> {
 
 #[tokio::test]
 async fn leave_from_a_stable_group_starts_a_rebalance() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
 
     harness.leave(at(10_000), &members[1]).await;
@@ -572,7 +572,7 @@ async fn leave_from_a_stable_group_starts_a_rebalance() -> Result<()> {
 #[tokio::test]
 async fn follower_rejoin_with_the_same_metadata_in_a_stable_group_is_answered_at_once() -> Result<()>
 {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
     let before = harness.group().clone();
 
@@ -587,7 +587,7 @@ async fn follower_rejoin_with_the_same_metadata_in_a_stable_group_is_answered_at
 
 #[tokio::test]
 async fn follower_rejoin_with_new_metadata_starts_a_rebalance() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
 
     assert_eq!(
@@ -609,7 +609,7 @@ async fn follower_rejoin_with_new_metadata_starts_a_rebalance() -> Result<()> {
 #[tokio::test]
 async fn rejoin_with_the_same_metadata_while_awaiting_the_assignment_is_answered_at_once()
 -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
     harness.settle(at(6_000));
@@ -627,7 +627,7 @@ async fn rejoin_with_the_same_metadata_while_awaiting_the_assignment_is_answered
 
 #[tokio::test]
 async fn static_member_restart_takes_its_place_without_a_rebalance() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(1, &["instance"]).await;
     let (leader, old_member_id) = (&members[0], &members[1]);
 
@@ -664,7 +664,7 @@ async fn static_member_restart_takes_its_place_without_a_rebalance() -> Result<(
 #[tokio::test]
 async fn restarted_static_leader_skips_the_assignment_from_version_9() -> Result<()> {
     for (api_version, skips_assignment) in [(9, true), (8, false)] {
-        let mut harness = Harness::new().await?;
+        let mut harness = Harness::new();
         let members = harness.stable_group(0, &["leader", "follower"]).await;
         let old_leader = &members[0];
         assert!(old_leader.starts_with("leader-"));
@@ -692,7 +692,7 @@ async fn restarted_static_leader_skips_the_assignment_from_version_9() -> Result
 
 #[tokio::test]
 async fn follower_sync_is_answered_once_the_leader_assignment_is_stored() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
     harness.settle(at(6_000));
@@ -724,7 +724,7 @@ async fn follower_sync_is_answered_once_the_leader_assignment_is_stored() -> Res
 
 #[tokio::test]
 async fn leader_assignment_gives_an_unassigned_member_an_empty_assignment() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
     harness.settle(at(6_000));
@@ -746,7 +746,7 @@ async fn leader_assignment_gives_an_unassigned_member_an_empty_assignment() -> R
 
 #[tokio::test]
 async fn member_that_never_syncs_is_removed_at_the_rebalance_timeout() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
     harness.settle(at(6_000));
@@ -821,7 +821,7 @@ async fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejo
 
 #[tokio::test]
 async fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
@@ -858,7 +858,7 @@ async fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()>
 #[tokio::test]
 async fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebalance() -> Result<()>
 {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (_, followers) = followers_waiting_for_the_leader(&mut harness).await;
 
     // The leader never sends SyncGroup, so its session expires 45 s after the join phase ended,
@@ -919,7 +919,7 @@ async fn followers_waiting_for_the_leader(harness: &mut Harness) -> (String, BTr
 
 #[tokio::test]
 async fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, followers) = followers_waiting_for_the_leader(&mut harness).await;
 
     // The leader keeps its session alive, then leaves without sending SyncGroup, as a Java
@@ -939,7 +939,7 @@ async fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance()
 #[tokio::test]
 async fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_the_next_rebalance()
 -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, followers) = followers_waiting_for_the_leader(&mut harness).await;
 
     // The leader keeps its session alive but never sends SyncGroup, so the coordinator removes
@@ -961,7 +961,7 @@ async fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_th
 
 #[tokio::test]
 async fn joined_member_outlasts_its_session_timeout_in_a_long_join_phase() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
     let members = harness.stable_group(2, &[]).await;
     let (leader, follower) = (&members[0], &members[1]);
@@ -982,7 +982,7 @@ async fn joined_member_outlasts_its_session_timeout_in_a_long_join_phase() -> Re
 
 #[tokio::test]
 async fn leave_during_the_initial_delay_does_not_end_it() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (member_id, _) = harness.add_member(at(0)).await;
 
     harness.leave(at(1_000), "unknown").await;
@@ -998,7 +998,7 @@ async fn leave_during_the_initial_delay_does_not_end_it() -> Result<()> {
 
 #[tokio::test]
 async fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
     _ = harness.add_member(at(0)).await;
     _ = harness.add_member(at(0)).await;
@@ -1018,7 +1018,7 @@ async fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty(
 #[tokio::test]
 async fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_rebalance()
 -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
@@ -1046,7 +1046,7 @@ async fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_r
 #[tokio::test]
 async fn follower_waiting_for_the_assignment_is_told_to_rejoin_when_the_leader_leaves() -> Result<()>
 {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (leader, _) = harness.add_member(at(0)).await;
     let (follower, _) = harness.add_member(at(0)).await;
     harness.settle(at(6_000));
@@ -1069,7 +1069,7 @@ async fn follower_waiting_for_the_assignment_is_told_to_rejoin_when_the_leader_l
 
 #[tokio::test]
 async fn heartbeat_error_codes_follow_the_group_state() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let (member_id, _) = harness.add_member(at(0)).await;
 
     assert_eq!(
@@ -1104,7 +1104,7 @@ async fn heartbeat_error_codes_follow_the_group_state() -> Result<()> {
 
 #[tokio::test]
 async fn sync_error_codes_follow_the_group_state() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]).await;
 
     _ = harness.join(at(10_000), &members[0]).await;
@@ -1155,7 +1155,7 @@ fn offset_commit_fence(
 
 #[tokio::test]
 async fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
     assert_eq!(
         None,
         offset_commit_fence(harness.group(), None, None),
@@ -1191,7 +1191,7 @@ async fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
 
 #[tokio::test]
 async fn dynamic_member_of_version_3_joins_without_member_id_required() -> Result<()> {
-    let mut harness = Harness::new().await?;
+    let mut harness = Harness::new();
 
     let Reply::Held { member_id } = harness.join_as(at(0), 3, "", None, b"m").await else {
         panic!("the join of a version 3 member was answered at once");
@@ -1287,8 +1287,8 @@ async fn join_stores_the_member_client_id_and_host() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn next_deadline_is_the_earliest_change_that_settling_makes() -> Result<()> {
+#[test]
+fn next_deadline_is_the_earliest_change_that_settling_makes() {
     let deadline = |join_phase: Option<JoinPhase>, pending_sync: Option<PendingSync>| {
         let mut group = Inner::new();
         group.state.join_phase = join_phase;
@@ -1321,5 +1321,4 @@ async fn next_deadline_is_the_earliest_change_that_settling_makes() -> Result<()
             }),
         )
     );
-    Ok(())
 }
