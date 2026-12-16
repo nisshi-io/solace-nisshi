@@ -75,7 +75,8 @@ pub(crate) fn dependent_required_left_out() -> Case {
     )
 }
 
-/// A dependent schema adds its properties to the struct.
+/// A dependent schema adds its properties to the struct, as JSON text: an object without the
+/// property that the schema depends on can hold any value in them.
 pub(crate) fn dependent_schemas() -> Case {
     Case::new(
         json!({
@@ -97,11 +98,11 @@ pub(crate) fn dependent_schemas() -> Case {
         Expected::Stored {
             data_type: "Struct(\"billing_address\": Utf8, \"credit_card\": Float64, \"name\": Utf8)",
             rows: &[
-                "+---------------------------------------------------------------------------------------+",
-                "| value                                                                                 |",
-                "+---------------------------------------------------------------------------------------+",
-                "| {billing_address: 555 Debtor's Lane, credit_card: 5555555555555555.0, name: John Doe} |",
-                "+---------------------------------------------------------------------------------------+",
+                "+-----------------------------------------------------------------------------------------+",
+                "| value                                                                                   |",
+                "+-----------------------------------------------------------------------------------------+",
+                "| {billing_address: \"555 Debtor's Lane\", credit_card: 5555555555555555.0, name: John Doe} |",
+                "+-----------------------------------------------------------------------------------------+",
             ],
         },
     )
@@ -164,5 +165,54 @@ pub(crate) fn else_breaks() -> Case {
             "postal_code": "10000"
         })]],
         Expected::InvalidRecord,
+    )
+}
+
+/// A `then` without an `else` requires an integer `x` only of an object with a `flag`. An object
+/// without one holds a float in `x`, so the column stays a float.
+pub(crate) fn then_narrows_only_the_values_that_meet_the_condition() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": { "x": { "type": "number" }, "flag": { "type": "boolean" } },
+            "if": { "required": ["flag"] },
+            "then": { "properties": { "x": { "type": "integer" } } }
+        }),
+        vec![vec![json!({ "x": 1.5 }), json!({ "flag": true, "x": 2 })]],
+        Expected::Stored {
+            data_type: "Struct(\"flag\": Boolean, \"x\": Float64)",
+            rows: &[
+                "+----------------------+",
+                "| value                |",
+                "+----------------------+",
+                "| {flag: NULL, x: 1.5} |",
+                "| {flag: true, x: 2.0} |",
+                "+----------------------+",
+            ],
+        },
+    )
+}
+
+/// A dependent schema requires an integer `x` only of an object with a `flag`. An object without
+/// one holds a float in `x`, so the column stays a float.
+pub(crate) fn dependent_schema_narrows_only_the_values_with_its_property() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": { "x": { "type": "number" }, "flag": { "type": "boolean" } },
+            "dependentSchemas": { "flag": { "properties": { "x": { "type": "integer" } } } }
+        }),
+        vec![vec![json!({ "x": 1.5 }), json!({ "flag": true, "x": 2 })]],
+        Expected::Stored {
+            data_type: "Struct(\"flag\": Boolean, \"x\": Float64)",
+            rows: &[
+                "+----------------------+",
+                "| value                |",
+                "+----------------------+",
+                "| {flag: NULL, x: 1.5} |",
+                "| {flag: true, x: 2.0} |",
+                "+----------------------+",
+            ],
+        },
     )
 }

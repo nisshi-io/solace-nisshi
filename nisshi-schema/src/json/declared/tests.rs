@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use serde_json::json;
+use std::assert_matches;
 
 use super::*;
 
 /// Returns the column of a value with the given schema, written as a short type expression, such
 /// as `struct<a: integer, b: list<json>>`.
 fn value_kind(value_schema: Value) -> Result<String> {
-    let columns = Columns::declared(None, Some(&value_schema), UTC)?;
+    let columns = Columns::declared(&Shapes::of(None, Some(&value_schema))?, UTC);
     Ok(columns.value.as_ref().map(kind).unwrap_or_default())
 }
 
@@ -56,16 +57,18 @@ fn field_id(column: &Column) -> Option<&str> {
 #[test]
 fn field_ids_number_the_columns_then_the_fields_of_each() -> Result<()> {
     let columns = Columns::declared(
-        Some(&json!({ "type": "integer" })),
-        Some(&json!({
-            "type": "object",
-            "properties": {
-                "email": { "type": "string" },
-                "tags": { "type": "array", "items": { "type": "string" } }
-            }
-        })),
+        &Shapes::of(
+            Some(&json!({ "type": "integer" })),
+            Some(&json!({
+                "type": "object",
+                "properties": {
+                    "email": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            })),
+        )?,
         UTC,
-    )?;
+    );
 
     assert_eq!(field_id(&columns.meta), Some("1"));
     assert_eq!(columns.key.as_ref().and_then(field_id), Some("2"));
@@ -97,16 +100,18 @@ fn field_ids_number_the_columns_then_the_fields_of_each() -> Result<()> {
 #[test]
 fn every_field_of_a_struct_takes_its_id_before_the_fields_nested_in_them() -> Result<()> {
     let columns = Columns::declared(
-        None,
-        Some(&json!({
-            "type": "object",
-            "properties": {
-                "children": { "type": "array", "items": { "type": "string" } },
-                "name": { "type": "string" }
-            }
-        })),
+        &Shapes::of(
+            None,
+            Some(&json!({
+                "type": "object",
+                "properties": {
+                    "children": { "type": "array", "items": { "type": "string" } },
+                    "name": { "type": "string" }
+                }
+            })),
+        )?,
         UTC,
-    )?;
+    );
 
     // The metadata takes ids 1 and 3 to 7, and the value 2.
     let Some(ColumnKind::Struct(value)) = columns.value.as_ref().map(|value| &value.kind) else {
@@ -306,8 +311,10 @@ fn an_enum_of_mixed_types_is_json() -> Result<()> {
     Ok(())
 }
 
+/// A value that meets the condition can hold any `zip`, and one that does not, any
+/// `postal_code`, so each is JSON text.
 #[test]
-fn then_and_else_add_their_properties() -> Result<()> {
+fn a_property_that_one_branch_adds_is_json() -> Result<()> {
     let schema = json!({
         "type": "object",
         "properties": { "country": { "type": "string" } },
@@ -318,7 +325,236 @@ fn then_and_else_add_their_properties() -> Result<()> {
 
     assert_eq!(
         value_kind(schema)?,
-        "struct<country: string, postal_code: string, zip: string>"
+        "struct<country: string, postal_code: json, zip: json>"
     );
+    Ok(())
+}
+
+/// Each definition uses the next twice, so the schema declares 2^30 fields.
+#[test]
+fn a_schema_that_declares_too_many_fields_does_not_compile() {
+    let definitions = (0..30)
+        .map(|level| {
+            let next = json!({ "$ref": format!("#/$defs/d{}", level + 1) });
+            (
+                format!("d{level}"),
+                json!({ "type": "object", "properties": { "a": next, "b": next } }),
+            )
+        })
+        .chain([(String::from("d30"), json!({ "type": "integer" }))])
+        .collect::<serde_json::Map<_, _>>();
+
+    let schema = json!({ "$defs": definitions, "$ref": "#/$defs/d0" });
+
+    assert_matches!(
+        Shapes::of(None, Some(&schema)),
+        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+    );
+}
+
+/// Each definition nests the next in a property, 200 deep.
+#[test]
+fn a_schema_that_nests_too_deep_does_not_compile() {
+    let definitions = (0..200)
+        .map(|level| {
+            (
+                format!("d{level}"),
+                json!({
+                    "type": "object",
+                    "properties": { "next": { "$ref": format!("#/$defs/d{}", level + 1) } }
+                }),
+            )
+        })
+        .chain([(String::from("d200"), json!({ "type": "integer" }))])
+        .collect::<serde_json::Map<_, _>>();
+
+    let schema = json!({ "$defs": definitions, "$ref": "#/$defs/d0" });
+
+    assert_matches!(
+        Shapes::of(None, Some(&schema)),
+        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+    );
+}
+
+/// The validator checks the `date` format in every draft, so a draft 6 date is a date too.
+#[test]
+fn a_date_is_a_date_in_every_draft() -> Result<()> {
+    let date = |dialect: &str| json!({ "$schema": dialect, "type": "string", "format": "date" });
+
+    for dialect in [
+        "http://json-schema.org/draft-04/schema#",
+        "http://json-schema.org/draft-06/schema#",
+        "https://json-schema.org/draft/2020-12/schema",
+    ] {
+        assert_eq!(value_kind(date(dialect))?, "date", "{dialect}");
+    }
+    Ok(())
+}
+
+/// A value that meets `if` has the properties of `if` evaluated, so `unevaluatedProperties:
+/// false` allows them, and the other branch of `anyOf` can't give `b` its type.
+#[test]
+fn a_property_of_if_is_evaluated_for_unevaluated_properties() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": { "a": { "type": "integer" } },
+                "if": { "properties": { "b": { "type": "string" } } },
+                "unevaluatedProperties": false
+            },
+            {
+                "type": "object",
+                "properties": { "b": { "type": "integer" } },
+                "additionalProperties": false
+            }
+        ]
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<a: integer, b: json>");
+    Ok(())
+}
+
+/// The resolver does not follow a `$dynamicRef`, so it can't close a struct on the properties
+/// that the reference evaluates.
+#[test]
+fn unevaluated_properties_beside_a_dynamic_ref_is_json() -> Result<()> {
+    let schema = json!({
+        "$defs": {
+            "base": { "$dynamicAnchor": "base", "properties": { "b": { "type": "string" } } }
+        },
+        "type": "object",
+        "properties": { "a": { "type": "integer" } },
+        "$dynamicRef": "#base",
+        "unevaluatedProperties": false
+    });
+
+    assert_eq!(value_kind(schema)?, "json");
+    Ok(())
+}
+
+/// Up to draft 7, an `$id` beside a `$ref` does not apply, so the `$ref` resolves in the root.
+#[test]
+fn a_draft_7_id_beside_a_ref_starts_no_resource() -> Result<()> {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": { "amount": { "type": "string" } },
+        "type": "object",
+        "properties": {
+            "cost": {
+                "$id": "http://example.com/cost",
+                "$ref": "#/definitions/amount",
+                "definitions": { "amount": { "type": "integer" } }
+            }
+        }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<cost: string>");
+    Ok(())
+}
+
+/// The validator applies `dependencies` in every draft, so a 2020-12 dependent schema adds its
+/// property.
+#[test]
+fn dependencies_apply_in_draft_2020_12() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "properties": { "a": { "type": "integer" } },
+        "dependencies": { "a": { "properties": { "b": { "type": "integer" } } } }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<a: integer, b: json>");
+    Ok(())
+}
+
+/// An object in `default` looks like a schema, but is not one, so its `$anchor` names nothing.
+#[test]
+fn an_anchor_in_a_default_names_nothing() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "$defs": { "real": { "$anchor": "amt", "type": "string" } },
+        "default": { "$anchor": "amt", "type": "integer" },
+        "properties": { "cost": { "$ref": "#amt" } }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<cost: string>");
+    Ok(())
+}
+
+/// Each dependent schema copies and merges the shape of every property, so many of them beside
+/// many properties count toward the limit, and the schema does not compile.
+#[test]
+fn many_dependent_schemas_beside_many_properties_do_not_compile() {
+    let properties = (0..2_000)
+        .map(|index| (format!("p{index}"), json!({ "type": "integer" })))
+        .collect::<serde_json::Map<_, _>>();
+    let dependents = (0..2_000)
+        .map(|index| (format!("p{index}"), json!(true)))
+        .collect::<serde_json::Map<_, _>>();
+
+    let schema = json!({
+        "type": "object",
+        "properties": properties,
+        "dependentSchemas": dependents
+    });
+
+    assert_matches!(
+        Shapes::of(None, Some(&schema)),
+        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+    );
+}
+
+/// Up to draft 7, `dependencies` holds the dependent schemas, and `dependentSchemas` is no
+/// keyword.
+#[test]
+fn draft_7_dependencies_do_not_narrow_a_value_without_their_property() -> Result<()> {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": { "x": { "type": "number" } },
+        "dependencies": { "flag": { "properties": { "x": { "type": "integer" } } } },
+        "dependentSchemas": { "flag": { "properties": { "y": { "type": "string" } } } }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<x: number>");
+    Ok(())
+}
+
+/// A pointer through `entry`, which has an `$id` of its own, would resolve the definitions of
+/// `entry` against another resource than the validator does.
+#[test]
+fn a_ref_through_a_nested_resource_is_json() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "entry": {
+                "$id": "https://example.com/entry",
+                "$defs": { "amount": { "type": "integer" } }
+            },
+            "cost": { "$ref": "#/properties/entry/$defs/amount" }
+        }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<cost: json, entry: json>");
+    Ok(())
+}
+
+/// The anchor `amount` of the nested resource `entry` is its own, so the root's `#amount` does not
+/// find it.
+#[test]
+fn an_anchor_in_a_nested_resource_is_its_own() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "entry": {
+                "$id": "https://example.com/entry",
+                "$defs": { "amount": { "$anchor": "amount", "type": "integer" } }
+            },
+            "cost": { "$ref": "#amount" }
+        }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<cost: json, entry: json>");
     Ok(())
 }

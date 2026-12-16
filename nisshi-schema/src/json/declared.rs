@@ -18,14 +18,17 @@
 //! topic has the same Arrow schema. A part of the schema that does not declare one type, such as
 //! `{}` or a `oneOf` of a string and an object, is a column of JSON text.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value;
 use tracing::debug;
 
-use crate::{ARROW_LIST_FIELD_NAME, Result};
+use crate::{ARROW_LIST_FIELD_NAME, Error, Result};
 
 use super::MessageKind;
 
@@ -78,9 +81,44 @@ pub(crate) enum ColumnKind {
     },
 }
 
+/// The shapes of a JSON schema topic's metadata, key and value, which the resolver finds once for
+/// the columns of every lake.
+#[derive(Clone, Debug)]
+pub(crate) struct Shapes {
+    meta: Shape,
+    key: Option<Shape>,
+    value: Option<Shape>,
+}
+
+impl Shapes {
+    /// Returns the shapes of the record's metadata, and of the key and the value that the topic
+    /// has a schema for.
+    ///
+    /// Returns [`Error::InvalidJsonSchema`] for a schema whose columns would take the resolver
+    /// past [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`].
+    pub(crate) fn of(key: Option<&Value>, value: Option<&Value>) -> Result<Self> {
+        let meta = serde_json::from_slice::<Value>(include_bytes!("../meta.json"))?;
+
+        let resolve = |message_kind: MessageKind, schema: &Value| {
+            Resolver::resolve(schema).map_err(|reason| Error::InvalidJsonSchema {
+                message_kind: message_kind.as_ref().to_owned(),
+                reason,
+            })
+        };
+
+        Ok(Self {
+            meta: resolve(MessageKind::Meta, &meta)?,
+            key: key.map(|key| resolve(MessageKind::Key, key)).transpose()?,
+            value: value
+                .map(|value| resolve(MessageKind::Value, value))
+                .transpose()?,
+        })
+    }
+}
+
 impl Columns {
-    /// Returns the columns that the schemas of a record's key and value declare, after the column
-    /// of the record's metadata.
+    /// Returns the columns of the shapes of a record's key and value, after the column of the
+    /// record's metadata.
     ///
     /// Field ids count from 1, in the order in which Iceberg numbers the fields of a new table:
     /// every field of a struct before the fields nested in any of them, and so first the columns
@@ -89,34 +127,31 @@ impl Columns {
     ///
     /// A `date-time` column has the given name for the UTC time zone, because each lake accepts
     /// one name only: Delta accepts [`UTC`], and Iceberg's Parquet writer accepts [`ICEBERG_UTC`].
-    pub(crate) fn declared(
-        key: Option<&Value>,
-        value: Option<&Value>,
-        utc: &'static str,
-    ) -> Result<Self> {
-        let meta = serde_json::from_slice::<Value>(include_bytes!("../meta.json"))?;
-        let meta = &meta;
-
+    pub(crate) fn declared(shapes: &Shapes, utc: &'static str) -> Self {
         let mut ids = Declaring::new(utc);
 
         let meta_id = ids.next();
-        let key_id = key.map(|_| ids.next());
-        let value_id = value.map(|_| ids.next());
+        let key_id = shapes.key.as_ref().map(|_| ids.next());
+        let value_id = shapes.value.as_ref().map(|_| ids.next());
 
         let meta = Column::new(
             MessageKind::Meta.as_ref(),
             meta_id,
-            Shape::of(meta),
+            shapes.meta.clone(),
             &mut ids,
         );
-        let key = key
+        let key = shapes
+            .key
+            .clone()
             .zip(key_id)
-            .map(|(key, id)| Column::new(MessageKind::Key.as_ref(), id, Shape::of(key), &mut ids));
-        let value = value.zip(value_id).map(|(value, id)| {
-            Column::new(MessageKind::Value.as_ref(), id, Shape::of(value), &mut ids)
-        });
+            .map(|(key, id)| Column::new(MessageKind::Key.as_ref(), id, key, &mut ids));
+        let value = shapes
+            .value
+            .clone()
+            .zip(value_id)
+            .map(|(value, id)| Column::new(MessageKind::Value.as_ref(), id, value, &mut ids));
 
-        Ok(Self { meta, key, value })
+        Self { meta, key, value }
     }
 }
 
@@ -154,14 +189,16 @@ impl Column {
             Shape::Date => (ColumnKind::Date, DataType::Date32),
 
             // Neither lake has a type that holds only nulls, nor one that holds any JSON value.
-            Shape::Any | Shape::Null | Shape::Json => (ColumnKind::Json, DataType::Utf8),
-
-            // Neither lake can store a struct without fields.
-            Shape::Struct(properties) if properties.is_empty() => {
+            Shape::Any | Shape::Null | Shape::Json | Shape::IfContainer(_) => {
                 (ColumnKind::Json, DataType::Utf8)
             }
 
-            Shape::Struct(properties) => {
+            // Neither lake can store a struct without fields.
+            Shape::Struct { properties, .. } if properties.is_empty() => {
+                (ColumnKind::Json, DataType::Utf8)
+            }
+
+            Shape::Struct { properties, .. } => {
                 // Every field of the struct takes its id before the fields nested in any of them.
                 let field_ids = properties.keys().map(|_| ids.next()).collect::<Vec<_>>();
                 let fields = properties
@@ -215,6 +252,7 @@ pub(crate) const UTC: &str = "UTC";
 
 /// The name of the UTC time zone in the Arrow schema of an Iceberg `timestamptz` column. Iceberg's
 /// Parquet writer refuses a batch whose time zone has another name.
+#[cfg(feature = "iceberg")]
 pub(crate) const ICEBERG_UTC: &str = "+00:00";
 
 fn with_field_id(field: Field, id: i32) -> Field {
@@ -228,7 +266,8 @@ fn with_field_id(field: Field, id: i32) -> Field {
 /// The values that a part of a JSON schema accepts, as far as they decide a column's type.
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
-    /// The schema does not constrain the value.
+    /// The schema supplies no column type: it does not constrain the value, or, as `false` does,
+    /// it accepts no value at all.
     Any,
 
     Null,
@@ -247,15 +286,35 @@ enum Shape {
     Json,
 
     List(Box<Shape>),
-    Struct(BTreeMap<String, Shape>),
+
+    /// An object of the named properties. An object that is `closed` holds no other property,
+    /// and one that is not can hold any other property, with any value.
+    Struct {
+        properties: BTreeMap<String, Shape>,
+        closed: bool,
+    },
+
     Map(Box<Shape>),
+
+    /// A value of any type, of which an object or an array must have the shape. The keywords of
+    /// an object, such as `properties`, and of an array, such as `items`, apply to a value of that
+    /// type only, so without a `type` they accept any other value as well.
+    IfContainer(Box<Shape>),
 }
 
 impl Shape {
-    /// Returns the shape of the values that the schema accepts. A `$ref` resolves against
-    /// `schema`, as the validator resolves it.
-    fn of(schema: &Value) -> Self {
-        Resolver::new(schema).shape(schema)
+    /// Returns the number of shapes in this one, itself included, as a measure of the work of
+    /// copying or merging it.
+    fn size(&self) -> usize {
+        match self {
+            Self::List(element) | Self::Map(element) | Self::IfContainer(element) => {
+                1 + element.size()
+            }
+            Self::Struct { properties, .. } => {
+                1 + properties.values().map(Self::size).sum::<usize>()
+            }
+            _ => 1,
+        }
     }
 
     /// Returns the shape of a value that is valid for `self` or for `other`, as `anyOf` accepts.
@@ -271,9 +330,19 @@ impl Shape {
             ) => Self::String,
             (Self::List(left), Self::List(right)) => Self::List(Box::new(left.union(*right))),
             (Self::Map(left), Self::Map(right)) => Self::Map(Box::new(left.union(*right))),
-            (Self::Struct(left), Self::Struct(right)) => {
-                Self::Struct(merge_properties(left, right, Self::union))
-            }
+            (
+                Self::Struct {
+                    properties: left,
+                    closed: left_closed,
+                },
+                Self::Struct {
+                    properties: right,
+                    closed: right_closed,
+                },
+            ) => Self::Struct {
+                properties: union_properties(left, left_closed, right, right_closed),
+                closed: left_closed && right_closed,
+            },
             _ => Self::Json,
         }
     }
@@ -291,10 +360,42 @@ impl Shape {
                 Self::List(Box::new(left.intersection(*right)))
             }
             (Self::Map(left), Self::Map(right)) => Self::Map(Box::new(left.intersection(*right))),
-            (Self::Struct(left), Self::Struct(right)) => {
-                Self::Struct(merge_properties(left, right, Self::intersection))
+            (
+                Self::Struct {
+                    properties: left,
+                    closed: left_closed,
+                },
+                Self::Struct {
+                    properties: right,
+                    closed: right_closed,
+                },
+            ) => Self::Struct {
+                properties: intersect_properties(left, right),
+                closed: left_closed || right_closed,
+            },
+            (Self::IfContainer(left), Self::IfContainer(right)) => {
+                Self::IfContainer(Box::new(left.intersection(*right)))
+            }
+            (Self::IfContainer(container), other) | (other, Self::IfContainer(container)) => {
+                container.within(other)
             }
             _ => Self::Json,
+        }
+    }
+
+    /// Returns the shape of a value of `other` that must also have the shape of `self` if it is
+    /// an object or an array of the same kind as `self`, as [`Shape::IfContainer`] describes.
+    fn within(self, other: Self) -> Self {
+        let both_objects = matches!(self, Self::Struct { .. } | Self::Map(_))
+            && matches!(other, Self::Struct { .. } | Self::Map(_));
+        let both_arrays = matches!(self, Self::List(_)) && matches!(other, Self::List(_));
+
+        if both_objects || both_arrays {
+            self.intersection(other)
+        } else if other == Self::Json {
+            Self::Json
+        } else {
+            other
         }
     }
 
@@ -311,15 +412,44 @@ impl Shape {
     }
 }
 
-/// Returns the properties of both structs, merging the shapes of a property that both hold.
-fn merge_properties(
+/// Returns the properties of an object valid for one of two structs.
+///
+/// A property that only one struct declares can hold any value in the other unless that one is
+/// closed, so its shape is then [`Shape::Any`].
+fn union_properties(
+    mut left: BTreeMap<String, Shape>,
+    left_closed: bool,
+    mut right: BTreeMap<String, Shape>,
+    right_closed: bool,
+) -> BTreeMap<String, Shape> {
+    let names = left
+        .keys()
+        .chain(right.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+
+    names
+        .into_iter()
+        .map(|name| {
+            let shape = match (left.remove(&name), right.remove(&name)) {
+                (Some(left), Some(right)) => left.union(right),
+                (Some(shape), None) if right_closed => shape,
+                (None, Some(shape)) if left_closed => shape,
+                _ => Shape::Any,
+            };
+            (name, shape)
+        })
+        .collect()
+}
+
+/// Returns the properties of an object valid for both of two structs.
+fn intersect_properties(
     mut left: BTreeMap<String, Shape>,
     right: BTreeMap<String, Shape>,
-    merge: fn(Shape, Shape) -> Shape,
 ) -> BTreeMap<String, Shape> {
     for (name, shape) in right {
         let merged = match left.remove(&name) {
-            Some(existing) => merge(existing, shape),
+            Some(existing) => existing.intersection(shape),
             None => shape,
         };
         _ = left.insert(name, merged);
@@ -327,49 +457,226 @@ fn merge_properties(
     left
 }
 
+/// A draft of JSON Schema, in the order of their publication.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Draft {
+    Draft4,
+    Draft6,
+    Draft7,
+    Draft201909,
+    Draft202012,
+}
+
+impl Draft {
+    /// Returns the draft that a schema's `$schema` selects, as the validator selects it: the
+    /// latest draft for a schema without one.
+    fn of(schema: &Value) -> Self {
+        let dialect = schema.get("$schema").and_then(Value::as_str);
+
+        [
+            ("draft-04", Self::Draft4),
+            ("draft-06", Self::Draft6),
+            ("draft-07", Self::Draft7),
+            ("2019-09", Self::Draft201909),
+        ]
+        .into_iter()
+        .find_map(|(name, draft)| {
+            dialect
+                .is_some_and(|dialect| dialect.contains(name))
+                .then_some(draft)
+        })
+        .unwrap_or(Self::Draft202012)
+    }
+
+    /// Returns the keyword that gives a schema a base URI: draft 4 names it `id`.
+    fn id_keyword(self) -> &'static str {
+        if self == Self::Draft4 { "id" } else { "$id" }
+    }
+}
+
+/// The keywords whose value is a schema.
+const SCHEMA_KEYWORDS: [&str; 12] = [
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+/// The keywords whose value is an array of schemas.
+const SCHEMA_LIST_KEYWORDS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
+
+/// The keywords whose value maps names to schemas.
+const SCHEMA_MAP_KEYWORDS: [&str; 6] = [
+    "$defs",
+    "definitions",
+    "dependencies",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+];
+
+/// Returns the subschemas of a schema: the values of its keywords that are schemas, and not
+/// those of keywords such as `default`, `enum` or `examples`, which only look like schemas. A
+/// draft 7 `items` array is a list of schemas, and a `dependencies` entry that lists names is
+/// not a schema.
+fn subschemas<'a>(
+    keywords: &'a serde_json::Map<String, Value>,
+) -> impl Iterator<Item = &'a Value> + use<'a> {
+    let single = SCHEMA_KEYWORDS
+        .iter()
+        .filter_map(|keyword| keywords.get(*keyword))
+        .flat_map(|schema| match schema {
+            Value::Array(schemas) => schemas.iter().collect::<Vec<_>>(),
+            schema => vec![schema],
+        });
+    let lists = SCHEMA_LIST_KEYWORDS
+        .iter()
+        .filter_map(|keyword| keywords.get(*keyword).and_then(Value::as_array))
+        .flatten();
+    let maps = SCHEMA_MAP_KEYWORDS
+        .iter()
+        .filter_map(|keyword| keywords.get(*keyword).and_then(Value::as_object))
+        .flat_map(serde_json::Map::values);
+
+    single
+        .chain(lists)
+        .chain(maps)
+        .filter(|schema| schema.is_object())
+}
+
+/// The most subschemas that the resolver visits for one schema, following each `$ref` as often
+/// as the schema uses it. A schema that reuses a definition in sibling properties, which reuse
+/// another, would otherwise declare a number of columns that grows exponentially with its size.
+const MAX_SUBSCHEMAS: usize = 100_000;
+
+/// The deepest that the resolver nests while it follows a schema, so that a long chain of
+/// references can't exhaust the stack.
+const MAX_DEPTH: usize = 128;
+
 /// Finds the shape of a part of a schema, following each local `$ref`.
 struct Resolver<'a> {
     root: &'a Value,
 
-    /// The references that the resolver is following, to stop at a recursive one.
-    following: Vec<String>,
+    /// The draft that the root's `$schema` selects.
+    draft: Draft,
 
-    /// Up to draft 7, the keywords beside a `$ref` do not apply.
-    ref_replaces_siblings: bool,
+    /// The schema resources that the resolver is in, innermost last. A subschema with an `$id`
+    /// starts a resource, and a fragment of a `$ref` in it resolves within that resource.
+    resources: Vec<&'a Value>,
+
+    /// The references that the resolver is following, each with the resource that it resolves
+    /// in, to stop at a recursive one.
+    following: Vec<(*const Value, String)>,
+
+    /// The subschemas that the resolver has visited, out of [`MAX_SUBSCHEMAS`].
+    visited: usize,
+
+    /// How deep the resolver is, out of [`MAX_DEPTH`].
+    depth: usize,
+
+    /// Whether the resolver stopped at [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`].
+    exceeded: bool,
+
+    /// The `$dynamicRef`s and `$recursiveRef`s that the resolver has met, and not followed.
+    dynamic_references: usize,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(root: &'a Value) -> Self {
-        let ref_replaces_siblings =
-            root.get("$schema")
-                .and_then(Value::as_str)
-                .is_some_and(|dialect| {
-                    ["draft-04", "draft-06", "draft-07"]
-                        .iter()
-                        .any(|draft| dialect.contains(draft))
-                });
-
+    /// Returns the shape of the values that the schema accepts, or the reason that the resolver
+    /// stopped, at [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`]. A `$ref` resolves against `schema`, as
+    /// the validator resolves it.
+    fn resolve(schema: &'a Value) -> Result<Shape, String> {
         // The resolver starts in the root, so a `$ref` of `#` recurses.
-        Self {
-            root,
-            following: vec![String::from("#")],
-            ref_replaces_siblings,
+        let mut resolver = Self {
+            root: schema,
+            draft: Draft::of(schema),
+            resources: vec![schema],
+            following: vec![(std::ptr::from_ref(schema), String::from("#"))],
+            visited: 0,
+            depth: 0,
+            exceeded: false,
+            dynamic_references: 0,
+        };
+
+        let shape = resolver.shape(schema);
+
+        if resolver.exceeded {
+            Err(format!(
+                "declaring its columns visits more than {MAX_SUBSCHEMAS} subschemas, or nests \
+                 more than {MAX_DEPTH} deep"
+            ))
+        } else {
+            Ok(shape)
+        }
+    }
+
+    /// Counts `work` more subschemas toward [`MAX_SUBSCHEMAS`], for the shapes that a conditional
+    /// or a dependent schema copies and merges.
+    fn charge(&mut self, work: usize) {
+        self.visited = self.visited.saturating_add(work);
+        if self.visited > MAX_SUBSCHEMAS {
+            self.exceeded = true;
         }
     }
 
     fn shape(&mut self, schema: &'a Value) -> Shape {
+        self.visited += 1;
+        if self.exceeded || self.visited > MAX_SUBSCHEMAS || self.depth >= MAX_DEPTH {
+            self.exceeded = true;
+            return Shape::Json;
+        }
+
         let Value::Object(keywords) = schema else {
             // A boolean schema: `true` accepts any value, and `false` accepts none.
             return Shape::Any;
         };
 
+        // The root is the outermost resource, whatever its `$id`.
+        let starts_resource = !std::ptr::eq(schema, self.root) && self.starts_resource(schema);
+
+        self.depth += 1;
+        if starts_resource {
+            self.resources.push(schema);
+        }
+
+        let shape = self.keywords(keywords);
+
+        if starts_resource {
+            _ = self.resources.pop();
+        }
+        self.depth -= 1;
+
+        shape
+    }
+
+    fn keywords(&mut self, keywords: &'a serde_json::Map<String, Value>) -> Shape {
+        let dynamic_before = self.dynamic_references;
+        if self.draft >= Draft::Draft201909
+            && ["$dynamicRef", "$recursiveRef"]
+                .iter()
+                .any(|keyword| keywords.contains_key(*keyword))
+        {
+            self.dynamic_references += 1;
+        }
+
         let mut shapes = Vec::new();
 
         if let Some(reference) = keywords.get("$ref").and_then(Value::as_str) {
-            shapes.push(self.reference(reference));
-            if self.ref_replaces_siblings {
-                return shapes.remove(0);
+            let shape = self.reference(reference);
+
+            // Up to draft 7, the keywords beside a `$ref` do not apply.
+            if self.draft <= Draft::Draft7 {
+                return shape;
             }
+            shapes.push(shape);
         }
 
         if let Some(types) = keywords.get("type") {
@@ -378,15 +685,17 @@ impl<'a> Resolver<'a> {
             .iter()
             .any(|keyword| keywords.contains_key(*keyword))
         {
-            shapes.push(self.object(keywords));
+            shapes.push(Shape::IfContainer(Box::new(self.object(keywords))));
         } else if ["items", "prefixItems"]
             .iter()
             .any(|keyword| keywords.contains_key(*keyword))
         {
-            shapes.push(self.array(keywords));
+            shapes.push(Shape::IfContainer(Box::new(self.array(keywords))));
         }
 
-        if let Some(value) = keywords.get("const") {
+        if self.draft >= Draft::Draft6
+            && let Some(value) = keywords.get("const")
+        {
             shapes.push(Shape::of_value(value));
         }
 
@@ -413,25 +722,83 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // The branches of a conditional and each dependent schema can add properties. Each
-        // applies to some values only, so a property that one of them adds is optional, as every
-        // property is.
-        let branches = ["then", "else"]
-            .iter()
-            .filter_map(|keyword| keywords.get(*keyword))
-            .collect::<Vec<_>>();
-        if !branches.is_empty() {
-            shapes.push(self.union(branches.into_iter()));
-        }
+        let mut shape = shapes.into_iter().fold(Shape::Any, Shape::intersection);
 
-        if let Some(schemas) = keywords.get("dependentSchemas").and_then(Value::as_object) {
-            for schema in schemas.values() {
-                let shape = self.shape(schema);
-                shapes.push(shape);
+        // A conditional branch, and a dependent schema, apply to some values only. So each can
+        // add properties, but can't narrow the shape of a value that it does not apply to: the
+        // shape is that of a value that either meets the condition and the branch, or does not.
+        // A value that meets the condition also meets `if`, whose properties the validator then
+        // counts as evaluated, for `unevaluatedProperties`.
+        if self.draft >= Draft::Draft7
+            && let Some(condition) = keywords.get("if")
+        {
+            let met = self.shape(condition);
+            let then = keywords.get("then").map(|then| self.shape(then));
+            let otherwise = keywords.get("else").map(|otherwise| self.shape(otherwise));
+
+            self.charge(2 * shape.size());
+            if !self.exceeded {
+                let otherwise = otherwise.map_or_else(
+                    || shape.to_owned(),
+                    |otherwise| shape.to_owned().intersection(otherwise),
+                );
+                let then = then
+                    .into_iter()
+                    .fold(shape.intersection(met), Shape::intersection);
+                shape = then.union(otherwise);
             }
         }
 
-        shapes.into_iter().fold(Shape::Any, Shape::intersection)
+        for dependent in self.dependent_schemas(keywords) {
+            let dependent = self.shape(dependent);
+            self.charge(shape.size());
+            if self.exceeded {
+                break;
+            }
+            shape = shape.to_owned().intersection(dependent).union(shape);
+        }
+
+        // Since draft 2019-09, `unevaluatedProperties` applies to the properties that no other
+        // keyword of the schema evaluates, those of `allOf` and the other applicators included.
+        if self.draft >= Draft::Draft201909
+            && let Some(unevaluated) = keywords.get("unevaluatedProperties")
+            && let Shape::Struct { properties, .. } = shape
+        {
+            // The resolver does not follow a `$dynamicRef` or a `$recursiveRef`, so it can't tell
+            // which properties one of them evaluates.
+            let follows_every_reference = self.dynamic_references == dynamic_before;
+            shape = if unevaluated == &Value::Bool(false) && follows_every_reference {
+                Shape::Struct {
+                    properties,
+                    closed: true,
+                }
+            } else {
+                // A struct holds only the properties that the schema names, so it would drop
+                // the other keys. A column of JSON text keeps them.
+                Shape::Json
+            };
+        }
+
+        shape
+    }
+
+    /// Returns the schemas that apply to an object when it has a given property: those of
+    /// `dependencies` that are schemas, and since draft 2019-09 those of `dependentSchemas`. The
+    /// validator applies `dependencies` in every draft, although draft 2019-09 split it in two.
+    fn dependent_schemas(
+        &self,
+        keywords: &'a serde_json::Map<String, Value>,
+    ) -> impl Iterator<Item = &'a Value> + use<'a> {
+        let dependent_schemas = (self.draft >= Draft::Draft201909)
+            .then(|| keywords.get("dependentSchemas"))
+            .flatten();
+
+        [keywords.get("dependencies"), dependent_schemas]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .flat_map(|dependents| dependents.values())
+            .filter(|dependent| !dependent.is_array())
     }
 
     fn union(&mut self, schemas: impl Iterator<Item = &'a Value>) -> Shape {
@@ -470,12 +837,6 @@ impl<'a> Resolver<'a> {
     }
 
     fn object(&mut self, keywords: &'a serde_json::Map<String, Value>) -> Shape {
-        let allows = |keyword: &str| {
-            keywords
-                .get(keyword)
-                .is_some_and(|schema| schema != &Value::Bool(false))
-        };
-
         let properties = keywords
             .get("properties")
             .and_then(Value::as_object)
@@ -487,28 +848,28 @@ impl<'a> Resolver<'a> {
             })
             .unwrap_or_default();
 
-        let undeclared_keys = keywords.contains_key("patternProperties")
-            || allows("additionalProperties")
-            || allows("unevaluatedProperties");
-
         match keywords.get("additionalProperties") {
+            _ if keywords.contains_key("patternProperties") => Shape::Json,
+
+            Some(additional) if additional == &Value::Bool(false) => Shape::Struct {
+                properties,
+                closed: true,
+            },
+
             // An object that holds only keys that the schema does not name, each with a value of
             // one schema, is a map.
-            Some(additional)
-                if properties.is_empty() && !keywords.contains_key("patternProperties") =>
-            {
-                if additional == &Value::Bool(false) {
-                    Shape::Struct(properties)
-                } else {
-                    Shape::Map(Box::new(self.shape(additional)))
-                }
+            Some(additional) if properties.is_empty() => {
+                Shape::Map(Box::new(self.shape(additional)))
             }
 
             // A struct holds only the properties that the schema names, so it would drop the
             // other keys. A column of JSON text keeps them.
-            _ if undeclared_keys => Shape::Json,
+            Some(_) => Shape::Json,
 
-            _ => Shape::Struct(properties),
+            None => Shape::Struct {
+                properties,
+                closed: false,
+            },
         }
     }
 
@@ -529,61 +890,108 @@ impl<'a> Resolver<'a> {
 
     /// Returns the shape of the schema that a `$ref` names.
     ///
-    /// The resolver follows a reference into the same schema only. A reference to another
-    /// document, or one that it is already following, is JSON text.
+    /// The resolver follows a fragment within the schema resource that the `$ref` is in. A
+    /// reference to another document, one that it is already following, or a pointer through a
+    /// nested resource, is JSON text.
     fn reference(&mut self, reference: &str) -> Shape {
-        if self
-            .following
-            .iter()
-            .any(|following| following == reference)
-        {
+        let resource = self.resource();
+        let following = (std::ptr::from_ref(resource), reference.to_owned());
+
+        if self.following.contains(&following) {
             debug!(recursive = reference);
             return Shape::Json;
         }
 
-        let Some(target) = self.target(reference) else {
+        let Some(target) = self.target(resource, reference) else {
             debug!(unresolved = reference);
             return Shape::Json;
         };
 
-        self.following.push(reference.to_owned());
+        self.following.push(following);
         let shape = self.shape(target);
         _ = self.following.pop();
         shape
     }
 
-    fn target(&self, reference: &str) -> Option<&'a Value> {
+    /// Returns the innermost schema resource that the resolver is in.
+    fn resource(&self) -> &'a Value {
+        self.resources.last().copied().unwrap_or(self.root)
+    }
+
+    fn target(&self, resource: &'a Value, reference: &str) -> Option<&'a Value> {
         let fragment = reference.strip_prefix('#')?;
 
         if fragment.is_empty() {
-            Some(self.root)
-        } else if fragment.starts_with('/') {
-            self.root.pointer(fragment)
+            Some(resource)
+        } else if let Some(pointer) = fragment.strip_prefix('/') {
+            self.pointer(resource, pointer)
         } else {
-            anchor(self.root, fragment)
+            self.anchor(resource, fragment)
         }
     }
-}
 
-/// Returns the subschema that `$anchor`, or a draft 7 `$id` of `#name`, names `name`.
-fn anchor<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
-    match schema {
-        Value::Object(keywords) => {
-            let names_it = keywords.get("$anchor").and_then(Value::as_str) == Some(name)
-                || keywords
-                    .get("$id")
+    /// Returns the subschema at the JSON pointer within `resource`, or `None` if the pointer
+    /// passes through a nested resource, whose own `$ref`s resolve within it.
+    fn pointer(&self, resource: &'a Value, pointer: &str) -> Option<&'a Value> {
+        let mut target = resource;
+
+        for (index, token) in pointer.split('/').enumerate() {
+            if index > 0 && self.starts_resource(target) {
+                return None;
+            }
+
+            let token = token.replace("~1", "/").replace("~0", "~");
+            target = match target {
+                Value::Object(keywords) => keywords.get(&token)?,
+                Value::Array(items) => items.get(token.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+
+        Some(target)
+    }
+
+    /// Returns the subschema of `resource` that an anchor names `name`: since draft 2019-09
+    /// `$anchor`, and in drafts 6 and 7 an `$id` of `#name` (draft 4: `id`). The search does not
+    /// enter a nested resource, whose anchors are its own.
+    fn anchor(&self, resource: &'a Value, name: &str) -> Option<&'a Value> {
+        let names_it = |keywords: &serde_json::Map<String, Value>| {
+            if self.draft >= Draft::Draft201909 {
+                keywords.get("$anchor").and_then(Value::as_str) == Some(name)
+            } else {
+                keywords
+                    .get(self.draft.id_keyword())
                     .and_then(Value::as_str)
                     .and_then(|id| id.strip_prefix('#'))
-                    == Some(name);
+                    == Some(name)
+            }
+        };
 
-            if names_it {
-                Some(schema)
-            } else {
-                keywords.values().find_map(|nested| anchor(nested, name))
+        let mut pending = vec![resource];
+        while let Some(schema) = pending.pop() {
+            if let Value::Object(keywords) = schema {
+                if names_it(keywords) {
+                    return Some(schema);
+                }
+                pending.extend(subschemas(keywords).filter(|nested| !self.starts_resource(nested)));
             }
         }
-        Value::Array(schemas) => schemas.iter().find_map(|nested| anchor(nested, name)),
-        _ => None,
+        None
+    }
+
+    /// Returns whether the subschema has a base URI of its own, and so starts a schema resource.
+    ///
+    /// Up to draft 7, a `$ref` replaces the keywords beside it, its `$id` included, so a schema
+    /// with a `$ref` starts no resource, and the `$ref` resolves in the enclosing one.
+    fn starts_resource(&self, schema: &Value) -> bool {
+        if self.draft <= Draft::Draft7 && schema.get("$ref").is_some() {
+            return false;
+        }
+
+        schema
+            .get(self.draft.id_keyword())
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.starts_with('#'))
     }
 }
 

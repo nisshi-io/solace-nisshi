@@ -352,3 +352,23 @@ pub(crate) fn size() -> Case {
         },
     )
 }
+
+/// `properties` without `"type": "object"` applies to an object only, and accepts any other value,
+/// so a batch of a string and an object is JSON text.
+pub(crate) fn properties_without_a_type_accept_any_value() -> Case {
+    Case::new(
+        json!({ "properties": { "x": { "type": "integer" } } }),
+        vec![vec![json!("hello"), json!({ "x": 1 })]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+---------+",
+                "| value   |",
+                "+---------+",
+                "| \"hello\" |",
+                "| {\"x\":1} |",
+                "+---------+",
+            ],
+        },
+    )
+}

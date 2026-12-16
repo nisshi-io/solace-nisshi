@@ -24,7 +24,7 @@ use crate::{
     AsArrow, Error, Result, Unstorable,
     json::{
         MessageKind, Schema,
-        declared::{Column, ColumnKind, MAP_ENTRIES},
+        declared::{Column, ColumnKind, Columns, MAP_ENTRIES},
     },
     lake::LakeHouseType,
 };
@@ -393,6 +393,17 @@ fn check_declared(column: &Column, value: &Value) -> Result<()> {
 }
 
 impl Schema {
+    /// Returns the columns of the topic's table in the lake of `lake_type`.
+    fn columns(&self, lake_type: LakeHouseType) -> &Columns {
+        #[cfg(feature = "iceberg")]
+        if lake_type.is_iceberg() {
+            return &self.iceberg_columns;
+        }
+
+        let _ = lake_type;
+        &self.columns
+    }
+
     /// Checks that the lake of `lake_type` can store the batch, as
     /// [`Registry::validate_for_lake`](crate::Registry::validate_for_lake) describes, by
     /// converting it to the lake's columns.
@@ -412,11 +423,7 @@ impl Schema {
             return Ok(());
         }
 
-        let columns = if lake_type.is_iceberg() {
-            &self.iceberg_columns
-        } else {
-            &self.columns
-        };
+        let columns = self.columns(lake_type);
 
         for record in &batch.records {
             for (column, encoded, side) in [
@@ -448,11 +455,7 @@ impl AsArrow for Schema {
         batch: &Batch,
         lake_type: LakeHouseType,
     ) -> Result<RecordBatch> {
-        let columns = if lake_type.is_iceberg() {
-            &self.iceberg_columns
-        } else {
-            &self.columns
-        };
+        let columns = self.columns(lake_type);
 
         let meta_column = &columns.meta;
         let mut meta_builder = builder(meta_column);

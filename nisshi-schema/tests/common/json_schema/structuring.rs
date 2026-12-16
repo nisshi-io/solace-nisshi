@@ -143,3 +143,53 @@ pub(crate) fn draft_7_tuple() -> Case {
         },
     )
 }
+
+/// `entry` has an `$id` of its own, so its `#/$defs/amount` names its own integer definition, not
+/// the root's string one.
+pub(crate) fn ref_within_a_nested_resource() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "$defs": { "amount": { "type": "string" } },
+            "properties": {
+                "entry": {
+                    "$id": "https://example.com/entry",
+                    "type": "object",
+                    "$defs": { "amount": { "type": "integer" } },
+                    "properties": { "cost": { "$ref": "#/$defs/amount" } }
+                }
+            }
+        }),
+        vec![vec![json!({ "entry": { "cost": 4 } })]],
+        Expected::Stored {
+            data_type: "Struct(\"entry\": Struct(\"cost\": Int64))",
+            rows: &[
+                "+--------------------+",
+                "| value              |",
+                "+--------------------+",
+                "| {entry: {cost: 4}} |",
+                "+--------------------+",
+            ],
+        },
+    )
+}
+
+/// Draft 4 has no `const`, so the validator ignores it, and the column holds any value as JSON
+/// text.
+pub(crate) fn draft_4_has_no_const() -> Case {
+    Case::new(
+        json!({ "$schema": "http://json-schema.org/draft-04/schema#", "const": "foo" }),
+        vec![vec![json!(42), json!("foo")]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 42    |",
+                "| \"foo\" |",
+                "+-------+",
+            ],
+        },
+    )
+}

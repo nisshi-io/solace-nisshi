@@ -179,3 +179,84 @@ pub(crate) fn not_breaks() -> Case {
         Expected::InvalidRecord,
     )
 }
+
+/// Each `anyOf` branch allows the properties that it does not declare, with any value, so the
+/// second branch accepts a string `x` that the first declares as an integer. Each property is JSON
+/// text.
+pub(crate) fn any_of_branches_that_allow_other_properties() -> Case {
+    Case::new(
+        json!({
+            "anyOf": [
+                { "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"] },
+                { "type": "object", "properties": { "y": { "type": "boolean" } }, "required": ["y"] }
+            ]
+        }),
+        vec![vec![json!({ "x": "plain", "y": true }), json!({ "x": 1 })]],
+        Expected::Stored {
+            data_type: "Struct(\"x\": Utf8, \"y\": Utf8)",
+            rows: &[
+                "+-----------------------+",
+                "| value                 |",
+                "+-----------------------+",
+                "| {x: \"plain\", y: true} |",
+                "| {x: 1, y: NULL}       |",
+                "+-----------------------+",
+            ],
+        },
+    )
+}
+
+/// Each `anyOf` branch forbids the properties that it does not declare, so `x` is an integer and
+/// `y` a boolean wherever they appear.
+pub(crate) fn any_of_branches_that_forbid_other_properties() -> Case {
+    Case::new(
+        json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": { "x": { "type": "integer" } },
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": { "y": { "type": "boolean" } },
+                    "additionalProperties": false
+                }
+            ]
+        }),
+        vec![vec![json!({ "x": 1 }), json!({ "y": true })]],
+        Expected::Stored {
+            data_type: "Struct(\"x\": Int64, \"y\": Boolean)",
+            rows: &[
+                "+--------------------+",
+                "| value              |",
+                "+--------------------+",
+                "| {x: 1, y: NULL}    |",
+                "| {x: NULL, y: true} |",
+                "+--------------------+",
+            ],
+        },
+    )
+}
+
+/// `unevaluatedProperties` allows string properties beside those that `allOf` declares, which a
+/// struct would drop, so the value is JSON text.
+pub(crate) fn unevaluated_properties_beside_all_of() -> Case {
+    Case::new(
+        json!({
+            "allOf": [{ "type": "object", "properties": { "id": { "type": "integer" } } }],
+            "unevaluatedProperties": { "type": "string" }
+        }),
+        vec![vec![json!({ "id": 1, "note": "keep" })]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+------------------------+",
+                "| value                  |",
+                "+------------------------+",
+                "| {\"id\":1,\"note\":\"keep\"} |",
+                "+------------------------+",
+            ],
+        },
+    )
+}

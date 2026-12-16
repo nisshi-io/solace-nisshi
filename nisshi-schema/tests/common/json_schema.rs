@@ -312,6 +312,7 @@ macro_rules! json_schema_cases {
             item_of_the_wrong_type,
             items,
             items_of_several_types,
+            items_without_a_type_accept_any_value,
             length,
             list_of_lists,
             min_and_max_contains,
@@ -337,6 +338,8 @@ macro_rules! json_schema_cases {
             all_of,
             all_of_breaks_one,
             all_of_objects,
+            any_of_branches_that_allow_other_properties,
+            any_of_branches_that_forbid_other_properties,
             any_of_breaks_all,
             any_of_string_or_number,
             not,
@@ -344,6 +347,7 @@ macro_rules! json_schema_cases {
             one_of_a_type_or_null,
             one_of_matches_both,
             one_of_numbers,
+            unevaluated_properties_beside_all_of,
         );
 
         $crate::json_schema_cases!(
@@ -351,9 +355,11 @@ macro_rules! json_schema_cases {
             conditionals;
             dependent_required,
             dependent_required_left_out,
+            dependent_schema_narrows_only_the_values_with_its_property,
             dependent_schemas,
             else_breaks,
             if_then_else,
+            then_narrows_only_the_values_that_meet_the_condition,
         );
 
         $crate::json_schema_cases!(
@@ -397,6 +403,7 @@ macro_rules! json_schema_cases {
             pattern_properties,
             pattern_property_of_the_wrong_type,
             properties,
+            properties_without_a_type_accept_any_value,
             property_name_that_breaks_the_pattern,
             property_names,
             property_of_the_wrong_type,
@@ -419,11 +426,13 @@ macro_rules! json_schema_cases {
         $crate::json_schema_cases!(
             @module $store_and_select;
             structuring;
+            draft_4_has_no_const,
             draft_7_definitions,
             draft_7_tuple,
             recursion,
             ref_to_an_anchor,
             ref_to_defs,
+            ref_within_a_nested_resource,
         );
 
         $crate::json_schema_cases!(

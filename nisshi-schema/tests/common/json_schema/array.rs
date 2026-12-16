@@ -301,3 +301,23 @@ pub(crate) fn items_of_several_types() -> Case {
         },
     )
 }
+
+/// `items` without `"type": "array"` applies to an array only, and accepts any other value, so a
+/// batch of a number and an array is JSON text.
+pub(crate) fn items_without_a_type_accept_any_value() -> Case {
+    Case::new(
+        json!({ "items": { "type": "integer" } }),
+        vec![vec![json!(42), json!([1, 2])]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 42    |",
+                "| [1,2] |",
+                "+-------+",
+            ],
+        },
+    )
+}

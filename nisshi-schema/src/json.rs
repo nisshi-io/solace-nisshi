@@ -43,7 +43,7 @@ pub struct Schema {
 
     /// The columns of the topic's table in Iceberg. They differ only in the name of the UTC time
     /// zone of a `date-time` column.
-    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    #[cfg(feature = "iceberg")]
     iceberg_columns: declared::Columns,
 }
 
@@ -142,17 +142,16 @@ impl TryFrom<Bytes> for Schema {
             .map(|value| validator(MessageKind::Value, value))
             .transpose()?;
 
+        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+        let shapes = declared::Shapes::of(key_schema, value_schema)?;
+
         Ok(Self {
             key,
             value,
             #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-            columns: declared::Columns::declared(key_schema, value_schema, declared::UTC)?,
-            #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-            iceberg_columns: declared::Columns::declared(
-                key_schema,
-                value_schema,
-                declared::ICEBERG_UTC,
-            )?,
+            columns: declared::Columns::declared(&shapes, declared::UTC),
+            #[cfg(feature = "iceberg")]
+            iceberg_columns: declared::Columns::declared(&shapes, declared::ICEBERG_UTC),
         })
     }
 }
