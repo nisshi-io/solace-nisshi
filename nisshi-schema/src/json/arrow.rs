@@ -241,7 +241,6 @@ fn days_since_epoch(value: &str) -> Result<i32> {
         })
 }
 
-/// Appends a null to the builder of the column.
 fn append_null(column: &Column, builder: &mut dyn ArrayBuilder) -> Result<()> {
     match &column.kind {
         ColumnKind::Boolean => downcast::<BooleanBuilder>(builder).map(BooleanBuilder::append_null),
