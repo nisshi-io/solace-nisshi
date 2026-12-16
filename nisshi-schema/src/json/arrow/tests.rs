@@ -681,7 +681,7 @@ async fn primitive_key_and_struct_with_array_field_value_as_arrow() -> Result<()
 }
 
 /// Returns the `value` column of the batch that the schema makes from the given values,
-/// formatted as a table.
+/// formatted as a table, with a null as `NULL` so that it differs from an empty string or list.
 async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
     let schema = serde_json::to_vec(&schema)
         .map_err(Into::into)
@@ -705,14 +705,16 @@ async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
         .cloned()
         .ok_or_else(|| Error::Message(String::from("value column")))?;
 
-    Ok(
-        arrow::util::pretty::pretty_format_columns(MessageKind::Value.as_ref(), &[value])?
-            .to_string()
-            .trim()
-            .lines()
-            .map(String::from)
-            .collect(),
-    )
+    Ok(arrow::util::pretty::pretty_format_columns_with_options(
+        MessageKind::Value.as_ref(),
+        &[value],
+        &arrow::util::display::FormatOptions::new().with_null("NULL"),
+    )?
+    .to_string()
+    .trim()
+    .lines()
+    .map(String::from)
+    .collect())
 }
 
 #[tokio::test]
@@ -745,15 +747,14 @@ async fn objects_in_one_array_hold_null_for_each_property_they_leave_out() -> Re
     )
     .await?;
 
-    // Arrow prints a null as an empty string.
     assert_eq!(
         values,
         [
-            "+-----------------------------------------------------------------------------------------+",
-            "| value                                                                                   |",
-            "+-----------------------------------------------------------------------------------------+",
-            "| [{location: , quantity: 6.0}, {location: abc, quantity: }, {location: , quantity: 1.5}] |",
-            "+-----------------------------------------------------------------------------------------+",
+            "+-----------------------------------------------------------------------------------------------------+",
+            "| value                                                                                               |",
+            "+-----------------------------------------------------------------------------------------------------+",
+            "| [{location: NULL, quantity: 6.0}, {location: abc, quantity: NULL}, {location: NULL, quantity: 1.5}] |",
+            "+-----------------------------------------------------------------------------------------------------+",
         ]
     );
 
@@ -783,7 +784,7 @@ async fn null_value_is_a_null_struct() -> Result<()> {
             "| value       |",
             "+-------------+",
             "| {name: abc} |",
-            "|             |",
+            "| NULL        |",
             "+-------------+",
         ]
     );
@@ -1020,7 +1021,10 @@ async fn integer_that_a_float_rounds_is_an_error_in_a_number_column() -> Result<
 
         assert_matches!(
             result,
-            Err(Error::UnsupportedSchemaRuntimeValue(DataType::Float64, "integer")),
+            Err(Error::UnsupportedSchemaRuntimeValue(
+                DataType::Float64,
+                "integer"
+            )),
             "{value}"
         );
     }

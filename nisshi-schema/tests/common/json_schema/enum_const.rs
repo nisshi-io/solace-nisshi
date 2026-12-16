@@ -71,7 +71,7 @@ pub(crate) fn enum_of_mixed_types() -> Case {
                 "| value          |",
                 "+----------------+",
                 "| {color: \"red\"} |",
-                "| {color: }      |",
+                "| {color: NULL}  |",
                 "| {color: 42}    |",
                 "+----------------+",
             ],

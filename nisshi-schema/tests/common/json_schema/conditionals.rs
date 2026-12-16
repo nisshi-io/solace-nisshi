@@ -48,7 +48,7 @@ pub(crate) fn dependent_required() -> Case {
                 "| value                                                                                 |",
                 "+---------------------------------------------------------------------------------------+",
                 "| {billing_address: 555 Debtor's Lane, credit_card: 5555555555555555.0, name: John Doe} |",
-                "| {billing_address: , credit_card: , name: John Doe}                                    |",
+                "| {billing_address: NULL, credit_card: NULL, name: John Doe}                            |",
                 "+---------------------------------------------------------------------------------------+",
             ],
         },

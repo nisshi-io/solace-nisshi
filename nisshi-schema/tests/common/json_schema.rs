@@ -66,7 +66,7 @@ use std::{assert_matches, sync::Arc};
 use arrow::{
     array::RecordBatch,
     datatypes::{DataType, Field, Fields},
-    util::pretty::pretty_format_batches,
+    util::{display::FormatOptions, pretty::pretty_format_batches_with_options},
 };
 use bytes::Bytes;
 use nisshi_sans_io::{
@@ -118,7 +118,7 @@ pub(crate) struct Version {
 /// What the lake must do after it stores a case's batches.
 pub(crate) enum Expected {
     /// The table's `value` column has this Arrow data type, and [`SELECT_VALUES`] formats as these
-    /// lines.
+    /// lines, with a null as `NULL`.
     Stored {
         data_type: &'static str,
         rows: &'static [&'static str],
@@ -227,7 +227,8 @@ pub(crate) async fn check(
     match case.expected {
         Expected::Stored { data_type, rows } => {
             let stored = stored?;
-            let stored_rows = pretty_format_batches(&stored.rows)?.to_string();
+            let stored_rows =
+                pretty_format_batches_with_options(&stored.rows, &format_options())?.to_string();
 
             pretty_assertions::assert_eq!(
                 without_metadata(&stored.value_type).to_string(),
@@ -247,6 +248,12 @@ pub(crate) async fn check(
     }
 
     Ok(())
+}
+
+/// Returns how a case formats its rows: a null as `NULL`, so that it differs from an empty string
+/// or list, which Arrow otherwise also formats as nothing.
+fn format_options() -> FormatOptions<'static> {
+    FormatOptions::new().with_null("NULL")
 }
 
 /// Returns the data type with the metadata of each nested field removed, and with `UTC` as the
@@ -427,8 +434,11 @@ macro_rules! json_schema_cases {
             float_in_an_integer_property,
             integer,
             integer_with_a_zero_fraction,
+            null_differs_from_an_empty_value,
             null_type,
             nullable_integer,
+            nullable_object,
+            nullable_property_that_is_only_null_or_left_out,
             number_with_fractions,
             object,
             object_in_array,

@@ -171,11 +171,11 @@ pub(crate) fn null_type() -> Case {
         Expected::Stored {
             data_type: "Struct(\"id\": Int64, \"nothing\": Utf8)",
             rows: &[
-                "+--------------------+",
-                "| value              |",
-                "+--------------------+",
-                "| {id: 1, nothing: } |",
-                "+--------------------+",
+                "+------------------------+",
+                "| value                  |",
+                "+------------------------+",
+                "| {id: 1, nothing: NULL} |",
+                "+------------------------+",
             ],
         },
     )
@@ -231,7 +231,7 @@ pub(crate) fn nullable_integer() -> Case {
                 "| value |",
                 "+-------+",
                 "| 7     |",
-                "|       |",
+                "| NULL  |",
                 "+-------+",
             ],
         },
@@ -278,7 +278,7 @@ pub(crate) fn any_value() -> Case {
                 "| \"two\"       |",
                 "| {\"three\":3} |",
                 "| [4]         |",
-                "|             |",
+                "| NULL        |",
                 "+-------------+",
             ],
         },
@@ -332,6 +332,91 @@ pub(crate) fn object_with_a_list() -> Case {
                 "+----------------------------------+",
                 "| {name: Elizabeth, tags: [queen]} |",
                 "+----------------------------------+",
+            ],
+        },
+    )
+}
+
+/// An empty string, an empty list and `false` are values, so a lake stores them, not a null.
+pub(crate) fn null_differs_from_an_empty_value() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "tags": { "type": ["array", "null"], "items": { "type": "string" } },
+                "active": { "type": ["boolean", "null"] }
+            }
+        }),
+        vec![vec![
+            json!({ "name": "", "tags": [], "active": false }),
+            json!({ "name": null, "tags": null, "active": null }),
+            json!({}),
+        ]],
+        Expected::Stored {
+            data_type: "Struct(\"active\": Boolean, \"name\": Utf8, \"tags\": List(Utf8, field: 'element'))",
+            rows: &[
+                "+----------------------------------------+",
+                "| value                                  |",
+                "+----------------------------------------+",
+                "| {active: false, name: , tags: []}      |",
+                "| {active: NULL, name: NULL, tags: NULL} |",
+                "| {active: NULL, name: NULL, tags: NULL} |",
+                "+----------------------------------------+",
+            ],
+        },
+    )
+}
+
+/// The schema gives the column its type, so a batch whose records only hold null for a property,
+/// or leave it out, still has a string column for it.
+pub(crate) fn nullable_property_that_is_only_null_or_left_out() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": { "name": { "type": ["string", "null"] } }
+        }),
+        vec![vec![json!({ "name": null }), json!({})]],
+        Expected::Stored {
+            data_type: "Struct(\"name\": Utf8)",
+            rows: &[
+                "+--------------+",
+                "| value        |",
+                "+--------------+",
+                "| {name: NULL} |",
+                "| {name: NULL} |",
+                "+--------------+",
+            ],
+        },
+    )
+}
+
+pub(crate) fn nullable_object() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": ["object", "null"],
+                    "properties": { "city": { "type": "string" } }
+                }
+            }
+        }),
+        vec![vec![
+            json!({ "address": { "city": "Cardiff" } }),
+            json!({ "address": null }),
+            json!({}),
+        ]],
+        Expected::Stored {
+            data_type: "Struct(\"address\": Struct(\"city\": Utf8))",
+            rows: &[
+                "+----------------------------+",
+                "| value                      |",
+                "+----------------------------+",
+                "| {address: {city: Cardiff}} |",
+                "| {address: NULL}            |",
+                "| {address: NULL}            |",
+                "+----------------------------+",
             ],
         },
     )

@@ -145,7 +145,7 @@ pub(crate) fn one_of_a_type_or_null() -> Case {
                 "| value |",
                 "+-------+",
                 "| a     |",
-                "|       |",
+                "| NULL  |",
                 "+-------+",
             ],
         },
