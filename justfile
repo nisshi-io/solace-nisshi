@@ -151,6 +151,23 @@ test-fast *args:
 nextest *args:
     cargo nextest {{ args }}
 
+# Measure how many members a group holds before a live member is removed. Allow up to
+# two hours per latency. Pass comma-separated group sizes (at least 2 each) to skip the
+# search and a latency (50, 100 or 250 ms) to run only that sweep.
+# --no-capture prints each row as it ends and runs one test at a time. The tests use the
+# in-memory engine, so NISSHI_WORKTREE_SERVICES=0 starts no service.
+measure-group-eviction members="" latency="":
+    latency={{ quote(latency) }}; \
+    case "$latency" in \
+        '') latency='(50|100|250)' ;; \
+        50|100|250) ;; \
+        *) echo "Expected a latency of 50, 100 or 250 ms" >&2; exit 1 ;; \
+    esac; \
+    NISSHI_WORKTREE_SERVICES=0 \
+    NISSHI_GROUP_EVICTION_MEMBERS={{ quote(members) }} \
+    cargo nextest run -p nisshi-broker --all-features --run-ignored only --no-capture \
+      -E "test(/^group_eviction_latency::members_held_at_${latency}ms$/)"
+
 test-doc:
     cargo test --workspace --doc --all-features
 

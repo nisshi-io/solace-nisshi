@@ -53,6 +53,7 @@ pub mod fetch_metadata_storage_error;
 pub mod fetch_storage_error;
 pub mod fetch_unknown_partition;
 pub mod fetch_wire;
+pub mod group_eviction_latency;
 pub mod group_storage_unavailable;
 pub mod incremental_alter_configs;
 pub mod internal_topic_names;
