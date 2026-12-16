@@ -1309,3 +1309,66 @@ fn each_value_takes_one_from_the_budget() -> Result<()> {
 
     Ok(())
 }
+
+/// Returns the `meta` column of a batch of one record with the given timestamp, in milliseconds.
+async fn meta_of(timestamp: i64) -> Result<arrow::array::StructArray> {
+    let schema = serde_json::to_vec(&json!({
+        "type": "object",
+        "properties": { "value": { "type": "integer" } }
+    }))
+    .map_err(Into::into)
+    .map(Bytes::from)
+    .and_then(Schema::try_from)?;
+
+    let batch = Batch::builder()
+        .base_timestamp(timestamp)
+        .record(Record::builder().value(Bytes::from_static(b"1").into()))
+        .build()?;
+
+    schema
+        .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+        .await?
+        .column_by_name(MessageKind::Meta.as_ref())
+        .and_then(|meta| meta.as_any().downcast_ref::<arrow::array::StructArray>())
+        .cloned()
+        .ok_or_else(|| Error::Message(String::from("meta column")))
+}
+
+#[tokio::test]
+async fn meta_holds_a_timestamp_before_year_0_to_the_millisecond() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    // 0.123 seconds past noon on 1 June of the year -1.
+    let timestamp = NaiveDate::from_ymd_opt(-1, 6, 1)
+        .and_then(|date| date.and_hms_milli_opt(12, 0, 0, 123))
+        .map(|date_time| date_time.and_utc().timestamp_millis())
+        .ok_or_else(|| Error::Message(String::from("date")))?;
+
+    let meta = meta_of(timestamp).await?;
+
+    let column = |name: &str| {
+        meta.column_by_name(name)
+            .cloned()
+            .ok_or_else(|| Error::Message(name.to_owned()))
+    };
+
+    assert_eq!(
+        column("timestamp")?
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .map(|timestamps| timestamps.value(0)),
+        Some(timestamp * 1_000)
+    );
+    for (name, expected) in [("year", -1), ("month", 6), ("day", 1)] {
+        assert_eq!(
+            column(name)?
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .map(|values| values.value(0)),
+            Some(expected),
+            "{name}"
+        );
+    }
+
+    Ok(())
+}

@@ -40,7 +40,7 @@ use arrow::{
 
 use chrono::{DateTime, Datelike, NaiveDate};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use nisshi_sans_io::record::{MAX_DECODED_BATCH_BYTES, inflated::Batch};
 use tracing::instrument;
@@ -344,20 +344,52 @@ fn parse(encoded: Option<&bytes::Bytes>) -> Result<Value> {
     })
 }
 
-/// Returns the metadata of a record: its partition, and the date and time of its timestamp.
-fn meta(partition: i32, timestamp: i64) -> Value {
-    DateTime::from_timestamp_millis(timestamp).map_or(
-        json!({ "partition": partition }),
-        |date_time| {
-            json!({
-                "partition": partition,
-                "timestamp": date_time.to_rfc3339(),
-                "year": date_time.date_naive().year(),
-                "month": date_time.date_naive().month(),
-                "day": date_time.date_naive().day(),
-            })
-        },
-    )
+/// Appends the metadata of a record to the builder of the `meta` column: its partition, and the
+/// date and time of its timestamp, in milliseconds since the epoch.
+///
+/// The function converts the timestamp to microseconds directly, not through RFC 3339 text, which
+/// has no year before 0 or after 9999. A timestamp outside the range of a date has a null date and
+/// time. Every timestamp in that range fits an `i64` of microseconds, so the checked multiplication
+/// only guards a change in that range.
+fn append_meta(
+    column: &Column,
+    builder: &mut dyn ArrayBuilder,
+    partition: i32,
+    timestamp: i64,
+    budget: &mut Budget,
+) -> Result<()> {
+    let ColumnKind::Struct(fields) = &column.kind else {
+        return Err(Error::Downcast);
+    };
+
+    let date_time = DateTime::from_timestamp_millis(timestamp);
+    let micros = date_time.and(timestamp.checked_mul(1_000));
+    let date = micros
+        .and(date_time)
+        .map(|date_time| date_time.date_naive());
+
+    budget.take()?;
+    let builder = downcast::<StructBuilder>(builder)?;
+    for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
+        budget.take()?;
+        let field_builder = field_builder.as_mut();
+
+        match field.field.name().as_str() {
+            "partition" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_value(i64::from(partition))),
+            "timestamp" => downcast::<TimestampMicrosecondBuilder>(field_builder)
+                .map(|builder| builder.append_option(micros)),
+            "year" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_option(date.map(|date| i64::from(date.year())))),
+            "month" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_option(date.map(|date| i64::from(date.month())))),
+            "day" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_option(date.map(|date| i64::from(date.day())))),
+            _ => Err(Error::Downcast),
+        }?;
+    }
+    builder.append(true);
+    Ok(())
 }
 
 /// Returns [`Unstorable::Undeclared`] for a property of the value that no column holds, with the
@@ -470,10 +502,11 @@ impl AsArrow for Schema {
 
         let mut budget = Budget(MAX_VALUES);
         for record in &batch.records {
-            append(
+            append_meta(
                 meta_column,
-                meta(partition, batch.record_timestamp(record)),
                 meta_builder.as_mut(),
+                partition,
+                batch.record_timestamp(record),
                 &mut budget,
             )?;
 
