@@ -1294,4 +1294,70 @@ mod tests {
             .await?;
         store_value(&lake, &topic, 2, serde_json::json!({ "country": "Canada" })).await
     }
+
+    /// An earlier version of the broker stored `meta.timestamp` as a string. A JSON Schema
+    /// topic's batch now holds a timestamp there, so the table refuses it.
+    #[tokio::test]
+    async fn table_with_a_string_timestamp_refuses_a_batch() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let catalog = memory_catalog().await?;
+        let namespace = alphanumeric_string(5);
+        let topic = alphanumeric_string(5);
+
+        let lake = lake_with(
+            catalog.clone(),
+            &namespace,
+            &topic,
+            serde_json::json!({
+                "type": "object",
+                "properties": { "score": { "type": "integer" } }
+            }),
+        )
+        .await?;
+
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let legacy = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(
+                    1,
+                    "meta",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(3, "day", long()).into(),
+                        NestedField::optional(4, "month", long()).into(),
+                        NestedField::optional(5, "partition", long()).into(),
+                        NestedField::optional(
+                            6,
+                            "timestamp",
+                            Type::Primitive(PrimitiveType::String),
+                        )
+                        .into(),
+                        NestedField::optional(7, "year", long()).into(),
+                    ])),
+                )
+                .into(),
+                NestedField::optional(
+                    2,
+                    "value",
+                    Type::Struct(StructType::new(vec![
+                        NestedField::optional(8, "score", long()).into(),
+                    ])),
+                )
+                .into(),
+            ])
+            .build()?;
+        _ = lake.load_or_create_table(&topic, legacy).await?;
+
+        assert_matches!(
+            store_value(&lake, &topic, 0, serde_json::json!({ "score": 40 })).await,
+            Err(Error::ColumnTypeMismatch { column, table, batch })
+                if column == "meta.timestamp" && table == "string" && batch == "timestamptz"
+        );
+        assert_eq!(
+            None,
+            current_snapshot(catalog.as_ref(), &namespace, &topic).await?
+        );
+
+        Ok(())
+    }
 }

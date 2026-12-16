@@ -69,8 +69,17 @@ pub async fn lake_store(
     .await
 }
 
-/// Returns every row of the table registered as `t`.
-async fn select_all(ctx: &SessionContext, _table: &Table) -> Result<Vec<RecordBatch>> {
+/// Returns every row of the table registered as `t`, or the error of the store that the lake
+/// refused.
+async fn select_all(
+    ctx: &SessionContext,
+    _table: &Table,
+    refused: Option<Error>,
+) -> Result<Vec<RecordBatch>> {
+    if let Some(refused) = refused {
+        return Err(refused);
+    }
+
     ctx.sql("select * from t")
         .await?
         .collect()
@@ -79,11 +88,12 @@ async fn select_all(ctx: &SessionContext, _table: &Table) -> Result<Vec<RecordBa
 }
 
 /// Stores the batches of each version in order in the lake through the
-/// catalog at `catalog_url`, with a lake house for each version, and returns
-/// what `read` reads from the topic's table.
+/// catalog at `catalog_url`, with a lake house for each version, until a store
+/// fails, and returns what `read` reads from the topic's table.
 ///
-/// `read` gets a session in which the table is registered as `t`. The function
-/// removes the namespace after `read` returns.
+/// `read` gets a session in which the table is registered as `t`, and the error
+/// of the store that the lake refused, if any. The function removes the
+/// namespace after `read` returns.
 async fn lake_store_with_catalog<T>(
     catalog_url: &Url,
     namespace: &str,
@@ -91,7 +101,7 @@ async fn lake_store_with_catalog<T>(
     partition: i32,
     config: DescribeConfigsResult,
     versions: Vec<ProducedVersion>,
-    read: impl AsyncFnOnce(&SessionContext, &Table) -> Result<T>,
+    read: impl AsyncFnOnce(&SessionContext, &Table, Option<Error>) -> Result<T>,
 ) -> Result<T> {
     let catalog_uri = catalog_url.as_str();
     let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
@@ -109,7 +119,8 @@ async fn lake_store_with_catalog<T>(
     let namespace_ident = NamespaceIdent::new(namespace.to_owned());
     let results = async {
         let mut offset = first_offset;
-        for version in versions {
+        let mut refused = None;
+        'versions: for version in versions {
             let lake_house = House::iceberg()
                 .location(Url::parse(location_uri)?)
                 .catalog(Url::parse(catalog_uri)?)
@@ -120,11 +131,15 @@ async fn lake_store_with_catalog<T>(
                 .await?;
 
             for batch in &version.batches {
-                lake_house
+                if let Err(err) = lake_house
                     .store(topic, partition, offset, batch, config.clone())
                     .await
                     .inspect(|result| debug!(?result))
-                    .inspect_err(|err| debug!(?err))?;
+                    .inspect_err(|err| debug!(?err))
+                {
+                    refused = Some(err);
+                    break 'versions;
+                }
                 offset += i64::try_from(batch.records.len())?;
             }
         }
@@ -133,15 +148,21 @@ async fn lake_store_with_catalog<T>(
         // whole catalog would load every table of every namespace at once,
         // and with many tests running, that opens hundreds of connections to
         // the catalog.
-        let table = catalog
+        // A store that the lake refused before it created the table explains the failure
+        // better than the missing table does.
+        let table = match catalog
             .load_table(&TableIdent::new(namespace_ident.clone(), topic.to_owned()))
-            .await?;
+            .await
+        {
+            Ok(table) => table,
+            Err(err) => return Err(refused.unwrap_or(err.into())),
+        };
         let ctx = SessionContext::new();
         _ = ctx.register_table(
             "t",
             Arc::new(IcebergStaticTableProvider::try_new_from_table(table.clone()).await?),
         )?;
-        read(&ctx, &table).await
+        read(&ctx, &table, refused).await
     }
     .await;
 
@@ -868,13 +889,17 @@ mod json_schema {
             32123,
             empty_config(topic),
             versions,
-            async |ctx: &SessionContext, table: &Table| {
+            async |ctx: &SessionContext, table: &Table, refused: Option<Error>| {
                 let value_type = schema_to_arrow_schema(table.metadata().current_schema())?
                     .field_with_name("value")?
                     .data_type()
                     .to_owned();
                 let rows = ctx.sql(SELECT_VALUES).await?.collect().await?;
-                Ok(Stored { value_type, rows })
+                Ok(Stored {
+                    value_type,
+                    rows,
+                    refused,
+                })
             },
         )
         .await

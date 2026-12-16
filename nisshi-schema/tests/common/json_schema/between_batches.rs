@@ -19,7 +19,8 @@ use serde_json::json;
 use super::{Case, Expected, Version};
 
 /// A later schema declares a property as a `number` where the table holds it as an integer. The
-/// lake refuses the batch, instead of storing a float in an integer column.
+/// lake refuses the batch, instead of storing a float in an integer column, and the table keeps
+/// its rows.
 pub(crate) fn integer_property_that_becomes_a_number() -> Case {
     let score = |score_type: &str| {
         json!({
@@ -41,6 +42,82 @@ pub(crate) fn integer_property_that_becomes_a_number() -> Case {
         ],
         expected: Expected::ColumnTypeMismatch {
             column: "value.score",
+            table: "long",
+            batch: "double",
+            rows: &[
+                "+-------------+",
+                "| value       |",
+                "+-------------+",
+                "| {score: 40} |",
+                "+-------------+",
+            ],
+        },
+    }
+}
+
+/// A later schema declares the items of a list as `number`s where the table holds integers.
+pub(crate) fn integer_items_that_become_numbers() -> Case {
+    let scores = |item_type: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "scores": { "type": "array", "items": { "type": item_type } }
+            }
+        })
+    };
+
+    Case {
+        versions: vec![
+            Version {
+                value_schema: scores("integer"),
+                batches: vec![vec![json!({ "scores": [40, 41] })]],
+            },
+            Version {
+                value_schema: scores("number"),
+                batches: vec![vec![json!({ "scores": [40.5] })]],
+            },
+        ],
+        expected: Expected::ColumnTypeMismatch {
+            column: "value.scores.element",
+            table: "long",
+            batch: "double",
+            rows: &[
+                "+--------------------+",
+                "| value              |",
+                "+--------------------+",
+                "| {scores: [40, 41]} |",
+                "+--------------------+",
+            ],
+        },
+    }
+}
+
+/// A later schema declares the values of a map as `number`s where the table holds integers.
+pub(crate) fn integer_map_values_that_become_numbers() -> Case {
+    let scores = |value_type: &str| json!({ "type": "object", "additionalProperties": { "type": value_type } });
+
+    Case {
+        versions: vec![
+            Version {
+                value_schema: scores("integer"),
+                batches: vec![vec![json!({ "alice": 40 })]],
+            },
+            Version {
+                value_schema: scores("number"),
+                batches: vec![vec![json!({ "bob": 40.5 })]],
+            },
+        ],
+        expected: Expected::ColumnTypeMismatch {
+            column: "value.value",
+            table: "long",
+            batch: "double",
+            rows: &[
+                "+-------------+",
+                "| value       |",
+                "+-------------+",
+                "| {alice: 40} |",
+                "+-------------+",
+            ],
         },
     }
 }

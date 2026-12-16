@@ -1372,3 +1372,34 @@ async fn meta_holds_a_timestamp_before_year_0_to_the_millisecond() -> Result<()>
 
     Ok(())
 }
+
+/// A table formats a null and the string `NULL` alike, so this test reads the null bits and the
+/// strings of the column.
+#[tokio::test]
+async fn null_and_missing_strings_are_nulls_and_the_string_null_is_a_string() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "value": {
+                "type": "object",
+                "properties": { "name": { "type": ["string", "null"] } }
+            }
+        }
+    });
+
+    let values = value_array(schema, &[r#"{"name": "NULL"}"#, r#"{"name": null}"#, "{}"]).await?;
+
+    let names = values
+        .as_any()
+        .downcast_ref::<arrow::array::StructArray>()
+        .and_then(|value| value.column_by_name("name"))
+        .and_then(|names| names.as_any().downcast_ref::<arrow::array::StringArray>())
+        .cloned()
+        .ok_or_else(|| Error::Message(String::from("name column")))?;
+
+    assert_eq!(names.iter().collect::<Vec<_>>(), [Some("NULL"), None, None]);
+
+    Ok(())
+}

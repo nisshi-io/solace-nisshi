@@ -164,3 +164,50 @@ async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
 
     Ok(())
 }
+
+/// An earlier version of the broker stored `meta.timestamp` as a string. A JSON Schema topic's
+/// batch now holds a timestamp there, so the table refuses it.
+#[tokio::test]
+async fn table_with_a_string_timestamp_refuses_a_batch() -> Result<()> {
+    use arrow::datatypes::{DataType, Fields};
+
+    let _guard = init_tracing()?;
+
+    let location = tempdir()?;
+    let lake = lake_with(location.path(), score("integer")).await?;
+
+    let legacy = ArrowSchema::new(vec![
+        Field::new(
+            "meta",
+            DataType::Struct(Fields::from(vec![
+                Field::new("day", DataType::Int64, true),
+                Field::new("month", DataType::Int64, true),
+                Field::new("partition", DataType::Int64, true),
+                Field::new("timestamp", DataType::Utf8, true),
+                Field::new("year", DataType::Int64, true),
+            ])),
+            true,
+        ),
+        Field::new(
+            "value",
+            DataType::Struct(Fields::from(vec![Field::new(
+                "score",
+                DataType::Int64,
+                true,
+            )])),
+            true,
+        ),
+    ]);
+    _ = lake
+        .create_initialized_table(TOPIC, &legacy, Config::from(generating(&[])))
+        .await?;
+
+    assert_matches!(
+        store(&lake, 0, json!({ "score": 40 }), generating(&[])).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "meta.timestamp" && table == "string" && batch == "timestamp"
+    );
+    assert_eq!(0, rows(location.path()).await?);
+
+    Ok(())
+}

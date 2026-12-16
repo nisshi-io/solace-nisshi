@@ -99,6 +99,10 @@ pub(crate) struct Stored {
 
     /// The rows of [`SELECT_VALUES`].
     pub(crate) rows: Vec<RecordBatch>,
+
+    /// The error of the store that the lake refused, if any. The lake stores no batch after it,
+    /// and [`Stored::rows`] holds what the table kept.
+    pub(crate) refused: Option<Error>,
 }
 
 /// The schemas that a topic's value has, one after another, the batches of values that a
@@ -124,8 +128,16 @@ pub(crate) enum Expected {
         rows: &'static [&'static str],
     },
 
-    /// The store of a batch fails, because its type for the column differs from the table's.
-    ColumnTypeMismatch { column: &'static str },
+    /// The store of a batch fails, because its type for the column at `column` differs from the
+    /// table's. `table` and `batch` are the two types, in the names that both lakes give them,
+    /// and the table keeps the rows of the batches before it, which [`SELECT_VALUES`] formats as
+    /// `rows`.
+    ColumnTypeMismatch {
+        column: &'static str,
+        table: &'static str,
+        batch: &'static str,
+        rows: &'static [&'static str],
+    },
 
     /// The validation of a batch fails with `INVALID_RECORD`, so a produce of it fails, and the
     /// lake never sees it.
@@ -227,6 +239,9 @@ pub(crate) async fn check(
     match case.expected {
         Expected::Stored { data_type, rows } => {
             let stored = stored?;
+            if let Some(refused) = stored.refused {
+                return Err(refused);
+            }
             let stored_rows =
                 pretty_format_batches_with_options(&stored.rows, &format_options())?.to_string();
 
@@ -237,17 +252,43 @@ pub(crate) async fn check(
             pretty_assertions::assert_eq!(stored_rows.trim().lines().collect::<Vec<_>>(), rows);
         }
 
-        Expected::ColumnTypeMismatch { column } => {
+        Expected::ColumnTypeMismatch {
+            column,
+            table,
+            batch,
+            rows,
+        } => {
+            let stored = stored?;
             assert_matches!(
-                stored,
-                Err(Error::ColumnTypeMismatch { column: mismatched, .. }) if mismatched == column
+                stored.refused,
+                Some(Error::ColumnTypeMismatch {
+                    column: ref mismatched,
+                    table: ref table_type,
+                    batch: ref batch_type,
+                }) if mismatched == column
+                    && lake_neutral(table_type) == table
+                    && lake_neutral(batch_type) == batch
             );
+
+            let stored_rows =
+                pretty_format_batches_with_options(&stored.rows, &format_options())?.to_string();
+            pretty_assertions::assert_eq!(stored_rows.trim().lines().collect::<Vec<_>>(), rows);
         }
 
         Expected::InvalidRecord => unreachable!("the check returns after the validation"),
     }
 
     Ok(())
+}
+
+/// Returns the name of a lake's type in the name that both lakes give it: Iceberg names a UTC
+/// timestamp `timestamptz`, and Delta names it `timestamp`.
+fn lake_neutral(name: &str) -> &str {
+    if name == "timestamptz" {
+        "timestamp"
+    } else {
+        name
+    }
 }
 
 /// Returns how a case formats its rows: a null as `NULL`, so that it differs from an empty string
@@ -326,6 +367,8 @@ macro_rules! json_schema_cases {
         $crate::json_schema_cases!(
             @module $store_and_select;
             between_batches;
+            integer_items_that_become_numbers,
+            integer_map_values_that_become_numbers,
             integer_property_that_becomes_a_number,
             integers_then_floats_in_a_number_property,
             null_then_string_in_a_nullable_property,

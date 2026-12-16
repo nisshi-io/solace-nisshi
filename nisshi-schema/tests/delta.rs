@@ -33,13 +33,14 @@ const PARTITION: i32 = 32123;
 const FIRST_OFFSET: i64 = 543_212_345;
 
 /// Stores the batches of each version in order in a new Delta table for the topic, through a lake
-/// house for each version, and returns what the table holds.
+/// house for each version, until a store fails, and returns what the table holds.
 async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result<Stored> {
     let directory = tempdir()?;
     let location = Url::parse(&format!("file://{}", directory.path().display()))?;
 
     let mut offset = FIRST_OFFSET;
-    for version in versions {
+    let mut refused = None;
+    'versions: for version in versions {
         let lake_house = House::delta()
             .location(location.clone())
             .database(Some(DATABASE.into()))
@@ -47,16 +48,25 @@ async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result
             .build()?;
 
         for batch in &version.batches {
-            lake_house
+            if let Err(err) = lake_house
                 .store(topic, PARTITION, offset, batch, empty_config(topic))
-                .await?;
+                .await
+            {
+                refused = Some(err);
+                break 'versions;
+            }
             offset += i64::try_from(batch.records.len())?;
         }
     }
 
     let table_url = Url::parse(&format!("{location}/{DATABASE}.{topic}"))?;
     let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
-    table.load().await?;
+
+    // A store that the lake refused before it created the table explains the failure better
+    // than the missing table does.
+    if let Err(err) = table.load().await {
+        return Err(refused.unwrap_or(err.into()));
+    }
 
     let value_type = table
         .snapshot()?
@@ -74,7 +84,11 @@ async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result
         .collect()
         .await?;
 
-    Ok(Stored { value_type, rows })
+    Ok(Stored {
+        value_type,
+        rows,
+        refused,
+    })
 }
 
 fn empty_config(topic: &str) -> DescribeConfigsResult {
