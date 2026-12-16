@@ -207,12 +207,70 @@ pub enum Error {
 
     UnsupportedSchemaRegistryUrl(Url),
 
-    /// Holds the kind of the JSON value, not the value, as
-    /// [`Error::AvroToJson`] does.
+    /// A record holds a value that its column in the lake can't store. `column` is the column's
+    /// path, such as `value.order.amount`. The error holds no part of the value.
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    UnsupportedSchemaRuntimeValue(DataType, &'static str),
+    UnstorableValue {
+        column: String,
+        reason: Unstorable,
+    },
 
     Uuid(#[from] uuid::Error),
+}
+
+/// Why a column can't store a value of a record, without the value.
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unstorable {
+    /// An `integer` column holds an `i64`, and the integer is outside its range.
+    IntegerOutOfRange,
+
+    /// An `integer` column refuses an integer written with a fraction or an exponent, such as
+    /// `9007199254740993.0`, when it is larger than 2^53. The JSON parser has already rounded it
+    /// to a float, which can't show whether the rounding changed it.
+    InexactInteger,
+
+    /// A `number` column holds a float, and the float would round the integer, as it rounds
+    /// 2^53 + 1 to 2^53.
+    RoundedInteger,
+
+    /// The value is a `date-time` or a `date` outside the range that its column holds, or a
+    /// string that is not one.
+    DateTime,
+
+    /// The value is of a JSON kind, such as `string`, that the column, of the Arrow `column` type,
+    /// does not hold.
+    Kind {
+        column: DataType,
+        value: &'static str,
+    },
+}
+
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+impl Error {
+    /// Returns an [`Error::UnstorableValue`] for the column that holds the value.
+    pub(crate) fn unstorable(reason: Unstorable) -> Self {
+        Self::UnstorableValue {
+            column: String::new(),
+            reason,
+        }
+    }
+
+    /// Puts `parent` in front of the column path of an [`Error::UnstorableValue`], as the error
+    /// passes out of a nested column. The function leaves any other error as it is.
+    pub(crate) fn within(self, parent: &str) -> Self {
+        match self {
+            Self::UnstorableValue { column, reason } => Self::UnstorableValue {
+                column: if column.is_empty() {
+                    parent.to_owned()
+                } else {
+                    format!("{parent}.{column}")
+                },
+                reason,
+            },
+            other => other,
+        }
+    }
 }
 
 /// The kind of a JSON value, for an error that must not hold the value.
@@ -881,7 +939,7 @@ mod tests {
         debug!(try_from_int = size_of::<TryFromIntError>());
         debug!(url = size_of::<Url>());
         #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(unsupported_schema_runtime_value = size_of::<(DataType, serde_json::Value)>());
+        debug!(unstorable_value = size_of::<(String, Unstorable)>());
         debug!(uuid = size_of::<uuid::Error>());
         Ok(())
     }

@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use crate::{
-    AsArrow, Error, Result,
+    AsArrow, Error, Result, Unstorable,
     json::{
         Schema,
         declared::{Column, ColumnKind, MAP_ENTRIES},
@@ -43,7 +43,7 @@ use chrono::{DateTime, Datelike, NaiveDate};
 use serde_json::{Value, json};
 
 use nisshi_sans_io::record::{MAX_DECODED_BATCH_BYTES, inflated::Batch};
-use tracing::{error, instrument};
+use tracing::instrument;
 
 type JsonMapBuilder = MapBuilder<StringBuilder, Box<dyn ArrayBuilder>>;
 
@@ -121,7 +121,17 @@ fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
 /// Appends a JSON value to the builder of the column.
 ///
 /// The function appends a null for a null value, and for a property that an object leaves out.
+/// An [`Error::UnstorableValue`] names the path of the column that refused the value.
 fn append(
+    column: &Column,
+    value: Value,
+    builder: &mut dyn ArrayBuilder,
+    budget: &mut Budget,
+) -> Result<()> {
+    append_to_column(column, value, builder, budget).map_err(|err| err.within(column.field.name()))
+}
+
+fn append_to_column(
     column: &Column,
     value: Value,
     builder: &mut dyn ArrayBuilder,
@@ -153,9 +163,8 @@ fn append(
         }
 
         (ColumnKind::Timestamp, Value::String(value)) => {
-            let micros = timestamp_micros(&value).ok_or_else(|| {
-                Error::UnsupportedSchemaRuntimeValue(column.field.data_type().to_owned(), "string")
-            })?;
+            let micros =
+                timestamp_micros(&value).ok_or(Error::unstorable(Unstorable::DateTime))?;
             downcast::<TimestampMicrosecondBuilder>(builder)
                 .map(|builder| builder.append_value(micros))
         }
@@ -207,47 +216,54 @@ fn append(
             builder.append(true).map_err(Into::into)
         }
 
-        (_, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-            column.field.data_type().to_owned(),
-            crate::json_kind(&value),
-        )),
+        (_, value) => Err(Error::unstorable(Unstorable::Kind {
+            column: column.field.data_type().to_owned(),
+            value: crate::json_kind(&value),
+        })),
     }
-    .inspect_err(|err| error!(?err, column = column.field.name()))
 }
+
+/// 2^53. A float holds every integer below this magnitude exactly. From 2^53 up, a float can be
+/// the rounding of a larger integer, as 2^53 is the rounding of 2^53 + 1.
+const EXACT_IN_A_FLOAT: f64 = 9_007_199_254_740_992.0;
 
 /// Returns a JSON number of an `integer` column as an `i64`.
 ///
-/// JSON Schema counts a number with a zero fraction, such as `1.0`, as an integer. The function
-/// rejects an integer outside the range of `i64`, instead of storing it as a float or in an
-/// unsigned column, because a float loses precision, and Delta and Iceberg have no unsigned 64-bit
-/// type.
+/// The function rejects an integer outside the range of `i64`, instead of storing it as a float or
+/// in an unsigned column, because a float loses precision, and Delta and Iceberg have no unsigned
+/// 64-bit type.
+///
+/// JSON Schema counts a number with a zero fraction, such as `1.0`, as an integer. serde_json
+/// parses a number written with a fraction or an exponent as a float, so the function stores it
+/// only below 2^53, where the float still holds the integer that the record wrote.
 fn integer(value: &serde_json::Number) -> Result<i64> {
     if let Some(value) = value.as_i64() {
         Ok(value)
-    } else if let Some(value) = value.as_u64() {
-        i64::try_from(value).map_err(Into::into)
+    } else if value.is_u64() {
+        Err(Error::unstorable(Unstorable::IntegerOutOfRange))
     } else {
-        value
-            .as_f64()
-            .filter(|value| {
-                value.fract() == 0.0 && (i64::MIN as f64..i64::MAX as f64).contains(value)
-            })
-            .map(|value| value as i64)
-            .ok_or(Error::UnsupportedSchemaRuntimeValue(
-                DataType::Int64,
-                "number",
-            ))
+        match value.as_f64() {
+            Some(float) if float.fract() == 0.0 && float.abs() < EXACT_IN_A_FLOAT => {
+                Ok(float as i64)
+            }
+            Some(float) if float.fract() == 0.0 => {
+                Err(Error::unstorable(Unstorable::InexactInteger))
+            }
+            _ => Err(Error::unstorable(Unstorable::Kind {
+                column: DataType::Int64,
+                value: "number",
+            })),
+        }
     }
 }
 
 /// Returns a JSON number of a `number` column as an `f64`.
 ///
 /// A float holds every integer up to 2^53 exactly, but rounds some larger ones, such as
-/// 2^53 + 1 to 2^53. The function rejects an integer in the range of `i64` or `u64` that the
-/// float would round, so that the lake never holds a different integer from the record's. serde_json
-/// parses any other number as a float, so the function stores it as it is: a number written with
-/// a fraction or an exponent, and an integer outside both ranges, which serde_json has already
-/// rounded.
+/// 2^53 + 1 to 2^53. The function rejects an integer written without a fraction or an exponent,
+/// in the range of `i64` or `u64`, that the float would round. serde_json parses any other number
+/// as the nearest float, as it parses `0.1`, so the function stores that float: a number written
+/// with a fraction or an exponent, and an integer outside both ranges.
 fn number(value: &serde_json::Number) -> Result<f64> {
     let integer = value
         .as_i64()
@@ -257,10 +273,7 @@ fn number(value: &serde_json::Number) -> Result<f64> {
     value
         .as_f64()
         .filter(|float| integer.is_none_or(|integer| *float as i128 == integer))
-        .ok_or(Error::UnsupportedSchemaRuntimeValue(
-            DataType::Float64,
-            "integer",
-        ))
+        .ok_or(Error::unstorable(Unstorable::RoundedInteger))
 }
 
 /// Returns an RFC 3339 `date-time` as microseconds since the epoch, in UTC.
@@ -276,11 +289,11 @@ fn timestamp_micros(value: &str) -> Option<i64> {
 /// Returns an RFC 3339 full `date` as days since the epoch.
 fn days_since_epoch(value: &str) -> Result<i32> {
     NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map_err(|_| Error::UnsupportedSchemaRuntimeValue(DataType::Date32, "string"))
+        .ok()
         .and_then(|date| {
-            i32::try_from(date.signed_duration_since(NaiveDate::default()).num_days())
-                .map_err(Into::into)
+            i32::try_from(date.signed_duration_since(NaiveDate::default()).num_days()).ok()
         })
+        .ok_or(Error::unstorable(Unstorable::DateTime))
 }
 
 fn append_null(column: &Column, builder: &mut dyn ArrayBuilder, budget: &mut Budget) -> Result<()> {

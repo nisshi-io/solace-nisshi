@@ -65,14 +65,21 @@ A produce to the topic fails, although the batch is valid for the schema, when t
 
 - an integer outside the range of a signed 64-bit integer, in an `integer` column. Neither lake
   has an unsigned 64-bit type.
-- an integer that a 64-bit float would round, in a `number` column, such as 2^53 + 1. A float
-  holds every integer up to 2^53 exactly. An integer beyond the range of a 64-bit integer is
-  stored rounded, because the broker reads it as a float.
+- an integer written with a fraction or an exponent, such as `9007199254740993.0` or `1e18`,
+  from 2^53 up, in an `integer` column. The broker reads such a number as a 64-bit float, which
+  holds every integer below 2^53 exactly, but can't show whether a larger one was rounded. Write a
+  large integer without a fraction or an exponent.
+- an integer written without a fraction or an exponent that a 64-bit float would round, in a
+  `number` column, such as 2^53 + 1.
 - more than 13,107,200 values in all. Each object, array and map is a value, and so is each
   property, item, map key and map value in it. A property that a record leaves out is a null
   value, and so is each property nested in it. Each record's metadata is six values. A batch of
   small records, with a schema of many properties, would otherwise take far more memory than the
   batch.
+
+A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1`: a
+number written with a fraction or an exponent, such as `9007199254740993.0`, which it stores as
+2^53, and an integer beyond the range of a 64-bit integer.
 
 A table keeps the column types of the schema that created it. If a later schema gives a column
 another type, each produce to the topic fails, and the broker's debug log names the column. The

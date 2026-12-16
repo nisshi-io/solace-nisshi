@@ -19,7 +19,7 @@ use std::assert_matches;
 
 use super::*;
 use crate::json::MessageKind;
-use tracing::debug;
+use tracing::{debug, error};
 
 #[cfg(feature = "iceberg")]
 use arrow::util::pretty::pretty_format_batches;
@@ -680,30 +680,42 @@ async fn primitive_key_and_struct_with_array_field_value_as_arrow() -> Result<()
     Ok(())
 }
 
-/// Returns the `value` column of the batch that the schema makes from the given values,
-/// formatted as a table, with a null as `NULL` so that it differs from an empty string or list.
-async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
+/// Returns the `value` column of the batch that the schema makes from records of the given encoded
+/// values, after the schema validates them.
+async fn value_array(schema: Value, encoded: &[&str]) -> Result<arrow::array::ArrayRef> {
     let schema = serde_json::to_vec(&schema)
         .map_err(Into::into)
         .map(Bytes::from)
         .and_then(Schema::try_from)?;
 
     let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-    for value in values {
-        batch = batch
-            .record(Record::builder().value(serde_json::to_vec(value).map(Bytes::from)?.into()));
+    for encoded in encoded {
+        batch = batch.record(Record::builder().value(Bytes::from(encoded.to_string()).into()));
     }
     let batch = batch.build()?;
 
     crate::Validator::validate(&schema, &batch)?;
 
-    let record_batch = schema
+    schema
         .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
-        .await?;
-    let value = record_batch
+        .await?
         .column_by_name(MessageKind::Value.as_ref())
         .cloned()
-        .ok_or_else(|| Error::Message(String::from("value column")))?;
+        .ok_or_else(|| Error::Message(String::from("value column")))
+}
+
+/// Returns the `value` column of the batch that the schema makes from the given values,
+/// formatted as a table, with a null as `NULL` so that it differs from an empty string or list.
+async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
+    let encoded = values
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>();
+    let value = value_array(
+        schema,
+        &encoded.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await?;
 
     Ok(arrow::util::pretty::pretty_format_columns_with_options(
         MessageKind::Value.as_ref(),
@@ -929,18 +941,11 @@ async fn integers_at_the_i64_limits_are_stored() -> Result<()> {
         "properties": { "value": { "type": "integer" } }
     });
 
-    let values = value_column(schema, &[json!(i64::MIN), json!(i64::MAX)]).await?;
+    let values = value_array(schema, &[&i64::MIN.to_string(), &i64::MAX.to_string()]).await?;
 
     assert_eq!(
-        values,
-        [
-            "+----------------------+",
-            "| value                |",
-            "+----------------------+",
-            "| -9223372036854775808 |",
-            "| 9223372036854775807  |",
-            "+----------------------+",
-        ]
+        values.as_any().downcast_ref::<arrow::array::Int64Array>(),
+        Some(&arrow::array::Int64Array::from(vec![i64::MIN, i64::MAX]))
     );
 
     Ok(())
@@ -957,7 +962,140 @@ async fn integer_above_i64_max_is_an_error() -> Result<()> {
 
     let result = value_column(schema, &[json!(i64::MAX as u64 + 1)]).await;
 
-    assert_matches!(result, Err(Error::TryFromInt(_)));
+    assert_matches!(
+        result,
+        Err(Error::UnstorableValue {
+            column,
+            reason: Unstorable::IntegerOutOfRange,
+        }) if column == "value"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn integer_above_i64_max_beside_one_written_with_a_fraction_is_an_error() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "integer" } }
+    });
+
+    let result = value_array(schema, &["9223372036854775809", "1.0"]).await;
+
+    assert_matches!(
+        result,
+        Err(Error::UnstorableValue {
+            reason: Unstorable::IntegerOutOfRange,
+            ..
+        })
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn integers_written_with_a_fraction_or_an_exponent_below_2_53_are_stored() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "integer" } }
+    });
+
+    let values = value_array(
+        schema,
+        &["1.0", "-1e2", "9007199254740991.0", "-9007199254740991e0"],
+    )
+    .await?;
+
+    assert_eq!(
+        values.as_any().downcast_ref::<arrow::array::Int64Array>(),
+        Some(&arrow::array::Int64Array::from(vec![
+            1,
+            -100,
+            TWO_TO_THE_53 - 1,
+            -(TWO_TO_THE_53 - 1)
+        ]))
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn integer_written_with_a_fraction_or_an_exponent_from_2_53_is_an_error() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "integer" } }
+    });
+
+    // serde_json parses each as a float that differs from the integer written, or that can't show
+    // whether it does: -2^63, 2^53, 2^53 and 2^63.
+    for encoded in [
+        "-9223372036854775809",
+        "9007199254740993.0",
+        "9007199254740993e0",
+        "9223372036854775807.0",
+    ] {
+        let result = value_array(schema.clone(), &[encoded]).await;
+
+        assert_matches!(
+            result,
+            Err(Error::UnstorableValue {
+                reason: Unstorable::InexactInteger,
+                ..
+            }),
+            "{encoded}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn unstorable_value_names_the_path_of_its_column() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "value": {
+                "type": "object",
+                "properties": {
+                    "order": {
+                        "type": "object",
+                        "properties": { "amount": { "type": "integer" } }
+                    },
+                    "prices": { "type": "array", "items": { "type": "number" } }
+                }
+            }
+        }
+    });
+
+    for (encoded, path, expected) in [
+        (
+            r#"{"order": {"amount": 9223372036854775808}}"#,
+            "value.order.amount",
+            Unstorable::IntegerOutOfRange,
+        ),
+        (
+            r#"{"prices": [0.5, 9007199254740993]}"#,
+            "value.prices.element",
+            Unstorable::RoundedInteger,
+        ),
+    ] {
+        let result = value_array(schema.clone(), &[encoded]).await;
+
+        assert_matches!(
+            result,
+            Err(Error::UnstorableValue { column, reason })
+                if column == path && reason == expected,
+            "{encoded}"
+        );
+    }
 
     Ok(())
 }
@@ -1021,13 +1159,37 @@ async fn integer_that_a_float_rounds_is_an_error_in_a_number_column() -> Result<
 
         assert_matches!(
             result,
-            Err(Error::UnsupportedSchemaRuntimeValue(
-                DataType::Float64,
-                "integer"
-            )),
+            Err(Error::UnstorableValue {
+                reason: Unstorable::RoundedInteger,
+                ..
+            }),
             "{value}"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn number_written_with_a_fraction_or_an_exponent_is_stored_as_the_nearest_float()
+-> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "number" } }
+    });
+
+    let values = value_array(schema, &["9007199254740993.0", "9007199254740993e0", "0.1"]).await?;
+
+    assert_eq!(
+        values.as_any().downcast_ref::<arrow::array::Float64Array>(),
+        Some(&arrow::array::Float64Array::from(vec![
+            9_007_199_254_740_992.0,
+            9_007_199_254_740_992.0,
+            0.1
+        ]))
+    );
 
     Ok(())
 }
