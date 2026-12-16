@@ -25,13 +25,11 @@
 //!
 //! The test runs [`GroupConsumer`] members through the coordinator, as the consumer group cases
 //! of the storage integration suite do, with every storage call delayed by a fixed latency. The
-//! client sends one request at a time and heartbeats every third of its session timeout, so about
-//! one write wins per storage call, and the largest group that holds shrinks in proportion to the
-//! latency. A member sleeps a third of the session after its write wins, so the coordinator
-//! removes it when its next write waits more than about two thirds of the session, which puts
-//! the limit near 0.45 times the session timeout divided by the latency. The engine is the in-memory object store, whose conditional write is an e-tag put, on
-//! one coordinator. A SQL engine, or several coordinators that share one group, can hold a
-//! different number of members.
+//! client sends one request at a time and waits a third of its session after each heartbeat
+//! reply. The next heartbeat has about two thirds of a session to win a write. The number of
+//! retries varies with contention. These measurements apply to one coordinator on the in-memory
+//! object store, whose conditional write is an e-tag put. A SQL engine or several coordinators
+//! sharing a group can hold a different number of members.
 //!
 //! `cg_latency.rs` checks one member's join, sync and heartbeat with network latency between the
 //! client and the coordinator. This file delays storage instead, because the removal comes from
@@ -41,12 +39,12 @@
 //! client defaults to 45 s and 3 s heartbeats, so these limits apply to a client that sets a
 //! 10 s session timeout.
 //!
-//! These tests are ignored, because each latency's sweep takes up to two hours. They print a
-//! Markdown table, and fail only when the harness fails, because a removed member is a result.
+//! The three sweeps are ignored because each takes up to two hours. They print a Markdown
+//! table and fail only when the harness fails. A removed member is a measurement.
 //! An environment variable changes the sweep:
 //!
-//! - `NISSHI_GROUP_EVICTION_MEMBERS`: a comma-separated list of group sizes to run once in each
-//!   scenario, instead of the search.
+//! - `NISSHI_GROUP_EVICTION_MEMBERS`: a comma-separated list of sizes (at least two members each)
+//!   to run once per scenario instead of the search.
 //!
 //! [`handleHeartbeat`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L842-L889
 //! [`completeAndScheduleNextHeartbeatExpiration`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1282-L1293
@@ -67,12 +65,13 @@ use nisshi_broker::{
     service::coordinator::services,
 };
 use nisshi_sans_io::{
-    Body, DescribeGroupsResponse, ErrorCode, MetadataResponse,
-    leave_group_request::MemberIdentity,
+    Body, DescribeGroupsResponse, ErrorCode, Frame, FrameInput, LeaveGroupResponse,
+    MetadataResponse,
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
 };
 use nisshi_service::{BytesFrameLayer, ConsumerGroupLayer, FrameBytesLayer, FrameRouteService};
-use nisshi_storage::LatencyIntroducingStorage;
+use nisshi_storage::{LatencyIntroducingStorage, Storage};
+use nisshi_storage_integration_test::group;
 use rama::{Layer as _, Service};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -130,43 +129,30 @@ async fn members_held_at_250ms() -> Result<()> {
 /// size and of half of it survive a member's clean leave.
 ///
 /// The search doubles the group from [`FIRST_MEMBERS`] until a run does not hold, because a live
-/// member is removed or the group does not form. It then halves the gap until it is at most an
-/// eighth of the size that held, and at least 4. It runs the two sizes at the boundary
+/// member is removed or the group does not form. It halves the gap until it is at most the
+/// larger of four members and one eighth of the lower size. It runs both boundary sizes
 /// [`BOUNDARY_REPEATS`] more times, because one run is one draw of the race. The leave check uses
 /// the largest size that held in every run.
 async fn sweep(latency: Duration) -> Result<()> {
-    let session = SESSION_TIMEOUT;
     println!("{}", Point::HEADER);
 
     if let Some(sizes) = fixed_sizes()? {
         for members in sizes {
             for scenario in [Scenario::Steady, Scenario::Leave] {
-                _ = run(scenario, latency, session, members).await?;
+                _ = run(scenario, latency, members).await?;
             }
         }
 
         return Ok(());
     }
 
-    // For each group size, whether every steady run of it held.
     let mut always_held = BTreeMap::new();
-    let mut steady = async |members| -> Result<bool> {
-        let held = run(Scenario::Steady, latency, session, members)
-            .await?
-            .held();
-        _ = always_held
-            .entry(members)
-            .and_modify(|always| *always &= held)
-            .or_insert(held);
-        Ok(held)
-    };
-
     let mut held = None;
     let mut removed = None;
     let mut members = FIRST_MEMBERS;
 
     loop {
-        if steady(members).await? {
+        if run_steady(latency, members, &mut always_held).await? {
             held = Some(members);
 
             if members >= MAX_MEMBERS {
@@ -184,7 +170,7 @@ async fn sweep(latency: Duration) -> Result<()> {
         while high - low > (low / 8).max(4) {
             let middle = low + (high - low) / 2;
 
-            if steady(middle).await? {
+            if run_steady(latency, middle, &mut always_held).await? {
                 low = middle;
             } else {
                 high = middle;
@@ -192,8 +178,8 @@ async fn sweep(latency: Duration) -> Result<()> {
         }
 
         for _ in 0..BOUNDARY_REPEATS {
-            _ = steady(low).await?;
-            _ = steady(high).await?;
+            _ = run_steady(latency, low, &mut always_held).await?;
+            _ = run_steady(latency, high, &mut always_held).await?;
         }
     }
 
@@ -204,26 +190,49 @@ async fn sweep(latency: Duration) -> Result<()> {
 
     if let Some(held) = largest_always_held {
         for members in [held, held / 2] {
-            _ = run(Scenario::Leave, latency, session, members).await?;
+            _ = run(Scenario::Leave, latency, members).await?;
         }
     }
 
     Ok(())
 }
 
+async fn run_steady(
+    latency: Duration,
+    members: usize,
+    always_held: &mut BTreeMap<usize, bool>,
+) -> Result<bool> {
+    let held = run(Scenario::Steady, latency, members).await?.held();
+    _ = always_held
+        .entry(members)
+        .and_modify(|always| *always &= held)
+        .or_insert(held);
+    Ok(held)
+}
+
 fn fixed_sizes() -> Result<Option<Vec<usize>>> {
     match env::var(MEMBERS_VAR) {
-        Ok(value) if !value.is_empty() => value
-            .split(',')
-            .map(|size| {
-                size.trim()
-                    .parse()
-                    .map_err(|error| Error::Message(format!("{MEMBERS_VAR}={value}: {error}")))
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some),
+        Ok(value) if !value.is_empty() => parse_sizes(&value).map(Some),
         _ => Ok(None),
     }
+}
+
+fn parse_sizes(value: &str) -> Result<Vec<usize>> {
+    value
+        .split(',')
+        .map(|size| {
+            let members = size
+                .trim()
+                .parse::<usize>()
+                .map_err(|error| Error::Message(format!("{MEMBERS_VAR}={value}: {error}")))?;
+            if members < 2 {
+                return Err(Error::Message(format!(
+                    "{MEMBERS_VAR}={value}: at least two members are needed for one to leave"
+                )));
+            }
+            Ok(members)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,10 +265,11 @@ enum Outcome {
 
     /// The group did not form within [`FORMATION_LIMIT`].
     NotFormed,
+
+    LeaveFailed,
+    RejoinTimeout,
 }
 
-/// The first sign of a removal: the API that showed it, and the error code of its answer if the
-/// answer carried one.
 #[derive(Clone, Copy, Debug)]
 struct Signal {
     api: &'static str,
@@ -278,13 +288,29 @@ struct Point {
     unknown_member_ids: usize,
     described_members: Option<usize>,
     formed_in: Option<Duration>,
-    slowest_heartbeat: Duration,
+    slowest_heartbeat: Option<Duration>,
 }
 
 impl Point {
-    const HEADER: &str = "| scenario | latency | session | members | outcome | first unexpected \
-                          answer | UNKNOWN_MEMBER_ID | members at end | formed in | slowest \
-                          heartbeat answer |\n|---|---|---|---|---|---|---|---|---|---|";
+    const HEADER: &str = "| scenario | latency | session | members | outcome | first signal | \
+                          UNKNOWN_MEMBER_ID (including formation) | members at end | formed in | \
+                          slowest heartbeat reply after formation |\n\
+                          |---|---|---|---|---|---|---|---|---|---|";
+
+    fn new(scenario: Scenario, latency: Duration, members: usize) -> Self {
+        Self {
+            scenario,
+            latency,
+            session: SESSION_TIMEOUT,
+            members,
+            outcome: Outcome::NotFormed,
+            first_signal: None,
+            unknown_member_ids: 0,
+            described_members: None,
+            formed_in: None,
+            slowest_heartbeat: None,
+        }
+    }
 
     fn held(&self) -> bool {
         self.outcome == Outcome::Held
@@ -309,18 +335,27 @@ impl Display for Point {
             .map(|formed_in| format!("{:.1} s", formed_in.as_secs_f64()))
             .unwrap_or_else(|| String::from("-"));
 
+        let slowest = self
+            .slowest_heartbeat
+            .map(|wait| {
+                format!(
+                    "{} ms ({:.2} of session)",
+                    wait.as_millis(),
+                    wait.as_secs_f64() / self.session.as_secs_f64()
+                )
+            })
+            .unwrap_or_else(|| String::from("-"));
+
         write!(
             f,
             "| {} | {} ms | {} s | {} | {:?} | {first_signal} | {} | {described_members} | \
-             {formed_in} | {} ms ({:.2} of session) |",
+             {formed_in} | {slowest} |",
             self.scenario,
             self.latency.as_millis(),
             self.session.as_secs(),
             self.members,
             self.outcome,
             self.unknown_member_ids,
-            self.slowest_heartbeat.as_millis(),
-            self.slowest_heartbeat.as_secs_f64() / self.session.as_secs_f64(),
         )
     }
 }
@@ -353,7 +388,7 @@ struct Group {
     members: Vec<MemberView>,
     left: BTreeSet<usize>,
     unknown_member_ids: usize,
-    slowest_heartbeat: Duration,
+    slowest_heartbeat: Option<Duration>,
 }
 
 impl Group {
@@ -362,7 +397,7 @@ impl Group {
             members: vec![MemberView::default(); members],
             left: BTreeSet::new(),
             unknown_member_ids: 0,
-            slowest_heartbeat: Duration::ZERO,
+            slowest_heartbeat: None,
         }
     }
 
@@ -372,7 +407,7 @@ impl Group {
         }
 
         if let Some(wait) = answer.heartbeat_wait {
-            self.slowest_heartbeat = self.slowest_heartbeat.max(wait);
+            self.slowest_heartbeat = self.slowest_heartbeat.max(Some(wait));
         }
 
         let view = &mut self.members[answer.member];
@@ -441,6 +476,7 @@ async fn watch(
     Ok(Watched::Done)
 }
 
+#[derive(Debug)]
 enum Watched {
     Done,
     Deadline,
@@ -449,12 +485,7 @@ enum Watched {
 
 /// Runs `scenario` once with a new group of `members` on a new engine whose every call takes
 /// `latency`, prints its row, and returns it.
-async fn run(
-    scenario: Scenario,
-    latency: Duration,
-    session: Duration,
-    members: usize,
-) -> Result<Point> {
+async fn run(scenario: Scenario, latency: Duration, members: usize) -> Result<Point> {
     let latency_ms = u64::try_from(latency.as_millis())
         .map_err(|error| Error::Message(format!("latency {latency:?}: {error}")))?;
 
@@ -463,7 +494,7 @@ async fn run(
         LatencyIntroducingStorage::new(memory_storage(Uuid::now_v7().to_string(), NODE_ID).await?)
             .with_latency(latency_ms..latency_ms + 1);
 
-    let controller = Controller::with_storage(storage)?;
+    let mut controller = Controller::with_storage(storage)?;
     let route = services(FrameRouteService::<Error>::builder(), controller.clone())
         .and_then(|builder| builder.build().map_err(Into::into))?;
 
@@ -483,162 +514,194 @@ async fn run(
     let stop = CancellationToken::new();
     let (sender, mut answers) = unbounded_channel();
 
+    let mut point = Point::new(scenario, latency, members);
     let mut tasks = (0..members)
         .map(|member| {
-            let service = (
-                ConsumerGroupLayer::new(group_id.clone(), ["t"], metadata.clone()),
-                FrameBytesLayer,
-                BytesFrameLayer::default(),
-            )
-                .into_layer(route.clone());
+            let service = ConsumerGroupLayer::new(group_id.clone(), ["t"], metadata.clone())
+                .into_layer(ReportAnswers {
+                    member,
+                    answers: sender.clone(),
+                    inner: (FrameBytesLayer, BytesFrameLayer::default()).into_layer(route.clone()),
+                });
 
             let client_session = service.session_timeout()?;
-            if client_session != session {
+            if client_session != point.session {
                 return Err(Error::Message(format!(
-                    "the client's session timeout is {client_session:?}, not {session:?}"
+                    "the client's session timeout is {client_session:?}, expected {:?}",
+                    point.session
                 )));
             }
 
             let token = stop.child_token();
-            let task = tokio::spawn(member_loop(
-                member,
-                service,
-                session,
-                sender.clone(),
-                token.clone(),
-            ));
-            Ok((Some(task), token))
+            let task = tokio::spawn(member_loop(service, token.clone()));
+            Ok(MemberTask {
+                task: Some(task),
+                stop: token,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     drop(sender);
 
-    let started = Instant::now();
-    let mut group = Group::new(members);
-    let mut point = Point {
-        scenario,
-        latency,
-        session,
-        members,
-        outcome: Outcome::NotFormed,
-        first_signal: None,
-        unknown_member_ids: 0,
-        described_members: None,
-        formed_in: None,
-        slowest_heartbeat: Duration::ZERO,
-    };
-
-    // Before the group forms, a member can get UNKNOWN_MEMBER_ID when its pending member id
-    // expires, or when it misses the sync deadline, so the search counts those answers but does
-    // not stop on them.
-    let formed = watch(
-        &mut answers,
-        &mut group,
-        |_| true,
-        started + FORMATION_LIMIT,
-        |group| group.formed_generation().is_some(),
-    )
-    .await?;
-
-    if matches!(formed, Watched::Done) {
-        point.formed_in = Some(started.elapsed());
-        group.slowest_heartbeat = Duration::ZERO;
-
-        point.outcome = match observe(
-            scenario,
-            &controller,
-            &group_id,
-            &mut tasks,
-            &mut answers,
-            &mut group,
-            session,
-        )
-        .await?
-        {
-            Some(signal) => {
-                point.first_signal = Some(signal);
-                Outcome::Removed
-            }
-
-            None => Outcome::Held,
-        };
-    }
-
-    // DescribeGroups removes each member whose session timeout has expired before it answers. It
-    // runs while the members still send heartbeats, so a missing member is one whose writes kept
-    // losing until the end of the watch, not one that the test stopped.
-    let described = described_members(&controller, &group_id).await?;
-    point.described_members = Some(described);
-
-    let expected_members = match scenario {
-        Scenario::Steady => members,
-        Scenario::Leave => members - 1,
-    };
-
-    if point.outcome == Outcome::Held && described < expected_members {
-        point.outcome = Outcome::Removed;
-        point.first_signal = Some(Signal {
-            api: "DescribeGroups member missing",
-            error_code: None,
-        });
-    }
+    let measured = point
+        .measure(&mut controller, &group_id, &mut tasks, &mut answers)
+        .await;
 
     stop.cancel();
-    for task in tasks.into_iter().filter_map(|(task, _)| task) {
-        task.await
-            .map_err(|error| Error::Message(format!("member task: {error}")))??;
-    }
-
-    point.unknown_member_ids = group.unknown_member_ids;
-    point.slowest_heartbeat = group.slowest_heartbeat;
-
+    point.finish(tasks, measured).await?;
     println!("{point}");
     Ok(point)
 }
 
-/// Watches a formed group for [`OBSERVED_SESSIONS`] session timeouts, after one member leaves in
-/// [`Scenario::Leave`]. Returns the first answer that shows a removal.
-async fn observe(
-    scenario: Scenario,
-    controller: &Controller<impl nisshi_storage::Storage + Clone>,
-    group_id: &str,
-    tasks: &mut [(Option<JoinHandle<Result<()>>>, CancellationToken)],
-    answers: &mut UnboundedReceiver<Answer>,
-    group: &mut Group,
-    session: Duration,
-) -> Result<Option<Signal>> {
-    if scenario == Scenario::Leave {
-        let before = group.formed_generation();
-        let leaver = 0;
+struct MemberTask {
+    task: Option<JoinHandle<Result<()>>>,
+    stop: CancellationToken,
+}
 
-        // The leaver's client stops before its `LeaveGroup`, as a closing consumer does, so that
-        // it sends no request after it leaves.
-        tasks[leaver].1.cancel();
-        if let Some(task) = tasks[leaver].0.take() {
-            task.await
-                .map_err(|error| Error::Message(format!("member task: {error}")))??;
+impl MemberTask {
+    async fn join(&mut self) -> Result<()> {
+        if let Some(task) = self.task.take() {
+            task.await??;
+        }
+        Ok(())
+    }
+}
+
+impl Point {
+    /// Reports a member failure before a measurement error because the last failure closes
+    /// the answers channel and can hide the cause.
+    async fn finish(&self, tasks: Vec<MemberTask>, measured: Result<()>) -> Result<()> {
+        let mut failure = None;
+        for (member, mut task) in tasks.into_iter().enumerate() {
+            if let Err(error) = task.join().await {
+                _ = failure.get_or_insert_with(|| format!("member {member}: {error}"));
+            }
+        }
+        failure
+            .map_or_else(|| measured.map_err(|error| error.to_string()), Err)
+            .map_err(|error| {
+                Error::Message(format!(
+                    "{}, {:?}, {} members: {error}",
+                    self.scenario, self.latency, self.members
+                ))
+            })
+    }
+
+    async fn measure(
+        &mut self,
+        controller: &mut Controller<impl Storage + Clone>,
+        group_id: &str,
+        tasks: &mut [MemberTask],
+        answers: &mut UnboundedReceiver<Answer>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let mut group = Group::new(self.members);
+
+        // Before formation a pending member ID can expire, or a member can miss the sync
+        // deadline. Count UNKNOWN_MEMBER_ID then without ending the run.
+        let formed = watch(
+            answers,
+            &mut group,
+            |_| true,
+            started + FORMATION_LIMIT,
+            |group| group.formed_generation().is_some(),
+        )
+        .await?;
+
+        if matches!(formed, Watched::Done) {
+            self.formed_in = Some(started.elapsed());
+            group.slowest_heartbeat = None;
+            self.observe(controller, group_id, tasks, answers, &mut group)
+                .await?;
+            self.slowest_heartbeat = group.slowest_heartbeat;
+        } else {
+            self.first_signal = Some(Signal {
+                api: "formation deadline",
+                error_code: None,
+            });
+        }
+        self.unknown_member_ids = group.unknown_member_ids;
+
+        // DescribeGroups expires stale members. Keep sending heartbeats during the lookup
+        // so that stopping the test cannot cause an eviction.
+        let response: DescribeGroupsResponse = controller
+            .describe_groups(Some(&[group_id.to_owned()]), false)
+            .await?
+            .try_into()?;
+        let described = described_members(&response, group_id)?;
+        self.described_members = Some(described);
+        if self.held() && described < self.members - group.left.len() {
+            self.outcome = Outcome::Removed;
+            self.first_signal = Some(Signal {
+                api: "DescribeGroups member missing",
+                error_code: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn observe(
+        &mut self,
+        controller: &mut Controller<impl Storage + Clone>,
+        group_id: &str,
+        tasks: &mut [MemberTask],
+        answers: &mut UnboundedReceiver<Answer>,
+        group: &mut Group,
+    ) -> Result<()> {
+        if self.scenario == Scenario::Leave {
+            let leaver = 0;
+
+            // Stop the client first so it sends no request after it leaves.
+            tasks[leaver].stop.cancel();
+            tasks[leaver].join().await?;
+            let member_id = group.members[leaver]
+                .member_id
+                .as_deref()
+                .ok_or_else(|| Error::Message(String::from("the leaver has no member id")))?;
+            let response = group::leave(controller, group_id, member_id, None).await?;
+            if let Some(signal) = leave_failure(&response, member_id)? {
+                if signal.error_code == Some(ErrorCode::UnknownMemberId) {
+                    group.unknown_member_ids += 1;
+                }
+                self.outcome = Outcome::LeaveFailed;
+                self.first_signal = Some(signal);
+                return Ok(());
+            }
+            let before = group.formed_generation();
+            _ = group.left.insert(leaver);
+
+            if !self.wait_for_rejoin(answers, group, before).await? {
+                return Ok(());
+            }
         }
 
-        let member_id = group.members[leaver]
-            .member_id
-            .clone()
-            .ok_or_else(|| Error::Message(String::from("the leaver has no member id")))?;
-        _ = group.left.insert(leaver);
+        let watched = watch(
+            answers,
+            group,
+            |code| code == ErrorCode::None,
+            Instant::now() + self.session * OBSERVED_SESSIONS,
+            |_| false,
+        )
+        .await?;
 
-        _ = controller
-            .leave(
-                group_id,
-                None,
-                Some(&[MemberIdentity::default()
-                    .member_id(member_id)
-                    .reason(Some(String::from("the consumer is being closed")))]),
-            )
-            .await?;
+        if let Watched::Unexpected(signal) = watched {
+            self.outcome = Outcome::Removed;
+            self.first_signal = Some(signal);
+        } else {
+            self.outcome = Outcome::Held;
+        }
+        Ok(())
+    }
 
-        // The others learn of the rebalance from a heartbeat, and rejoin.
+    async fn wait_for_rejoin(
+        &mut self,
+        answers: &mut UnboundedReceiver<Answer>,
+        group: &mut Group,
+        before: Option<i32>,
+    ) -> Result<bool> {
         let rejoined = watch(
             answers,
             group,
-            |error_code| matches!(error_code, ErrorCode::None | ErrorCode::RebalanceInProgress),
+            |code| matches!(code, ErrorCode::None | ErrorCode::RebalanceInProgress),
             Instant::now() + FORMATION_LIMIT,
             |group| {
                 group
@@ -649,57 +712,100 @@ async fn observe(
         .await?;
 
         match rejoined {
-            Watched::Done => {}
-            Watched::Unexpected(signal) => return Ok(Some(signal)),
+            Watched::Done => Ok(true),
+            Watched::Unexpected(signal) => {
+                self.outcome = Outcome::Removed;
+                self.first_signal = Some(signal);
+                Ok(false)
+            }
             Watched::Deadline => {
-                return Ok(Some(Signal {
+                self.outcome = Outcome::RejoinTimeout;
+                self.first_signal = Some(Signal {
                     api: "rejoin deadline",
                     error_code: None,
-                }));
+                });
+                Ok(false)
             }
         }
     }
+}
 
-    let watched = watch(
-        answers,
-        group,
-        |error_code| error_code == ErrorCode::None,
-        Instant::now() + session * OBSERVED_SESSIONS,
-        |_| false,
-    )
-    .await?;
+fn leave_failure(response: &LeaveGroupResponse, member_id: &str) -> Result<Option<Signal>> {
+    let mut code = ErrorCode::try_from(response.error_code)?;
+    if code == ErrorCode::None {
+        let Some(member) = response
+            .members
+            .iter()
+            .flatten()
+            .find(|member| member.member_id == member_id)
+        else {
+            return Ok(Some(Signal {
+                api: "LeaveGroup member missing",
+                error_code: None,
+            }));
+        };
+        code = ErrorCode::try_from(member.error_code)?;
+    }
+    Ok((code != ErrorCode::None).then_some(Signal {
+        api: "LeaveGroup",
+        error_code: Some(code),
+    }))
+}
 
-    Ok(match watched {
-        Watched::Unexpected(signal) => Some(signal),
-        Watched::Done | Watched::Deadline => None,
+fn described_members(response: &DescribeGroupsResponse, group_id: &str) -> Result<usize> {
+    let group = response
+        .groups
+        .iter()
+        .flatten()
+        .find(|group| group.group_id == group_id)
+        .ok_or_else(|| Error::Message(format!("DescribeGroups omitted {group_id}")))?;
+    let code = ErrorCode::try_from(group.error_code)?;
+    if code != ErrorCode::None {
+        return Err(Error::Message(format!(
+            "DescribeGroups for {group_id} returned {code:?}"
+        )));
+    }
+    group.members.as_ref().map(Vec::len).ok_or_else(|| {
+        Error::Message(format!(
+            "DescribeGroups omitted the member list for {group_id}"
+        ))
     })
 }
 
-/// Sends each request that the member's client makes and reports each answer, until `stop`.
-async fn member_loop<S>(
-    member: usize,
-    service: S,
-    session: Duration,
-    answers: UnboundedSender<Answer>,
+async fn member_loop(
+    service: impl Service<Option<Body>, Output = Body, Error = Error>,
     stop: CancellationToken,
-) -> Result<()>
-where
-    S: Service<Option<Body>, Output = Body, Error = Error>,
-{
-    // The client waits a third of its session timeout after each heartbeat answer, inside
-    // `serve`, so the coordinator's share of a heartbeat is the rest.
-    let heartbeat_pause = session / 3;
+) -> Result<()> {
     let mut next = None;
-
     loop {
-        let sent = Instant::now();
-        let body = tokio::select! {
+        tokio::select! {
             () = stop.cancelled() => return Ok(()),
-            body = service.serve(next.take()) => body?,
-        };
-        let elapsed = sent.elapsed();
+            body = service.serve(next.take()) => next = Some(body?),
+        }
+    }
+}
 
-        let answer = match &body {
+/// Reports each reply before the client pauses for a third of the session. Otherwise the
+/// observer misses replies when the pause ends after the watch.
+struct ReportAnswers<S> {
+    member: usize,
+    answers: UnboundedSender<Answer>,
+    inner: S,
+}
+
+impl<S> Service<FrameInput> for ReportAnswers<S>
+where
+    S: Service<FrameInput, Output = Frame, Error = Error>,
+{
+    type Output = Frame;
+    type Error = Error;
+
+    async fn serve(&self, input: FrameInput) -> Result<Frame> {
+        let sent = Instant::now();
+        let frame = self.inner.serve(input).await?;
+        let elapsed = sent.elapsed();
+        let member = self.member;
+        let answer = match &frame.body {
             Body::JoinGroupResponse(response) => Answer {
                 member,
                 api: "JoinGroup",
@@ -724,7 +830,7 @@ where
                 error_code: ErrorCode::try_from(response.error_code)?,
                 member_id: None,
                 generation_id: None,
-                heartbeat_wait: Some(elapsed.saturating_sub(heartbeat_pause)),
+                heartbeat_wait: Some(elapsed),
             },
 
             otherwise => {
@@ -735,28 +841,155 @@ where
             }
         };
 
-        // The test has stopped reading when the receiver is gone.
-        if answers.send(answer).is_err() {
-            return Ok(());
-        }
-
-        next = Some(body);
+        _ = self.answers.send(answer);
+        Ok(frame)
     }
 }
 
-async fn described_members(
-    controller: &Controller<impl nisshi_storage::Storage + Clone>,
-    group_id: &str,
-) -> Result<usize> {
-    let response: DescribeGroupsResponse = controller
-        .describe_groups(Some(&[group_id.to_owned()]), false)
-        .await
-        .and_then(|body| TryInto::try_into(body).map_err(Into::into))?;
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
 
-    Ok(response
-        .groups
-        .unwrap_or_default()
-        .first()
-        .and_then(|group| group.members.as_ref())
-        .map_or(0, Vec::len))
+    use nisshi_sans_io::{
+        Header, HeartbeatResponse, describe_groups_response::DescribedGroup,
+        leave_group_response::MemberResponse,
+    };
+    use rama::service::service_fn;
+
+    use super::*;
+
+    #[test]
+    fn fixed_sizes_require_a_survivor_in_every_group() -> Result<()> {
+        assert_eq!(vec![2, 8], parse_sizes("2, 8")?);
+        for sizes in ["0", "1,8", "8,1", "8,"] {
+            assert!(parse_sizes(sizes).is_err(), "{sizes}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leave_requires_success_for_both_the_request_and_the_leaver() -> Result<()> {
+        let member = MemberResponse::default().member_id("leaver".into());
+        let accepted = LeaveGroupResponse::default().members(Some(vec![member.clone()]));
+        assert!(leave_failure(&accepted, "leaver")?.is_none());
+        assert!(leave_failure(&accepted, "other")?.is_some());
+
+        let rejected = accepted.error_code(ErrorCode::NotCoordinator.into());
+        assert_eq!(
+            Some(ErrorCode::NotCoordinator),
+            leave_failure(&rejected, "leaver")?.unwrap().error_code
+        );
+
+        let expired = LeaveGroupResponse::default().members(Some(vec![
+            member.error_code(ErrorCode::UnknownMemberId.into()),
+        ]));
+        assert_eq!(
+            Some(ErrorCode::UnknownMemberId),
+            leave_failure(&expired, "leaver")?.unwrap().error_code
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_successful_lookup_can_report_an_empty_group() -> Result<()> {
+        let missing = DescribedGroup::default().group_id("g".into()).members(None);
+        let empty = missing.clone().members(Some(vec![]));
+        let failed = empty
+            .clone()
+            .error_code(ErrorCode::CoordinatorNotAvailable.into());
+        for groups in [None, Some(vec![missing]), Some(vec![failed])] {
+            assert!(
+                described_members(&DescribeGroupsResponse::default().groups(groups), "g").is_err()
+            );
+        }
+        let response = DescribeGroupsResponse::default().groups(Some(vec![empty]));
+        assert!(described_members(&response, "other").is_err());
+        assert_eq!(0, described_members(&response, "g")?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejoin_deadline_has_its_own_outcome_without_a_heartbeat_sample() -> Result<()> {
+        let mut point = Point::new(Scenario::Leave, Duration::from_millis(50), 2);
+        let (_sender, mut answers) = unbounded_channel();
+        let mut group = Group::new(2);
+        _ = group.left.insert(0);
+        assert!(
+            !point
+                .wait_for_rejoin(&mut answers, &mut group, Some(1))
+                .await?
+        );
+        assert_eq!(Outcome::RejoinTimeout, point.outcome);
+        assert!(point.to_string().ends_with("| - |"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observer_gets_a_heartbeat_error_before_the_client_pause() -> Result<()> {
+        let (sender, mut answers) = unbounded_channel();
+        let service = ConsumerGroupLayer::new("g", ["t"], MetadataResponse::default()).into_layer(
+            ReportAnswers {
+                member: 0,
+                answers: sender,
+                // Return a heartbeat error on the first request to isolate the pause.
+                inner: service_fn(|_: FrameInput| async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok::<_, Error>(Frame {
+                        size: 0,
+                        header: Header::Response { correlation_id: 0 },
+                        body: HeartbeatResponse::default()
+                            .error_code(ErrorCode::UnknownMemberId.into())
+                            .into(),
+                    })
+                }),
+            },
+        );
+
+        let mut group = Group::new(1);
+        // The reply arrives inside the watch, but the client pause ends outside it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let watched = tokio::select! {
+            reply = service.serve(None) => panic!("client returned first: {reply:?}"),
+            watched = watch(
+                &mut answers, &mut group, |code| code == ErrorCode::None, deadline, |_| false,
+            ) => watched?,
+        };
+        assert_matches!(
+            watched,
+            Watched::Unexpected(Signal {
+                error_code: Some(ErrorCode::UnknownMemberId),
+                ..
+            })
+        );
+        assert_eq!(Some(Duration::from_secs(1)), group.slowest_heartbeat);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn member_failure_survives_channel_closure_with_run_details() {
+        let point = Point::new(Scenario::Leave, Duration::from_millis(50), 2);
+        let (sender, mut answers) = unbounded_channel::<Answer>();
+        let task = tokio::spawn(async move {
+            drop(sender);
+            Err(Error::Api(ErrorCode::NotCoordinator))
+        });
+        let mut group = Group::new(2);
+        let measured = watch(
+            &mut answers,
+            &mut group,
+            |_| true,
+            Instant::now() + FORMATION_LIMIT,
+            |_| false,
+        )
+        .await
+        .map(|_| ());
+        let tasks = vec![MemberTask {
+            task: Some(task),
+            stop: CancellationToken::new(),
+        }];
+        let error = point.finish(tasks, measured).await.unwrap_err().to_string();
+        for detail in ["one leaves", "50ms", "2 members", "NotCoordinator"] {
+            assert!(error.contains(detail), "{error}");
+        }
+    }
 }
