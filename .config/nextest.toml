@@ -57,7 +57,7 @@ berg = { max-threads = 4 }
 # members, so it gets up to 2 hours. They run one at a time, so that one
 # measurement's members do not take CPU time from another's.
 [[profile.default.overrides]]
-filter = "package(nisshi-broker) & test(/^group_eviction_latency::/)"
+filter = "package(nisshi-broker) & test(/^group_eviction_latency::members_held_at_/)"
 test-group = "group-eviction-latency"
 slow-timeout = { period = "60s", terminate-after = 120 }
 success-output = "immediate"
