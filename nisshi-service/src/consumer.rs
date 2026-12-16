@@ -20,7 +20,7 @@ use std::{
 };
 
 use nisshi_sans_io::{
-    ApiKey as _, Body, ErrorCode, Frame, FrameInput, Header, HeartbeatResponse, MetadataResponse,
+    Body, ErrorCode, Frame, FrameInput, Header, MetadataResponse,
     consumer::{DynConsumerAssignment, GroupConsumer, MemberAssignment},
 };
 use rama::{Layer, Service, extensions::Extensions};
@@ -82,11 +82,13 @@ impl ConsumerGroupLayer {
         }
     }
 
-    /// Sets how long the service waits after each Heartbeat reply before it sends the next
-    /// Heartbeat. `None` waits a third of the session timeout.
+    /// Sets the wait after a successful Heartbeat reply. `None` uses a third of the session
+    /// timeout. The service returns errors immediately so the member can rejoin in time.
     ///
-    /// Kafka's Java consumer rejects an interval that is not below the session timeout. This
-    /// layer accepts it, and the coordinator then removes the member when its session expires.
+    /// As in [Kafka], the interval must be shorter than the session timeout in milliseconds.
+    /// The service rejects an invalid interval before it sends JoinGroup.
+    ///
+    /// [Kafka]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Heartbeat.java#L45-L48
     pub fn heartbeat_interval(self, heartbeat_interval: Option<Duration>) -> Self {
         Self {
             heartbeat_interval,
@@ -109,20 +111,21 @@ impl<S> Layer<S> for ConsumerGroupLayer {
     type Service = ConsumerGroupService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        let consumer = Arc::new(Mutex::new(
-            GroupConsumer::builder(self.group_id.clone())
-                .topics(self.topics.clone())
-                .metadata(self.metadata.clone())
-                .rebalance_timeout(self.rebalance_timeout)
-                .session_timeout(self.session_timeout)
-                .on_assignment(self.on_assignment.clone())
-                .build(),
-        ));
+        let consumer = GroupConsumer::builder(self.group_id.clone())
+            .topics(self.topics.clone())
+            .metadata(self.metadata.clone())
+            .rebalance_timeout(self.rebalance_timeout)
+            .session_timeout(self.session_timeout)
+            .on_assignment(self.on_assignment.clone())
+            .build();
+        let heartbeat_interval = self
+            .heartbeat_interval
+            .unwrap_or_else(|| consumer.session_timeout() / 3);
 
         Self::Service {
             inner,
-            consumer,
-            heartbeat_interval: self.heartbeat_interval,
+            consumer: Arc::new(Mutex::new(consumer)),
+            heartbeat_interval,
             heartbeats: Default::default(),
             extensions: Extensions::default(),
         }
@@ -133,7 +136,7 @@ impl<S> Layer<S> for ConsumerGroupLayer {
 pub struct ConsumerGroupService<S> {
     inner: S,
     consumer: Arc<Mutex<GroupConsumer>>,
-    heartbeat_interval: Option<Duration>,
+    heartbeat_interval: Duration,
     heartbeats: Arc<Mutex<Option<usize>>>,
     extensions: Extensions,
 }
@@ -205,6 +208,13 @@ where
             .lock()
             .map_err(Self::Error::from)
             .and_then(|mut consumer| {
+                if self.heartbeat_interval.as_millis() >= consumer.session_timeout().as_millis() {
+                    return Err(nisshi_sans_io::Error::Message(
+                        "heartbeat interval must be shorter than the session timeout".into(),
+                    )
+                    .into());
+                }
+
                 consumer
                     .next_action(input)
                     .inspect(|next_action| debug!(?next_action))
@@ -236,18 +246,18 @@ where
             .map(|frame| frame.body)
             .inspect(|input| debug!(input.api_name = input.api_name()))?;
 
-        if output.api_key() == HeartbeatResponse::KEY {
+        if let Body::HeartbeatResponse(heartbeat) = &output
+            && heartbeat.error_code == i16::from(ErrorCode::None)
+        {
             self.heartbeats
                 .lock()
                 .map(|mut heartbeats| *heartbeats.get_or_insert_default() += 1)?;
 
-            sleep(self.heartbeat_interval.unwrap_or_else(|| {
-                self.session_timeout()
-                    .ok()
-                    .and_then(|session_timeout| session_timeout.checked_div(3))
-                    .unwrap_or_else(|| Duration::from_secs(3))
-            }))
-            .await
+            // [Kafka] starts its timer on send. This service waits after the reply so a
+            // slow reply cannot cut the wait short. The first heartbeat goes out at once.
+            //
+            // [Kafka]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Heartbeat.java#L79-L83
+            sleep(self.heartbeat_interval).await;
         } else {
             _ = self
                 .heartbeats

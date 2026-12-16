@@ -19,14 +19,16 @@
 //! tests read what a broker reads at the version that the layer sends.
 
 use std::{
+    assert_matches, mem,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use bytes::Bytes;
 use nisshi_sans_io::{
-    ApiKey as _, Body, BytesInput, ErrorCode, Frame, Header, HeartbeatRequest, HeartbeatResponse,
-    JoinGroupRequest, JoinGroupResponse, MetadataResponse, SyncGroupRequest, SyncGroupResponse,
+    ApiKey as _, Body, BytesInput, Error as ProtocolError, ErrorCode, Frame, Header,
+    HeartbeatRequest, HeartbeatResponse, JoinGroupRequest, JoinGroupResponse, MetadataResponse,
+    SyncGroupRequest, SyncGroupResponse, consumer::MemberAssignment,
 };
 use nisshi_service::{
     ConsumerGroupLayer, ConsumerGroupService, Error, FrameBytesLayer, FrameBytesService,
@@ -35,15 +37,20 @@ use nisshi_service::{
 use rama::{Layer as _, Service};
 use tokio::time::Instant;
 
-/// Decodes each request, keeps it, and answers it with an empty response of the same API.
+/// Records when the consumer sends each request and assigns it a follower role.
 #[derive(Clone, Default)]
 struct Recorder {
-    requests: Arc<Mutex<Vec<Frame>>>,
+    requests: Arc<Mutex<Vec<(Instant, Frame)>>>,
+    next_error: Arc<Mutex<ErrorCode>>,
 }
 
 impl Recorder {
-    fn requests(&self) -> Vec<Frame> {
+    fn requests(&self) -> Vec<(Instant, Frame)> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn fail_next_request(&self, error: ErrorCode) {
+        *self.next_error.lock().unwrap() = error;
     }
 }
 
@@ -56,20 +63,28 @@ impl Service<BytesInput> for Recorder {
         let api_key = frame.api_key()?;
         let api_version = frame.api_version()?;
         let correlation_id = frame.correlation_id()?;
-        self.requests.lock().unwrap().push(frame);
+        self.requests.lock().unwrap().push((Instant::now(), frame));
+        let error = mem::take(&mut *self.next_error.lock().unwrap());
 
         let body: Body = match api_key {
             JoinGroupRequest::KEY => JoinGroupResponse::default()
                 .throttle_time_ms(Some(0))
-                .protocol_name(Some(String::new()))
-                .generation_id(-1)
+                .error_code(error.into())
+                .generation_id(3)
+                .member_id("me".into())
+                .leader("leader".into())
+                .protocol_name(Some("range".into()))
+                .protocol_type(Some("consumer".into()))
                 .skip_assignment(Some(false))
                 .members(Some(vec![]))
                 .into(),
             SyncGroupRequest::KEY => SyncGroupResponse::default()
+                .error_code(error.into())
+                .assignment(Bytes::try_from(&MemberAssignment::default())?)
                 .throttle_time_ms(Some(0))
                 .into(),
             HeartbeatRequest::KEY => HeartbeatResponse::default()
+                .error_code(error.into())
                 .throttle_time_ms(Some(0))
                 .into(),
             other => return Err(Error::Message(format!("unexpected api key {other}"))),
@@ -102,60 +117,43 @@ async fn first_join(layer: ConsumerGroupLayer) -> Result<(i16, JoinGroupRequest)
     let (consumer, recorder) = consumer(layer);
     _ = consumer.serve(None).await?;
 
-    let frame = recorder.requests().remove(0);
+    let (_, frame) = recorder.requests().remove(0);
     let api_version = frame.api_version()?;
     let request = JoinGroupRequest::try_from(frame.body)?;
     Ok((api_version, request))
 }
 
-/// How many Heartbeat replies each pacing test serves.
-const HEARTBEATS: usize = 3;
+async fn join_and_sync(consumer: &Consumer) -> Result<Body, Error> {
+    let join = consumer.serve(None).await?;
+    consumer.serve(Some(join)).await
+}
 
-/// Makes the consumer a follower, then serves it [`HEARTBEATS`] Heartbeat replies, each the
-/// answer to its previous Heartbeat. Returns how long it waits after each reply before it
-/// returns, which is when it is free to send the next Heartbeat.
-async fn waits_after_heartbeats(layer: ConsumerGroupLayer) -> Result<Vec<Duration>, Error> {
+async fn assert_heartbeat_timing(
+    layer: ConsumerGroupLayer,
+    expected_wait: Duration,
+) -> Result<(), Error> {
     let (consumer, recorder) = consumer(layer);
+    let start = Instant::now();
+    let mut expected = vec![
+        (start, JoinGroupRequest::KEY),
+        (start, SyncGroupRequest::KEY),
+    ];
+    let mut reply = join_and_sync(&consumer).await?;
 
-    _ = consumer
-        .serve(Some(
-            JoinGroupResponse::default()
-                .error_code(ErrorCode::None.into())
-                .generation_id(3)
-                .member_id("me".into())
-                .leader("leader".into())
-                .protocol_name(Some("range".into()))
-                .protocol_type(Some("consumer".into()))
-                .into(),
-        ))
-        .await?;
-
-    let mut reply: Body = HeartbeatResponse::default()
-        .error_code(ErrorCode::None.into())
-        .into();
-    let mut waits = Vec::with_capacity(HEARTBEATS);
-    for _ in 0..HEARTBEATS {
-        let start = Instant::now();
+    for index in 0..3 {
+        expected.push((start + expected_wait * index, HeartbeatRequest::KEY));
+        let before = Instant::now();
         reply = consumer.serve(Some(reply)).await?;
-        waits.push(start.elapsed());
+        assert_eq!(expected_wait, before.elapsed());
     }
 
     let sent = recorder
         .requests()
         .iter()
-        .map(Frame::api_key)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(
-        vec![
-            SyncGroupRequest::KEY,
-            HeartbeatRequest::KEY,
-            HeartbeatRequest::KEY,
-            HeartbeatRequest::KEY
-        ],
-        sent
-    );
-
-    Ok(waits)
+        .map(|(at, frame)| Ok((*at, frame.api_key()?)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    assert_eq!(expected, sent);
+    Ok(())
 }
 
 #[tokio::test]
@@ -191,24 +189,95 @@ async fn join_group_carries_the_defaults_when_no_timeout_is_set() -> Result<(), 
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn heartbeats_are_paced_by_the_interval_it_is_given() -> Result<(), Error> {
-    let waits = waits_after_heartbeats(
-        layer()
-            .session_timeout(Some(Duration::from_secs(45)))
-            .heartbeat_interval(Some(Duration::from_secs(3))),
-    )
-    .await?;
+#[tokio::test]
+async fn rejected_session_timeout_returns_the_broker_error_without_retrying() -> Result<(), Error> {
+    let (consumer, recorder) = consumer(layer().session_timeout(Some(Duration::from_secs(5))));
+    recorder.fail_next_request(ErrorCode::InvalidSessionTimeout);
+    let reply = consumer.serve(None).await?;
 
-    assert_eq!(vec![Duration::from_secs(3); HEARTBEATS], waits);
+    assert_matches!(
+        consumer.serve(Some(reply)).await,
+        Err(Error::Protocol(ProtocolError::ApiError(
+            ErrorCode::InvalidSessionTimeout
+        )))
+    );
+    assert_eq!(1, recorder.requests().len());
+    assert_eq!(
+        Some(&1),
+        consumer.errors()?.get(&ErrorCode::InvalidSessionTimeout)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_timeouts_fail_before_join_group() {
+    let oversized = Some(Duration::from_millis(i32::MAX as u64 + 1));
+    for layer in [
+        layer().session_timeout(oversized),
+        layer().rebalance_timeout(oversized),
+    ] {
+        let (consumer, recorder) = consumer(layer);
+        assert_matches!(
+            consumer.serve(None).await,
+            Err(Error::Protocol(ProtocolError::TryFromInt(_)))
+        );
+        assert!(recorder.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_interval_must_be_shorter_than_the_session_before_join_group() {
+    let session = Some(Duration::from_secs(20));
+    for layer in [
+        layer().session_timeout(session).heartbeat_interval(session),
+        layer().heartbeat_interval(session).session_timeout(session),
+        layer().heartbeat_interval(Some(Duration::from_secs(11))),
+    ] {
+        let (consumer, recorder) = consumer(layer);
+        assert_matches!(
+            consumer.serve(None).await,
+            Err(Error::Protocol(ProtocolError::Message(_)))
+        );
+        assert!(recorder.requests().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebalance_resets_the_heartbeat_count_and_rejoins_immediately() -> Result<(), Error> {
+    let (consumer, recorder) = consumer(layer().session_timeout(Some(Duration::from_secs(45))));
+    let sync = join_and_sync(&consumer).await?;
+    let heartbeat = consumer.serve(Some(sync)).await?;
+    assert_eq!(Some(1), consumer.stable_heartbeat_count()?);
+
+    recorder.fail_next_request(ErrorCode::RebalanceInProgress);
+    let start = Instant::now();
+    let rebalance = consumer.serve(Some(heartbeat)).await?;
+    assert_eq!(None, consumer.stable_heartbeat_count()?);
+    _ = consumer.serve(Some(rebalance)).await?;
+
+    let requests = recorder.requests();
+    let (at, request) = requests.last().unwrap();
+    assert_eq!(JoinGroupRequest::KEY, request.api_key()?);
+    assert_eq!(start, *at);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn heartbeats_wait_a_third_of_the_session_when_no_interval_is_set() -> Result<(), Error> {
-    let waits =
-        waits_after_heartbeats(layer().session_timeout(Some(Duration::from_secs(45)))).await?;
+async fn heartbeats_are_paced_by_the_interval_it_is_given() -> Result<(), Error> {
+    assert_heartbeat_timing(
+        layer()
+            .session_timeout(Some(Duration::from_secs(45)))
+            .heartbeat_interval(Some(Duration::from_millis(1500))),
+        Duration::from_millis(1500),
+    )
+    .await
+}
 
-    assert_eq!(vec![Duration::from_secs(15); HEARTBEATS], waits);
-    Ok(())
+#[tokio::test(start_paused = true)]
+async fn heartbeats_wait_a_third_of_the_session_when_no_interval_is_set() -> Result<(), Error> {
+    assert_heartbeat_timing(
+        layer().session_timeout(Some(Duration::from_secs(45))),
+        Duration::from_secs(15),
+    )
+    .await
 }
