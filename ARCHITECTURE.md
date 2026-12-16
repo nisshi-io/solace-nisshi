@@ -127,7 +127,8 @@ the Produce handler, which validates each record against the topic's schema befo
 storage engine, and rejects a batch that doesn't match. With a lake writer
 (`broker parquet`, `broker iceberg` or `broker delta`, behind the `parquet`, `iceberg` and `delta`
 features), it also writes each record to the topic's table, with column types taken from the
-topic's schema, and refuses a batch whose types differ from the table's. [Schema registry](docs/schema-registry.md)
+topic's schema. An Iceberg or Delta table refuses a batch whose types differ from its own; a
+Parquet file is written per batch, with its batch's types, and has nothing to check against. [Schema registry](docs/schema-registry.md)
 describes the schema files. The lake writer only adds records: DeleteRecords, retention and
 compaction change the topic and leave its table as it is, as [Data lake](docs/data-lake.md)
 describes.

@@ -104,7 +104,7 @@ fn validate(validator: Option<&jsonschema::Validator>, encoded: Option<Bytes>) -
 ///
 /// Since draft 2019-09, `format` is only an annotation unless a validator is asked to check it. The
 /// lake stores a `date-time` or a `date` in a typed column, which needs a valid value, so the
-/// validator checks every format.
+/// validator checks each format that the schema's draft defines. It ignores any other format.
 ///
 /// Returns [`Error::InvalidJsonSchema`] if the schema does not compile. A topic with such a schema
 /// then refuses every produce, instead of accepting records that nothing validates.

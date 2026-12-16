@@ -61,10 +61,18 @@ This schema is stored in the root directory of the registry as `person.json`:
 
 The schema must be an object, with properties for the message "key" and/or "value".
 
-The broker checks every `format` keyword, such as `date-time`, `email` or `uuid`, and rejects a
-record whose key or value breaks one with `INVALID_RECORD`. Since draft 2019-09, a JSON Schema validator
-treats `format` only as an annotation unless it is asked to check it. [Data lake](data-lake.md#column-types-of-a-json-schema-topic)
+The broker checks each `format` that the schema's draft defines, such as `date-time`, `email` or,
+from draft 2019-09, `uuid`, and rejects a record whose key or value breaks one with
+`INVALID_RECORD`. It ignores a format that the draft does not define, such as a misspelled one
+or `uuid` in a draft 7 schema. Since draft 2019-09, a JSON Schema validator treats `format` only
+as an annotation unless it is asked to check it. [Data lake](data-lake.md#column-types-of-a-json-schema-topic)
 lists the column type that each schema keyword gives in a table.
+
+A record that breaks the schema fails its produce with `INVALID_RECORD`, and the producer can
+send it again once it is fixed. A key or value schema that does not compile, such as one with a
+`type` that JSON Schema does not define, fails every produce to a topic that validates with
+`UNKNOWN_SERVER_ERROR`, whether or not the broker writes a lake, and the broker logs the reason.
+Correct the schema file in the registry to accept records again.
 
 A schema that covers the message key, but allows any message value could look like:
 

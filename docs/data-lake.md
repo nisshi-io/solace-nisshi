@@ -37,29 +37,44 @@ so every batch of a topic has the same columns. A table has a `key` column if th
 | `boolean`, `integer`, `number`, `string` | Boolean, 64-bit integer, 64-bit float, string |
 | `string` with `format` `date-time` | Timestamp in microseconds, in UTC. The broker converts an offset to UTC and drops any digits after the microsecond. |
 | `string` with `format` `date` | Date |
-| `string` with any other `format`, or an `enum` or `const` of strings | String |
-| A type and `null`, in a type list or in `oneOf` or `anyOf` | The type |
+| `string` with any other `format` | String |
+| `const`, or an `enum` whose values one type holds | That type: a string, boolean, 64-bit integer or 64-bit float. An `enum` of integers and numbers is a float. |
+| A type and `null`, in a type list or in `oneOf` or `anyOf` | The type, which holds a JSON `null` as a null |
 | `object` with `properties` | Struct of the declared properties. The table does not store a property that the schema does not declare. |
 | `object` with only `additionalProperties` | Map from string keys to the values' type |
 | `array` with `items` | List of the items' type |
+| `array` without `items` | List of each item's JSON text |
 | `allOf` | The type that all of its schemas share. For objects, a struct of the properties of each. |
 | `anyOf` or `oneOf` of types that one type holds | That type, for example a float for an integer or a number |
-| `dependentSchemas`, `then`, `else` | Their properties, added to the struct |
-| `$ref` to `#`, `#/$defs/...`, `#/definitions/...` or an `$anchor` | The referenced schema's type |
+| `then` and `else`, a dependent schema | The type that the value has whichever applies. A property that only one of them declares, or that a `then` without an `else` declares, is JSON text, because a value that the other admits can hold anything there, unless the object forbids other properties. |
+| `$ref` to `#`, `#/$defs/...`, `#/definitions/...` or an `$anchor` | The referenced schema's type. Where a `$ref` refers to a schema that it is part of, the column holds JSON text from there down. |
 | Any other schema | String of the value's JSON text |
 
-A schema has no single type, and its column holds JSON text, when it is any of these:
+A property gets its type from any keyword that gives one, such as a `$ref` or an `allOf`, so it
+needs no `type` of its own. A schema has no single type, and its column holds JSON text, when it
+is any of these:
 
-- an empty schema, `true`, or `null` alone
+- an empty schema, `true`, `false`, or `null` alone
 - `not`
 - a type list, `anyOf` or `oneOf` of types that no one type holds, such as a string or a number
+- an object property that one `anyOf` or `oneOf` branch declares, where another branch allows
+  other properties
 - a tuple: `prefixItems`, or a draft 7 `items` array
 - an object with `patternProperties`
 - an object with neither `properties` nor `additionalProperties`
 - an object with `additionalProperties` or `unevaluatedProperties` other than `false` beside
-  `properties`
-- a property without a `type`, `enum` or `const`
-- a `$ref` to itself or to another file
+  `properties`, or `unevaluatedProperties` beside a `$dynamicRef` or a `$recursiveRef`
+- a keyword of one type without that `type`, such as `properties` without `"type": "object"`
+  or `items` without `"type": "array"`, because the schema then admits a value of any other type
+- a schema with no keyword that gives a type
+- a `$ref` to another file, or through a nested schema with an `$id` of its own
+
+The broker reads each keyword as the schema's draft (`$schema`, default 2020-12) defines it:
+
+- `const` from draft 6, and `if`, `then` and `else` from draft 7
+- `dependentSchemas` and `unevaluatedProperties` from draft 2019-09, and a schema in
+  `dependencies` in every draft
+- up to draft 7, a `$ref` replaces the keywords beside it
 
 A produce to the topic fails, although the batch is valid for the schema, when the batch holds:
 
@@ -71,11 +86,12 @@ A produce to the topic fails, although the batch is valid for the schema, when t
   large integer without a fraction or an exponent.
 - an integer written without a fraction or an exponent that a 64-bit float would round, in a
   `number` column, such as 2^53 + 1.
-- more than 13,107,200 values in all. Each object, array and map is a value, and so is each
-  property, item, map key and map value in it. A property that a record leaves out is a null
-  value, and so is each property nested in it. Each record's metadata is six values. A batch of
-  small records, with a schema of many properties, would otherwise take far more memory than the
-  batch.
+- more than 13,107,200 values in the batch's Arrow columns. Each record's metadata takes six.
+  Each struct, list and map takes one, and so does each declared field, item, map key and map
+  value in it. A column of JSON text takes one, whatever the text holds. A property that the
+  schema does not declare takes none, and a declared one that a record leaves out takes one null,
+  as does each field nested in it. A batch of small records, with a schema of many properties,
+  would otherwise take far more memory than the batch.
 
 The broker checks these before it reserves the batch's offsets, and before it merges the batch
 with other producers' batches, so a refused batch takes no offsets and fails no other producer.
@@ -89,10 +105,31 @@ number written with a fraction or an exponent, such as `9007199254740993.0`, whi
 2^53, and an integer beyond the range of a 64-bit integer.
 
 A table keeps the column types of the schema that created it. If a later schema gives a column
-another type, each produce to the topic fails, and the broker's debug log names the column. The
-broker does not migrate a table: drop the table, or write to a new one. A table that an earlier
-version of the broker wrote for a JSON Schema topic took its types from the values, so it fails
-the same way.
+another type, each produce to the topic fails with `UNKNOWN_SERVER_ERROR`, and the broker's log
+names the column and both types. An Apache Iceberg table also refuses a batch whose fields differ
+from its own in name or in order. The broker does not migrate a table.
+
+Apache Parquet has no table, and the broker checks nothing against earlier files: each batch is a
+file with the column types of its own schema. Files of different types can then share a topic's
+directory, and a reader that merges their schemas may fail.
+
+### Upgrading from a broker that took types from the values
+
+An earlier version of the broker took a JSON Schema topic's column types from each batch's values,
+and stored `meta.timestamp` as a string. Its table refuses the batches of this version, so each
+produce to the topic fails. Write the topic to a new destination instead:
+
+1. Choose a new destination: a new `--namespace` for Apache Iceberg, a new `--database` or
+   `--location` for Delta Lake, or a new `--location` for Apache Parquet. The option applies to
+   every topic that the broker writes.
+2. Upgrade every broker that writes the topic, and point each at the new destination at the same
+   time. A broker of the earlier version has no check, and would write its own types into the new
+   table.
+3. Keep the old table until you have copied its rows into the new one, or no longer need them,
+   and checked the result.
+
+Don't drop the old table to reuse its name. On a topic with `nisshi.lake.sink`, and on any topic
+after retention has removed its records, the table holds the only copy of the records.
 
 ## Removing records from a topic
 
