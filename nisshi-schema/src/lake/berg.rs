@@ -53,7 +53,7 @@ use iceberg_catalog_rest::{
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use nisshi_sans_io::{describe_configs_response::DescribeConfigsResult, record::inflated::Batch};
 use parquet::file::properties::WriterProperties;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use url::Url;
 use uuid::Uuid;
 
@@ -456,10 +456,18 @@ impl LakeHouse for Iceberg {
             })
             .inspect_err(|err| debug!(?err))?;
 
-        check_column_types(
+        // A mismatch drops the cached table, so that a table that an operator replaces after the
+        // mismatch takes the next batch.
+        if let Err(err) = check_column_types(
             table.metadata().current_schema().as_struct(),
             schema.as_struct(),
-        )?;
+        ) {
+            // The mismatch explains the failure, so a failure to drop the table is only logged.
+            if let Err(forget) = self.tables.lock().map(|mut guard| _ = guard.remove(topic)) {
+                warn!(?forget, topic);
+            }
+            return Err(err);
+        }
 
         let parquet_writer_builder = ParquetWriterBuilder::new(
             WriterProperties::default(),
@@ -1253,5 +1261,37 @@ mod tests {
         assert!(!unchanged);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let catalog = memory_catalog().await?;
+        let namespace = alphanumeric_string(5);
+        let topic = alphanumeric_string(5);
+
+        store_value(
+            &lake_with(catalog.clone(), &namespace, &topic, strings(&["city"])).await?,
+            &topic,
+            0,
+            serde_json::json!({ "city": "Ottawa" }),
+        )
+        .await?;
+
+        let lake = lake_with(catalog.clone(), &namespace, &topic, strings(&["country"])).await?;
+        assert_matches!(
+            store_value(&lake, &topic, 1, serde_json::json!({ "country": "Canada" })).await,
+            Err(Error::ColumnTypeMismatch { .. })
+        );
+
+        // An operator replaces the table, and the same lake stores the next batch in the new one.
+        catalog
+            .drop_table(&TableIdent::new(
+                NamespaceIdent::new(namespace.clone()),
+                topic.clone(),
+            ))
+            .await?;
+        store_value(&lake, &topic, 2, serde_json::json!({ "country": "Canada" })).await
     }
 }

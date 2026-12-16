@@ -39,9 +39,7 @@ use datafusion::{
 };
 use deltalake::{
     DeltaTable, DeltaTableBuilder, aws,
-    kernel::{
-        DataType as DeltaDataType, StructField, StructType, engine::arrow_conversion::TryFromArrow,
-    },
+    kernel::{DataType as DeltaDataType, StructField, engine::arrow_conversion::TryFromArrow},
     operations::{create::CreateBuilder, optimize::OptimizeType, write::WriteBuilder},
     protocol::SaveMode,
     writer::{DeltaWriter, RecordBatchWriter},
@@ -644,39 +642,31 @@ impl Delta {
         Ok(())
     }
 
-    async fn migrate_schema(&self, table: DeltaTable, schema: &ArrowSchema) -> Result<DeltaTable> {
-        let expected = schema
-            .fields()
-            .iter()
-            .inspect(|field| debug!(?field))
-            .map(|field| StructField::try_from_arrow(field.as_ref()).map_err(Into::into))
-            .inspect(|struct_field| debug!(?struct_field))
-            .collect::<Result<Vec<_>>>()
-            .inspect(|columns| debug!(?columns))
-            .inspect_err(|err| debug!(?err))?;
+    /// Returns the table with a column added for each field of `expected` that it lacks, after
+    /// checking that each column that both hold has the same type in each.
+    ///
+    /// Returns [`Error::ColumnTypeMismatch`] for the first column or nested field whose types
+    /// differ. A field that only the table holds is not a mismatch.
+    async fn migrate_schema(
+        &self,
+        table: DeltaTable,
+        expected: &ArrowSchema,
+    ) -> Result<DeltaTable> {
+        let existing = table.snapshot()?.schema();
 
-        // Build a set of existing column names (order-independent comparison)
-        let actual_names: std::collections::HashSet<_> = table
-            .snapshot()?
-            .schema()
-            .fields()
-            .map(|field| field.name().clone())
-            .collect();
-        debug!(?actual_names);
-
-        // Find columns in expected that don't exist in actual
-        let additional: Vec<_> = expected
-            .into_iter()
-            .filter(|field| {
-                if actual_names.contains(&field.name) {
-                    debug!(unchanged = field.name);
-                    false
-                } else {
-                    debug!(additional = field.name);
-                    true
+        let mut additional = Vec::new();
+        for field in expected.fields() {
+            let field = StructField::try_from_arrow(field.as_ref())?;
+            match existing.field(field.name()) {
+                Some(column) => {
+                    check_column_type(field.name(), column.data_type(), field.data_type())?
                 }
-            })
-            .collect();
+                None => {
+                    debug!(additional = field.name);
+                    additional.push(field);
+                }
+            }
+        }
 
         if additional.is_empty() {
             Ok(table)
@@ -687,6 +677,14 @@ impl Delta {
                 .await
                 .map_err(Into::into)
         }
+    }
+
+    /// Drops the cached table of the topic, so that the next store loads the table again.
+    fn forget(&self, name: &str) -> Result<()> {
+        self.tables
+            .lock()
+            .map(|mut guard| _ = guard.remove(name))
+            .map_err(Into::into)
     }
 }
 
@@ -725,11 +723,30 @@ impl LakeHouse for Delta {
                     .await?
             };
 
-        check_column_types(&table.snapshot()?.schema(), record_batch.schema().as_ref())?;
+        // The table also holds the generated columns, which the write computes from the batch,
+        // so their types take part in the check.
+        let expected = ArrowSchema::new(
+            record_batch
+                .schema()
+                .fields()
+                .iter()
+                .cloned()
+                .chain(config.generated_fields())
+                .collect::<Vec<_>>(),
+        );
 
-        let table = self
-            .migrate_schema(table, record_batch.schema().as_ref())
-            .await?;
+        // A mismatch drops the cached table, so that a table that an operator replaces after the
+        // mismatch takes the next batch.
+        let table = match self.migrate_schema(table, &expected).await {
+            Err(err @ Error::ColumnTypeMismatch { .. }) => {
+                // The mismatch explains the failure, so a failure to drop the table is only logged.
+                if let Err(forget) = self.forget(topic) {
+                    warn!(?forget, topic);
+                }
+                return Err(err);
+            }
+            otherwise => otherwise?,
+        };
 
         if config.generated_fields().is_empty() {
             _ = self.write(topic, table, record_batch).await?;
@@ -769,20 +786,6 @@ impl LakeHouse for Delta {
     async fn lake_type(&self) -> Result<LakeHouseType> {
         Ok(LakeHouseType::Delta)
     }
-}
-
-/// Returns [`Error::ColumnTypeMismatch`] for the first column that the table and the batch both
-/// hold, with different types.
-///
-/// A column or a nested field that only one of them holds is not a mismatch.
-fn check_column_types(table: &StructType, batch: &ArrowSchema) -> Result<()> {
-    for field in batch.fields() {
-        let field = StructField::try_from_arrow(field.as_ref())?;
-        if let Some(existing) = table.field(field.name()) {
-            check_column_type(field.name(), existing.data_type(), field.data_type())?;
-        }
-    }
-    Ok(())
 }
 
 /// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` cannot

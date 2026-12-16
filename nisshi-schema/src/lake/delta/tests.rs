@@ -1859,3 +1859,4 @@ mod json {
 }
 
 mod config_aliases;
+mod table_check;
