@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for object keywords: <https://json-schema.org/understanding-json-schema/reference/object>.
+//! Cases for object keywords, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/object
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
 /// `properties` declares a struct of those properties. An `enum` of strings is a string.
-pub(crate) fn properties() -> Case {
+pub(crate) fn properties_declare_a_struct() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -46,7 +48,7 @@ pub(crate) fn properties() -> Case {
 }
 
 /// A property whose value breaks its schema is invalid.
-pub(crate) fn property_of_the_wrong_type() -> Case {
+pub(crate) fn property_of_the_wrong_type_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -95,7 +97,7 @@ pub(crate) fn undeclared_property_is_dropped() -> Case {
 }
 
 /// `additionalProperties: false` keeps the struct, and a key it does not declare is invalid.
-pub(crate) fn additional_properties_false() -> Case {
+pub(crate) fn additional_properties_false_keeps_the_struct() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -123,7 +125,7 @@ pub(crate) fn additional_properties_false() -> Case {
 }
 
 /// A key that the schema does not declare is invalid under `additionalProperties: false`.
-pub(crate) fn additional_property_when_forbidden() -> Case {
+pub(crate) fn forbidden_additional_property_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -146,7 +148,7 @@ pub(crate) fn additional_property_when_forbidden() -> Case {
 
 /// A schema for keys that `properties` does not name makes the object JSON text, so the lake keeps
 /// those keys.
-pub(crate) fn additional_properties_beside_properties() -> Case {
+pub(crate) fn additional_properties_beside_properties_are_json_text() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -177,7 +179,7 @@ pub(crate) fn additional_properties_beside_properties() -> Case {
 }
 
 /// An object with only `additionalProperties` is a map from each key to a value of that schema.
-pub(crate) fn additional_properties_alone() -> Case {
+pub(crate) fn additional_properties_alone_are_a_map() -> Case {
     Case::new(
         json!({ "type": "object", "additionalProperties": { "type": "integer" } }),
         vec![vec![json!({"a": 1, "b": 2}), json!({})]],
@@ -196,7 +198,7 @@ pub(crate) fn additional_properties_alone() -> Case {
 }
 
 /// `patternProperties` gives each key its own schema, so the object is JSON text.
-pub(crate) fn pattern_properties() -> Case {
+pub(crate) fn pattern_properties_are_json_text() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -217,7 +219,7 @@ pub(crate) fn pattern_properties() -> Case {
 }
 
 /// A key that matches a pattern takes that pattern's schema.
-pub(crate) fn pattern_property_of_the_wrong_type() -> Case {
+pub(crate) fn pattern_property_of_the_wrong_type_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -230,7 +232,7 @@ pub(crate) fn pattern_property_of_the_wrong_type() -> Case {
 
 /// `unevaluatedProperties: false` sees the properties of `allOf`, and the struct holds the
 /// properties of both.
-pub(crate) fn unevaluated_properties_false() -> Case {
+pub(crate) fn unevaluated_properties_false_keeps_the_properties_of_all_of() -> Case {
     Case::new(
         json!({
             "allOf": [
@@ -268,7 +270,7 @@ pub(crate) fn unevaluated_properties_false() -> Case {
 }
 
 /// A value may leave out a property that is not required, and the column holds a null for it.
-pub(crate) fn required() -> Case {
+pub(crate) fn property_left_out_is_a_null() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -290,7 +292,7 @@ pub(crate) fn required() -> Case {
 }
 
 /// A value that leaves out a required property is invalid.
-pub(crate) fn required_property_left_out() -> Case {
+pub(crate) fn required_property_left_out_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -304,7 +306,7 @@ pub(crate) fn required_property_left_out() -> Case {
 
 /// `propertyNames` constrains the keys of an object that declares no properties, so the object is
 /// JSON text.
-pub(crate) fn property_names() -> Case {
+pub(crate) fn property_names_alone_are_json_text() -> Case {
     Case::new(
         json!({ "type": "object", "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" } }),
         vec![vec![json!({"_a_proper_token_001": "value"})]],
@@ -322,7 +324,7 @@ pub(crate) fn property_names() -> Case {
 }
 
 /// A key that breaks `propertyNames` is invalid.
-pub(crate) fn property_name_that_breaks_the_pattern() -> Case {
+pub(crate) fn property_name_that_breaks_the_pattern_is_invalid() -> Case {
     Case::new(
         json!({ "type": "object", "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" } }),
         vec![vec![json!({"001 invalid": "value"})]],
@@ -331,7 +333,7 @@ pub(crate) fn property_name_that_breaks_the_pattern() -> Case {
 }
 
 /// `minProperties` and `maxProperties` constrain the number of keys, and leave a map a map.
-pub(crate) fn size() -> Case {
+pub(crate) fn property_count_limits_leave_a_map_a_map() -> Case {
     Case::new(
         json!({
             "type": "object",

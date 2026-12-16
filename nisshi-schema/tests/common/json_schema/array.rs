@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for array keywords: <https://json-schema.org/understanding-json-schema/reference/array>.
+//! Cases for array keywords, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/array
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
 /// `items` declares a list of items of that schema.
-pub(crate) fn items() -> Case {
+pub(crate) fn items_declare_a_list() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": "number" } }),
         vec![vec![json!([1, 2, 3, 4, 5]), json!([])]],
@@ -38,7 +40,7 @@ pub(crate) fn items() -> Case {
 }
 
 /// An item that breaks `items` is invalid.
-pub(crate) fn item_of_the_wrong_type() -> Case {
+pub(crate) fn item_that_breaks_items_is_invalid() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": "number" } }),
         vec![vec![json!([1, 2, "3", 4, 5])]],
@@ -47,7 +49,7 @@ pub(crate) fn item_of_the_wrong_type() -> Case {
 }
 
 /// An array without `items` holds any values, so each item is JSON text.
-pub(crate) fn any_items() -> Case {
+pub(crate) fn array_without_items_is_a_list_of_json_text() -> Case {
     Case::new(
         json!({ "type": "array" }),
         vec![vec![json!([3, "different", {"types": "of values"}])]],
@@ -65,7 +67,7 @@ pub(crate) fn any_items() -> Case {
 }
 
 /// A tuple gives each position its own schema, so the array is JSON text.
-pub(crate) fn prefix_items() -> Case {
+pub(crate) fn tuple_is_json_text() -> Case {
     Case::new(
         json!({
             "type": "array",
@@ -91,7 +93,7 @@ pub(crate) fn prefix_items() -> Case {
 }
 
 /// `items: false` after `prefixItems` forbids more items, and the tuple is still JSON text.
-pub(crate) fn prefix_items_with_items_false() -> Case {
+pub(crate) fn tuple_closed_by_items_false_is_json_text() -> Case {
     Case::new(
         json!({
             "type": "array",
@@ -118,7 +120,7 @@ pub(crate) fn prefix_items_with_items_false() -> Case {
 }
 
 /// An item after the tuple is invalid under `items: false`.
-pub(crate) fn item_beyond_the_tuple() -> Case {
+pub(crate) fn item_beyond_a_closed_tuple_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "array",
@@ -142,7 +144,7 @@ pub(crate) fn item_beyond_the_tuple() -> Case {
 }
 
 /// `unevaluatedItems: false` closes a tuple, which is JSON text.
-pub(crate) fn unevaluated_items_false() -> Case {
+pub(crate) fn tuple_closed_by_unevaluated_items_is_json_text() -> Case {
     Case::new(
         json!({
             "prefixItems": [{ "type": "string" }, { "type": "number" }],
@@ -163,7 +165,7 @@ pub(crate) fn unevaluated_items_false() -> Case {
 }
 
 /// `contains` constrains some items only, so the items have no single type and each is JSON text.
-pub(crate) fn contains() -> Case {
+pub(crate) fn items_that_contains_constrains_are_json_text() -> Case {
     Case::new(
         json!({ "type": "array", "contains": { "type": "number" } }),
         vec![vec![json!(["life", "universe", "everything", 42])]],
@@ -181,7 +183,7 @@ pub(crate) fn contains() -> Case {
 }
 
 /// An array without an item that matches `contains` is invalid.
-pub(crate) fn contains_nothing_that_matches() -> Case {
+pub(crate) fn array_without_an_item_that_matches_contains_is_invalid() -> Case {
     Case::new(
         json!({ "type": "array", "contains": { "type": "number" } }),
         vec![vec![json!(["life", "universe", "everything", "forty-two"])]],
@@ -190,7 +192,7 @@ pub(crate) fn contains_nothing_that_matches() -> Case {
 }
 
 /// `minContains` and `maxContains` count the items that match `contains`.
-pub(crate) fn min_and_max_contains() -> Case {
+pub(crate) fn items_that_contains_counts_are_json_text() -> Case {
     Case::new(
         json!({
             "type": "array",
@@ -214,7 +216,7 @@ pub(crate) fn min_and_max_contains() -> Case {
 }
 
 /// `uniqueItems` constrains a list, and leaves it a list.
-pub(crate) fn unique_items() -> Case {
+pub(crate) fn unique_items_leave_a_list_a_list() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": "integer" }, "uniqueItems": true }),
         vec![vec![json!([1, 2, 3, 4, 5])]],
@@ -232,7 +234,7 @@ pub(crate) fn unique_items() -> Case {
 }
 
 /// A repeated item is invalid under `uniqueItems`.
-pub(crate) fn repeated_item() -> Case {
+pub(crate) fn repeated_item_is_invalid_under_unique_items() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": "integer" }, "uniqueItems": true }),
         vec![vec![json!([1, 2, 3, 3, 4])]],
@@ -241,7 +243,7 @@ pub(crate) fn repeated_item() -> Case {
 }
 
 /// `minItems` and `maxItems` constrain a list, and leave it a list.
-pub(crate) fn length() -> Case {
+pub(crate) fn item_count_limits_leave_a_list_a_list() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 3 }),
         vec![vec![json!([1, 2])]],
@@ -258,7 +260,7 @@ pub(crate) fn length() -> Case {
     )
 }
 
-pub(crate) fn list_of_lists() -> Case {
+pub(crate) fn list_of_lists_is_a_nested_list() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -283,9 +285,8 @@ pub(crate) fn list_of_lists() -> Case {
     )
 }
 
-/// Items that may be of several types are each the JSON text of the item, so a string keeps its
-/// quotes.
-pub(crate) fn items_of_several_types() -> Case {
+/// Integer and string items share a column of JSON text, so a string keeps its quotes.
+pub(crate) fn integer_and_string_items_are_json_text() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": ["integer", "string"] } }),
         vec![vec![json!([1, "abc"])]],

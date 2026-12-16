@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for `format`: <https://json-schema.org/understanding-json-schema/reference/type#format>.
+//! Cases for `format`, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/type#format
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
 /// A `date` is a date, also before the epoch.
-pub(crate) fn date() -> Case {
+pub(crate) fn date_is_a_date_column() -> Case {
     Case::new(
         json!({ "type": "string", "format": "date" }),
         vec![vec![json!("2009-02-13"), json!("1969-12-31")]],
@@ -38,8 +40,8 @@ pub(crate) fn date() -> Case {
 }
 
 /// A `date-time` is a timestamp in UTC. The lake converts an offset to UTC, drops digits after the
-/// microsecond, and stores a leap second as the first microsecond of the next minute.
-pub(crate) fn date_time_in_utc() -> Case {
+/// microsecond, and carries a leap second into the next minute, its fraction included.
+pub(crate) fn date_time_is_a_timestamp_in_utc() -> Case {
     Case::new(
         json!({ "type": "string", "format": "date-time" }),
         vec![vec![
@@ -65,7 +67,7 @@ pub(crate) fn date_time_in_utc() -> Case {
 }
 
 /// The validator checks every `format`, also one that the lake stores as a string.
-pub(crate) fn email_that_is_not_an_email() -> Case {
+pub(crate) fn email_that_is_not_an_email_is_invalid() -> Case {
     Case::new(
         json!({ "type": "string", "format": "email" }),
         vec![vec![json!("not an email")]],
@@ -75,7 +77,7 @@ pub(crate) fn email_that_is_not_an_email() -> Case {
 
 /// The validator checks `format`, so a `date-time` that is not one fails the produce, instead of
 /// the store into the lake.
-pub(crate) fn invalid_date_time() -> Case {
+pub(crate) fn date_time_that_is_not_one_is_invalid() -> Case {
     Case::new(
         json!({ "type": "string", "format": "date-time" }),
         vec![vec![json!("yesterday")]],
@@ -113,7 +115,7 @@ pub(crate) fn other_formats_are_strings() -> Case {
 }
 
 /// A `date-time` that may be null is a timestamp that holds a null.
-pub(crate) fn nullable_date_time() -> Case {
+pub(crate) fn nullable_date_time_holds_a_null() -> Case {
     Case::new(
         json!({ "type": ["string", "null"], "format": "date-time" }),
         vec![vec![json!("2009-02-13T23:31:30Z"), json!(null)]],
@@ -133,7 +135,7 @@ pub(crate) fn nullable_date_time() -> Case {
 
 /// A `date-time` in `anyOf` with a plain string is a string, because the string need not be a
 /// timestamp.
-pub(crate) fn date_time_or_any_string() -> Case {
+pub(crate) fn date_time_or_any_string_is_a_string() -> Case {
     Case::new(
         json!({ "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "string" }] }),
         vec![vec![json!("2009-02-13T23:31:30Z"), json!("yesterday")]],

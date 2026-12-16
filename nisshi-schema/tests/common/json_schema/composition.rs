@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for `allOf`, `anyOf`, `oneOf` and `not`:
-//! <https://json-schema.org/understanding-json-schema/reference/combining>.
+//! Cases for `allOf`, `anyOf`, `oneOf` and `not`, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/combining
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
 /// `allOf` of a string and a length is a string.
-pub(crate) fn all_of() -> Case {
+pub(crate) fn all_of_a_string_and_a_length_is_a_string() -> Case {
     Case::new(
         json!({ "allOf": [{ "type": "string" }, { "maxLength": 5 }] }),
         vec![vec![json!("short")]],
@@ -38,7 +39,7 @@ pub(crate) fn all_of() -> Case {
 }
 
 /// A value that breaks one schema of `allOf` is invalid.
-pub(crate) fn all_of_breaks_one() -> Case {
+pub(crate) fn value_that_breaks_one_all_of_schema_is_invalid() -> Case {
     Case::new(
         json!({ "allOf": [{ "type": "string" }, { "maxLength": 5 }] }),
         vec![vec![json!("too long")]],
@@ -47,7 +48,7 @@ pub(crate) fn all_of_breaks_one() -> Case {
 }
 
 /// `allOf` of objects is a struct with the properties of each.
-pub(crate) fn all_of_objects() -> Case {
+pub(crate) fn all_of_objects_is_a_struct_of_their_properties() -> Case {
     Case::new(
         json!({
             "allOf": [
@@ -70,7 +71,7 @@ pub(crate) fn all_of_objects() -> Case {
 }
 
 /// `anyOf` of a string and a number has no single type, so the column holds JSON text.
-pub(crate) fn any_of_string_or_number() -> Case {
+pub(crate) fn any_of_a_string_or_a_number_is_json_text() -> Case {
     Case::new(
         json!({
             "anyOf": [{ "type": "string", "maxLength": 5 }, { "type": "number", "minimum": 0 }]
@@ -91,7 +92,7 @@ pub(crate) fn any_of_string_or_number() -> Case {
 }
 
 /// A value that breaks every schema of `anyOf` is invalid.
-pub(crate) fn any_of_breaks_all() -> Case {
+pub(crate) fn value_that_breaks_every_any_of_schema_is_invalid() -> Case {
     Case::new(
         json!({
             "anyOf": [{ "type": "string", "maxLength": 5 }, { "type": "number", "minimum": 0 }]
@@ -102,7 +103,7 @@ pub(crate) fn any_of_breaks_all() -> Case {
 }
 
 /// `oneOf` of two numbers is a number.
-pub(crate) fn one_of_numbers() -> Case {
+pub(crate) fn one_of_numbers_is_a_float() -> Case {
     Case::new(
         json!({
             "oneOf": [{ "type": "number", "multipleOf": 5 }, { "type": "number", "multipleOf": 3 }]
@@ -123,7 +124,7 @@ pub(crate) fn one_of_numbers() -> Case {
 }
 
 /// A value that matches more than one schema of `oneOf` is invalid.
-pub(crate) fn one_of_matches_both() -> Case {
+pub(crate) fn value_that_matches_two_one_of_schemas_is_invalid() -> Case {
     Case::new(
         json!({
             "oneOf": [{ "type": "number", "multipleOf": 5 }, { "type": "number", "multipleOf": 3 }]
@@ -134,7 +135,7 @@ pub(crate) fn one_of_matches_both() -> Case {
 }
 
 /// `oneOf` of a type and `null` is that type, as a nullable column.
-pub(crate) fn one_of_a_type_or_null() -> Case {
+pub(crate) fn one_of_a_type_or_null_is_that_type() -> Case {
     Case::new(
         json!({ "oneOf": [{ "type": "string" }, { "type": "null" }] }),
         vec![vec![json!("a"), json!(null)]],
@@ -153,7 +154,7 @@ pub(crate) fn one_of_a_type_or_null() -> Case {
 }
 
 /// `not` says what a value is not, so the column holds JSON text.
-pub(crate) fn not() -> Case {
+pub(crate) fn not_is_json_text() -> Case {
     Case::new(
         json!({ "not": { "type": "string" } }),
         vec![vec![json!(42), json!({"key": "value"})]],
@@ -172,7 +173,7 @@ pub(crate) fn not() -> Case {
 }
 
 /// A value that matches the schema of `not` is invalid.
-pub(crate) fn not_breaks() -> Case {
+pub(crate) fn value_that_matches_not_is_invalid() -> Case {
     Case::new(
         json!({ "not": { "type": "string" } }),
         vec![vec![json!("I am a string")]],

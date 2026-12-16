@@ -15,38 +15,20 @@
 //! Cases that store JSON values of a JSON Schema topic in a lake, and the check that each lake
 //! runs on them.
 //!
-//! Each case is a schema for a topic's value, the batches of values that a producer sends, and
-//! the table that the lake must hold after it stores those batches in order. The `delta` and
-//! `berg` test targets each run every case through [`json_schema_cases`], so both lakes give one
-//! expected result.
+//! A case is one or more versions of the schema of a topic's value, each with the batches of
+//! values that a producer sends, and the [`Expected`] outcome of storing them in order:
 //!
-//! Each module holds the cases of one page of the JSON Schema reference
-//! (<https://json-schema.org/understanding-json-schema/reference>). A value that breaks its
-//! schema fails the produce with `INVALID_RECORD`, so the cases that check a keyword's
-//! constraint stop there. The others check the column type that the keyword gives:
+//! - the validation of a batch fails with `INVALID_RECORD`, so the lake never sees it;
+//! - the lake refuses a batch whose column types differ from the table's, and keeps the rows of
+//!   the batches before it;
+//! - the lake stores every batch, and the table holds the expected column type and rows.
 //!
-//! | Schema | Column |
-//! | --- | --- |
-//! | `boolean`, `integer`, `number`, `string` | `Boolean`, `Int64`, `Float64`, `Utf8` |
-//! | `string` of `format` `date-time` | `Timestamp(µs, UTC)`, an offset converted to UTC |
-//! | `string` of `format` `date` | `Date32` |
-//! | `string` of any other `format`, `enum` or `const` of strings | `Utf8` |
-//! | a type and `null`, in a type list or in `oneOf` or `anyOf` | the type |
-//! | `object` with `properties` | `Struct` of the declared properties only |
-//! | `object` with only `additionalProperties` | `Map` from `Utf8` keys |
-//! | `array` with `items` | `List` of the items |
-//! | `allOf` | the merged type; `Struct` of the properties of each |
-//! | `anyOf`, `oneOf` of compatible types | the common type, e.g. `Float64` for numbers |
-//! | `dependentSchemas`, `then`, `else` | their properties added to the `Struct` |
-//! | `$ref` to `#`, `#/$defs/...`, `#/definitions/...` or an `$anchor` | the referenced type |
-//! | annotations, `contentEncoding`, `contentMediaType` | no change |
-//! | anything else | `Utf8` of JSON text |
+//! The `delta` and `berg` test targets each run every case through [`json_schema_cases`], so both
+//! lakes give one expected result. Each module holds the cases of one page of the [JSON Schema
+//! reference], and each case's doc comment says what it checks. The column type that each keyword
+//! gives is in the table of `docs/data-lake.md`.
 //!
-//! Anything else covers a schema with no single type: an empty schema or `true`, `null` alone,
-//! `not`, a type list or `anyOf` of incompatible types, a tuple (`prefixItems`, or a draft 7
-//! `items` array), `patternProperties`, an object without `properties` or `additionalProperties`,
-//! `additionalProperties` or `unevaluatedProperties` other than `false` beside `properties`, a
-//! property with no `type`, a `$ref` that recurses, and a remote `$ref`.
+//! [JSON Schema reference]: https://json-schema.org/understanding-json-schema/reference
 
 pub(crate) mod annotations;
 pub(crate) mod array;
@@ -119,7 +101,7 @@ pub(crate) struct Version {
     pub(crate) batches: Vec<Vec<Value>>,
 }
 
-/// What the lake must do after it stores a case's batches.
+/// The outcome of storing a case's batches in order.
 pub(crate) enum Expected {
     /// The table's `value` column has this Arrow data type, and [`SELECT_VALUES`] formats as these
     /// lines, with a null as `NULL`.
@@ -339,29 +321,29 @@ macro_rules! json_schema_cases {
         $crate::json_schema_cases!(
             @module $store_and_select;
             annotations;
-            annotations,
-            content_encoding,
+            annotations_leave_the_column_type_unchanged,
+            encoded_content_is_a_string,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             array;
-            any_items,
-            contains,
-            contains_nothing_that_matches,
-            item_beyond_the_tuple,
-            item_of_the_wrong_type,
-            items,
-            items_of_several_types,
+            array_without_an_item_that_matches_contains_is_invalid,
+            array_without_items_is_a_list_of_json_text,
+            integer_and_string_items_are_json_text,
+            item_beyond_a_closed_tuple_is_invalid,
+            item_count_limits_leave_a_list_a_list,
+            item_that_breaks_items_is_invalid,
+            items_declare_a_list,
+            items_that_contains_constrains_are_json_text,
+            items_that_contains_counts_are_json_text,
             items_without_a_type_accept_any_value,
-            length,
-            list_of_lists,
-            min_and_max_contains,
-            prefix_items,
-            prefix_items_with_items_false,
-            repeated_item,
-            unevaluated_items_false,
-            unique_items,
+            list_of_lists_is_a_nested_list,
+            repeated_item_is_invalid_under_unique_items,
+            tuple_closed_by_items_false_is_json_text,
+            tuple_closed_by_unevaluated_items_is_json_text,
+            tuple_is_json_text,
+            unique_items_leave_a_list_a_list,
         );
 
         $crate::json_schema_cases!(
@@ -378,39 +360,39 @@ macro_rules! json_schema_cases {
         $crate::json_schema_cases!(
             @module $store_and_select;
             composition;
-            all_of,
-            all_of_breaks_one,
-            all_of_objects,
+            all_of_a_string_and_a_length_is_a_string,
+            all_of_objects_is_a_struct_of_their_properties,
+            any_of_a_string_or_a_number_is_json_text,
             any_of_branches_that_allow_other_properties,
             any_of_branches_that_forbid_other_properties,
-            any_of_breaks_all,
-            any_of_string_or_number,
-            not,
-            not_breaks,
-            one_of_a_type_or_null,
-            one_of_matches_both,
-            one_of_numbers,
+            not_is_json_text,
+            one_of_a_type_or_null_is_that_type,
+            one_of_numbers_is_a_float,
             unevaluated_properties_beside_all_of,
+            value_that_breaks_every_any_of_schema_is_invalid,
+            value_that_breaks_one_all_of_schema_is_invalid,
+            value_that_matches_not_is_invalid,
+            value_that_matches_two_one_of_schemas_is_invalid,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             conditionals;
-            dependent_required,
-            dependent_required_left_out,
+            dependent_required_leaves_the_struct_as_declared,
+            dependent_schema_adds_its_properties_as_json_text,
             dependent_schema_narrows_only_the_values_with_its_property,
-            dependent_schemas,
-            else_breaks,
-            if_then_else,
+            then_and_else_add_their_properties_to_the_struct,
             then_narrows_only_the_values_that_meet_the_condition,
+            value_that_breaks_the_branch_that_applies_is_invalid,
+            value_without_its_dependent_required_property_is_invalid,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             enum_const;
-            const_string,
-            enum_of_mixed_types,
-            enum_of_strings,
+            const_string_is_a_string,
+            enum_of_mixed_types_is_json_text,
+            enum_of_strings_is_a_string,
             value_other_than_the_const,
             value_outside_the_enum,
         );
@@ -418,90 +400,90 @@ macro_rules! json_schema_cases {
         $crate::json_schema_cases!(
             @module $store_and_select;
             formats;
-            date,
-            date_time_in_utc,
-            date_time_or_any_string,
-            email_that_is_not_an_email,
-            invalid_date_time,
-            nullable_date_time,
+            date_is_a_date_column,
+            date_time_is_a_timestamp_in_utc,
+            date_time_or_any_string_is_a_string,
+            date_time_that_is_not_one_is_invalid,
+            email_that_is_not_an_email_is_invalid,
+            nullable_date_time_holds_a_null,
             other_formats_are_strings,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             numeric;
-            at_the_exclusive_maximum,
-            multiple_of,
-            not_a_multiple,
-            range,
+            multiple_of_leaves_a_float_column,
+            number_at_the_exclusive_maximum_is_invalid,
+            number_that_is_not_a_multiple_is_invalid,
+            range_leaves_a_float_column,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             object;
-            additional_properties_alone,
-            additional_properties_beside_properties,
-            additional_properties_false,
-            additional_property_when_forbidden,
-            pattern_properties,
-            pattern_property_of_the_wrong_type,
-            properties,
+            additional_properties_alone_are_a_map,
+            additional_properties_beside_properties_are_json_text,
+            additional_properties_false_keeps_the_struct,
+            forbidden_additional_property_is_invalid,
+            pattern_properties_are_json_text,
+            pattern_property_of_the_wrong_type_is_invalid,
+            properties_declare_a_struct,
             properties_without_a_type_accept_any_value,
-            property_name_that_breaks_the_pattern,
-            property_names,
-            property_of_the_wrong_type,
-            required,
-            required_property_left_out,
-            size,
+            property_count_limits_leave_a_map_a_map,
+            property_left_out_is_a_null,
+            property_name_that_breaks_the_pattern_is_invalid,
+            property_names_alone_are_json_text,
+            property_of_the_wrong_type_is_invalid,
+            required_property_left_out_is_invalid,
             undeclared_property_is_dropped,
-            unevaluated_properties_false,
+            unevaluated_properties_false_keeps_the_properties_of_all_of,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             string;
-            length,
-            pattern,
-            pattern_mismatch,
-            too_short,
+            length_limits_leave_a_string_a_string,
+            pattern_leaves_a_string_a_string,
+            string_shorter_than_min_length_is_invalid,
+            string_that_breaks_the_pattern_is_invalid,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             structuring;
-            draft_4_has_no_const,
-            draft_7_definitions,
-            draft_7_tuple,
-            recursion,
-            ref_to_an_anchor,
-            ref_to_defs,
-            ref_within_a_nested_resource,
+            draft_4_ignores_const,
+            draft_7_ref_to_definitions_is_the_definition,
+            draft_7_tuple_is_json_text,
+            recursive_ref_is_json_text_where_it_recurses,
+            ref_to_an_anchor_is_the_anchored_schema,
+            ref_to_defs_is_the_definition,
+            ref_within_a_nested_resource_names_its_own_definition,
         );
 
         $crate::json_schema_cases!(
             @module $store_and_select;
             types;
-            any_value,
-            array_of_strings,
-            boolean,
-            boolean_schema_true,
-            float_in_an_integer_property,
-            integer,
-            integer_and_float_in_a_number_property,
-            integer_with_a_zero_fraction,
+            array_of_strings_is_a_list_of_strings,
+            booleans_are_a_boolean_column,
+            empty_schema_is_json_text,
+            float_in_an_integer_property_is_invalid,
+            integer_and_float_in_a_number_property_are_floats,
+            integer_with_a_zero_fraction_is_an_integer,
+            integers_are_an_integer_column,
+            list_in_an_object_is_a_list_field,
             null_differs_from_an_empty_value,
-            null_type,
-            nullable_integer,
-            nullable_object,
+            nullable_integer_holds_a_null,
+            nullable_object_holds_a_null,
             nullable_property_that_is_only_null_or_left_out,
-            number_with_fractions,
-            object,
-            object_in_array,
-            object_with_a_list,
-            string,
-            string_in_a_number_property,
-            string_or_number,
-            string_that_is_not_a_boolean,
+            numbers_with_fractions_are_a_float_column,
+            object_is_a_struct,
+            objects_in_an_array_are_a_list_of_structs,
+            property_that_is_always_null_is_json_text,
+            schema_true_is_json_text,
+            string_in_a_boolean_property_is_invalid,
+            string_in_a_number_property_is_invalid,
+            string_or_number_is_json_text,
+            strings_are_a_string_column,
         );
     };
 

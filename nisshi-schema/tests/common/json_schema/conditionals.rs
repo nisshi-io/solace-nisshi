@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for conditional keywords:
-//! <https://json-schema.org/understanding-json-schema/reference/conditionals>.
+//! Cases for conditional keywords, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/conditionals
 
 use serde_json::json;
 
@@ -21,7 +22,7 @@ use super::{Case, Expected};
 
 /// `dependentRequired` makes a property required when another is present, and leaves the struct as
 /// `properties` declares it.
-pub(crate) fn dependent_required() -> Case {
+pub(crate) fn dependent_required_leaves_the_struct_as_declared() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -56,7 +57,7 @@ pub(crate) fn dependent_required() -> Case {
 }
 
 /// A value with the property and without its dependent property is invalid.
-pub(crate) fn dependent_required_left_out() -> Case {
+pub(crate) fn value_without_its_dependent_required_property_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -77,7 +78,7 @@ pub(crate) fn dependent_required_left_out() -> Case {
 
 /// A dependent schema adds its properties to the struct, as JSON text: an object without the
 /// property that the schema depends on can hold any value in them.
-pub(crate) fn dependent_schemas() -> Case {
+pub(crate) fn dependent_schema_adds_its_properties_as_json_text() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -109,7 +110,7 @@ pub(crate) fn dependent_schemas() -> Case {
 }
 
 /// The `then` and `else` branches add their properties to the struct.
-pub(crate) fn if_then_else() -> Case {
+pub(crate) fn then_and_else_add_their_properties_to_the_struct() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -145,7 +146,7 @@ pub(crate) fn if_then_else() -> Case {
 }
 
 /// A value that breaks the branch that applies is invalid.
-pub(crate) fn else_breaks() -> Case {
+pub(crate) fn value_that_breaks_the_branch_that_applies_is_invalid() -> Case {
     Case::new(
         json!({
             "type": "object",

@@ -17,7 +17,10 @@
 
 pub(crate) mod json_schema;
 
-use nisshi_sans_io::record::inflated::Batch;
+use nisshi_sans_io::{
+    ConfigResource, ErrorCode, describe_configs_response::DescribeConfigsResult,
+    record::inflated::Batch,
+};
 use nisshi_schema::{Error, Registry, Result};
 use rand::{distr::Alphanumeric, prelude::*, rng};
 use tracing::subscriber::DefaultGuard;
@@ -68,6 +71,16 @@ pub(crate) fn alphanumeric_string(length: usize) -> String {
         .collect();
 
     format!("{first}{rest}").to_lowercase()
+}
+
+/// Returns the configuration of a topic that sets no lake option, as the broker describes it.
+pub(crate) fn empty_config(topic: &str) -> DescribeConfigsResult {
+    DescribeConfigsResult::default()
+        .error_code(ErrorCode::None.into())
+        .error_message(None)
+        .resource_type(ConfigResource::Topic.into())
+        .resource_name(topic.into())
+        .configs(Some(vec![]))
 }
 
 /// Batches that a producer sends while the topic has one schema, and a registry that holds that

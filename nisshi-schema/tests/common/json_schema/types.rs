@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for each type: <https://json-schema.org/understanding-json-schema/reference/type>.
+//! Cases for each type, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/type
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
-pub(crate) fn array_of_strings() -> Case {
+pub(crate) fn array_of_strings_is_a_list_of_strings() -> Case {
     Case::new(
         json!({ "type": "array", "items": { "type": "string" } }),
         vec![vec![json!(["a", "b"]), json!([])]],
@@ -36,7 +38,7 @@ pub(crate) fn array_of_strings() -> Case {
     )
 }
 
-pub(crate) fn boolean() -> Case {
+pub(crate) fn booleans_are_a_boolean_column() -> Case {
     Case::new(
         json!({ "type": "boolean" }),
         vec![vec![json!(true), json!(false)]],
@@ -54,7 +56,7 @@ pub(crate) fn boolean() -> Case {
     )
 }
 
-pub(crate) fn integer() -> Case {
+pub(crate) fn integers_are_an_integer_column() -> Case {
     Case::new(
         json!({ "type": "integer" }),
         vec![vec![json!(42), json!(-1), json!(i64::MAX)]],
@@ -73,7 +75,7 @@ pub(crate) fn integer() -> Case {
     )
 }
 
-pub(crate) fn number_with_fractions() -> Case {
+pub(crate) fn numbers_with_fractions_are_a_float_column() -> Case {
     Case::new(
         json!({ "type": "number" }),
         vec![vec![json!(5.5), json!(2.99792458e8)]],
@@ -91,7 +93,7 @@ pub(crate) fn number_with_fractions() -> Case {
     )
 }
 
-pub(crate) fn object() -> Case {
+pub(crate) fn object_is_a_struct() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -118,7 +120,7 @@ pub(crate) fn object() -> Case {
     )
 }
 
-pub(crate) fn object_in_array() -> Case {
+pub(crate) fn objects_in_an_array_are_a_list_of_structs() -> Case {
     Case::new(
         json!({
             "type": "array",
@@ -141,7 +143,7 @@ pub(crate) fn object_in_array() -> Case {
     )
 }
 
-pub(crate) fn string() -> Case {
+pub(crate) fn strings_are_a_string_column() -> Case {
     Case::new(
         json!({ "type": "string" }),
         vec![vec![json!("Déjà vu"), json!("")]],
@@ -161,7 +163,7 @@ pub(crate) fn string() -> Case {
 
 /// A property that is always null is a column of JSON text that holds nulls, because neither lake
 /// has a type for nulls alone.
-pub(crate) fn null_type() -> Case {
+pub(crate) fn property_that_is_always_null_is_json_text() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -182,7 +184,7 @@ pub(crate) fn null_type() -> Case {
 }
 
 /// JSON Schema counts `1.0` as an integer, so an `integer` column stores it as 1.
-pub(crate) fn integer_with_a_zero_fraction() -> Case {
+pub(crate) fn integer_with_a_zero_fraction_is_an_integer() -> Case {
     Case::new(
         json!({ "type": "integer" }),
         vec![vec![json!(1.0), json!(-1), json!(42)]],
@@ -202,7 +204,7 @@ pub(crate) fn integer_with_a_zero_fraction() -> Case {
 }
 
 /// A number with a fraction is not an integer.
-pub(crate) fn float_in_an_integer_property() -> Case {
+pub(crate) fn float_in_an_integer_property_is_invalid() -> Case {
     Case::new(
         json!({ "type": "integer" }),
         vec![vec![json!(2.5)]],
@@ -211,7 +213,7 @@ pub(crate) fn float_in_an_integer_property() -> Case {
 }
 
 /// A string is not a number, even when it holds digits.
-pub(crate) fn string_in_a_number_property() -> Case {
+pub(crate) fn string_in_a_number_property_is_invalid() -> Case {
     Case::new(
         json!({ "type": "number" }),
         vec![vec![json!("42")]],
@@ -220,7 +222,7 @@ pub(crate) fn string_in_a_number_property() -> Case {
 }
 
 /// A type list of a type and `null` is that type, and a null is stored as a null.
-pub(crate) fn nullable_integer() -> Case {
+pub(crate) fn nullable_integer_holds_a_null() -> Case {
     Case::new(
         json!({ "type": ["integer", "null"] }),
         vec![vec![json!(7), json!(null)]],
@@ -239,7 +241,7 @@ pub(crate) fn nullable_integer() -> Case {
 }
 
 /// A type list of a string and a number has no single type, so the column holds JSON text.
-pub(crate) fn string_or_number() -> Case {
+pub(crate) fn string_or_number_is_json_text() -> Case {
     Case::new(
         json!({ "type": ["number", "string"] }),
         vec![vec![json!(42), json!("Life, the universe, and everything")]],
@@ -258,7 +260,7 @@ pub(crate) fn string_or_number() -> Case {
 }
 
 /// An empty schema accepts any value, so the column holds JSON text.
-pub(crate) fn any_value() -> Case {
+pub(crate) fn empty_schema_is_json_text() -> Case {
     Case::new(
         json!({}),
         vec![vec![
@@ -286,7 +288,7 @@ pub(crate) fn any_value() -> Case {
 }
 
 /// The schema `true` accepts any value, as an empty schema does.
-pub(crate) fn boolean_schema_true() -> Case {
+pub(crate) fn schema_true_is_json_text() -> Case {
     Case::new(
         json!(true),
         vec![vec![json!(false), json!(0.5)]],
@@ -305,7 +307,7 @@ pub(crate) fn boolean_schema_true() -> Case {
 }
 
 /// A string is not a boolean, even `"true"`.
-pub(crate) fn string_that_is_not_a_boolean() -> Case {
+pub(crate) fn string_in_a_boolean_property_is_invalid() -> Case {
     Case::new(
         json!({ "type": "boolean" }),
         vec![vec![json!("true")]],
@@ -314,7 +316,7 @@ pub(crate) fn string_that_is_not_a_boolean() -> Case {
 }
 
 /// A list in an object is a list field of the struct.
-pub(crate) fn object_with_a_list() -> Case {
+pub(crate) fn list_in_an_object_is_a_list_field() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -391,7 +393,7 @@ pub(crate) fn nullable_property_that_is_only_null_or_left_out() -> Case {
     )
 }
 
-pub(crate) fn nullable_object() -> Case {
+pub(crate) fn nullable_object_holds_a_null() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -424,7 +426,7 @@ pub(crate) fn nullable_object() -> Case {
 
 /// serde_json reads 40 as an integer and 40.5 as a float, and `number` accepts both, so one batch
 /// can hold both in a float column.
-pub(crate) fn integer_and_float_in_a_number_property() -> Case {
+pub(crate) fn integer_and_float_in_a_number_property_are_floats() -> Case {
     Case::new(
         json!({ "type": "object", "properties": { "score": { "type": "number" } } }),
         vec![vec![json!({ "score": 40 }), json!({ "score": 40.5 })]],

@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for `$ref`, `$defs`, `$anchor` and recursion:
-//! <https://json-schema.org/understanding-json-schema/structuring>.
+//! Cases for `$ref`, `$defs`, `$anchor` and recursion, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/structuring
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
 /// A `$ref` into `$defs` is the definition.
-pub(crate) fn ref_to_defs() -> Case {
+pub(crate) fn ref_to_defs_is_the_definition() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -48,7 +49,7 @@ pub(crate) fn ref_to_defs() -> Case {
 }
 
 /// A `$ref` to an `$anchor` is the anchored schema.
-pub(crate) fn ref_to_an_anchor() -> Case {
+pub(crate) fn ref_to_an_anchor_is_the_anchored_schema() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -70,7 +71,7 @@ pub(crate) fn ref_to_an_anchor() -> Case {
 }
 
 /// A recursive `$ref` is JSON text where it recurses, so the lake keeps the whole tree.
-pub(crate) fn recursion() -> Case {
+pub(crate) fn recursive_ref_is_json_text_where_it_recurses() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -100,7 +101,7 @@ pub(crate) fn recursion() -> Case {
 }
 
 /// A draft 7 schema keeps its definitions in `definitions`.
-pub(crate) fn draft_7_definitions() -> Case {
+pub(crate) fn draft_7_ref_to_definitions_is_the_definition() -> Case {
     Case::new(
         json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
@@ -123,7 +124,7 @@ pub(crate) fn draft_7_definitions() -> Case {
 }
 
 /// A draft 7 tuple is an `items` array, and is JSON text.
-pub(crate) fn draft_7_tuple() -> Case {
+pub(crate) fn draft_7_tuple_is_json_text() -> Case {
     Case::new(
         json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
@@ -146,7 +147,7 @@ pub(crate) fn draft_7_tuple() -> Case {
 
 /// `entry` has an `$id` of its own, so its `#/$defs/amount` names its own integer definition, not
 /// the root's string one.
-pub(crate) fn ref_within_a_nested_resource() -> Case {
+pub(crate) fn ref_within_a_nested_resource_names_its_own_definition() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -176,7 +177,7 @@ pub(crate) fn ref_within_a_nested_resource() -> Case {
 
 /// Draft 4 has no `const`, so the validator ignores it, and the column holds any value as JSON
 /// text.
-pub(crate) fn draft_4_has_no_const() -> Case {
+pub(crate) fn draft_4_ignores_const() -> Case {
     Case::new(
         json!({ "$schema": "http://json-schema.org/draft-04/schema#", "const": "foo" }),
         vec![vec![json!(42), json!("foo")]],

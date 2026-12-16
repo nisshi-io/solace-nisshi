@@ -16,7 +16,6 @@
 
 use datafusion::prelude::SessionContext;
 use deltalake::DeltaTableBuilder;
-use nisshi_sans_io::{ConfigResource, ErrorCode, describe_configs_response::DescribeConfigsResult};
 use nisshi_schema::{
     Result,
     lake::{House, LakeHouse as _},
@@ -24,7 +23,7 @@ use nisshi_schema::{
 use tempfile::tempdir;
 use url::Url;
 
-use crate::common::{ProducedVersion, json_schema::Stored};
+use crate::common::{ProducedVersion, empty_config, json_schema::Stored};
 
 pub mod common;
 
@@ -89,15 +88,6 @@ async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result
         rows,
         refused,
     })
-}
-
-fn empty_config(topic: &str) -> DescribeConfigsResult {
-    DescribeConfigsResult::default()
-        .error_code(ErrorCode::None.into())
-        .error_message(None)
-        .resource_type(ConfigResource::Topic.into())
-        .resource_name(topic.into())
-        .configs(Some(vec![]))
 }
 
 mod json_schema {

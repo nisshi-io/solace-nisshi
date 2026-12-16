@@ -16,7 +16,7 @@
 // limitations under the License.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use crate::common::{ProducedVersion, alphanumeric_string};
+use crate::common::{ProducedVersion, alphanumeric_string, empty_config};
 use arrow::{array::RecordBatch, util::pretty::pretty_format_batches};
 use bytes::Bytes;
 use common::init_tracing;
@@ -147,9 +147,8 @@ async fn lake_store_with_catalog<T>(
         // The test loads only the topic's table. A catalog provider for the
         // whole catalog would load every table of every namespace at once,
         // and with many tests running, that opens hundreds of connections to
-        // the catalog.
-        // A store that the lake refused before it created the table explains the failure
-        // better than the missing table does.
+        // the catalog. A store that the lake refused before it created the
+        // table explains the failure better than the missing table does.
         let table = match catalog
             .load_table(&TableIdent::new(namespace_ident.clone(), topic.to_owned()))
             .await
@@ -193,15 +192,6 @@ async fn drop_namespace_with_tables(
         catalog.purge_table(&table).await?;
     }
     catalog.drop_namespace(namespace).await.map_err(Into::into)
-}
-
-fn empty_config(topic: &str) -> DescribeConfigsResult {
-    DescribeConfigsResult::default()
-        .error_code(ErrorCode::None.into())
-        .error_message(None)
-        .resource_type(ConfigResource::Topic.into())
-        .resource_name(topic.into())
-        .configs(Some(vec![]))
 }
 
 fn normalized_config(topic: &str) -> DescribeConfigsResult {

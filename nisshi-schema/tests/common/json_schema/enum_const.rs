@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cases for `enum` and `const`:
-//! <https://json-schema.org/understanding-json-schema/reference/enum>.
+//! Cases for `enum` and `const`, as the [reference] describes them.
+//!
+//! [reference]: https://json-schema.org/understanding-json-schema/reference/enum
 
 use serde_json::json;
 
 use super::{Case, Expected};
 
 /// An `enum` of strings is a string.
-pub(crate) fn enum_of_strings() -> Case {
+pub(crate) fn enum_of_strings_is_a_string() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -52,8 +53,8 @@ pub(crate) fn value_outside_the_enum() -> Case {
     )
 }
 
-/// An `enum` of values of several types is JSON text.
-pub(crate) fn enum_of_mixed_types() -> Case {
+/// An `enum` of strings, `null` and an integer is JSON text, so a string keeps its quotes.
+pub(crate) fn enum_of_mixed_types_is_json_text() -> Case {
     Case::new(
         json!({
             "type": "object",
@@ -79,8 +80,8 @@ pub(crate) fn enum_of_mixed_types() -> Case {
     )
 }
 
-/// A `const` is a column of the constant's type.
-pub(crate) fn const_string() -> Case {
+/// A `const` string is a string column.
+pub(crate) fn const_string_is_a_string() -> Case {
     Case::new(
         json!({
             "type": "object",
