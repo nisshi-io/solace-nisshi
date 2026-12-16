@@ -6,6 +6,7 @@ to the topic. [Commands](commands.md#broker) shows how to start such a broker. T
 adds rows to a table. It does not update or delete them.
 
 - [Where the broker writes](#where-the-broker-writes)
+- [Column types of a JSON Schema topic](#column-types-of-a-json-schema-topic)
 - [Removing records from a topic](#removing-records-from-a-topic)
 - [Removing data from a table](#removing-data-from-a-table)
 
@@ -22,7 +23,49 @@ Each row has a `meta` column with the record's partition (`meta.partition`) and 
 
 - Avro and Protocol Buffers: the record's timestamp, in microseconds, as a timestamp without a
   time zone.
-- JSON Schema: the record's timestamp, as an RFC 3339 string in UTC.
+- JSON Schema: the record's timestamp, in microseconds, in UTC: Apache Iceberg's
+  `timestamptz` and Delta Lake's `timestamp`.
+
+## Column types of a JSON Schema topic
+
+The broker takes the type of each column from the topic's schema, not from the values of a batch,
+so every batch of a topic has the same columns. A table has a `key` column if the schema has a
+`key` property, and a `value` column if it has a `value` property.
+
+| Schema | Column |
+| --- | --- |
+| `boolean`, `integer`, `number`, `string` | Boolean, 64-bit integer, 64-bit float, string |
+| `string` with `format` `date-time` | Timestamp in microseconds, in UTC. The broker converts an offset to UTC and drops any digits after the microsecond. |
+| `string` with `format` `date` | Date |
+| `string` with any other `format`, or an `enum` or `const` of strings | String |
+| A type and `null`, in a type list or in `oneOf` or `anyOf` | The type |
+| `object` with `properties` | Struct of the declared properties. The table does not store a property that the schema does not declare. |
+| `object` with only `additionalProperties` | Map from string keys to the values' type |
+| `array` with `items` | List of the items' type |
+| `allOf` | The type that all of its schemas share. For objects, a struct of the properties of each. |
+| `anyOf` or `oneOf` of types that one type holds | That type, for example a float for an integer or a number |
+| `dependentSchemas`, `then`, `else` | Their properties, added to the struct |
+| `$ref` to `#`, `#/$defs/...`, `#/definitions/...` or an `$anchor` | The referenced schema's type |
+| Any other schema | String of the value's JSON text |
+
+A schema has no single type, and its column holds JSON text, when it is any of these:
+
+- an empty schema, `true`, or `null` alone
+- `not`
+- a type list, `anyOf` or `oneOf` of types that no one type holds, such as a string or a number
+- a tuple: `prefixItems`, or a draft 7 `items` array
+- an object with `patternProperties`
+- an object with neither `properties` nor `additionalProperties`
+- an object with `additionalProperties` or `unevaluatedProperties` other than `false` beside
+  `properties`
+- a property without a `type`, `enum` or `const`
+- a `$ref` to itself or to another file
+
+A table keeps the column types of the schema that created it. If a later schema gives a column
+another type, each produce to the topic fails, and the broker's debug log names the column. The
+broker does not migrate a table: drop the table, or write to a new one. A table that an earlier
+version of the broker wrote for a JSON Schema topic took its types from the values, so it fails
+the same way.
 
 ## Removing records from a topic
 
@@ -39,8 +82,7 @@ the only copy of them.
 The broker does not delete rows or files from a table. It does not expire Apache Iceberg
 snapshots, and it does not vacuum a Delta Lake table. To remove data from a table, run the
 table format's own commands in your query engine, outside Nisshi. To remove the rows that
-retention removed from a topic, select them with a condition on `meta.timestamp`. For a JSON
-Schema topic, the condition casts `meta.timestamp` from a string to a timestamp.
+retention removed from a topic, select them with a condition on `meta.timestamp`.
 
 Both table formats remove data in two steps. A delete removes the rows from the table's current
 version, and the old data files stay in storage, so that a query can still read an earlier

@@ -61,6 +61,11 @@ This schema is stored in the root directory of the registry as `person.json`:
 
 The schema must be an object, with properties for the message "key" and/or "value".
 
+The broker checks every `format` keyword, such as `date-time`, `email` or `uuid`, and rejects a
+record whose key or value breaks one with `INVALID_RECORD`. Since draft 2019-09, a JSON Schema validator
+treats `format` only as an annotation unless it is asked to check it. [Data lake](data-lake.md#column-types-of-a-json-schema-topic)
+lists the column type that each schema keyword gives in a table.
+
 A schema that covers the message key, but allows any message value could look like:
 
 ```json
