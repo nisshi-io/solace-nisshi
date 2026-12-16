@@ -662,6 +662,13 @@ impl Point {
                 if signal.error_code == Some(ErrorCode::UnknownMemberId) {
                     group.unknown_member_ids += 1;
                 }
+                // Heartbeats continue after the leave fails. Later replies fall outside the sample.
+                for _ in 0..answers.len() {
+                    let Ok(answer) = answers.try_recv() else {
+                        break;
+                    };
+                    group.record(&answer);
+                }
                 self.outcome = Outcome::LeaveFailed;
                 self.first_signal = Some(signal);
                 return Ok(());
@@ -905,6 +912,53 @@ mod tests {
         let response = DescribeGroupsResponse::default().groups(Some(vec![empty]));
         assert!(described_members(&response, "other").is_err());
         assert_eq!(0, described_members(&response, "g")?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_leave_keeps_queued_survivor_heartbeats() -> Result<()> {
+        let storage = memory_storage(Uuid::now_v7().to_string(), NODE_ID).await?;
+        let mut controller = Controller::with_storage(storage)?;
+        let mut point = Point::new(Scenario::Leave, Duration::ZERO, 3);
+        let mut group = Group::new(point.members);
+        // The coordinator has no record of the leaver, so it rejects the leave.
+        group.members[0].member_id = Some("leaver".into());
+        let mut tasks = [MemberTask {
+            task: None,
+            stop: CancellationToken::new(),
+        }];
+        let (sender, mut answers) = unbounded_channel();
+        for (member, error_code, wait) in [
+            (1, ErrorCode::UnknownMemberId, 10),
+            (2, ErrorCode::None, 20),
+        ] {
+            sender
+                .send(Answer {
+                    member,
+                    api: "Heartbeat",
+                    error_code,
+                    member_id: None,
+                    generation_id: None,
+                    heartbeat_wait: Some(Duration::from_millis(wait)),
+                })
+                .unwrap();
+        }
+
+        point
+            .observe(&mut controller, "g", &mut tasks, &mut answers, &mut group)
+            .await?;
+
+        assert_eq!(Outcome::LeaveFailed, point.outcome);
+        assert_matches!(
+            point.first_signal,
+            Some(Signal {
+                api: "LeaveGroup",
+                error_code: Some(ErrorCode::UnknownMemberId),
+            })
+        );
+        // Both the leaver and one survivor got UNKNOWN_MEMBER_ID.
+        assert_eq!(2, group.unknown_member_ids);
+        assert_eq!(Some(Duration::from_millis(20)), group.slowest_heartbeat);
         Ok(())
     }
 
