@@ -165,9 +165,6 @@ pub enum Error {
 
     Message(String),
 
-    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    NoCommonType(Vec<DataType>),
-
     ObjectStore(#[from] object_store::Error),
 
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]

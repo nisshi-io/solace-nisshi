@@ -15,298 +15,116 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{any::type_name_of_val, collections::BTreeMap, sync::Arc};
+//! Converts the records of a JSON schema topic into an Arrow record batch, in the columns that the
+//! schema declares.
+
+use std::sync::Arc;
 
 use crate::{
-    ARROW_LIST_FIELD_NAME, AsArrow, Error, Result,
-    json::{MessageKind, Schema},
+    AsArrow, Error, Result,
+    json::{
+        Schema,
+        declared::{Column, ColumnKind, MAP_ENTRIES},
+    },
     lake::LakeHouseType,
 };
 
 use arrow::{
     array::{
-        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, NullBuilder,
-        StringBuilder, StructBuilder,
+        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, MapBuilder,
+        MapFieldNames, StringBuilder, StructBuilder,
     },
-    datatypes::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema},
+    datatypes::{DataType, Fields, Schema as ArrowSchema},
     record_batch::RecordBatch,
 };
 
 use chrono::{DateTime, Datelike};
 
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-
 use serde_json::{Value, json};
 
 use nisshi_sans_io::record::inflated::Batch;
-use tracing::{debug, error, instrument};
+use tracing::{error, instrument};
 
-const NULLABLE: bool = true;
+type JsonMapBuilder = MapBuilder<StringBuilder, Box<dyn ArrayBuilder>>;
 
-struct Record {
-    meta: Value,
-    key: Option<Value>,
-    value: Option<Value>,
-}
+/// Returns an empty builder for the column's values.
+fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
+    match &column.kind {
+        ColumnKind::Boolean => Box::new(BooleanBuilder::new()),
+        ColumnKind::Integer => Box::new(Int64Builder::new()),
+        ColumnKind::Number => Box::new(Float64Builder::new()),
+        ColumnKind::String | ColumnKind::Json => Box::new(StringBuilder::new()),
 
-fn sort_dedup(mut input: Vec<DataType>) -> Vec<DataType> {
-    input.sort();
-    input.dedup();
-    input
-}
+        ColumnKind::List(element) => {
+            Box::new(ListBuilder::new(builder(element)).with_field(element.field.clone()))
+        }
 
-impl Schema {
-    fn new_list_field(&self, path: &[&str], data_type: DataType) -> Field {
-        self.new_field(path, ARROW_LIST_FIELD_NAME, data_type)
-    }
-
-    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    fn new_field(&self, path: &[&str], name: &str, data_type: DataType) -> Field {
-        debug!(?path, name, ?data_type, ids = ?self.ids);
-
-        let path = {
-            let mut path = Vec::from(path);
-            path.push(name);
-            path.join(".")
-        };
-
-        Field::new(name.to_owned(), data_type, NULLABLE).with_metadata(
-            self.ids
-                .get(path.as_str())
-                .inspect(|field_id| debug!(?path, field_id))
-                .map(|field_id| (PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string()))
-                .into_iter()
-                .collect(),
-        )
-    }
-
-    #[cfg(not(any(feature = "parquet", feature = "iceberg", feature = "delta")))]
-    fn new_field(&self, path: &[&str], name: &str, data_type: DataType) -> Field {
-        debug!(?path, name, ?data_type, ids = ?self.ids);
-
-        Field::new(name.to_owned(), data_type, NULLABLE)
-    }
-
-    fn data_type(&self, path: &[&str], value: &Value) -> Result<DataType> {
-        match value {
-            Value::Null => Ok(DataType::Null),
-
-            Value::Bool(_) => Ok(DataType::Boolean),
-
-            Value::Number(value) => {
-                if value.is_i64() | value.is_u64() {
-                    Ok(DataType::Int64)
-                } else {
-                    Ok(DataType::Float64)
-                }
-            }
-
-            Value::String(_) => Ok(DataType::Utf8),
-
-            // The type of an array's items must use the path of the list's element field,
-            // because `data_type_builder` and the schema's field ids use that path. If the
-            // two paths differ, the field ids differ, and Arrow panics when it builds the
-            // list.
-            Value::Array(values) => self
-                .common_data_type(&append_path(path, ARROW_LIST_FIELD_NAME)[..], values)
-                .map(|data_type| {
-                    DataType::List(FieldRef::new(self.new_list_field(path, data_type)))
-                }),
-
-            Value::Object(object) => object
+        ColumnKind::Struct(fields) => Box::new(StructBuilder::new(
+            fields
                 .iter()
-                .map(|(k, v)| {
-                    let child_path = {
-                        let mut path = Vec::from(path);
-                        path.push(k.as_str());
-                        path
-                    };
+                .map(|field| field.field.clone())
+                .collect::<Fields>(),
+            fields.iter().map(builder).collect::<Vec<_>>(),
+        )),
 
-                    self.data_type(&child_path[..], v)
-                        .map(|data_type| self.new_field(path, k, data_type))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Fields::from)
-                .map(DataType::Struct),
-        }
-        .inspect(|data_type| debug!(?path, ?data_type))
-        .inspect_err(|err| error!(?err, ?path))
-    }
-
-    fn common_data_type(&self, path: &[&str], values: &[Value]) -> Result<DataType> {
-        debug!(?path, values = values.len());
-
-        values
-            .iter()
-            .map(|value| self.data_type(path, value))
-            .inspect(|data_type| debug!(?data_type))
-            .collect::<Result<Vec<_>>>()
-            .map(sort_dedup)
-            .inspect(|data_types| debug!(?data_types))
-            .and_then(|data_types| {
-                data_types
-                    .iter()
-                    .cloned()
-                    .try_fold(DataType::Null, |merged, data_type| {
-                        self.merge_data_types(path, merged, data_type)
-                    })
-                    .ok_or(Error::NoCommonType(data_types))
-            })
-            .inspect(|data_type| debug!(?path, ?data_type))
-            .inspect_err(|err| error!(?err, ?path))
-    }
-
-    /// Returns the data type that holds every value of both data types, or `None` if no data
-    /// type does.
-    ///
-    /// Null merges into any data type, and an integer merges into a float. A merged struct
-    /// holds each field of either struct, in order of name, so that the order does not depend
-    /// on which value came first.
-    fn merge_data_types(&self, path: &[&str], left: DataType, right: DataType) -> Option<DataType> {
-        match (left, right) {
-            (left, right) if left == right => Some(left),
-
-            (DataType::Null, other) | (other, DataType::Null) => Some(other),
-
-            (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64) => {
-                Some(DataType::Float64)
-            }
-
-            (DataType::List(left), DataType::List(right)) => self
-                .merge_data_types(
-                    &append_path(path, ARROW_LIST_FIELD_NAME)[..],
-                    left.data_type().to_owned(),
-                    right.data_type().to_owned(),
-                )
-                .map(|element| DataType::List(FieldRef::new(self.new_list_field(path, element)))),
-
-            (DataType::Struct(left), DataType::Struct(right)) => {
-                let mut merged = BTreeMap::<&str, DataType>::new();
-
-                for field in left.iter().chain(right.iter()) {
-                    let data_type = match merged.remove(field.name().as_str()) {
-                        Some(previous) => self.merge_data_types(
-                            &append_path(path, field.name())[..],
-                            previous,
-                            field.data_type().to_owned(),
-                        )?,
-                        None => field.data_type().to_owned(),
-                    };
-                    _ = merged.insert(field.name(), data_type);
-                }
-
-                Some(DataType::Struct(
-                    merged
-                        .into_iter()
-                        .map(|(name, data_type)| self.new_field(path, name, data_type))
-                        .collect(),
-                ))
-            }
-
-            _ => None,
-        }
-    }
-
-    fn data_type_builder(&self, path: &[&str], data_type: &DataType) -> Box<dyn ArrayBuilder> {
-        debug!(path = path.join("."), ?data_type);
-
-        match data_type {
-            DataType::Null => Box::new(NullBuilder::new()),
-            DataType::Boolean => Box::new(BooleanBuilder::new()),
-            DataType::UInt64 => Box::new(Int64Builder::new()),
-            DataType::Int64 => Box::new(Int64Builder::new()),
-            DataType::Float64 => Box::new(Float64Builder::new()),
-            DataType::Utf8 => Box::new(StringBuilder::new()),
-
-            DataType::List(element) => {
-                debug!(?element);
-
-                Box::new(
-                    ListBuilder::new(self.data_type_builder(
-                        &append_path(path, ARROW_LIST_FIELD_NAME)[..],
-                        element.data_type(),
-                    ))
-                    .with_field(self.new_list_field(path, element.data_type().to_owned())),
-                ) as Box<dyn ArrayBuilder>
-            }
-
-            DataType::Struct(fields) => {
-                debug!(?fields);
-
-                Box::new(StructBuilder::new(
-                    fields.to_owned(),
-                    fields
-                        .iter()
-                        .map(|field| {
-                            self.data_type_builder(
-                                &append_path(path, field.name())[..],
-                                field.data_type(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                ))
-            }
-
-            _ => unimplemented!("unexpected: {}", type_name_of_val(data_type)),
-        }
+        ColumnKind::Map { key, value } => Box::new(
+            MapBuilder::new(
+                Some(MapFieldNames {
+                    entry: MAP_ENTRIES.to_owned(),
+                    key: key.name().to_owned(),
+                    value: value.field.name().to_owned(),
+                }),
+                StringBuilder::new(),
+                builder(value),
+            )
+            .with_keys_field(key.clone())
+            .with_values_field(value.field.clone()),
+        ),
     }
 }
 
-fn append_path<'a>(path: &[&'a str], name: &'a str) -> Vec<&'a str> {
-    let mut path = Vec::from(path);
-    path.push(name);
-    path
-}
-
-/// Appends a JSON value to a builder of the given data type.
+/// Appends a JSON value to the builder of the column.
 ///
-/// If the value is null, or an object leaves out a field, the function appends a null. It
-/// appends an integer to a float builder as a float.
-fn append(data_type: &DataType, value: Value, builder: &mut dyn ArrayBuilder) -> Result<()> {
-    debug!(?data_type, builder = type_name_of_val(builder));
+/// The function appends a null for a null value, and for a property that an object leaves out.
+fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Result<()> {
+    match (&column.kind, value) {
+        (_, Value::Null) => append_null(column, builder),
 
-    match (data_type, value) {
-        (data_type, Value::Null) => append_null(data_type, builder),
-
-        (DataType::Boolean, Value::Bool(value)) => {
+        (ColumnKind::Boolean, Value::Bool(value)) => {
             downcast::<BooleanBuilder>(builder).map(|builder| builder.append_value(value))
         }
 
-        // The conversion rejects an integer above i64::MAX, instead of storing it as a float
-        // or in an unsigned column, because a float loses precision, and Delta and Iceberg
-        // have no unsigned 64-bit type.
-        (DataType::Int64, Value::Number(value)) if !value.is_f64() => {
-            let value = value
-                .as_i64()
-                .map(Ok)
-                .or_else(|| value.as_u64().map(i64::try_from))
-                .transpose()?;
-            downcast::<Int64Builder>(builder).map(|builder| builder.append_option(value))
+        (ColumnKind::Integer, Value::Number(value)) => {
+            let value = integer(&value)?;
+            downcast::<Int64Builder>(builder).map(|builder| builder.append_value(value))
         }
 
-        (DataType::Float64, Value::Number(value)) => {
+        (ColumnKind::Number, Value::Number(value)) => {
             downcast::<Float64Builder>(builder).map(|builder| builder.append_option(value.as_f64()))
         }
 
-        (DataType::Utf8, Value::String(value)) => {
+        (ColumnKind::String, Value::String(value)) => {
             downcast::<StringBuilder>(builder).map(|builder| builder.append_value(value))
         }
 
-        (DataType::List(element), Value::Array(items)) => {
+        (ColumnKind::Json, value) => downcast::<StringBuilder>(builder)
+            .map(|builder| builder.append_value(value.to_string())),
+
+        (ColumnKind::List(element), Value::Array(items)) => {
             let builder = downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
             for item in items {
-                append(element.data_type(), item, builder.values().as_mut())?;
+                append(element, item, builder.values().as_mut())?;
             }
             builder.append(true);
             Ok(())
         }
 
-        (DataType::Struct(fields), Value::Object(mut object)) => {
+        (ColumnKind::Struct(fields), Value::Object(mut object)) => {
             let builder = downcast::<StructBuilder>(builder)?;
             for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
                 append(
-                    field.data_type(),
-                    object.remove(field.name()).unwrap_or(Value::Null),
+                    field,
+                    object.remove(field.field.name()).unwrap_or(Value::Null),
                     field_builder.as_mut(),
                 )?;
             }
@@ -314,42 +132,82 @@ fn append(data_type: &DataType, value: Value, builder: &mut dyn ArrayBuilder) ->
             Ok(())
         }
 
-        (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-            data_type.to_owned(),
+        (
+            ColumnKind::Map {
+                value: value_column,
+                ..
+            },
+            Value::Object(object),
+        ) => {
+            let builder = downcast::<JsonMapBuilder>(builder)?;
+            for (key, value) in object {
+                builder.keys().append_value(key);
+                append(value_column, value, builder.values().as_mut())?;
+            }
+            builder.append(true).map_err(Into::into)
+        }
+
+        (_, value) => Err(Error::UnsupportedSchemaRuntimeValue(
+            column.field.data_type().to_owned(),
             crate::json_kind(&value),
         )),
     }
-    .inspect_err(|err| error!(?err, ?data_type))
+    .inspect_err(|err| error!(?err, column = column.field.name()))
 }
 
-/// Appends a null to a builder of the given data type.
-fn append_null(data_type: &DataType, builder: &mut dyn ArrayBuilder) -> Result<()> {
-    match data_type {
-        DataType::Null => downcast::<NullBuilder>(builder).map(NullBuilder::append_null),
-        DataType::Boolean => downcast::<BooleanBuilder>(builder).map(BooleanBuilder::append_null),
-        DataType::Int64 => downcast::<Int64Builder>(builder).map(Int64Builder::append_null),
-        DataType::Float64 => downcast::<Float64Builder>(builder).map(Float64Builder::append_null),
-        DataType::Utf8 => downcast::<StringBuilder>(builder).map(StringBuilder::append_null),
+/// Returns a JSON number of an `integer` column as an `i64`.
+///
+/// JSON Schema counts a number with a zero fraction, such as `1.0`, as an integer. The function
+/// rejects an integer outside the range of `i64`, instead of storing it as a float or in an
+/// unsigned column, because a float loses precision, and Delta and Iceberg have no unsigned 64-bit
+/// type.
+fn integer(value: &serde_json::Number) -> Result<i64> {
+    if let Some(value) = value.as_i64() {
+        Ok(value)
+    } else if let Some(value) = value.as_u64() {
+        i64::try_from(value).map_err(Into::into)
+    } else {
+        value
+            .as_f64()
+            .filter(|value| {
+                value.fract() == 0.0 && (i64::MIN as f64..i64::MAX as f64).contains(value)
+            })
+            .map(|value| value as i64)
+            .ok_or(Error::UnsupportedSchemaRuntimeValue(
+                DataType::Int64,
+                "number",
+            ))
+    }
+}
 
-        DataType::List(_) => {
+/// Appends a null to the builder of the column.
+fn append_null(column: &Column, builder: &mut dyn ArrayBuilder) -> Result<()> {
+    match &column.kind {
+        ColumnKind::Boolean => downcast::<BooleanBuilder>(builder).map(BooleanBuilder::append_null),
+        ColumnKind::Integer => downcast::<Int64Builder>(builder).map(Int64Builder::append_null),
+        ColumnKind::Number => downcast::<Float64Builder>(builder).map(Float64Builder::append_null),
+        ColumnKind::String | ColumnKind::Json => {
+            downcast::<StringBuilder>(builder).map(StringBuilder::append_null)
+        }
+
+        ColumnKind::List(_) => {
             downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder).map(ListBuilder::append_null)
         }
 
         // Arrow requires each child of a struct array to hold one slot for each row of the
         // struct, also for a null row.
-        DataType::Struct(fields) => {
+        ColumnKind::Struct(fields) => {
             let builder = downcast::<StructBuilder>(builder)?;
             for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
-                append_null(field.data_type(), field_builder.as_mut())?;
+                append_null(field, field_builder.as_mut())?;
             }
             builder.append_null();
             Ok(())
         }
 
-        data_type => Err(Error::UnsupportedSchemaRuntimeValue(
-            data_type.to_owned(),
-            crate::json_kind(&Value::Null),
-        )),
+        ColumnKind::Map { .. } => downcast::<JsonMapBuilder>(builder)?
+            .append(false)
+            .map_err(Into::into),
     }
 }
 
@@ -358,6 +216,29 @@ fn downcast<T: ArrayBuilder>(builder: &mut dyn ArrayBuilder) -> Result<&mut T> {
         .as_any_mut()
         .downcast_mut::<T>()
         .ok_or(Error::Downcast)
+}
+
+/// Parses an encoded key or value as JSON. A record without one has a null.
+fn parse(encoded: Option<&bytes::Bytes>) -> Result<Value> {
+    encoded.map_or(Ok(Value::Null), |encoded| {
+        serde_json::from_slice(&encoded[..]).map_err(Into::into)
+    })
+}
+
+/// Returns the metadata of a record: its partition, and the date and time of its timestamp.
+fn meta(partition: i32, timestamp: i64) -> Value {
+    DateTime::from_timestamp_millis(timestamp).map_or(
+        json!({ "partition": partition }),
+        |date_time| {
+            json!({
+                "partition": partition,
+                "timestamp": date_time.to_rfc3339(),
+                "year": date_time.date_naive().year(),
+                "month": date_time.date_naive().month(),
+                "day": date_time.date_naive().day(),
+            })
+        },
+    )
 }
 
 impl AsArrow for Schema {
@@ -369,150 +250,46 @@ impl AsArrow for Schema {
         batch: &Batch,
         _lake_type: LakeHouseType,
     ) -> Result<RecordBatch> {
-        let mut builders = vec![];
-        let mut fields = vec![];
+        let meta_column = &self.columns.meta;
+        let mut meta_builder = builder(meta_column);
 
-        {
-            let meta = DateTime::from_timestamp_millis(batch.base_timestamp)
-                .as_ref()
-                .map(|date_time| {
-                    json!({
-                    "partition": partition,
-                    "timestamp": date_time.to_rfc3339(),
-                    "year": date_time.date_naive().year(),
-                    "month": date_time.date_naive().month(),
-                    "day": date_time.date_naive().day()})
-                })
-                .unwrap_or(json!({"partition": partition}));
+        // A key or a value that the schema has no schema for has no column, so the record does
+        // not need to hold JSON there.
+        let mut key = self
+            .columns
+            .key
+            .as_ref()
+            .map(|column| (column, builder(column)));
+        let mut value = self
+            .columns
+            .value
+            .as_ref()
+            .map(|column| (column, builder(column)));
 
-            let data_type = self.common_data_type(&[MessageKind::Meta.as_ref()], &[meta][..])?;
+        for record in &batch.records {
+            append(
+                meta_column,
+                meta(partition, batch.record_timestamp(record)),
+                meta_builder.as_mut(),
+            )?;
 
-            debug!(?data_type);
-            builders.push(self.data_type_builder(&[MessageKind::Meta.as_ref()], &data_type));
-            fields.push(self.new_field(&[], MessageKind::Meta.as_ref(), data_type))
-        }
-
-        if let Some(data_type) = batch
-            .records
-            .iter()
-            .map(|record| {
-                record.key.clone().map_or(Ok(None), |encoded| {
-                    serde_json::from_slice::<Value>(&encoded[..])
-                        .map(Some)
-                        .map_err(Into::into)
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|values| values.into_iter().flatten().collect::<Vec<_>>())
-            .and_then(|values| {
-                if values.is_empty() {
-                    Ok(None)
-                } else {
-                    self.common_data_type(&[MessageKind::Key.as_ref()], values.as_slice())
-                        .map(Some)
-                }
-            })
-            .inspect(|data_type| debug!(?data_type))?
-        {
-            builders.push(self.data_type_builder(&[MessageKind::Key.as_ref()], &data_type));
-            fields.push(self.new_field(&[], MessageKind::Key.as_ref(), data_type))
-        };
-
-        if let Some(data_type) = batch
-            .records
-            .iter()
-            .map(|record| {
-                record.value.clone().map_or(Ok(None), |encoded| {
-                    serde_json::from_slice::<Value>(&encoded[..])
-                        .map(Some)
-                        .map_err(Into::into)
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|values| values.into_iter().flatten().collect::<Vec<_>>())
-            .and_then(|values| {
-                if values.is_empty() {
-                    Ok(None)
-                } else {
-                    self.common_data_type(&[MessageKind::Value.as_ref()], values.as_slice())
-                        .map(Some)
-                }
-            })
-            .inspect(|data_type| debug!(?data_type))?
-        {
-            builders.push(self.data_type_builder(&[MessageKind::Value.as_ref()], &data_type));
-            fields.push(self.new_field(&[], MessageKind::Value.as_ref(), data_type))
-        };
-
-        for kv in batch
-            .records
-            .iter()
-            .map(|record| {
-                record
-                    .key
-                    .as_ref()
-                    .map(|encoded| serde_json::from_slice::<Value>(&encoded[..]))
-                    .transpose()
-                    .map_err(Into::into)
-                    .and_then(|key| {
-                        let meta = DateTime::from_timestamp_millis(batch.record_timestamp(record))
-                            .as_ref()
-                            .map(|date_time| {
-                                json!({
-                            "partition": partition,
-                            "timestamp": date_time.to_rfc3339(),
-                            "year": date_time.date_naive().year(),
-                            "month": date_time.date_naive().month(),
-                            "day": date_time.date_naive().day()})
-                            })
-                            .unwrap_or(json!({"partition": partition}));
-
-                        record
-                            .value
-                            .as_ref()
-                            .map(|encoded| serde_json::from_slice::<Value>(&encoded[..]))
-                            .transpose()
-                            .map_err(Into::into)
-                            .map(|value| Record { meta, key, value })
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?
-        {
-            let mut i = fields.iter().zip(builders.iter_mut());
-
-            let (field, builder) = i
-                .next()
-                .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
-            debug!(meta = %kv.meta, ?field);
-            append(field.data_type(), kv.meta, builder.as_mut())?;
-
-            if let Some(key) = kv.key {
-                let (field, builder) = i
-                    .next()
-                    .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
-                debug!(?field);
-                append(field.data_type(), key, builder.as_mut())?;
+            if let Some((column, builder)) = &mut key {
+                append(column, parse(record.key.as_ref())?, builder.as_mut())?;
             }
 
-            if let Some(value) = kv.value {
-                let (field, builder) = i
-                    .next()
-                    .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
-                debug!(?field);
-                append(field.data_type(), value, builder.as_mut())?;
+            if let Some((column, builder)) = &mut value {
+                append(column, parse(record.value.as_ref())?, builder.as_mut())?;
             }
         }
 
-        debug!(len = ?builders.iter().map(|builder|builder.len()).collect::<Vec<_>>());
+        let (fields, arrays): (Vec<_>, Vec<_>) = [Some((meta_column, meta_builder)), key, value]
+            .into_iter()
+            .flatten()
+            .map(|(column, mut builder)| (column.field.clone(), builder.finish()))
+            .unzip();
 
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(Fields::from(fields))),
-            builders
-                .iter_mut()
-                .map(|builder| builder.finish())
-                .collect(),
-        )
-        .map_err(Into::into)
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), arrays)
+            .map_err(Into::into)
     }
 }
 

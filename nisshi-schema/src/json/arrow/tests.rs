@@ -18,6 +18,8 @@
 use std::assert_matches;
 
 use super::*;
+use crate::json::MessageKind;
+use tracing::debug;
 
 #[cfg(feature = "iceberg")]
 use arrow::util::pretty::pretty_format_batches;
@@ -198,12 +200,12 @@ async fn key_and_value_as_arrow() -> Result<()> {
     let pretty_results = pretty_format_batches(&results)?.to_string();
 
     let expected = vec![
-        "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-        "| meta                                                                                | key   | value                                   |",
-        "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | {email: alice@example.com, name: alice} |",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | {email: bob@example.com, name: bob}     |",
-        "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
+        "+-------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+        "| meta                                                                                | key     | value                                   |",
+        "+-------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | {email: alice@example.com, name: alice} |",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | {email: bob@example.com, name: bob}     |",
+        "+-------------------------------------------------------------------------------------+---------+-----------------------------------------+",
     ];
 
     assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -346,13 +348,13 @@ async fn key_as_arrow() -> Result<()> {
     let pretty_results = pretty_format_batches(&results)?.to_string();
 
     let expected = vec![
-        "+-------------------------------------------------------------------------------------+-------+",
-        "| meta                                                                                | key   |",
-        "+-------------------------------------------------------------------------------------+-------+",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 |",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432 |",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543 |",
-        "+-------------------------------------------------------------------------------------+-------+",
+        "+-------------------------------------------------------------------------------------+---------+",
+        "| meta                                                                                | key     |",
+        "+-------------------------------------------------------------------------------------+---------+",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 |",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432.0 |",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543.0 |",
+        "+-------------------------------------------------------------------------------------+---------+",
     ];
 
     assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -417,12 +419,12 @@ async fn primitive_key_and_value_as_arrow() -> Result<()> {
     let pretty_results = pretty_format_batches(&results)?.to_string();
 
     let expected = vec![
-        "+-------------------------------------------------------------------------------------+-------+-------------------+",
-        "| meta                                                                                | key   | value             |",
-        "+-------------------------------------------------------------------------------------+-------+-------------------+",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | alice@example.com |",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | bob@example.com   |",
-        "+-------------------------------------------------------------------------------------+-------+-------------------+",
+        "+-------------------------------------------------------------------------------------+---------+-------------------+",
+        "| meta                                                                                | key     | value             |",
+        "+-------------------------------------------------------------------------------------+---------+-------------------+",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | alice@example.com |",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | bob@example.com   |",
+        "+-------------------------------------------------------------------------------------+---------+-------------------+",
     ];
 
     assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -490,12 +492,12 @@ async fn primitive_key_and_array_value_as_arrow() -> Result<()> {
     let pretty_results = pretty_format_batches(&results)?.to_string();
 
     let expected = vec![
-        "+-------------------------------------------------------------------------------------+-------+-----------+",
-        "| meta                                                                                | key   | value     |",
-        "+-------------------------------------------------------------------------------------+-------+-----------+",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | [a, b, c] |",
-        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | [p, q, r] |",
-        "+-------------------------------------------------------------------------------------+-------+-----------+",
+        "+-------------------------------------------------------------------------------------+---------+-----------+",
+        "| meta                                                                                | key     | value     |",
+        "+-------------------------------------------------------------------------------------+---------+-----------+",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | [a, b, c] |",
+        "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | [p, q, r] |",
+        "+-------------------------------------------------------------------------------------+---------+-----------+",
     ];
 
     assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -714,7 +716,7 @@ async fn value_column(schema: Value, values: &[Value]) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
-async fn objects_in_one_array_merge_their_properties() -> Result<()> {
+async fn objects_in_one_array_hold_null_for_each_property_they_leave_out() -> Result<()> {
     let _guard = init_tracing()?;
 
     let schema = json!({
@@ -905,13 +907,13 @@ async fn properties_of_objects_in_a_list_have_field_ids() -> Result<()> {
         .find("name")
         .expect("the element of value has a name field");
 
+    // The columns meta and value take ids 1 and 2, the five fields of meta take 3 to 7, and the
+    // element of value takes 8.
     assert_eq!(
-        name.metadata().get(PARQUET_FIELD_ID_META_KEY),
-        schema
-            .ids
-            .get("value.element.name")
-            .map(i32::to_string)
-            .as_ref()
+        name.metadata()
+            .get(parquet::arrow::PARQUET_FIELD_ID_META_KEY)
+            .map(String::as_str),
+        Some("9")
     );
 
     Ok(())

@@ -17,11 +17,7 @@
 
 //! JSON schema
 
-use std::collections::BTreeMap;
-
-use crate::{
-    ARROW_LIST_FIELD_NAME, AsJsonValue, AsKafkaRecord, Error, Generator, Result, Validator,
-};
+use crate::{AsJsonValue, AsKafkaRecord, Error, Generator, Result, Validator};
 
 use bytes::Bytes;
 
@@ -33,13 +29,16 @@ use tracing::{debug, instrument, warn};
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 mod arrow;
 
-#[derive(Debug, Default)]
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+mod declared;
+
+#[derive(Debug)]
 pub struct Schema {
     key: Option<jsonschema::Validator>,
     value: Option<jsonschema::Validator>,
 
-    #[allow(dead_code)]
-    ids: BTreeMap<String, i32>,
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    columns: declared::Columns,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -113,36 +112,29 @@ impl TryFrom<Bytes> for Schema {
         debug!(encoded = &encoded[..]);
         const PROPERTIES: &str = "properties";
 
-        let mut schema = serde_json::from_slice::<Value>(&encoded[..])?;
-
-        let key = schema
+        let schema = serde_json::from_slice::<Value>(&encoded[..])?;
+        let key_schema = schema
             .get(PROPERTIES)
             .and_then(|properties| properties.get(MessageKind::Key.as_ref()))
-            .inspect(|key| debug!(?key))
-            .map(|key| validator(MessageKind::Key, key))
-            .transpose()?;
-
-        let value = schema
+            .inspect(|key| debug!(?key));
+        let value_schema = schema
             .get(PROPERTIES)
             .and_then(|properties| properties.get(MessageKind::Value.as_ref()))
-            .inspect(|value| debug!(?value))
+            .inspect(|value| debug!(?value));
+
+        let key = key_schema
+            .map(|key| validator(MessageKind::Key, key))
+            .transpose()?;
+        let value = value_schema
             .map(|value| validator(MessageKind::Value, value))
             .transpose()?;
 
-        let meta =
-            serde_json::from_slice::<Value>(&Bytes::from_static(include_bytes!("meta.json")))
-                .inspect(|meta| debug!(%meta))?;
-
-        _ = schema
-            .get_mut(PROPERTIES)
-            .and_then(|properties| properties.as_object_mut())
-            .inspect(|properties| debug!(?properties))
-            .and_then(|object| object.insert(MessageKind::Meta.as_ref().to_owned(), meta));
-
-        let ids = field_ids(&schema);
-        debug!(?ids);
-
-        Ok(Self { key, value, ids })
+        Ok(Self {
+            key,
+            value,
+            #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+            columns: declared::Columns::declared(key_schema, value_schema)?,
+        })
     }
 }
 
@@ -212,79 +204,6 @@ impl AsJsonValue for Schema {
             .collect::<Result<Vec<_>>>()
             .map(Value::Array)
     }
-}
-
-#[instrument(skip(schema), ret)]
-fn field_ids(schema: &Value) -> BTreeMap<String, i32> {
-    fn field_ids_with_path(path: &[&str], schema: &Value, id: &mut i32) -> BTreeMap<String, i32> {
-        debug!(?path, %schema, id);
-
-        let mut ids = BTreeMap::new();
-
-        match schema.get("type").and_then(|r#type| r#type.as_str()) {
-            Some("object") => {
-                if let Some(properties) = schema
-                    .get("properties")
-                    .and_then(|properties| properties.as_object())
-                {
-                    for (k, v) in properties {
-                        let mut path = Vec::from(path);
-                        path.push(k);
-
-                        _ = ids.insert(path.join("."), *id);
-                        *id += 1;
-
-                        ids.extend(field_ids_with_path(&path[..], v, id))
-                    }
-                }
-            }
-
-            Some("array") => {
-                let mut path = Vec::from(path);
-                path.push(ARROW_LIST_FIELD_NAME);
-                _ = ids.insert(path.join("."), *id);
-                *id += 1;
-
-                if let Some(items) = schema.get("items") {
-                    debug!(?items);
-
-                    ids.extend(field_ids_with_path(&path[..], items, id))
-                }
-            }
-
-            None | Some(_) => (),
-        }
-
-        ids
-    }
-
-    let mut ids = BTreeMap::new();
-    let mut id = 1;
-    let kinds = [MessageKind::Meta, MessageKind::Key, MessageKind::Value];
-
-    for kind in kinds {
-        if schema
-            .get("properties")
-            .and_then(|schema| schema.get(kind.as_ref()))
-            .inspect(|schema| debug!(?kind, ?schema))
-            .is_some()
-        {
-            _ = ids.insert(kind.as_ref().into(), id);
-            id += 1;
-        }
-    }
-
-    for kind in kinds {
-        if let Some(schema) = schema
-            .get("properties")
-            .and_then(|schema| schema.get(kind.as_ref()))
-            .inspect(|schema| debug!(?kind, ?schema))
-        {
-            ids.extend(field_ids_with_path(&[kind.as_ref()], schema, &mut id));
-        }
-    }
-
-    ids
 }
 
 #[cfg(test)]

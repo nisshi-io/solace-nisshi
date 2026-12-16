@@ -1782,12 +1782,7 @@ mod json {
             {
                 let location = Path::from(format!("{topic}.json"));
                 _ = object_store
-                    .put(
-                        &location,
-                        serde_json::to_vec(&definition)
-                            .map(Bytes::from)
-                            .map(PutPayload::from)?,
-                    )
+                    .put(&location, PutPayload::from(definition))
                     .await?;
             }
 
@@ -1984,7 +1979,7 @@ mod json {
         Ok(())
     }
 
-    mod common_type {
+    mod declared_type {
         use super::*;
 
         #[tokio::test]
@@ -2106,11 +2101,8 @@ mod json {
         }
     }
 
-    mod no_common_type {
-        use std::assert_matches;
-
-        use arrow::datatypes::DataType;
-
+    /// A property whose schema allows values of several types is a column of JSON text.
+    mod json_text {
         use super::*;
 
         #[tokio::test]
@@ -2132,40 +2124,51 @@ mod json {
                 }
             });
 
-            // One value is enough: the items of a single array have no common type.
-            let result =
-                stored_values(schema, &[(None, Some(json!({ "tags": [1, "abc"] })))]).await;
+            let values =
+                stored_values(schema, &[(None, Some(json!({ "tags": [1, "abc"] })))]).await?;
 
-            assert_matches!(
-                result,
-                Err(Error::NoCommonType(data_types))
-                    if data_types == [DataType::Int64, DataType::Utf8]
+            // Each item is the JSON text of the item, so the string keeps its quotes.
+            assert_eq!(
+                values,
+                [
+                    "+--------------------+",
+                    "| value              |",
+                    "+--------------------+",
+                    "| {tags: [1, \"abc\"]} |",
+                    "+--------------------+",
+                ]
             );
 
             Ok(())
         }
 
         #[tokio::test]
-        async fn integer_and_string_keys() -> Result<()> {
+        async fn integer_and_string_values() -> Result<()> {
             let _guard = init_tracing()?;
 
             let schema = json!({
                 "type": "object",
                 "properties": {
-                    "key": { "type": ["integer", "string"] }
+                    "value": { "type": ["integer", "string"] }
                 }
             });
 
-            let result = stored_values(
+            let values = stored_values(
                 schema,
-                &[(Some(json!(123)), None), (Some(json!("abc")), None)],
+                &[(None, Some(json!(123))), (None, Some(json!("abc")))],
             )
-            .await;
+            .await?;
 
-            assert_matches!(
-                result,
-                Err(Error::NoCommonType(data_types))
-                    if data_types == [DataType::Int64, DataType::Utf8]
+            assert_eq!(
+                values,
+                [
+                    "+-------+",
+                    "| value |",
+                    "+-------+",
+                    "| 123   |",
+                    "| \"abc\" |",
+                    "+-------+",
+                ]
             );
 
             Ok(())

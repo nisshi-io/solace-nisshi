@@ -51,61 +51,6 @@ fn init_tracing() -> Result<DefaultGuard> {
     ))
 }
 
-#[test]
-fn assign_field_id() {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "key": {
-                "type": "number"
-            },
-            "value": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                    },
-                    "email": {
-                        "type": "string",
-                        "format": "email"
-                    }
-                }
-            }
-        }
-    });
-
-    let ids = field_ids(&schema);
-
-    assert!(ids.contains_key("key"));
-    assert!(ids.contains_key("value"));
-    assert!(ids.contains_key("value.name"));
-    assert!(ids.contains_key("value.email"));
-}
-
-#[test]
-fn assign_field_id_with_array() {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "key": {
-                "type": "number"
-            },
-            "value": {
-                "type": "array",
-                "items": {
-                    "type": "string"
-                }
-            }
-        }
-    });
-
-    let ids = field_ids(&schema);
-
-    assert!(ids.contains_key("key"));
-    assert!(ids.contains_key("value"));
-    assert!(ids.contains_key("value.element"));
-}
-
 #[tokio::test]
 async fn key_only_invalid_record() -> Result<()> {
     let _guard = init_tracing()?;

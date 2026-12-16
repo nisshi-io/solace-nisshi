@@ -231,9 +231,12 @@ macro_rules! json_schema_cases {
             boolean,
             integer,
             integer_property_that_becomes_a_number,
+            integers_then_floats_in_a_number_property,
+            null_then_string_in_a_nullable_property,
             number_with_fractions,
             object,
             object_in_array,
+            optional_property_left_out_then_present,
             string,
         );
     };
@@ -422,4 +425,84 @@ pub(crate) fn integer_property_that_becomes_a_number() -> Case {
             column: "value.score",
         },
     }
+}
+
+/// A batch of integers, then a batch with a float, in a `number` property. Both batches store the
+/// property as a float, so the second batch matches the table that the first one created.
+pub(crate) fn integers_then_floats_in_a_number_property() -> Case {
+    Case::new(
+        json!({ "type": "object", "properties": { "score": { "type": "number" } } }),
+        vec![
+            vec![json!({ "score": 40 }), json!({ "score": 41 })],
+            vec![json!({ "score": 40.5 })],
+        ],
+        Expected::Stored {
+            data_type: "Struct(\"score\": Float64)",
+            rows: &[
+                "+---------------+",
+                "| value         |",
+                "+---------------+",
+                "| {score: 40.0} |",
+                "| {score: 41.0} |",
+                "| {score: 40.5} |",
+                "+---------------+",
+            ],
+        },
+    )
+}
+
+/// A batch that holds only nulls in a nullable property, then a batch with a string. The first
+/// batch already gives the property the string type that its schema declares.
+pub(crate) fn null_then_string_in_a_nullable_property() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": { "name": { "type": ["string", "null"] } }
+        }),
+        vec![
+            vec![json!({ "name": null })],
+            vec![json!({ "name": "alice" })],
+        ],
+        Expected::Stored {
+            data_type: "Struct(\"name\": Utf8)",
+            rows: &[
+                "+---------------+",
+                "| value         |",
+                "+---------------+",
+                "| {name: }      |",
+                "| {name: alice} |",
+                "+---------------+",
+            ],
+        },
+    )
+}
+
+/// A batch whose values leave out an optional property, then a batch that holds it. The first
+/// batch already has a column for the property, holding nulls.
+pub(crate) fn optional_property_left_out_then_present() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "email": { "type": "string" }
+            },
+            "required": ["name"]
+        }),
+        vec![
+            vec![json!({ "name": "alice" })],
+            vec![json!({ "name": "bob", "email": "bob@example.com" })],
+        ],
+        Expected::Stored {
+            data_type: "Struct(\"email\": Utf8, \"name\": Utf8)",
+            rows: &[
+                "+-------------------------------------+",
+                "| value                               |",
+                "+-------------------------------------+",
+                "| {email: , name: alice}              |",
+                "| {email: bob@example.com, name: bob} |",
+                "+-------------------------------------+",
+            ],
+        },
+    )
 }
