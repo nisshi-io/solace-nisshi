@@ -16,7 +16,7 @@
 // limitations under the License.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use crate::common::alphanumeric_string;
+use crate::common::{ProducedVersion, alphanumeric_string};
 use arrow::{array::RecordBatch, util::pretty::pretty_format_batches};
 use bytes::Bytes;
 use common::init_tracing;
@@ -35,7 +35,7 @@ use nisshi_schema::{
 };
 use object_store::{ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path};
 use serde_json::{Value as JsonValue, json};
-use std::{env::var, slice, sync::Arc};
+use std::{env::var, sync::Arc};
 use tracing::debug;
 use url::Url;
 
@@ -59,9 +59,11 @@ pub async fn lake_store(
         namespace,
         topic,
         partition,
-        schema_registry,
         config,
-        slice::from_ref(inflated),
+        vec![ProducedVersion {
+            registry: schema_registry,
+            batches: vec![inflated.to_owned()],
+        }],
         select_all,
     )
     .await
@@ -76,36 +78,26 @@ async fn select_all(ctx: &SessionContext, _table: &Table) -> Result<Vec<RecordBa
         .map_err(Error::from)
 }
 
-/// Stores the batches in order in the lake through the catalog at
-/// `catalog_url`, and returns what `read` reads from the topic's table.
+/// Stores the batches of each version in order in the lake through the
+/// catalog at `catalog_url`, with a lake house for each version, and returns
+/// what `read` reads from the topic's table.
 ///
 /// `read` gets a session in which the table is registered as `t`. The function
 /// removes the namespace after `read` returns.
-#[allow(clippy::too_many_arguments)]
 async fn lake_store_with_catalog<T>(
     catalog_url: &Url,
     namespace: &str,
     topic: &str,
     partition: i32,
-    schema_registry: Registry,
     config: DescribeConfigsResult,
-    batches: &[Batch],
+    versions: Vec<ProducedVersion>,
     read: impl AsyncFnOnce(&SessionContext, &Table) -> Result<T>,
 ) -> Result<T> {
     let catalog_uri = catalog_url.as_str();
     let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
     let warehouse = var("ICEBERG_WAREHOUSE").ok();
 
-    debug!(catalog_uri, location_uri, ?warehouse, namespace, ?batches);
-
-    let lake_house = House::iceberg()
-        .location(Url::parse(location_uri)?)
-        .catalog(Url::parse(catalog_uri)?)
-        .namespace(Some(namespace.to_owned()))
-        .warehouse(warehouse.clone())
-        .schema_registry(schema_registry)
-        .build()
-        .await?;
+    debug!(catalog_uri, location_uri, ?warehouse, namespace);
 
     let first_offset = 543212345;
 
@@ -117,13 +109,24 @@ async fn lake_store_with_catalog<T>(
     let namespace_ident = NamespaceIdent::new(namespace.to_owned());
     let results = async {
         let mut offset = first_offset;
-        for batch in batches {
-            lake_house
-                .store(topic, partition, offset, batch, config.clone())
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-            offset += i64::try_from(batch.records.len())?;
+        for version in versions {
+            let lake_house = House::iceberg()
+                .location(Url::parse(location_uri)?)
+                .catalog(Url::parse(catalog_uri)?)
+                .namespace(Some(namespace.to_owned()))
+                .warehouse(warehouse.clone())
+                .schema_registry(version.registry)
+                .build()
+                .await?;
+
+            for batch in &version.batches {
+                lake_house
+                    .store(topic, partition, offset, batch, config.clone())
+                    .await
+                    .inspect(|result| debug!(?result))
+                    .inspect_err(|err| debug!(?err))?;
+                offset += i64::try_from(batch.records.len())?;
+            }
         }
 
         // The test loads only the topic's table. A catalog provider for the
@@ -855,21 +858,16 @@ mod json_schema {
     use super::*;
     use crate::common::json_schema::{SELECT_VALUES, Stored};
 
-    /// Stores the batches in order in a new Iceberg table for the topic, in a
-    /// namespace of its own, and returns what the table holds.
-    async fn store_and_select(
-        topic: &str,
-        registry: Registry,
-        batches: &[Batch],
-    ) -> Result<Stored> {
+    /// Stores the batches of each version in order in a new Iceberg table for
+    /// the topic, in a namespace of its own, and returns what the table holds.
+    async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result<Stored> {
         lake_store_with_catalog(
             &catalog_url()?,
             &alphanumeric_string(8),
             topic,
             32123,
-            registry,
             empty_config(topic),
-            batches,
+            versions,
             async |ctx: &SessionContext, table: &Table| {
                 let value_type = schema_to_arrow_schema(table.metadata().current_schema())?
                     .field_with_name("value")?
@@ -3586,9 +3584,11 @@ mod catalog_connections {
             namespace,
             topic,
             32123,
-            schema_registry,
             empty_config(topic),
-            slice::from_ref(&record_batch),
+            vec![ProducedVersion {
+                registry: schema_registry,
+                batches: vec![record_batch],
+            }],
             select_all,
         )
         .await?;

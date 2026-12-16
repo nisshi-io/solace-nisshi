@@ -121,6 +121,15 @@ pub enum Error {
     #[cfg(feature = "delta")]
     DeltaTable(Box<DeltaTableError>),
 
+    /// A batch holds a column with a type that differs from the column's type in the lake's
+    /// table. `column` is the column's path, such as `value.score`, and `table` and `batch` are
+    /// the two types, in the lake's own names for them.
+    ColumnTypeMismatch {
+        column: String,
+        table: String,
+        batch: String,
+    },
+
     Downcast,
 
     FromUtf8(#[from] FromUtf8Error),

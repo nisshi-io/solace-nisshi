@@ -16,18 +16,15 @@
 
 use datafusion::prelude::SessionContext;
 use deltalake::DeltaTableBuilder;
-use nisshi_sans_io::{
-    ConfigResource, ErrorCode, describe_configs_response::DescribeConfigsResult,
-    record::inflated::Batch,
-};
+use nisshi_sans_io::{ConfigResource, ErrorCode, describe_configs_response::DescribeConfigsResult};
 use nisshi_schema::{
-    Registry, Result,
+    Result,
     lake::{House, LakeHouse as _},
 };
 use tempfile::tempdir;
 use url::Url;
 
-use crate::common::json_schema::Stored;
+use crate::common::{ProducedVersion, json_schema::Stored};
 
 pub mod common;
 
@@ -35,24 +32,26 @@ const DATABASE: &str = "pqr";
 const PARTITION: i32 = 32123;
 const FIRST_OFFSET: i64 = 543_212_345;
 
-/// Stores the batches in order in a new Delta table for the topic, and returns what the table
-/// holds.
-async fn store_and_select(topic: &str, registry: Registry, batches: &[Batch]) -> Result<Stored> {
+/// Stores the batches of each version in order in a new Delta table for the topic, through a lake
+/// house for each version, and returns what the table holds.
+async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result<Stored> {
     let directory = tempdir()?;
     let location = Url::parse(&format!("file://{}", directory.path().display()))?;
 
-    let lake_house = House::delta()
-        .location(location.clone())
-        .database(Some(DATABASE.into()))
-        .schema_registry(registry)
-        .build()?;
-
     let mut offset = FIRST_OFFSET;
-    for batch in batches {
-        lake_house
-            .store(topic, PARTITION, offset, batch, empty_config(topic))
-            .await?;
-        offset += i64::try_from(batch.records.len())?;
+    for version in versions {
+        let lake_house = House::delta()
+            .location(location.clone())
+            .database(Some(DATABASE.into()))
+            .schema_registry(version.registry)
+            .build()?;
+
+        for batch in &version.batches {
+            lake_house
+                .store(topic, PARTITION, offset, batch, empty_config(topic))
+                .await?;
+            offset += i64::try_from(batch.records.len())?;
+        }
     }
 
     let table_url = Url::parse(&format!("{location}/{DATABASE}.{topic}"))?;

@@ -23,7 +23,7 @@ use std::{
 };
 
 use crate::{
-    AsArrow as _, Error, Registry, Result,
+    ARROW_LIST_FIELD_NAME, AsArrow as _, Error, Registry, Result,
     lake::{LakeHouse, LakeHouseType},
 };
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ use iceberg::{
         S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
         S3_SESSION_TOKEN,
     },
-    spec::{DataFileFormat, Schema, TableMetadataBuilder},
+    spec::{DataFileFormat, Schema, StructType, Type},
     table::Table,
     transaction::{ApplyTransactionAction, Transaction},
     writer::{
@@ -279,32 +279,10 @@ impl Iceberg {
         let table_ident = TableIdent::new(namespace_ident.clone(), name.into());
 
         let table = if self.catalog.table_exists(&table_ident).await? {
-            let table = self
-                .catalog
+            self.catalog
                 .load_table(&table_ident)
                 .await
-                .inspect_err(|err| debug!(?err))?;
-
-            if table.metadata().current_schema().as_ref() != &schema {
-                debug!(current = ?table.metadata(), ?schema);
-
-                _ = TableMetadataBuilder::new_from_metadata(
-                    table.metadata().to_owned(),
-                    table
-                        .metadata_location()
-                        .map(|location| location.to_owned()),
-                )
-                .add_schema(schema.clone())?
-                .set_current_schema(-1)?
-                .build()
-                .inspect(|update| {
-                    debug!(?update.metadata);
-                    debug!(?update.changes);
-                    debug!(?update.expired_metadata_logs);
-                })?;
-            }
-
-            table
+                .inspect_err(|err| debug!(?err))?
         } else {
             match self
                 .catalog
@@ -352,6 +330,70 @@ impl Iceberg {
     }
 }
 
+/// Returns [`Error::ColumnTypeMismatch`] for the first column that the table and the batch both
+/// hold, with different types.
+///
+/// A column or a nested field that only one of them holds is not a mismatch. Field ids and
+/// whether a field is required take no part in the comparison.
+fn check_column_types(table: &StructType, batch: &StructType) -> Result<()> {
+    for field in batch.fields() {
+        if let Some(existing) = table.field_by_name(&field.name) {
+            check_column_type(&field.name, &existing.field_type, &field.field_type)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` differs
+/// from the batch's type, comparing each nested field that both types hold.
+fn check_column_type(column: &str, table: &Type, batch: &Type) -> Result<()> {
+    let nested = |name: &str| format!("{column}.{name}");
+
+    match (table, batch) {
+        (Type::Struct(table), Type::Struct(batch)) => {
+            for field in batch.fields() {
+                if let Some(existing) = table.field_by_name(&field.name) {
+                    check_column_type(
+                        &nested(&field.name),
+                        &existing.field_type,
+                        &field.field_type,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        (Type::List(table), Type::List(batch)) => check_column_type(
+            &nested(ARROW_LIST_FIELD_NAME),
+            &table.element_field.field_type,
+            &batch.element_field.field_type,
+        ),
+
+        (Type::Map(table), Type::Map(batch)) => {
+            check_column_type(
+                &nested("key"),
+                &table.key_field.field_type,
+                &batch.key_field.field_type,
+            )?;
+            check_column_type(
+                &nested("value"),
+                &table.value_field.field_type,
+                &batch.value_field.field_type,
+            )
+        }
+
+        (Type::Primitive(table_type), Type::Primitive(batch_type)) if table_type == batch_type => {
+            Ok(())
+        }
+
+        (table, batch) => Err(Error::ColumnTypeMismatch {
+            column: column.to_owned(),
+            table: table.to_string(),
+            batch: batch.to_string(),
+        }),
+    }
+}
+
 #[async_trait]
 impl LakeHouse for Iceberg {
     async fn store(
@@ -390,6 +432,11 @@ impl LakeHouse for Iceberg {
                 }
             })
             .inspect_err(|err| debug!(?err))?;
+
+        check_column_types(
+            table.metadata().current_schema().as_struct(),
+            schema.as_struct(),
+        )?;
 
         let parquet_writer_builder = ParquetWriterBuilder::new(
             WriterProperties::default(),

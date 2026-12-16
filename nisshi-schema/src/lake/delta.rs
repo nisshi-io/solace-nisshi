@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    AsArrow as _, Error, METER, Registry, Result,
+    ARROW_LIST_FIELD_NAME, AsArrow as _, Error, METER, Registry, Result,
     lake::LakeHouseType,
     sql::{GeneratedExpr, parse_generated_expr, validate_generated_column_name},
 };
@@ -39,7 +39,9 @@ use datafusion::{
 };
 use deltalake::{
     DeltaTable, DeltaTableBuilder, aws,
-    kernel::{StructField, engine::arrow_conversion::TryFromArrow},
+    kernel::{
+        DataType as DeltaDataType, StructField, StructType, engine::arrow_conversion::TryFromArrow,
+    },
     operations::{create::CreateBuilder, optimize::OptimizeType, write::WriteBuilder},
     protocol::SaveMode,
     writer::{DeltaWriter, RecordBatchWriter},
@@ -723,6 +725,8 @@ impl LakeHouse for Delta {
                     .await?
             };
 
+        check_column_types(&table.snapshot()?.schema(), record_batch.schema().as_ref())?;
+
         let table = self
             .migrate_schema(table, record_batch.schema().as_ref())
             .await?;
@@ -764,6 +768,60 @@ impl LakeHouse for Delta {
     #[instrument(skip(self), ret)]
     async fn lake_type(&self) -> Result<LakeHouseType> {
         Ok(LakeHouseType::Delta)
+    }
+}
+
+/// Returns [`Error::ColumnTypeMismatch`] for the first column that the table and the batch both
+/// hold, with different types.
+///
+/// A column or a nested field that only one of them holds is not a mismatch.
+fn check_column_types(table: &StructType, batch: &ArrowSchema) -> Result<()> {
+    for field in batch.fields() {
+        let field = StructField::try_from_arrow(field.as_ref())?;
+        if let Some(existing) = table.field(field.name()) {
+            check_column_type(field.name(), existing.data_type(), field.data_type())?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` cannot
+/// hold the batch's type, comparing each nested field that both types hold.
+fn check_column_type(column: &str, table: &DeltaDataType, batch: &DeltaDataType) -> Result<()> {
+    let nested = |name: &str| format!("{column}.{name}");
+
+    match (table, batch) {
+        (DeltaDataType::Struct(table), DeltaDataType::Struct(batch)) => {
+            for field in batch.fields() {
+                if let Some(existing) = table.field(field.name()) {
+                    check_column_type(
+                        &nested(field.name()),
+                        existing.data_type(),
+                        field.data_type(),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        (DeltaDataType::Array(table), DeltaDataType::Array(batch)) => check_column_type(
+            &nested(ARROW_LIST_FIELD_NAME),
+            table.element_type(),
+            batch.element_type(),
+        ),
+
+        (DeltaDataType::Map(table), DeltaDataType::Map(batch)) => {
+            check_column_type(&nested("key"), table.key_type(), batch.key_type())?;
+            check_column_type(&nested("value"), table.value_type(), batch.value_type())
+        }
+
+        (table, batch) if table == batch => Ok(()),
+
+        (table, batch) => Err(Error::ColumnTypeMismatch {
+            column: column.to_owned(),
+            table: table.to_string(),
+            batch: batch.to_string(),
+        }),
     }
 }
 

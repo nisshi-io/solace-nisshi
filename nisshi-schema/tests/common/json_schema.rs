@@ -20,7 +20,7 @@
 //! `berg` test targets each run every case through [`json_schema_cases`], so both lakes give one
 //! expected result.
 
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use arrow::{
     array::RecordBatch,
@@ -29,7 +29,9 @@ use arrow::{
 };
 use bytes::Bytes;
 use nisshi_sans_io::record::{Record, inflated::Batch};
-use nisshi_schema::{Registry, Result};
+use nisshi_schema::{Error, Registry, Result};
+
+use super::ProducedVersion;
 use object_store::{ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path};
 use serde_json::{Value, json};
 
@@ -43,6 +45,7 @@ const BASE_TIMESTAMP: i64 = 1_234_567_890 * 1_000;
 const MILLIS_PER_SECOND: i64 = 1_000;
 
 /// What a lake holds after it stores a case's batches.
+#[derive(Debug)]
 pub(crate) struct Stored {
     /// The data type of the `value` column in the table's schema, as the lake records it.
     ///
@@ -54,15 +57,21 @@ pub(crate) struct Stored {
     pub(crate) rows: Vec<RecordBatch>,
 }
 
-/// A schema for a topic's value, the batches of values that a producer sends, and the table that
-/// the lake must hold after it stores them.
+/// The schemas that a topic's value has, one after another, the batches of values that a
+/// producer sends with each, and what the lake must do with them.
 pub(crate) struct Case {
-    pub(crate) value_schema: Value,
-    pub(crate) batches: Vec<Vec<Value>>,
+    pub(crate) versions: Vec<Version>,
     pub(crate) expected: Expected,
 }
 
-/// What the lake must hold after it stores a case's batches.
+/// One schema of a topic's value, and the batches of values that a producer sends while the topic
+/// has it.
+pub(crate) struct Version {
+    pub(crate) value_schema: Value,
+    pub(crate) batches: Vec<Vec<Value>>,
+}
+
+/// What the lake must do after it stores a case's batches.
 pub(crate) enum Expected {
     /// The table's `value` column has this Arrow data type, and [`SELECT_VALUES`] formats as these
     /// lines.
@@ -70,34 +79,32 @@ pub(crate) enum Expected {
         data_type: &'static str,
         rows: &'static [&'static str],
     },
+
+    /// The store of a batch fails, because its type for the column differs from the table's.
+    ColumnTypeMismatch { column: &'static str },
 }
 
 impl Case {
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": { "value": self.value_schema }
-        })
+    /// Returns a case whose topic keeps one schema for its value.
+    pub(crate) fn new(value_schema: Value, batches: Vec<Vec<Value>>, expected: Expected) -> Self {
+        Self {
+            versions: vec![Version {
+                value_schema,
+                batches,
+            }],
+            expected,
+        }
     }
 
-    async fn registry(&self, topic: &str) -> Result<Registry> {
-        let object_store = InMemory::new();
-        _ = object_store
-            .put(
-                &Path::from(format!("{topic}.json")),
-                serde_json::to_vec(&self.schema())
-                    .map(Bytes::from)
-                    .map(PutPayload::from)?,
-            )
-            .await?;
-        Ok(Registry::new(object_store))
-    }
-
-    fn produced_batches(&self) -> Result<Vec<Batch>> {
+    /// Returns the batches of each version, with a registry for the version's schema. Each record
+    /// has a timestamp one second after the record before it, across all versions.
+    async fn produced_versions(&self, topic: &str) -> Result<Vec<ProducedVersion>> {
         let mut next_timestamp = BASE_TIMESTAMP;
-        self.batches
-            .iter()
-            .map(|values| {
+        let mut produced = Vec::new();
+
+        for version in &self.versions {
+            let mut batches = Vec::new();
+            for values in &version.batches {
                 let base_timestamp = next_timestamp;
                 let mut batch = Batch::builder().base_timestamp(base_timestamp);
                 for value in values {
@@ -108,33 +115,63 @@ impl Case {
                     );
                     next_timestamp += MILLIS_PER_SECOND;
                 }
-                batch.build().map_err(Into::into)
-            })
-            .collect()
+                batches.push(batch.build()?);
+            }
+
+            produced.push(ProducedVersion {
+                registry: version.registry(topic).await?,
+                batches,
+            });
+        }
+
+        Ok(produced)
+    }
+}
+
+impl Version {
+    async fn registry(&self, topic: &str) -> Result<Registry> {
+        let schema = json!({
+            "type": "object",
+            "properties": { "value": self.value_schema }
+        });
+
+        let object_store = InMemory::new();
+        _ = object_store
+            .put(
+                &Path::from(format!("{topic}.json")),
+                serde_json::to_vec(&schema)
+                    .map(Bytes::from)
+                    .map(PutPayload::from)?,
+            )
+            .await?;
+        Ok(Registry::new(object_store))
     }
 }
 
 /// Validates each batch of the case against its schema, stores the batches in order with
-/// `store_and_select`, and checks the table that the lake holds.
+/// `store_and_select`, and checks what the lake does.
 ///
-/// `store_and_select` stores the batches in a new table for the topic, registers that table as
-/// `t`, and returns what the table holds.
+/// `store_and_select` stores the batches of each version through a lake house of its own, as a
+/// broker that restarts with the version's schema does, all in one table for the topic. It
+/// registers that table as `t`, and returns what the table holds.
 pub(crate) async fn check(
-    store_and_select: impl AsyncFnOnce(&str, Registry, &[Batch]) -> Result<Stored>,
+    store_and_select: impl AsyncFnOnce(&str, Vec<ProducedVersion>) -> Result<Stored>,
     topic: &str,
     case: Case,
 ) -> Result<()> {
-    let registry = case.registry(topic).await?;
-    let batches = case.produced_batches()?;
+    let versions = case.produced_versions(topic).await?;
 
-    for batch in &batches {
-        registry.validate(topic, batch).await?;
+    for version in &versions {
+        for batch in &version.batches {
+            version.registry.validate(topic, batch).await?;
+        }
     }
 
-    let stored = store_and_select(topic, registry, &batches).await?;
+    let stored = store_and_select(topic, versions).await;
 
     match case.expected {
         Expected::Stored { data_type, rows } => {
+            let stored = stored?;
             let stored_rows = pretty_format_batches(&stored.rows)?.to_string();
 
             pretty_assertions::assert_eq!(
@@ -142,6 +179,13 @@ pub(crate) async fn check(
                 data_type
             );
             pretty_assertions::assert_eq!(stored_rows.trim().lines().collect::<Vec<_>>(), rows);
+        }
+
+        Expected::ColumnTypeMismatch { column } => {
+            assert_matches!(
+                stored,
+                Err(Error::ColumnTypeMismatch { column: mismatched, .. }) if mismatched == column
+            );
         }
     }
 
@@ -186,6 +230,7 @@ macro_rules! json_schema_cases {
             array_of_strings,
             boolean,
             integer,
+            integer_property_that_becomes_a_number,
             number_with_fractions,
             object,
             object_in_array,
@@ -212,10 +257,10 @@ macro_rules! json_schema_cases {
 }
 
 pub(crate) fn string() -> Case {
-    Case {
-        value_schema: json!({ "type": "string" }),
-        batches: vec![vec![json!("Déjà vu"), json!("")]],
-        expected: Expected::Stored {
+    Case::new(
+        json!({ "type": "string" }),
+        vec![vec![json!("Déjà vu"), json!("")]],
+        Expected::Stored {
             data_type: "Utf8",
             rows: &[
                 "+---------+",
@@ -226,14 +271,14 @@ pub(crate) fn string() -> Case {
                 "+---------+",
             ],
         },
-    }
+    )
 }
 
 pub(crate) fn integer() -> Case {
-    Case {
-        value_schema: json!({ "type": "integer" }),
-        batches: vec![vec![json!(42), json!(-1), json!(i64::MAX)]],
-        expected: Expected::Stored {
+    Case::new(
+        json!({ "type": "integer" }),
+        vec![vec![json!(42), json!(-1), json!(i64::MAX)]],
+        Expected::Stored {
             data_type: "Int64",
             rows: &[
                 "+---------------------+",
@@ -245,14 +290,14 @@ pub(crate) fn integer() -> Case {
                 "+---------------------+",
             ],
         },
-    }
+    )
 }
 
 pub(crate) fn number_with_fractions() -> Case {
-    Case {
-        value_schema: json!({ "type": "number" }),
-        batches: vec![vec![json!(5.5), json!(2.99792458e8)]],
-        expected: Expected::Stored {
+    Case::new(
+        json!({ "type": "number" }),
+        vec![vec![json!(5.5), json!(2.99792458e8)]],
+        Expected::Stored {
             data_type: "Float64",
             rows: &[
                 "+-------------+",
@@ -263,14 +308,14 @@ pub(crate) fn number_with_fractions() -> Case {
                 "+-------------+",
             ],
         },
-    }
+    )
 }
 
 pub(crate) fn boolean() -> Case {
-    Case {
-        value_schema: json!({ "type": "boolean" }),
-        batches: vec![vec![json!(true), json!(false)]],
-        expected: Expected::Stored {
+    Case::new(
+        json!({ "type": "boolean" }),
+        vec![vec![json!(true), json!(false)]],
+        Expected::Stored {
             data_type: "Boolean",
             rows: &[
                 "+-------+",
@@ -281,23 +326,23 @@ pub(crate) fn boolean() -> Case {
                 "+-------+",
             ],
         },
-    }
+    )
 }
 
 pub(crate) fn object() -> Case {
-    Case {
-        value_schema: json!({
+    Case::new(
+        json!({
             "type": "object",
             "properties": {
                 "number": { "type": "integer" },
                 "street_name": { "type": "string" }
             }
         }),
-        batches: vec![vec![
+        vec![vec![
             json!({ "number": 1600, "street_name": "Pennsylvania" }),
             json!({ "number": 24, "street_name": "Sussex" }),
         ]],
-        expected: Expected::Stored {
+        Expected::Stored {
             data_type: "Struct(\"number\": Int64, \"street_name\": Utf8)",
             rows: &[
                 "+-------------------------------------------+",
@@ -308,14 +353,14 @@ pub(crate) fn object() -> Case {
                 "+-------------------------------------------+",
             ],
         },
-    }
+    )
 }
 
 pub(crate) fn array_of_strings() -> Case {
-    Case {
-        value_schema: json!({ "type": "array", "items": { "type": "string" } }),
-        batches: vec![vec![json!(["a", "b"]), json!([])]],
-        expected: Expected::Stored {
+    Case::new(
+        json!({ "type": "array", "items": { "type": "string" } }),
+        vec![vec![json!(["a", "b"]), json!([])]],
+        Expected::Stored {
             data_type: "List(Utf8, field: 'element')",
             rows: &[
                 "+--------+",
@@ -326,20 +371,20 @@ pub(crate) fn array_of_strings() -> Case {
                 "+--------+",
             ],
         },
-    }
+    )
 }
 
 pub(crate) fn object_in_array() -> Case {
-    Case {
-        value_schema: json!({
+    Case::new(
+        json!({
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": { "quantity": { "type": "integer" } }
             }
         }),
-        batches: vec![vec![json!([{ "quantity": 6 }, { "quantity": 11 }])]],
-        expected: Expected::Stored {
+        vec![vec![json!([{ "quantity": 6 }, { "quantity": 11 }])]],
+        Expected::Stored {
             data_type: "List(Struct(\"quantity\": Int64), field: 'element')",
             rows: &[
                 "+---------------------------------+",
@@ -348,6 +393,33 @@ pub(crate) fn object_in_array() -> Case {
                 "| [{quantity: 6}, {quantity: 11}] |",
                 "+---------------------------------+",
             ],
+        },
+    )
+}
+
+/// A later schema declares a property as a `number` where the table holds it as an integer. The
+/// lake refuses the batch, instead of storing a float in an integer column.
+pub(crate) fn integer_property_that_becomes_a_number() -> Case {
+    let score = |score_type: &str| {
+        json!({
+            "type": "object",
+            "properties": { "score": { "type": score_type } }
+        })
+    };
+
+    Case {
+        versions: vec![
+            Version {
+                value_schema: score("integer"),
+                batches: vec![vec![json!({ "score": 40 })]],
+            },
+            Version {
+                value_schema: score("number"),
+                batches: vec![vec![json!({ "score": 40.5 })]],
+            },
+        ],
+        expected: Expected::ColumnTypeMismatch {
+            column: "value.score",
         },
     }
 }

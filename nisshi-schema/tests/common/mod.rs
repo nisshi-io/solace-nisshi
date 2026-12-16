@@ -17,7 +17,8 @@
 
 pub(crate) mod json_schema;
 
-use nisshi_schema::{Error, Result};
+use nisshi_sans_io::record::inflated::Batch;
+use nisshi_schema::{Error, Registry, Result};
 use rand::{distr::Alphanumeric, prelude::*, rng};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::EnvFilter;
@@ -67,4 +68,11 @@ pub(crate) fn alphanumeric_string(length: usize) -> String {
         .collect();
 
     format!("{first}{rest}").to_lowercase()
+}
+
+/// Batches that a producer sends while the topic has one schema, and a registry that holds that
+/// schema.
+pub(crate) struct ProducedVersion {
+    pub(crate) registry: Registry,
+    pub(crate) batches: Vec<Batch>,
 }
