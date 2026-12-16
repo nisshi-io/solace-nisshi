@@ -132,6 +132,13 @@ pub enum Error {
     /// does.
     InvalidValue(apache_avro::schema::SchemaKind),
 
+    /// The JSON schema of a record's key or value does not compile.
+    InvalidJsonSchema {
+        /// The part of the record that the schema describes: `key` or `value`.
+        message_kind: String,
+        reason: String,
+    },
+
     InsufficientCapacity(#[from] InsufficientCapacity),
 
     Io(#[from] io::Error),

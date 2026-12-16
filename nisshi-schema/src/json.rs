@@ -95,6 +95,17 @@ fn validate(validator: Option<&jsonschema::Validator>, encoded: Option<Bytes>) -
         .inspect_err(|err| warn!(?err))
 }
 
+/// Compiles the JSON schema of a record's key or value into a validator.
+///
+/// Returns [`Error::InvalidJsonSchema`] if the schema does not compile. A topic with such a schema
+/// then refuses every produce, instead of accepting records that nothing validates.
+fn validator(message_kind: MessageKind, schema: &Value) -> Result<jsonschema::Validator> {
+    jsonschema::validator_for(schema).map_err(|err| Error::InvalidJsonSchema {
+        message_kind: message_kind.as_ref().to_owned(),
+        reason: err.to_string(),
+    })
+}
+
 impl TryFrom<Bytes> for Schema {
     type Error = Error;
 
@@ -108,13 +119,15 @@ impl TryFrom<Bytes> for Schema {
             .get(PROPERTIES)
             .and_then(|properties| properties.get(MessageKind::Key.as_ref()))
             .inspect(|key| debug!(?key))
-            .and_then(|key| jsonschema::validator_for(key).ok());
+            .map(|key| validator(MessageKind::Key, key))
+            .transpose()?;
 
         let value = schema
             .get(PROPERTIES)
             .and_then(|properties| properties.get(MessageKind::Value.as_ref()))
             .inspect(|value| debug!(?value))
-            .and_then(|value| jsonschema::validator_for(value).ok());
+            .map(|value| validator(MessageKind::Value, value))
+            .transpose()?;
 
         let meta =
             serde_json::from_slice::<Value>(&Bytes::from_static(include_bytes!("meta.json")))

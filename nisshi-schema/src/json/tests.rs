@@ -793,3 +793,43 @@ async fn as_json_value_refuses_a_record_that_is_not_json() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn key_schema_that_does_not_compile_is_an_error() {
+    let schema = Bytes::from(
+        serde_json::to_vec(&json!({
+            "type": "object",
+            "properties": {
+                // "strin" is not a JSON Schema type.
+                "key": { "type": "strin" },
+                "value": { "type": "string" }
+            }
+        }))
+        .unwrap(),
+    );
+
+    assert_matches!(
+        Schema::try_from(schema),
+        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "key"
+    );
+}
+
+#[test]
+fn value_schema_that_does_not_compile_is_an_error() {
+    let schema = Bytes::from(
+        serde_json::to_vec(&json!({
+            "type": "object",
+            "properties": {
+                "key": { "type": "string" },
+                // A length is never negative.
+                "value": { "type": "string", "minLength": -1 }
+            }
+        }))
+        .unwrap(),
+    );
+
+    assert_matches!(
+        Schema::try_from(schema),
+        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+    );
+}
