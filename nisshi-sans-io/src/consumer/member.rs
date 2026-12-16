@@ -245,7 +245,7 @@ struct LeaderElection {
 #[derive(Clone, Debug)]
 struct InFlight {
     purpose: Purpose,
-    /// When the request times out, from [`crate::consumer::request::expiry`].
+    /// When the request times out, from [`OutboundRequest::expires_at`].
     expires_at: Instant,
 }
 
@@ -896,25 +896,16 @@ impl ClassicGroupMember {
         purpose: Purpose,
         now: Instant,
     ) -> OutboundRequest {
-        let id = self.new_request_id();
         // The driver times the request out when the member does, never sooner.
-        let timeout = crate::consumer::request::effective_timeout(timeout);
-
+        let request = OutboundRequest::new(self.new_request_id(), destination, body, timeout);
         _ = self.in_flight.insert(
-            id,
+            request.id,
             InFlight {
                 purpose,
-                expires_at: crate::consumer::request::expiry(now, timeout),
+                expires_at: request.expires_at(now),
             },
         );
-
-        OutboundRequest {
-            id,
-            destination,
-            body,
-            timeout,
-            max_version: None,
-        }
+        request
     }
 
     fn send_pending_leave(&mut self, now: Instant) -> Option<OutboundRequest> {
@@ -930,8 +921,8 @@ impl ClassicGroupMember {
     }
 
     /// Fails each request that has had no outcome by the time it expires
-    /// ([`crate::consumer::request::expiry`]), as Kafka's client does when it closes the connection of a request
-    /// that timed out.
+    /// ([`OutboundRequest::expires_at`]), as Kafka's client does when it closes the
+    /// connection of a request that timed out.
     fn expire_requests(&mut self, now: Instant) {
         let expired = self
             .in_flight
@@ -1076,9 +1067,7 @@ impl ClassicGroupMember {
         });
 
         let [found] = coordinators.as_slice() else {
-            let error = MemberError::CoordinatorCount(coordinators.len());
-            self.back_off_discovery(&error, now);
-            self.fatal(error.into());
+            self.fail_coordinator_lookup(MemberError::CoordinatorCount(coordinators.len()), now);
             return;
         };
 
@@ -1102,15 +1091,42 @@ impl ClassicGroupMember {
 
             error if is_retriable(error) => self.back_off_discovery(&error, now),
 
-            error => {
-                let error = MemberError::Response {
+            error => self.fail_coordinator_lookup(
+                MemberError::Response {
                     api: "FindCoordinator",
                     error,
-                };
-                self.back_off_discovery(&error, now);
-                self.fatal(error.into());
-            }
+                },
+                now,
+            ),
         }
+    }
+
+    /// Reports that the coordinator lookup failed with `error`, which is not retriable: raises
+    /// [`MemberEvent::CoordinatorLookupFailed`], then [`MemberEvent::Fatal`] as
+    /// [`ClassicGroupMember::fatal`] allows, and backs off from the next lookup. Kafka throws
+    /// the error to each call that waits for the lookup ([`ensureCoordinatorReady`]).
+    ///
+    /// The queue holds at most one [`MemberEvent::CoordinatorLookupFailed`]: a driver that has
+    /// not read the previous one learns only of the latest failure, so that lookups that fail
+    /// without a read add no events.
+    ///
+    /// [`ensureCoordinatorReady`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L289-L317
+    fn fail_coordinator_lookup(&mut self, error: MemberError, now: Instant) {
+        self.back_off_discovery(&error, now);
+        let error = Error::from(error);
+
+        if let Some(MemberEvent::CoordinatorLookupFailed(unread)) = self
+            .events
+            .iter_mut()
+            .find(|event| matches!(event, MemberEvent::CoordinatorLookupFailed(_)))
+        {
+            *unread = error.clone();
+        } else {
+            self.events
+                .push_back(MemberEvent::CoordinatorLookupFailed(error.clone()));
+        }
+
+        self.fatal(error);
     }
 
     /// Delays the next lookup of the coordinator after it failed with `error`.
@@ -2258,8 +2274,8 @@ impl ClassicGroupMember {
     }
 
     /// Raises `error` to the application, once until it polls again, as Kafka throws one
-    /// error out of each `poll`. The member logs each later error until then, so that a member
-    /// that retries without polls raises a bounded number of events.
+    /// error out of each `poll`. The member logs and drops each later error until then, so that
+    /// a member that retries without polls raises at most one [`MemberEvent::Fatal`].
     fn fatal(&mut self, error: Error) {
         if self.awaiting_poll {
             warn!(group_id = self.config.group_id, %error, "fatal error, raised already");

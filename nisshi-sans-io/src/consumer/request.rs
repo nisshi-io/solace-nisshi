@@ -36,24 +36,6 @@ impl fmt::Display for RequestId {
 /// The shortest time that a request waits for its response before it times out.
 const MIN_TIMEOUT: Duration = Duration::from_millis(1);
 
-/// Returns how long a request with the configured `timeout` waits for its response: at least
-/// a millisecond. Kafka counts in milliseconds and expires a request once more than its timeout
-/// has passed ([`InFlightRequests`]), so with a timeout of zero it waits for the next
-/// millisecond, and a retry with no backoff does not follow at the same instant.
-///
-/// [`InFlightRequests`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/InFlightRequests.java#L155-L162
-pub(crate) fn effective_timeout(timeout: Duration) -> Duration {
-    timeout.max(MIN_TIMEOUT)
-}
-
-/// Returns when a request times out if the sender sent it at `sent_at` with the configured
-/// `timeout`: [`effective_timeout`] later, or at `sent_at` if that instant overflows.
-pub(crate) fn expiry(sent_at: Instant, timeout: Duration) -> Instant {
-    sent_at
-        .checked_add(effective_timeout(timeout))
-        .unwrap_or(sent_at)
-}
-
 /// The sequence of request ids of one driver: each id is new, in increasing order.
 ///
 /// A consumer and its member take their ids from one sequence, so that their ids never
@@ -95,6 +77,35 @@ pub struct OutboundRequest {
     ///
     /// [`createFetchRequest`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java#L296-L298
     pub max_version: Option<i16>,
+}
+
+impl OutboundRequest {
+    /// Returns a request that waits for its response for the configured `timeout`, and at
+    /// least a millisecond. Kafka counts in milliseconds and expires a request once more than
+    /// its timeout has passed ([`InFlightRequests`]), so with a timeout of zero it waits for the
+    /// next millisecond, and a retry with no backoff does not follow at the same instant.
+    ///
+    /// [`InFlightRequests`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/InFlightRequests.java#L155-L162
+    pub(crate) fn new(
+        id: RequestId,
+        destination: Destination,
+        body: Body,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            id,
+            destination,
+            body,
+            timeout: timeout.max(MIN_TIMEOUT),
+            max_version: None,
+        }
+    }
+
+    /// Returns when the request times out if the sender sent it at `sent_at`: its `timeout`
+    /// later, or at `sent_at` if that instant overflows.
+    pub(crate) fn expires_at(&self, sent_at: Instant) -> Instant {
+        sent_at.checked_add(self.timeout).unwrap_or(sent_at)
+    }
 }
 
 /// The broker that a request goes to.

@@ -65,19 +65,3 @@ pub enum MemberError {
         received: &'static str,
     },
 }
-
-impl MemberError {
-    /// Returns whether the member failed for good to find its coordinator: with a fatal error
-    /// of its FindCoordinator request, or a response of the wrong shape. The consumer then ends
-    /// each operation that waits for the coordinator, as Kafka's `ensureCoordinatorReady`
-    /// throws to them.
-    pub fn is_coordinator_discovery_failure(&self) -> bool {
-        matches!(
-            self,
-            Self::Response {
-                api: "FindCoordinator",
-                ..
-            } | Self::CoordinatorCount(_)
-        )
-    }
-}

@@ -326,9 +326,10 @@ impl CompletedFetch {
     }
 
     /// Returns `batch` decoded, within the decoding budget of the consumer:
-    /// `min(MAX_DECODED_BATCH_BYTES, max(configured budget, 16 × encoded size))`.
+    /// `min(MAX_DECODED_BATCH_BYTES, max(configured budget, 16 × record data))`, where the
+    /// record data is the batch's encoded records, `batch.record_data`, without its header.
     ///
-    /// The budget grows with the encoded size, so that a large batch that a broker returns
+    /// The budget grows with the record data, so that a large batch that a broker returns
     /// beyond `max.partition.fetch.bytes` still decodes, unless it compresses better than 16
     /// to 1 or decodes beyond the codec's limit of 100 MiB.
     ///
@@ -343,9 +344,10 @@ impl CompletedFetch {
         let records = batch.records_within(limit).map_err(|error| {
             format!(
                 "record batch at offsets {} to {last_offset} failed to decode within {limit} \
-                 bytes, the budget of 16 times max.partition.fetch.bytes, at most 100 MiB: \
-                 {error}",
-                batch.base_offset
+                 bytes: 16 times the larger of max.partition.fetch.bytes and the batch's record \
+                 data ({} bytes), at most 100 MiB: {error}",
+                batch.base_offset,
+                batch.record_data.len()
             )
         })?;
 

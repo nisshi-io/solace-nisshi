@@ -385,3 +385,51 @@ fn invalid_topic_in_metadata_is_raised_once() -> Result<(), Error> {
     assert!(settle(&mut consumer, now + Duration::from_secs(1)).is_empty());
     Ok(())
 }
+
+/// A Metadata update before the next periodic refresh, here for the leader of a fetch that
+/// failed, leaves out a topic name that the broker refused as invalid. The update does not
+/// postpone the periodic refresh, which asks for the name again.
+#[test]
+fn update_before_the_periodic_refresh_leaves_out_an_invalid_topic() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = ClassicConsumer::new(manual())?;
+    let invalid = Partition::new("bad/name", 0);
+    consumer.assign([tp(0), invalid.clone()], now)?;
+
+    let request = next_request(&mut consumer, now)?;
+    let mut response = MetadataResponse::try_from(metadata(&[(TOPIC, 4)]))?;
+    response.topics.get_or_insert_default().push(
+        MetadataResponseTopic::default()
+            .name(Some(invalid.topic.clone()))
+            .error_code(ErrorCode::InvalidTopicException.into()),
+    );
+    consumer.on_response(request.id, Ok(response.into()), now);
+    assert_matches!(
+        consumer.poll(now),
+        Err(Error::Consumer(ConsumerError::InvalidTopics(_)))
+    );
+    consumer.seek(&tp(0), 0)?;
+
+    let (fetch, _) = fetch_request(&mut consumer, now)?;
+    consumer.on_response(fetch.id, Err(RequestFailure::Disconnected), now);
+
+    let later = now + Duration::from_secs(1);
+    let requests = settle(&mut consumer, later);
+    assert_eq!(vec![vec![TOPIC.to_owned()]], requested_topics(&requests)?);
+    for request in requests {
+        if matches!(request.body, Body::MetadataRequest(_)) {
+            consumer.on_response(request.id, Ok(metadata(&[(TOPIC, 4)])), later);
+        }
+    }
+
+    // The update for the leader asked for only some topics, so the periodic refresh is still
+    // due `metadata.max.age.ms` after the first response.
+    let refresh = now + Duration::from_secs(300);
+    let requests = settle(&mut consumer, refresh);
+    assert!(
+        requested_topics(&requests)?
+            .iter()
+            .any(|topics| topics.contains(&invalid.topic))
+    );
+    Ok(())
+}
