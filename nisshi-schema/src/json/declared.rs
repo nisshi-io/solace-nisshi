@@ -20,7 +20,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use arrow::datatypes::{DataType, Field, FieldRef, Fields};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value;
 use tracing::debug;
@@ -58,6 +58,13 @@ pub(crate) enum ColumnKind {
     Number,
     String,
 
+    /// An RFC 3339 `date-time`, stored in microseconds since the epoch, in UTC: Iceberg's
+    /// `timestamptz`, and Delta's `timestamp`.
+    Timestamp,
+
+    /// An RFC 3339 full `date`, stored in days since the epoch.
+    Date,
+
     /// The value's JSON text, in a `Utf8` column. A JSON null is stored as a null.
     Json,
 
@@ -77,11 +84,18 @@ impl Columns {
     ///
     /// Field ids count from 1: first the columns themselves, then the nested fields of each column
     /// in turn, each field before the fields nested in it.
-    pub(crate) fn declared(key: Option<&Value>, value: Option<&Value>) -> Result<Self> {
+    ///
+    /// A `date-time` column has the given name for the UTC time zone, because each lake accepts
+    /// one name only: Delta accepts [`UTC`], and Iceberg's Parquet writer accepts [`ICEBERG_UTC`].
+    pub(crate) fn declared(
+        key: Option<&Value>,
+        value: Option<&Value>,
+        utc: &'static str,
+    ) -> Result<Self> {
         let meta = serde_json::from_slice::<Value>(include_bytes!("../meta.json"))?;
         let meta = &meta;
 
-        let mut ids = FieldIds::default();
+        let mut ids = Declaring::new(utc);
 
         let meta_id = ids.next();
         let key_id = key.map(|_| ids.next());
@@ -104,30 +118,38 @@ impl Columns {
     }
 }
 
+/// The state of one walk that declares the columns of a schema.
 #[derive(Debug)]
-struct FieldIds(i32);
-
-impl Default for FieldIds {
-    fn default() -> Self {
-        Self(1)
-    }
+struct Declaring {
+    next_id: i32,
+    utc: &'static str,
 }
 
-impl FieldIds {
+impl Declaring {
+    fn new(utc: &'static str) -> Self {
+        Self { next_id: 1, utc }
+    }
+
+    /// Returns the next field id.
     fn next(&mut self) -> i32 {
-        let id = self.0;
-        self.0 += 1;
+        let id = self.next_id;
+        self.next_id += 1;
         id
     }
 }
 
 impl Column {
-    fn new(name: &str, id: i32, shape: Shape, ids: &mut FieldIds) -> Self {
+    fn new(name: &str, id: i32, shape: Shape, ids: &mut Declaring) -> Self {
         let (kind, data_type) = match shape {
             Shape::Boolean => (ColumnKind::Boolean, DataType::Boolean),
             Shape::Integer => (ColumnKind::Integer, DataType::Int64),
             Shape::Number => (ColumnKind::Number, DataType::Float64),
             Shape::String => (ColumnKind::String, DataType::Utf8),
+            Shape::Timestamp => (
+                ColumnKind::Timestamp,
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(ids.utc))),
+            ),
+            Shape::Date => (ColumnKind::Date, DataType::Date32),
 
             // Neither lake has a type that holds only nulls, nor one that holds any JSON value.
             Shape::Any | Shape::Null | Shape::Json => (ColumnKind::Json, DataType::Utf8),
@@ -186,6 +208,13 @@ impl Column {
     }
 }
 
+/// The name of the UTC time zone that Delta accepts for a `timestamp` column.
+pub(crate) const UTC: &str = "UTC";
+
+/// The name of the UTC time zone in the Arrow schema of an Iceberg `timestamptz` column. Iceberg's
+/// Parquet writer refuses a batch whose time zone has another name.
+pub(crate) const ICEBERG_UTC: &str = "+00:00";
+
 fn with_field_id(field: Field, id: i32) -> Field {
     field.with_metadata(
         [(PARQUET_FIELD_ID_META_KEY.to_owned(), id.to_string())]
@@ -205,6 +234,12 @@ enum Shape {
     Integer,
     Number,
     String,
+
+    /// A string of `format` `date-time`.
+    Timestamp,
+
+    /// A string of `format` `date`.
+    Date,
 
     /// The schema accepts values that no one column type holds.
     Json,
@@ -228,6 +263,10 @@ impl Shape {
             (Self::Any, _) | (_, Self::Any) => Self::Any,
             (Self::Null, other) | (other, Self::Null) => other,
             (Self::Integer, Self::Number) | (Self::Number, Self::Integer) => Self::Number,
+            (
+                Self::String | Self::Timestamp | Self::Date,
+                Self::String | Self::Timestamp | Self::Date,
+            ) => Self::String,
             (Self::List(left), Self::List(right)) => Self::List(Box::new(left.union(*right))),
             (Self::Map(left), Self::Map(right)) => Self::Map(Box::new(left.union(*right))),
             (Self::Struct(left), Self::Struct(right)) => {
@@ -244,6 +283,8 @@ impl Shape {
             (left, right) if left == right => left,
             (Self::Any, other) | (other, Self::Any) => other,
             (Self::Integer, Self::Number) | (Self::Number, Self::Integer) => Self::Integer,
+            (Self::String, formatted @ (Self::Timestamp | Self::Date))
+            | (formatted @ (Self::Timestamp | Self::Date), Self::String) => formatted,
             (Self::List(left), Self::List(right)) => {
                 Self::List(Box::new(left.intersection(*right)))
             }
@@ -404,7 +445,11 @@ impl<'a> Resolver<'a> {
             "boolean" => Shape::Boolean,
             "integer" => Shape::Integer,
             "number" => Shape::Number,
-            "string" => Shape::String,
+            "string" => match keywords.get("format").and_then(Value::as_str) {
+                Some("date-time") => Shape::Timestamp,
+                Some("date") => Shape::Date,
+                _ => Shape::String,
+            },
             "object" => self.object(keywords),
             "array" => self.array(keywords),
             _ => Shape::Json,

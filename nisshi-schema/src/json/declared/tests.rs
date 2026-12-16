@@ -19,7 +19,7 @@ use super::*;
 /// Returns the column of a value with the given schema, written as a short type expression, such
 /// as `struct<a: integer, b: list<json>>`.
 fn value_kind(value_schema: Value) -> Result<String> {
-    let columns = Columns::declared(None, Some(&value_schema))?;
+    let columns = Columns::declared(None, Some(&value_schema), UTC)?;
     Ok(columns.value.as_ref().map(kind).unwrap_or_default())
 }
 
@@ -29,6 +29,8 @@ fn kind(column: &Column) -> String {
         ColumnKind::Integer => "integer".into(),
         ColumnKind::Number => "number".into(),
         ColumnKind::String => "string".into(),
+        ColumnKind::Timestamp => "timestamp".into(),
+        ColumnKind::Date => "date".into(),
         ColumnKind::Json => "json".into(),
         ColumnKind::List(element) => format!("list<{}>", kind(element)),
         ColumnKind::Struct(fields) => format!(
@@ -62,6 +64,7 @@ fn field_ids_number_the_columns_then_the_fields_of_each() -> Result<()> {
                 "tags": { "type": "array", "items": { "type": "string" } }
             }
         })),
+        UTC,
     )?;
 
     assert_eq!(field_id(&columns.meta), Some("1"));

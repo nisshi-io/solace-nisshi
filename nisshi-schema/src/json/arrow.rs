@@ -31,14 +31,14 @@ use crate::{
 
 use arrow::{
     array::{
-        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, MapBuilder,
-        MapFieldNames, StringBuilder, StructBuilder,
+        ArrayBuilder, BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, ListBuilder,
+        MapBuilder, MapFieldNames, StringBuilder, StructBuilder, TimestampMicrosecondBuilder,
     },
     datatypes::{DataType, Fields, Schema as ArrowSchema},
     record_batch::RecordBatch,
 };
 
-use chrono::{DateTime, Datelike};
+use chrono::{DateTime, Datelike, NaiveDate};
 
 use serde_json::{Value, json};
 
@@ -54,6 +54,10 @@ fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
         ColumnKind::Integer => Box::new(Int64Builder::new()),
         ColumnKind::Number => Box::new(Float64Builder::new()),
         ColumnKind::String | ColumnKind::Json => Box::new(StringBuilder::new()),
+        ColumnKind::Timestamp => Box::new(
+            TimestampMicrosecondBuilder::new().with_data_type(column.field.data_type().to_owned()),
+        ),
+        ColumnKind::Date => Box::new(Date32Builder::new()),
 
         ColumnKind::List(element) => {
             Box::new(ListBuilder::new(builder(element)).with_field(element.field.clone()))
@@ -105,6 +109,19 @@ fn append(column: &Column, value: Value, builder: &mut dyn ArrayBuilder) -> Resu
 
         (ColumnKind::String, Value::String(value)) => {
             downcast::<StringBuilder>(builder).map(|builder| builder.append_value(value))
+        }
+
+        (ColumnKind::Timestamp, Value::String(value)) => {
+            let micros = timestamp_micros(&value).ok_or_else(|| {
+                Error::UnsupportedSchemaRuntimeValue(column.field.data_type().to_owned(), "string")
+            })?;
+            downcast::<TimestampMicrosecondBuilder>(builder)
+                .map(|builder| builder.append_value(micros))
+        }
+
+        (ColumnKind::Date, Value::String(value)) => {
+            let days = days_since_epoch(&value)?;
+            downcast::<Date32Builder>(builder).map(|builder| builder.append_value(days))
         }
 
         (ColumnKind::Json, value) => downcast::<StringBuilder>(builder)
@@ -180,6 +197,26 @@ fn integer(value: &serde_json::Number) -> Result<i64> {
     }
 }
 
+/// Returns an RFC 3339 `date-time` as microseconds since the epoch, in UTC.
+///
+/// The lakes store a timestamp in microseconds, so the function drops any digits after them. A
+/// leap second, such as `23:59:60Z`, is the first microsecond of the next minute.
+fn timestamp_micros(value: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date_time| date_time.timestamp_micros())
+}
+
+/// Returns an RFC 3339 full `date` as days since the epoch.
+fn days_since_epoch(value: &str) -> Result<i32> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| Error::UnsupportedSchemaRuntimeValue(DataType::Date32, "string"))
+        .and_then(|date| {
+            i32::try_from(date.signed_duration_since(NaiveDate::default()).num_days())
+                .map_err(Into::into)
+        })
+}
+
 /// Appends a null to the builder of the column.
 fn append_null(column: &Column, builder: &mut dyn ArrayBuilder) -> Result<()> {
     match &column.kind {
@@ -189,6 +226,9 @@ fn append_null(column: &Column, builder: &mut dyn ArrayBuilder) -> Result<()> {
         ColumnKind::String | ColumnKind::Json => {
             downcast::<StringBuilder>(builder).map(StringBuilder::append_null)
         }
+        ColumnKind::Timestamp => downcast::<TimestampMicrosecondBuilder>(builder)
+            .map(TimestampMicrosecondBuilder::append_null),
+        ColumnKind::Date => downcast::<Date32Builder>(builder).map(Date32Builder::append_null),
 
         ColumnKind::List(_) => {
             downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder).map(ListBuilder::append_null)
@@ -248,20 +288,21 @@ impl AsArrow for Schema {
         topic: &str,
         partition: i32,
         batch: &Batch,
-        _lake_type: LakeHouseType,
+        lake_type: LakeHouseType,
     ) -> Result<RecordBatch> {
-        let meta_column = &self.columns.meta;
+        let columns = if lake_type.is_iceberg() {
+            &self.iceberg_columns
+        } else {
+            &self.columns
+        };
+
+        let meta_column = &columns.meta;
         let mut meta_builder = builder(meta_column);
 
         // A key or a value that the schema has no schema for has no column, so the record does
         // not need to hold JSON there.
-        let mut key = self
-            .columns
-            .key
-            .as_ref()
-            .map(|column| (column, builder(column)));
-        let mut value = self
-            .columns
+        let mut key = columns.key.as_ref().map(|column| (column, builder(column)));
+        let mut value = columns
             .value
             .as_ref()
             .map(|column| (column, builder(column)));

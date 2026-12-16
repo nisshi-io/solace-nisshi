@@ -37,8 +37,14 @@ pub struct Schema {
     key: Option<jsonschema::Validator>,
     value: Option<jsonschema::Validator>,
 
+    /// The columns of the topic's table in Delta and in Parquet files.
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
     columns: declared::Columns,
+
+    /// The columns of the topic's table in Iceberg. They differ only in the name of the UTC time
+    /// zone of a `date-time` column.
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    iceberg_columns: declared::Columns,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -94,15 +100,22 @@ fn validate(validator: Option<&jsonschema::Validator>, encoded: Option<Bytes>) -
         .inspect_err(|err| warn!(?err))
 }
 
-/// Compiles the JSON schema of a record's key or value into a validator.
+/// Compiles the JSON schema of a record's key or value into a validator, which checks `format`.
+///
+/// Since draft 2019-09, `format` is only an annotation unless a validator is asked to check it. The
+/// lake stores a `date-time` or a `date` in a typed column, which needs a valid value, so the
+/// validator checks every format.
 ///
 /// Returns [`Error::InvalidJsonSchema`] if the schema does not compile. A topic with such a schema
 /// then refuses every produce, instead of accepting records that nothing validates.
 fn validator(message_kind: MessageKind, schema: &Value) -> Result<jsonschema::Validator> {
-    jsonschema::validator_for(schema).map_err(|err| Error::InvalidJsonSchema {
-        message_kind: message_kind.as_ref().to_owned(),
-        reason: err.to_string(),
-    })
+    jsonschema::options()
+        .should_validate_formats(true)
+        .build(schema)
+        .map_err(|err| Error::InvalidJsonSchema {
+            message_kind: message_kind.as_ref().to_owned(),
+            reason: err.to_string(),
+        })
 }
 
 impl TryFrom<Bytes> for Schema {
@@ -133,7 +146,13 @@ impl TryFrom<Bytes> for Schema {
             key,
             value,
             #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-            columns: declared::Columns::declared(key_schema, value_schema)?,
+            columns: declared::Columns::declared(key_schema, value_schema, declared::UTC)?,
+            #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+            iceberg_columns: declared::Columns::declared(
+                key_schema,
+                value_schema,
+                declared::ICEBERG_UTC,
+            )?,
         })
     }
 }

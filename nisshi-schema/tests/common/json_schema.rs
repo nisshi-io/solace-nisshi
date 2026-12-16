@@ -28,7 +28,10 @@ use arrow::{
     util::pretty::pretty_format_batches,
 };
 use bytes::Bytes;
-use nisshi_sans_io::record::{Record, inflated::Batch};
+use nisshi_sans_io::{
+    ErrorCode,
+    record::{Record, inflated::Batch},
+};
 use nisshi_schema::{Error, Registry, Result};
 
 use super::ProducedVersion;
@@ -82,6 +85,10 @@ pub(crate) enum Expected {
 
     /// The store of a batch fails, because its type for the column differs from the table's.
     ColumnTypeMismatch { column: &'static str },
+
+    /// The validation of a batch fails with `INVALID_RECORD`, so a produce of it fails, and the
+    /// lake never sees it.
+    InvalidRecord,
 }
 
 impl Case {
@@ -161,11 +168,18 @@ pub(crate) async fn check(
 ) -> Result<()> {
     let versions = case.produced_versions(topic).await?;
 
+    let mut validation = Ok(());
     for version in &versions {
         for batch in &version.batches {
-            version.registry.validate(topic, batch).await?;
+            validation = validation.and(version.registry.validate(topic, batch).await);
         }
     }
+
+    if let Expected::InvalidRecord = case.expected {
+        assert_matches!(validation, Err(Error::Api(ErrorCode::InvalidRecord)));
+        return Ok(());
+    }
+    validation?;
 
     let stored = store_and_select(topic, versions).await;
 
@@ -187,15 +201,19 @@ pub(crate) async fn check(
                 Err(Error::ColumnTypeMismatch { column: mismatched, .. }) if mismatched == column
             );
         }
+
+        Expected::InvalidRecord => unreachable!("the check returns after the validation"),
     }
 
     Ok(())
 }
 
-/// Returns the data type with the metadata of each nested field removed.
+/// Returns the data type with the metadata of each nested field removed, and with `UTC` as the
+/// name of the UTC time zone.
 ///
 /// The metadata holds the field ids, which depend on how many fields the table has before the
-/// `value` column, so a case compares names and types only.
+/// `value` column, so a case compares names and types only. Iceberg names UTC `+00:00` and Delta
+/// names it `UTC`, so a case expects one name for both.
 fn without_metadata(data_type: &DataType) -> DataType {
     let field = |field: &Field| {
         Field::new(
@@ -214,6 +232,9 @@ fn without_metadata(data_type: &DataType) -> DataType {
                 .collect::<Fields>(),
         ),
         DataType::Map(entries, sorted) => DataType::Map(Arc::new(field(entries)), *sorted),
+        DataType::Timestamp(unit, Some(zone)) if zone.as_ref() == "+00:00" => {
+            DataType::Timestamp(*unit, Some(Arc::from("UTC")))
+        }
         other => other.to_owned(),
     }
 }
@@ -229,9 +250,13 @@ macro_rules! json_schema_cases {
             $store_and_select;
             array_of_strings,
             boolean,
+            date,
+            date_time_in_utc,
+            email_that_is_not_an_email,
             integer,
             integer_property_that_becomes_a_number,
             integers_then_floats_in_a_number_property,
+            invalid_date_time,
             null_then_string_in_a_nullable_property,
             number_with_fractions,
             object,
@@ -504,5 +529,70 @@ pub(crate) fn optional_property_left_out_then_present() -> Case {
                 "+-------------------------------------+",
             ],
         },
+    )
+}
+
+/// A `date-time` is a timestamp in UTC. The lake converts an offset to UTC, drops digits after the
+/// microsecond, and stores a leap second as the first microsecond of the next minute.
+pub(crate) fn date_time_in_utc() -> Case {
+    Case::new(
+        json!({ "type": "string", "format": "date-time" }),
+        vec![vec![
+            json!("2009-02-13T23:31:30Z"),
+            json!("2009-02-13T23:31:30+05:30"),
+            json!("2009-02-13T23:31:30.123456789Z"),
+            json!("2016-12-31T23:59:60Z"),
+        ]],
+        Expected::Stored {
+            data_type: "Timestamp(µs, \"UTC\")",
+            rows: &[
+                "+-----------------------------+",
+                "| value                       |",
+                "+-----------------------------+",
+                "| 2009-02-13T23:31:30Z        |",
+                "| 2009-02-13T18:01:30Z        |",
+                "| 2009-02-13T23:31:30.123456Z |",
+                "| 2017-01-01T00:00:00Z        |",
+                "+-----------------------------+",
+            ],
+        },
+    )
+}
+
+/// A `date` is a date, also before the epoch.
+pub(crate) fn date() -> Case {
+    Case::new(
+        json!({ "type": "string", "format": "date" }),
+        vec![vec![json!("2009-02-13"), json!("1969-12-31")]],
+        Expected::Stored {
+            data_type: "Date32",
+            rows: &[
+                "+------------+",
+                "| value      |",
+                "+------------+",
+                "| 2009-02-13 |",
+                "| 1969-12-31 |",
+                "+------------+",
+            ],
+        },
+    )
+}
+
+/// The validator checks `format`, so a `date-time` that is not one fails the produce, instead of
+/// the store into the lake.
+pub(crate) fn invalid_date_time() -> Case {
+    Case::new(
+        json!({ "type": "string", "format": "date-time" }),
+        vec![vec![json!("yesterday")]],
+        Expected::InvalidRecord,
+    )
+}
+
+/// The validator checks every `format`, also one that the lake stores as a string.
+pub(crate) fn email_that_is_not_an_email() -> Case {
+    Case::new(
+        json!({ "type": "string", "format": "email" }),
+        vec![vec![json!("not an email")]],
+        Expected::InvalidRecord,
     )
 }
