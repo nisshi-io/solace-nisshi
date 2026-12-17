@@ -19,6 +19,10 @@ A `.json` extension is used for JSON schema, `.avsc` for Apache Avro, and  `.pro
 For example the JSON schema for the person topic would be stored in `person.json`,
 or `person.avsc` for an Apache Avro schema, `person.proto` for protocol buffer schema.
 
+The broker reads a topic's schema when the topic first needs it, and keeps it. To have the broker
+pick up a changed schema without a restart, set `--schema-registry-cache-expiry` to how long it
+keeps a schema before it reads it again, such as `--schema-registry-cache-expiry 5m`.
+
 All schema types require a definition of the "Key" and/or "Value" of the Kafka message.
 
 ## JSON schema

@@ -489,6 +489,8 @@ impl Builder {
         }
     }
 
+    /// Sets how long the registry uses a schema it has read before it reads the schema again.
+    /// With `None`, the default, it reads each topic's schema once.
     pub fn with_cache_expiry_after(self, cache_expiry_after: Option<Duration>) -> Self {
         Self {
             cache_expiry_after,
@@ -545,11 +547,11 @@ impl Registry {
         let avro = Path::from(format!("{topic}.avsc"));
 
         if let Some(cached) = self.schemas.lock().map(|guard| guard.get(topic).cloned())? {
-            if self.cache_expiry_after.is_some_and(|cache_expiry_after| {
+            if self.cache_expiry_after.is_none_or(|cache_expiry_after| {
                 SystemTime::now()
                     .duration_since(cached.loaded_at)
                     .unwrap_or_default()
-                    > cache_expiry_after
+                    <= cache_expiry_after
             }) {
                 return Ok(Some(cached.schema));
             } else {
@@ -690,7 +692,7 @@ mod tests {
     use nisshi_sans_io::record::Record;
     use object_store::PutPayload;
     use serde_json::json;
-    use std::{fs::File, sync::Arc, thread};
+    use std::{assert_matches, fs::File, sync::Arc, thread};
     use tracing::subscriber::DefaultGuard;
     use tracing_subscriber::EnvFilter;
 
@@ -913,6 +915,71 @@ mod tests {
         assert!(!log.contains("secret"));
         assert!(log.contains("user@host"));
 
+        Ok(())
+    }
+
+    /// Puts a JSON schema for `topic` in an empty store, and returns the store and a registry
+    /// over it, so that a test can replace the schema behind the registry.
+    async fn json_schema_registry(
+        topic: &str,
+        cache_expiry_after: Option<Duration>,
+    ) -> Result<(Arc<InMemory>, Registry)> {
+        let object_store = Arc::new(InMemory::new());
+        let payload = PutPayload::from(serde_json::to_vec(&json!({"type": "object"}))?);
+        _ = object_store
+            .put(&Path::from(format!("{topic}.json")), payload)
+            .await?;
+
+        let registry = Registry::builder(Arc::clone(&object_store))
+            .with_cache_expiry_after(cache_expiry_after)
+            .build();
+        assert_matches!(registry.schema(topic).await?, Some(Schema::Json(_)));
+
+        Ok((object_store, registry))
+    }
+
+    /// Replaces the JSON schema of `topic` with an Avro schema, which the registry returns only
+    /// if it reads the store again.
+    async fn replace_with_avro(object_store: &InMemory, topic: &str) -> Result<()> {
+        object_store
+            .delete(&Path::from(format!("{topic}.json")))
+            .await?;
+        let payload = PutPayload::from(Bytes::from_static(PQR_AVRO));
+        _ = object_store
+            .put(&Path::from(format!("{topic}.avsc")), payload)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_without_an_expiry_is_read_once() -> Result<()> {
+        let (object_store, registry) = json_schema_registry("pqr", None).await?;
+        replace_with_avro(&object_store, "pqr").await?;
+
+        assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_younger_than_its_expiry_is_not_read_again() -> Result<()> {
+        let expiry = Duration::from_secs(3_600);
+        let (object_store, registry) = json_schema_registry("pqr", Some(expiry)).await?;
+        replace_with_avro(&object_store, "pqr").await?;
+
+        assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_older_than_its_expiry_is_read_again() -> Result<()> {
+        let expiry = Duration::from_secs(3_600);
+        let (object_store, registry) = json_schema_registry("pqr", Some(expiry)).await?;
+        replace_with_avro(&object_store, "pqr").await?;
+        for cached in registry.schemas.lock()?.values_mut() {
+            cached.loaded_at -= expiry + Duration::from_secs(1);
+        }
+
+        assert_matches!(registry.schema("pqr").await?, Some(Schema::Avro(_)));
         Ok(())
     }
 }

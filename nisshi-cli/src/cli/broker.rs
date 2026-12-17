@@ -118,7 +118,7 @@ pub(super) struct Arg {
     #[arg(hide_env_values = true, long, env = "SCHEMA_REGISTRY", global = true)]
     schema_registry: Option<EnvVarExp<Url>>,
 
-    /// Schema registry cache expiry duration
+    /// How long the broker uses a schema it has read from the schema registry before it reads the schema again. Without it, the broker reads each topic's schema once
     #[arg(long,value_parser = humantime::parse_duration)]
     schema_registry_cache_expiry: Option<Duration>,
 
