@@ -745,8 +745,8 @@ fn key_schema_that_does_not_compile_is_an_error() {
         serde_json::to_vec(&json!({
             "type": "object",
             "properties": {
-                // "strin" is not a JSON Schema type.
-                "key": { "type": "strin" },
+                // "text" is not a JSON Schema type.
+                "key": { "type": "text" },
                 "value": { "type": "string" }
             }
         }))
