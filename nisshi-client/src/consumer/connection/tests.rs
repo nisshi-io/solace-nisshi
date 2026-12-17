@@ -55,13 +55,15 @@ enum Behaviour {
     Hang,
     /// Answers whatever arrives first with bytes that are not TLS, and closes the connection.
     NotTls,
-    /// Answers ApiVersions with `UNSUPPORTED_VERSION`.
+    /// Answers every ApiVersions request with `UNSUPPORTED_VERSION`, in a response of version
+    /// 0 that leaves ApiVersions out of its list.
     ApiVersionsError,
     /// Answers ApiVersions after [`SLOW_API_VERSIONS`], and then answers as [`Behaviour::Answer`].
     SlowApiVersions,
-    /// Supports only version 0 of ApiVersions, as a broker older than Kafka 2.4 does, and
-    /// answers every other request as `Answer` does.
-    OldApiVersions,
+    /// Supports ApiVersions up to `max`, as a broker older than Kafka 2.4 does, and answers
+    /// every other request as `Answer` does. It answers a newer ApiVersions request with
+    /// `UNSUPPORTED_VERSION`, in a response of version 0 that names `max` if `advertised`.
+    OldApiVersions { max: i16, advertised: bool },
 }
 
 /// How long a broker with [`Behaviour::SlowApiVersions`] waits before it answers ApiVersions.
@@ -76,6 +78,22 @@ struct FakeBroker {
     api_versions: mpsc::UnboundedReceiver<(i16, Option<String>)>,
     /// The connections that the broker accepted.
     connections: Arc<AtomicUsize>,
+    /// The connections whose task panicked, such as on a response that does not encode.
+    panics: Arc<AtomicUsize>,
+}
+
+impl Drop for FakeBroker {
+    /// Fails the test if a connection of the broker panicked: the client then sees only a
+    /// closed connection, which a test of a failure can mistake for the failure it expects.
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(
+                0,
+                self.panics.load(Ordering::SeqCst),
+                "the fake broker panicked"
+            );
+        }
+    }
 }
 
 async fn fake_broker(behaviour: Behaviour) -> FakeBroker {
@@ -85,6 +103,8 @@ async fn fake_broker(behaviour: Behaviour) -> FakeBroker {
     let (api_versions, api_versions_received) = mpsc::unbounded_channel();
     let connections = Arc::new(AtomicUsize::new(0));
     let accepted = Arc::clone(&connections);
+    let panics = Arc::new(AtomicUsize::new(0));
+    let panicked = Arc::clone(&panics);
 
     _ = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -94,12 +114,18 @@ async fn fake_broker(behaviour: Behaviour) -> FakeBroker {
                 Behaviour::CloseFirst => Behaviour::Answer,
                 behaviour => behaviour,
             };
-            _ = tokio::spawn(serve(
+            let connection = tokio::spawn(serve(
                 stream,
                 behaviour,
                 versions.clone(),
                 api_versions.clone(),
             ));
+            let panicked = Arc::clone(&panicked);
+            _ = tokio::spawn(async move {
+                if connection.await.is_err_and(|error| error.is_panic()) {
+                    _ = panicked.fetch_add(1, Ordering::SeqCst);
+                }
+            });
         }
     });
 
@@ -108,6 +134,7 @@ async fn fake_broker(behaviour: Behaviour) -> FakeBroker {
         versions: received,
         api_versions: api_versions_received,
         connections,
+        panics,
     }
 }
 
@@ -159,20 +186,27 @@ async fn serve(
                 .unwrap();
 
             if matches!(behaviour, Behaviour::ApiVersionsError) {
+                response_version = 0;
                 ApiVersionsResponse::default()
                     .error_code(ErrorCode::UnsupportedVersion.into())
                     .api_keys(Some(Vec::new()))
                     .into()
-            } else if matches!(behaviour, Behaviour::OldApiVersions) && api_version > 0 {
+            } else if let Behaviour::OldApiVersions { max, advertised } = behaviour
+                && api_version > max
+            {
                 response_version = 0;
                 ApiVersionsResponse::default()
                     .error_code(ErrorCode::UnsupportedVersion.into())
-                    .api_keys(Some(vec![
-                        ApiVersion::default()
-                            .api_key(ApiVersionsRequest::KEY)
-                            .min_version(0)
-                            .max_version(0),
-                    ]))
+                    .api_keys(Some(if advertised {
+                        vec![
+                            ApiVersion::default()
+                                .api_key(ApiVersionsRequest::KEY)
+                                .min_version(0)
+                                .max_version(max),
+                        ]
+                    } else {
+                        Vec::new()
+                    }))
                     .into()
             } else {
                 if matches!(behaviour, Behaviour::SlowApiVersions) {
@@ -198,7 +232,7 @@ async fn serve(
                 | Behaviour::NotTls
                 | Behaviour::ApiVersionsError
                 | Behaviour::SlowApiVersions
-                | Behaviour::OldApiVersions => MetadataResponse::default()
+                | Behaviour::OldApiVersions { .. } => MetadataResponse::default()
                     .throttle_time_ms(Some(0))
                     .brokers(Some(Vec::new()))
                     .cluster_id(Some("cluster".into()))
@@ -400,11 +434,41 @@ async fn api_versions_goes_at_the_newest_version_with_the_client_software() {
     );
 }
 
-/// Kafka's `NetworkClient` sends ApiVersions again, at the newest version that the broker
-/// names, when the broker answers `UNSUPPORTED_VERSION` with a response of version 0.
+/// A broker that supports ApiVersions up to version 3 answers the client's newer request with
+/// `UNSUPPORTED_VERSION`, naming version 3, and the client asks again at version 3 on the same
+/// connection, as Kafka's [`NetworkClient`] does.
+///
+/// [`NetworkClient`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/NetworkClient.java#L983-L994
 #[tokio::test]
-async fn api_versions_falls_back_to_the_version_that_the_broker_supports() {
-    let mut broker = fake_broker(Behaviour::OldApiVersions).await;
+async fn api_versions_falls_back_to_the_version_that_the_broker_names() {
+    let mut broker = fake_broker(Behaviour::OldApiVersions {
+        max: 3,
+        advertised: true,
+    })
+    .await;
+
+    let outcomes = outcomes(
+        broker.port,
+        1024 * 1024,
+        vec![job(1, None, Duration::from_secs(5))],
+    )
+    .await;
+
+    assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    assert_matches!(broker.api_versions.recv().await, Some((version, _)) if version > 3);
+    assert_matches!(broker.api_versions.recv().await, Some((3, _)));
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
+/// A broker that supports only version 0 of ApiVersions, and leaves ApiVersions out of its
+/// `UNSUPPORTED_VERSION` response, gets the request again at version 0 on the same connection.
+#[tokio::test]
+async fn api_versions_falls_back_to_version_0_when_the_broker_names_none() {
+    let mut broker = fake_broker(Behaviour::OldApiVersions {
+        max: 0,
+        advertised: false,
+    })
+    .await;
 
     let outcomes = outcomes(
         broker.port,
@@ -549,11 +613,12 @@ async fn request_abandoned_during_setup_is_not_sent() {
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
 }
 
-/// A broker that answers ApiVersions with an error fails the setup, and the connection tries
-/// the next bootstrap broker.
+/// A broker that refuses ApiVersions with `UNSUPPORTED_VERSION` at every version gets the
+/// request at the client's newest version and then at version 0, on one connection. The
+/// setup then fails, and the connection tries the next bootstrap broker.
 #[tokio::test]
 async fn api_versions_error_fails_the_setup() {
-    let refusing = fake_broker(Behaviour::ApiVersionsError).await;
+    let mut refusing = fake_broker(Behaviour::ApiVersionsError).await;
     let broker = fake_broker(Behaviour::Answer).await;
     let settings = ConnectionSettings {
         bootstrap: vec![url(refusing.port), url(broker.port)],
@@ -567,6 +632,9 @@ async fn api_versions_error_fails_the_setup() {
     )
     .await;
     assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    assert_matches!(refusing.api_versions.recv().await, Some((version, _)) if version > 0);
+    assert_matches!(refusing.api_versions.recv().await, Some((0, _)));
+    assert_eq!(1, refusing.connections.load(Ordering::SeqCst));
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
 }
 
@@ -888,7 +956,7 @@ fn setup_budget_doubles_with_each_failure_up_to_the_maximum() {
 /// requests, so that the driver does not count them in flight until their timeout.
 #[tokio::test]
 async fn stopped_task_reports_its_requests() {
-    let broker = fake_broker(Behaviour::Silent).await;
+    let mut broker = fake_broker(Behaviour::Silent).await;
     let (sender, mut receiver) = mpsc::channel(8);
     let connection = NodeConnection::spawn(
         broker_key(broker.port),
@@ -904,8 +972,7 @@ async fn stopped_task_reports_its_requests() {
         .try_send(job(2, None, Duration::from_secs(30)))
         .unwrap();
     // The first request has reached the broker, which never answers it.
-    let mut versions = broker.versions;
-    assert!(versions.recv().await.is_some());
+    assert!(broker.versions.recv().await.is_some());
     connection.task.abort();
 
     let mut ids = Vec::new();

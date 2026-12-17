@@ -651,6 +651,61 @@ fn follower_sends_an_empty_sync_group_request() -> Result<(), Error> {
     Ok(())
 }
 
+/// The member prefers `sticky` to `range`. The group chooses `sticky` in generation 1, which
+/// assigns partitions 0 and 2, and then `range` in generation 2, as when a peer that supports
+/// only `range` joins for a while. The next JoinGroup's `sticky` user data still names
+/// partitions 0 and 2 of generation 1, as Kafka's `StickyAssignor` keeps its own last
+/// assignment ([`onAssignment`]), so the leader can keep the partitions where they were.
+///
+/// [`onAssignment`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/StickyAssignor.java#L196-L226
+#[test]
+fn sticky_history_survives_a_generation_that_range_assigned() -> Result<(), Error> {
+    let now = Instant::now();
+    let config = MemberConfig {
+        assignors: vec![Assignor::Sticky, Assignor::Range],
+        ..MemberConfig::new(GROUP_ID)
+    };
+    let mut member = subscribed_member(config, &[TOPIC1], now)?;
+    discover(&mut member, now)?;
+
+    let join = next_request_after_revocation(&mut member, now)?;
+    member.on_response(
+        join.id,
+        Ok(joined(1, MEMBER_ID, LEADER_ID, Assignor::STICKY)),
+        now,
+    );
+    let sync = next_request(&mut member, now)?;
+    member.on_response(sync.id, Ok(synced(&[(TOPIC1, 0), (TOPIC1, 2)])?), now);
+    assert_eq!(MemberState::Stable, member.state());
+
+    member.enforce_rebalance(None);
+    let join = next_request_after_revocation(&mut member, now)?;
+    let after_sticky = sticky_user_data(&join)?;
+    assert!(after_sticky.is_some());
+    member.on_response(
+        join.id,
+        Ok(joined(2, MEMBER_ID, LEADER_ID, Assignor::RANGE)),
+        now,
+    );
+    let sync = next_request(&mut member, now)?;
+    member.on_response(sync.id, Ok(synced(&[(TOPIC1, 1)])?), now);
+    assert_eq!(MemberState::Stable, member.state());
+
+    member.enforce_rebalance(None);
+    let join = next_request_after_revocation(&mut member, now)?;
+    assert_eq!(after_sticky, sticky_user_data(&join)?);
+    Ok(())
+}
+
+/// Returns the user data of the `sticky` protocol of the JoinGroup request `request`.
+fn sticky_user_data(request: &OutboundRequest) -> Result<Option<Bytes>, Error> {
+    subscriptions(&body::<JoinGroupRequest>(request)?)?
+        .into_iter()
+        .find(|(name, _)| name == Assignor::STICKY)
+        .map(|(_, metadata)| metadata.subscription.user_data)
+        .ok_or_else(|| Error::Message("no sticky protocol".into()))
+}
+
 /// Kafka calls `onAssignment` only on the assignor that the group chose, so another assignor
 /// sends no history of an assignment that it did not make. After `range` assigned, the
 /// `sticky` user data is the same as before any assignment.
