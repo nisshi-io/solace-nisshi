@@ -259,6 +259,126 @@ async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
     store_value(&lake, &topic, 2, serde_json::json!({ "country": "Canada" })).await
 }
 
+/// Returns the schema of a topic's table, with `meta.timestamp` of type `timestamp` and the
+/// `value` fields of `value`, in that order. The catalog assigns the field ids when it creates
+/// the table.
+fn table_schema(timestamp: PrimitiveType, value: &[(&str, Type)]) -> Result<Schema> {
+    let long = || Type::Primitive(PrimitiveType::Long);
+    Schema::builder()
+        .with_fields(vec![
+            NestedField::optional(
+                1,
+                "meta",
+                Type::Struct(StructType::new(vec![
+                    NestedField::optional(3, "day", long()).into(),
+                    NestedField::optional(4, "month", long()).into(),
+                    NestedField::optional(5, "partition", long()).into(),
+                    NestedField::optional(6, "timestamp", Type::Primitive(timestamp)).into(),
+                    NestedField::optional(7, "year", long()).into(),
+                ])),
+            )
+            .into(),
+            NestedField::optional(
+                2,
+                "value",
+                Type::Struct(StructType::new(
+                    value
+                        .iter()
+                        .zip(8..)
+                        .map(|((name, field_type), id)| {
+                            NestedField::optional(id, *name, field_type.clone()).into()
+                        })
+                        .collect(),
+                )),
+            )
+            .into(),
+        ])
+        .build()
+        .map_err(Into::into)
+}
+
+#[tokio::test]
+async fn same_fields_in_another_order_are_refused() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
+    let namespace = alphanumeric_string(5);
+    let topic = alphanumeric_string(5);
+
+    let lake = lake_with(catalog.clone(), &namespace, &topic, strings(&["a", "b"])).await?;
+
+    // A JSON schema orders properties by name, so the test creates the table with `b` before
+    // `a` itself.
+    let string = || Type::Primitive(PrimitiveType::String);
+    _ = lake
+        .load_or_create_table(
+            &topic,
+            table_schema(
+                PrimitiveType::Timestamptz,
+                &[("b", string()), ("a", string())],
+            )?,
+        )
+        .await?;
+
+    assert_matches!(
+        store_value(&lake, &topic, 0, serde_json::json!({ "a": "1", "b": "2" })).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.a" && table == "b: string" && batch == "a: string"
+    );
+    assert_eq!(
+        None,
+        current_snapshot(catalog.as_ref(), &namespace, &topic).await?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn field_after_the_last_of_the_table_is_refused() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let (stored, unchanged) = store_two_versions(
+        (strings(&["a"]), serde_json::json!({ "a": "1" })),
+        (
+            strings(&["a", "b"]),
+            serde_json::json!({ "a": "1", "b": "2" }),
+        ),
+    )
+    .await?;
+
+    assert_matches!(
+        stored,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.b" && table == "no field" && batch == "b: string"
+    );
+    assert!(unchanged);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_without_the_last_field_of_the_table_is_refused() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let (stored, unchanged) = store_two_versions(
+        (
+            strings(&["a", "b"]),
+            serde_json::json!({ "a": "1", "b": "2" }),
+        ),
+        (strings(&["a"]), serde_json::json!({ "a": "1" })),
+    )
+    .await?;
+
+    assert_matches!(
+        stored,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.b" && table == "b: string" && batch == "no field"
+    );
+    assert!(unchanged);
+
+    Ok(())
+}
+
 /// Returns the strings in the `value.city` column of the topic's table.
 async fn cities(catalog: &dyn Catalog, namespace: &str, topic: &str) -> Result<Vec<String>> {
     use arrow::array::{Array as _, AsArray as _};
@@ -372,32 +492,10 @@ async fn table_with_a_string_timestamp_refuses_a_batch() -> Result<()> {
     )
     .await?;
 
-    let long = || Type::Primitive(PrimitiveType::Long);
-    let legacy = Schema::builder()
-        .with_fields(vec![
-            NestedField::optional(
-                1,
-                "meta",
-                Type::Struct(StructType::new(vec![
-                    NestedField::optional(3, "day", long()).into(),
-                    NestedField::optional(4, "month", long()).into(),
-                    NestedField::optional(5, "partition", long()).into(),
-                    NestedField::optional(6, "timestamp", Type::Primitive(PrimitiveType::String))
-                        .into(),
-                    NestedField::optional(7, "year", long()).into(),
-                ])),
-            )
-            .into(),
-            NestedField::optional(
-                2,
-                "value",
-                Type::Struct(StructType::new(vec![
-                    NestedField::optional(8, "score", long()).into(),
-                ])),
-            )
-            .into(),
-        ])
-        .build()?;
+    let legacy = table_schema(
+        PrimitiveType::String,
+        &[("score", Type::Primitive(PrimitiveType::Long))],
+    )?;
     _ = lake.load_or_create_table(&topic, legacy).await?;
 
     assert_matches!(
