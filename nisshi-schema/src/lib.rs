@@ -849,13 +849,15 @@ impl Registry {
             .await
             .and_then(|schema| schema.ok_or(Error::TopicWithoutSchema(topic.to_owned())))?;
 
-        if sink && let Schema::Json(schema) = &schema {
-            schema.check_sink(batch, lake_type)?;
-        }
+        let converted = if let Schema::Json(schema) = &schema {
+            schema
+                .as_arrow_for_lake(topic, partition, batch, lake_type, sink)
+                .await
+        } else {
+            schema.as_arrow(topic, partition, batch, lake_type).await
+        };
 
-        schema
-            .as_arrow(topic, partition, batch, lake_type)
-            .await
+        converted
             .inspect(|_| {
                 lake::AS_ARROW_DURATION.record(
                     start

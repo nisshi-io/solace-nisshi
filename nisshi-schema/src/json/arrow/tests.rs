@@ -1274,7 +1274,7 @@ fn values_taken(schema: Value, value: Value) -> Result<usize> {
         .ok_or_else(|| Error::Message(String::from("value column")))?;
 
     let mut budget = Budget(MAX_VALUES);
-    append(column, value, builder(column).as_mut(), &mut budget)?;
+    append(column, value, builder(column).as_mut(), &mut budget, false)?;
     Ok(MAX_VALUES - budget.0)
 }
 

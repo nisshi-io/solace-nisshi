@@ -122,14 +122,18 @@ fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
 /// Appends a JSON value to the builder of the column.
 ///
 /// The function appends a null for a null value, and for a property that an object leaves out.
-/// An [`Error::UnstorableValue`] names the path of the column that refused the value.
+/// With `sink`, it refuses an object that holds a property that its struct column does not
+/// declare, with [`Unstorable::Undeclared`], because the column would leave that property out. An
+/// [`Error::UnstorableValue`] names the path of the column that refused the value.
 fn append(
     column: &Column,
     value: Value,
     builder: &mut dyn ArrayBuilder,
     budget: &mut Budget,
+    sink: bool,
 ) -> Result<()> {
-    append_to_column(column, value, builder, budget).map_err(|err| err.within(column.field.name()))
+    append_to_column(column, value, builder, budget, sink)
+        .map_err(|err| err.within(column.field.name()))
 }
 
 fn append_to_column(
@@ -137,6 +141,7 @@ fn append_to_column(
     value: Value,
     builder: &mut dyn ArrayBuilder,
     budget: &mut Budget,
+    sink: bool,
 ) -> Result<()> {
     if !value.is_null() {
         budget.take()?;
@@ -180,7 +185,7 @@ fn append_to_column(
         (ColumnKind::List(element), Value::Array(items)) => {
             let builder = downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
             for item in items {
-                append(element, item, builder.values().as_mut(), budget)?;
+                append(element, item, builder.values().as_mut(), budget, sink)?;
             }
             builder.append(true);
             Ok(())
@@ -194,8 +199,15 @@ fn append_to_column(
                     object.remove(field.field.name()).unwrap_or(Value::Null),
                     field_builder.as_mut(),
                     budget,
+                    sink,
                 )?;
             }
+
+            // Each declared property has left the object, so what remains has no column.
+            if sink && !object.is_empty() {
+                return Err(Error::unstorable(Unstorable::Undeclared));
+            }
+
             builder.append(true);
             Ok(())
         }
@@ -211,7 +223,7 @@ fn append_to_column(
             for (key, value) in object {
                 budget.take()?;
                 builder.keys().append_value(key);
-                append(value_column, value, builder.values().as_mut(), budget)?;
+                append(value_column, value, builder.values().as_mut(), budget, sink)?;
             }
             builder.append(true).map_err(Into::into)
         }
@@ -512,38 +524,6 @@ fn append_meta(
     Ok(())
 }
 
-/// Returns [`Unstorable::Undeclared`] for a property of the value that no column holds, with the
-/// path of the object that holds it.
-fn check_declared(column: &Column, value: &Value) -> Result<()> {
-    match (&column.kind, value) {
-        (ColumnKind::Struct(fields), Value::Object(object)) => {
-            if object
-                .keys()
-                .any(|key| !fields.iter().any(|field| field.field.name() == key))
-            {
-                Err(Error::unstorable(Unstorable::Undeclared))
-            } else {
-                fields.iter().try_for_each(|field| {
-                    object
-                        .get(field.field.name())
-                        .map_or(Ok(()), |value| check_declared(field, value))
-                })
-            }
-        }
-
-        (ColumnKind::List(element), Value::Array(items)) => items
-            .iter()
-            .try_for_each(|item| check_declared(element, item)),
-
-        (ColumnKind::Map { value: column, .. }, Value::Object(object)) => object
-            .values()
-            .try_for_each(|value| check_declared(column, value)),
-
-        _ => Ok(()),
-    }
-    .map_err(|err| err.within(column.field.name()))
-}
-
 impl Schema {
     /// Returns the columns of the topic's table in the lake of `lake_type`, which the first call
     /// declares for every lake.
@@ -581,60 +561,32 @@ impl Schema {
 
     /// Checks that the lake of `lake_type` can store the batch, as
     /// [`Registry::validate_for_lake`](crate::Registry::validate_for_lake) describes, by
-    /// converting it to the lake's columns.
-    ///
-    /// With `sink`, the lake holds the only copy of the records, so the function also checks the
-    /// batch as [`Schema::check_sink`] does.
+    /// converting it to the lake's columns as [`Schema::as_arrow_for_lake`] does.
     pub(crate) async fn check_lake(
         &self,
         batch: &Batch,
         lake_type: LakeHouseType,
         sink: bool,
     ) -> Result<()> {
-        _ = self.as_arrow("", 0, batch, lake_type).await?;
-
-        if sink {
-            self.check_sink(batch, lake_type)
-        } else {
-            Ok(())
-        }
+        self.as_arrow_for_lake("", 0, batch, lake_type, sink)
+            .await
+            .map(|_| ())
     }
 
-    /// Refuses a record with a key or a value that the schema has no column for, or with a
-    /// property that its struct does not declare, because a lake that holds the only copy of
-    /// the records would leave it out.
-    pub(crate) fn check_sink(&self, batch: &Batch, lake_type: LakeHouseType) -> Result<()> {
-        let columns = self.columns(lake_type)?;
-
-        for record in &batch.records {
-            for (column, encoded, side) in [
-                (&columns.key, record.key.as_ref(), MessageKind::Key),
-                (&columns.value, record.value.as_ref(), MessageKind::Value),
-            ] {
-                match (column, encoded) {
-                    (None, Some(_)) => {
-                        return Err(Error::unstorable(Unstorable::Undeclared).within(side.as_ref()));
-                    }
-                    (Some(column), Some(encoded)) => {
-                        check_declared(column, &parse(column, Some(encoded))?)?;
-                    }
-                    (_, None) => (),
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl AsArrow for Schema {
+    /// Converts the batch to the columns of the topic's table in the lake of `lake_type`.
+    ///
+    /// With `sink`, the lake holds the only copy of the records, so the function refuses, with
+    /// [`Unstorable::Undeclared`], a record with a key or a value that the schema has no column
+    /// for, or with a property that its struct column does not declare, because the table would
+    /// leave it out.
     #[instrument(skip(self, batch))]
-    async fn as_arrow(
+    pub(crate) async fn as_arrow_for_lake(
         &self,
         topic: &str,
         partition: i32,
         batch: &Batch,
         lake_type: LakeHouseType,
+        sink: bool,
     ) -> Result<RecordBatch> {
         let columns = self.columns(lake_type)?;
 
@@ -659,22 +611,25 @@ impl AsArrow for Schema {
                 &mut budget,
             )?;
 
-            if let Some((column, builder)) = &mut key {
-                append(
-                    column,
-                    parse(column, record.key.as_ref())?,
-                    builder.as_mut(),
-                    &mut budget,
-                )?;
-            }
+            for (side, column_builder, encoded) in [
+                (MessageKind::Key, &mut key, record.key.as_ref()),
+                (MessageKind::Value, &mut value, record.value.as_ref()),
+            ] {
+                match (column_builder, encoded) {
+                    (Some((column, builder)), encoded) => append(
+                        column,
+                        parse(column, encoded)?,
+                        builder.as_mut(),
+                        &mut budget,
+                        sink,
+                    )?,
 
-            if let Some((column, builder)) = &mut value {
-                append(
-                    column,
-                    parse(column, record.value.as_ref())?,
-                    builder.as_mut(),
-                    &mut budget,
-                )?;
+                    (None, Some(_)) if sink => {
+                        return Err(Error::unstorable(Unstorable::Undeclared).within(side.as_ref()));
+                    }
+
+                    (None, _) => (),
+                }
             }
         }
 
@@ -686,6 +641,19 @@ impl AsArrow for Schema {
 
         RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), arrays)
             .map_err(Into::into)
+    }
+}
+
+impl AsArrow for Schema {
+    async fn as_arrow(
+        &self,
+        topic: &str,
+        partition: i32,
+        batch: &Batch,
+        lake_type: LakeHouseType,
+    ) -> Result<RecordBatch> {
+        self.as_arrow_for_lake(topic, partition, batch, lake_type, false)
+            .await
     }
 }
 
