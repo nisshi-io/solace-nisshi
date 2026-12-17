@@ -67,6 +67,12 @@ jobs:
       # The same holds for check-crates-registered.sh, whose failure paths
       # need a crate that is missing from crates.io.
       - run: bash .github/scripts/check-crates-registered.test.sh
+      # /cut-release runs check-tier-c-release.sh before it tags, and no
+      # workflow runs it, so it is only tested here.
+      - run: bash .github/scripts/check-tier-c-release.test.sh
+      # Tier C's release jobs are the only run of the tag build's tool
+      # installs before a tag, so they must install the same tools.
+      - run: python3 -I .github/scripts/tier-c-release-tools.test.py
       # A release runs cargo-deny-advisories.sh in strict mode, and a pull request
       # runs it in warn mode on a lockfile that rarely has a finding, so both
       # modes' failure paths are tested here.
