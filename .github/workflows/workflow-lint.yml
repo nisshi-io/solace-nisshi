@@ -64,6 +64,9 @@ jobs:
       # release.yml runs check-release-tag.sh only on a `v*` tag, so a PR's
       # edit to it is only tested here, before a release depends on it.
       - run: bash .github/scripts/check-release-tag.test.sh
+      # The same holds for check-crates-registered.sh, whose failure paths
+      # need a crate that is missing from crates.io.
+      - run: bash .github/scripts/check-crates-registered.test.sh
       # A release runs cargo-deny-advisories.sh in strict mode, and a pull request
       # runs it in warn mode on a lockfile that rarely has a finding, so both
       # modes' failure paths are tested here.

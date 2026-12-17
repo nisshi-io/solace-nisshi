@@ -10,11 +10,25 @@ in the engine that it tests. Nisshi runs the suite on its own engines in
 `nisshi-broker/tests/it/storage_integration.rs`, and an engine outside Nisshi can run it the same
 way.
 
-The crate isn't published (`publish = false`), and there is no plan yet to publish it. Depend on it
-through Git or a path, and take every `nisshi-*` crate from the same revision, so that your engine
-implements the `Storage` trait that the suite uses.
+Nisshi publishes the crate on crates.io with its other crates, at the same version. The suite
+isn't API-stable: see [Stability](#stability).
 
 ## Run the suite on an engine
+
+Require the suite and every `nisshi-*` crate that you use at one exact version, with `=`. Your
+engine then implements the `Storage` trait that the suite uses, and `cargo update` can't move you
+to a release whose suite has changed. The generated tests use `#[tokio::test]`, so your crate also
+needs `tokio`:
+
+```toml
+[dependencies]
+nisshi-storage = "=X.Y.Z"
+
+[dev-dependencies]
+nisshi-storage-integration-test = "=X.Y.Z"
+tokio = { version = "1", features = ["macros", "rt"] }
+uuid = "1"
+```
 
 Call `storage_integration_tests!` once for each engine, in an integration test of your crate.
 Give the arguments in the order below. Put `#![recursion_limit]` in the root file of the test
@@ -42,7 +56,6 @@ nisshi_storage_integration_test::storage_integration_tests! {
 }
 ```
 
-The tests use `#[tokio::test]`, so your crate needs `tokio` as a dev-dependency.
 `tests/it/outside_caller.rs` is a complete example that builds its own in-memory engine.
 
 Each test is named `<engine>::<area>::<file>::<case>`, after the path of the module that calls
@@ -60,9 +73,10 @@ the macro, such as `storage::my_engine::consumer_group::list_groups::simple` for
 
 ## Stability
 
-The macro, the areas, the files and the test names may change in any commit. When you move to a
-newer Nisshi, update your call and your skip list. In particular, a file that moves, splits or is
-renamed changes which cases a `without` name leaves out.
+The suite isn't API-stable. The macro, the areas, the files and the test names may change in any
+release, including a patch release. When you move to a newer Nisshi, update your call and your skip
+list. In particular, a file that
+moves, splits or is renamed changes which cases a `without` name leaves out.
 
 ## Areas
 
@@ -76,11 +90,13 @@ renamed changes which cases a `without` name leaves out.
 
 ## Add a test
 
-Read [`.claude/rules/storage-integration-tests.md`](../.claude/rules/storage-integration-tests.md)
+This section is for Nisshi's contributors. Read
+[`.claude/rules/storage-integration-tests.md`](https://github.com/nisshi-io/solace-nisshi/blob/main/.claude/rules/storage-integration-tests.md)
 first: it says which tests belong here, and how to add a case, a file or an area. The crate's own
 tests (`cargo nextest run -p nisshi-storage-integration-test`) check that:
 
-- the crate depends on no engine (`tests/it/dependencies.rs`);
+- the crate depends on no engine, and the macro reaches the crate's dependencies only through
+  `$crate`, so that a caller needs only the dependencies above (`tests/it/dependencies.rs`);
 - every `pub async fn` at the top level of a file of an area is a case in the macro, the file
   holds no other visible free function outside a private module, and no macro in place of an item
   there, and every listed case exists (`tests/it/cases.rs`);

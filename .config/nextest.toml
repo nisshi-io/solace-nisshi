@@ -48,8 +48,19 @@ path = "junit.xml"
 # the `test-threads` limit counts tests, not the JVMs they start.
 [test-groups]
 durability = { max-threads = 1 }
+group-eviction-latency = { max-threads = 1 }
 consumer-group-members = { max-threads = 1 }
 berg = { max-threads = 4 }
+
+# The group eviction measurements (`just measure-group-eviction`) are ignored
+# unless asked for. Each runs a search of up to about 25 groups of up to 256
+# members, so it gets up to 2 hours. They run one at a time, so that one
+# measurement's members do not take CPU time from another's.
+[[profile.default.overrides]]
+filter = "package(nisshi-broker) & test(/^group_eviction_latency::members_held_at_/)"
+test-group = "group-eviction-latency"
+slow-timeout = { period = "60s", terminate-after = 120 }
+success-output = "immediate"
 
 # The settings of the smoke suite (nisshi-smoke-test). Each Kafka CLI call has
 # its own timeout, and `slow-timeout` stops a test that hangs anywhere else.

@@ -6,6 +6,25 @@ This file is generated from the commit history when a release is cut. Pull reque
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-16
+
+### Upgrade notes
+
+- **Operators: nothing to do.** The broker's options, the storage schemas and the metrics don't change, so a rollback to 0.9.0 needs nothing either.
+- **Library users: build an embedded broker with `Broker::builder()` or `Broker::builder_with_coordinator()`** ([#1487](https://github.com/nisshi-io/solace-nisshi/pull/1487)). Cargo treats 0.9.1 as compatible with 0.9.0, so `cargo update` brings this change into a crate that depends on `nisshi-broker = "0.9"`; pin `=0.9.0` to stay on the old API.
+  - `Broker::new` is removed. Set the node ID, cluster ID, incarnation ID, listener and advertised listener on the builder, give it a storage URL with `.storage(url)`, then call `.build().await`. The built broker's storage is always an `ArcDynStorage`, so a `Storage` type of your own can no longer be passed as a value: register a `StorageFactory` for it with `Builder::storage_factories` and give its URL. A coordinator of your own goes in through `Broker::builder_with_coordinator(f)`.
+  - The `Broker` methods that repeated a builder setting are removed. Use the builder method instead: `Broker::schemas` becomes `Builder::schema_registry`, `Broker::extend_routes` becomes `Builder::extend_routes`, `Broker::with_cancellation` becomes `Builder::cancellation`, and `Broker::with_shutdown_grace` becomes `Builder::shutdown_grace`.
+  - `Broker::serve`, `Broker::register` and `Broker::listen` are no longer public. Run the broker with `Broker::run`, which stops when its cancellation token is cancelled, or `Broker::main`, which also stops on a terminate or interrupt signal. Both stop the storage after the connections drain.
+  - `Broker`'s type parameters have defaults, `Broker<G = Controller<ArcDynStorage>, S = ArcDynStorage>`, so `Broker` and `Broker::builder()` need no type arguments. `Broker::builder()` exists only for those defaults: the spelling `Broker::<Controller<ArcDynStorage>, ArcDynStorage>::builder()` still compiles, but `Broker::<G, S>::builder()` with other type arguments doesn't. Use `Broker::builder_with_coordinator(f)` for another coordinator type.
+
+### Added
+
+- From this release, `nisshi-storage-integration-test` is published on crates.io with the other `nisshi-*` crates, at the same version ([#1486](https://github.com/nisshi-io/solace-nisshi/pull/1486)). The crate is the broker's storage-independent test suite. The author of a `Storage` engine can now run it on their engine from a crates.io dependency, instead of taking it and every `nisshi-*` crate through Git or a path. The suite isn't API-stable: its macro, areas, files and test names can change in any release, including a patch release. Require the suite and every `nisshi-*` crate you use at one exact version, such as `=0.9.1`. The crate's README lists the dependencies to add.
+
+### Fixed
+
+- OffsetFetch v2 to v7 with a null `topics` list now returns every committed offset of the group, as Kafka does and as v8 and later already did ([#1514](https://github.com/nisshi-io/solace-nisshi/pull/1514)). Before, the broker answered it with no topics, so a client that lists a group's offsets with one of these versions could miss the group's commits. The Kafka 3.9.1 tools and AdminClient send v9, so they weren't affected. With `require_stable`, a partition whose first commit is still pending in a transaction stays out of the answer. On memory, S3 and Google Cloud Storage, every OffsetFetch now reads up to 16 of a group's partition offsets from the store at once, where it read them one at a time, so a fetch for a large group sends more concurrent requests to the store.
+
 ## [0.9.0] - 2026-12-10
 
 ### Upgrade notes
@@ -690,6 +709,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Logs write `[hidden]` in place of SASL auth bytes, SCRAM salted passwords, delegation token HMACs, stored SCRAM keys, and config values in `AlterConfigs` and `IncrementalAlterConfigs` requests, at every log level. Frames, record batches, record keys and values, and record header values are logged with the length of their bytes, not the bytes. SQL statements are logged without their parameters, and schema validation and lake conversion log the field and the kind of value, not the value ([#889](https://github.com/nisshi-io/nisshi/pull/889)). A password in the `user:password@` part of a storage, schema registry or lake URL is removed before logging; one given as a `?password=` query parameter is not ([#747](https://github.com/nisshi-io/nisshi/pull/747)).
 - Dependency updates: rustls 0.23.46 for [RUSTSEC-2026-0346](https://rustsec.org/advisories/RUSTSEC-2026-0346.html), [RUSTSEC-2026-0347](https://rustsec.org/advisories/RUSTSEC-2026-0347.html), [RUSTSEC-2026-0348](https://rustsec.org/advisories/RUSTSEC-2026-0348.html) and [RUSTSEC-2026-0349](https://rustsec.org/advisories/RUSTSEC-2026-0349.html) ([#967](https://github.com/nisshi-io/nisshi/pull/967)), and `opentelemetry_sdk` 0.33.0 (fixed from 0.32.1) for [GHSA-w9wp-h8wv-79jx](https://github.com/advisories/GHSA-w9wp-h8wv-79jx) ([#804](https://github.com/nisshi-io/nisshi/pull/804), [#924](https://github.com/nisshi-io/nisshi/pull/924)).
 
+[0.9.1]: https://github.com/nisshi-io/solace-nisshi/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/nisshi-io/solace-nisshi/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/nisshi-io/solace-nisshi/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/nisshi-io/nisshi/compare/v0.8.0...v0.8.1
