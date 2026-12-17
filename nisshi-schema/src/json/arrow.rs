@@ -419,6 +419,10 @@ fn string_end(json: &[u8], mut position: usize) -> usize {
 /// when it fits, so only a float can differ. The function compares an integer with the float's
 /// exact decimal digits, which `{:.0}` formats. It can't compare a fraction exactly, so it only
 /// checks that the float kept a fraction, as it does for `0.1`.
+///
+/// An integer written with an exponent, such as `6.02e23`, whose magnitude is at least 2^63 passes
+/// as the nearest float, as `0.1` does: an `integer` column refuses it as out of range, so only a
+/// column that holds a float, or JSON text, stores it.
 fn is_exact(text: &[u8]) -> bool {
     let Ok(number) = serde_json::from_slice::<serde_json::Number>(text) else {
         return false;
@@ -429,7 +433,11 @@ fn is_exact(text: &[u8]) -> bool {
     };
 
     match integer_digits(text) {
-        Some(digits) => format!("{:.0}", float.abs()) == digits,
+        Some(digits) => {
+            format!("{:.0}", float.abs()) == digits
+                || (text.iter().any(|byte| matches!(byte, b'e' | b'E'))
+                    && float.abs() >= TWO_TO_THE_63)
+        }
         None => float.fract() != 0.0,
     }
 }

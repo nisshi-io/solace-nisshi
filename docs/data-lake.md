@@ -80,13 +80,14 @@ The broker reads each keyword as the schema's draft (`$schema`, default 2020-12)
 
 A produce to the topic fails, although the batch is valid for the schema, when the batch holds:
 
-- a number that the broker's 64-bit float changes, positive or negative, in any column and
-  whatever its spelling: an integer that the float rounds, such as `9007199254740993.0` or
+- a number that the broker's 64-bit float changes, positive or negative, in any column: an
+  integer that the float rounds, such as `9007199254740993.0`, `9007199254740993e0` or
   `18446744073709551617`, or a fraction that the float rounds to an integer, such as
   `4503599627370496.1` or `1.00000000000000001`. The broker reads a number as a 64-bit float,
   unless the number is an integer written without a fraction or an exponent in the range of a
   64-bit integer. It checks every number of the record, also one in a property that no column
-  stores.
+  stores. An integer written with an exponent whose magnitude is at least 2^63, such as `1e23`
+  or `6.02e23`, is not refused: the broker reads it as the nearest float, as it reads `0.1`.
 - an integer outside the range of a signed 64-bit integer, -2^63 through 2^63 - 1, in an
   `integer` column. Neither lake has an unsigned 64-bit type.
 - an integer written without a fraction or an exponent that a 64-bit float would round, in a
@@ -107,8 +108,9 @@ producer splits a batch that fails with it only to fit `batch.size`, so it sends
 already fits again unchanged until its delivery timeout. The broker's log names the column of a
 refused value, such as `value.order.amount`, and the reason.
 
-A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1`, and
-an `integer` column stores an integer written with a fraction or an exponent, such as `1e18`.
+A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1` or
+`6.02e23`, and an `integer` column stores an integer written with a fraction or an exponent,
+such as `1e18`.
 
 A table keeps the column types of the schema that created it. If a later schema gives a column
 another type, each produce to the topic fails with `UNKNOWN_SERVER_ERROR`, and the broker's log

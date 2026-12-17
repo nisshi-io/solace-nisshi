@@ -164,3 +164,35 @@ async fn number_in_a_string_is_stored_as_written() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn integer_written_with_an_exponent_beyond_an_i64_is_stored_as_the_nearest_float()
+-> Result<()> {
+    let _guard = init_tracing()?;
+
+    // No float holds 10^23 or 6.02 * 10^23 exactly. Both are beyond the range of an `integer`
+    // column, so only a column that holds a float, or JSON text, stores them.
+    let encoded = ["1e23", "6.02e23", "-1.5e300"];
+
+    let values = value_array(number_column(), &encoded).await?;
+
+    assert_eq!(
+        values.as_any().downcast_ref::<arrow::array::Float64Array>(),
+        Some(&arrow::array::Float64Array::from(vec![
+            1e23, 6.02e23, -1.5e300
+        ]))
+    );
+
+    let values = value_array(json_text_column(), &[r#"{"id": 1, "mass": 6.02e23}"#]).await?;
+
+    assert_eq!(
+        values
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .map(|strings| strings.value(0)),
+        // serde_json writes the float in its own spelling.
+        Some(r#"{"id":1,"mass":6.02e+23}"#)
+    );
+
+    Ok(())
+}
