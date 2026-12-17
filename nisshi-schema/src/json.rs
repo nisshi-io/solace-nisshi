@@ -50,6 +50,7 @@ pub struct Schema {
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum MessageKind {
     Key,
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
     Meta,
     Value,
 }
@@ -58,6 +59,7 @@ impl AsRef<str> for MessageKind {
     fn as_ref(&self) -> &str {
         match self {
             MessageKind::Key => "key",
+            #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
             MessageKind::Meta => "meta",
             MessageKind::Value => "value",
         }

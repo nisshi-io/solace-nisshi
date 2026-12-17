@@ -79,6 +79,7 @@ pub mod proto;
 #[cfg(feature = "delta")]
 pub(crate) mod sql;
 
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 pub(crate) const ARROW_LIST_FIELD_NAME: &str = "element";
 
 /// Error
