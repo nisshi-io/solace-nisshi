@@ -245,7 +245,7 @@ async fn sink_refuses_a_property_that_no_column_holds() -> Result<()> {
 }
 
 #[tokio::test]
-async fn sink_stores_a_record_that_its_columns_hold_whole() -> Result<()> {
+async fn sink_accepts_a_record_that_its_columns_hold_whole() -> Result<()> {
     let _guard = init_tracing()?;
 
     validate_for_lake(
@@ -261,7 +261,7 @@ async fn sink_stores_a_record_that_its_columns_hold_whole() -> Result<()> {
 }
 
 #[tokio::test]
-async fn topic_that_keeps_its_log_stores_the_declared_properties_only() -> Result<()> {
+async fn topic_that_keeps_its_log_accepts_an_undeclared_property() -> Result<()> {
     let _guard = init_tracing()?;
 
     validate_for_lake(
