@@ -23,7 +23,7 @@ use std::{
 };
 
 use crate::{
-    ARROW_LIST_FIELD_NAME, AsArrow as _, Error, Registry, Result,
+    ARROW_LIST_FIELD_NAME, Error, Registry, Result,
     lake::{LakeHouse, LakeHouseType},
 };
 use async_trait::async_trait;
@@ -58,7 +58,7 @@ use tracing::{debug, error, warn};
 use url::Url;
 use uuid::Uuid;
 
-use super::{House, nested_column};
+use super::{House, is_sink, nested_column};
 
 fn env_mapping(k: &str) -> Option<&str> {
     match k {
@@ -431,11 +431,15 @@ impl LakeHouse for Iceberg {
         inflated: &Batch,
         config: DescribeConfigsResult,
     ) -> Result<()> {
-        let _ = config;
-
         let record_batch = self
             .schema_registry
-            .as_arrow(topic, partition, inflated, LakeHouseType::Iceberg)
+            .as_arrow_for_lake(
+                topic,
+                partition,
+                inflated,
+                LakeHouseType::Iceberg,
+                is_sink(&config),
+            )
             .await?;
 
         debug!(num_rows = record_batch.num_rows());

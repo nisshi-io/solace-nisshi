@@ -28,11 +28,11 @@ use tracing::debug;
 use url::Url;
 
 use crate::{
-    AsArrow as _, Error, Registry, Result,
+    Error, Registry, Result,
     lake::{LakeHouse, LakeHouseType},
 };
 
-use super::House;
+use super::{House, is_sink};
 
 #[derive(Clone, Debug, Default)]
 pub struct Builder<L = PhantomData<Url>, R = PhantomData<Registry>> {
@@ -76,11 +76,17 @@ impl LakeHouse for Parquet {
         partition: i32,
         offset: i64,
         inflated: &Batch,
-        _config: DescribeConfigsResult,
+        config: DescribeConfigsResult,
     ) -> Result<()> {
         let record_batch = self
             .schema_registry
-            .as_arrow(topic, partition, inflated, LakeHouseType::Parquet)
+            .as_arrow_for_lake(
+                topic,
+                partition,
+                inflated,
+                LakeHouseType::Parquet,
+                is_sink(&config),
+            )
             .await?;
 
         let payload = {
@@ -165,5 +171,115 @@ impl TryFrom<Builder<Url, Registry>> for Parquet {
                 &value.location,
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use futures::TryStreamExt as _;
+    use nisshi_sans_io::{
+        describe_configs_response::DescribeConfigsResourceResult, record::Record,
+        topic_config::LAKE_SINK,
+    };
+    use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
+    use serde_json::json;
+
+    use super::*;
+    use crate::Unstorable;
+
+    const TOPIC: &str = "abc";
+
+    /// Returns a store that holds the topic's JSON schema, whose value declares `properties`.
+    async fn schema_store(properties: &[&str]) -> Result<Arc<InMemory>> {
+        let store = Arc::new(InMemory::new());
+        put_schema(&store, properties).await?;
+        Ok(store)
+    }
+
+    /// Replaces the topic's JSON schema in `store` with one whose value declares `properties`.
+    async fn put_schema(store: &InMemory, properties: &[&str]) -> Result<()> {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "object",
+                    "properties": properties
+                        .iter()
+                        .map(|name| (name.to_string(), json!({ "type": "string" })))
+                        .collect::<serde_json::Map<_, _>>()
+                }
+            }
+        });
+
+        store
+            .put(
+                &Path::from(format!("{TOPIC}.json")),
+                PutPayload::from(Bytes::from(serde_json::to_vec(&schema)?)),
+            )
+            .await
+            .and(Ok(()))
+            .map_err(Into::into)
+    }
+
+    /// Returns a topic configuration with `nisshi.lake.sink` set to `sink`.
+    fn lake_sink(sink: bool) -> DescribeConfigsResult {
+        DescribeConfigsResult::default().configs(Some(vec![
+            DescribeConfigsResourceResult::default()
+                .name(LAKE_SINK.into())
+                .value(Some(sink.to_string())),
+        ]))
+    }
+
+    /// Returns a batch of one record whose value is `value`.
+    fn batch(value: serde_json::Value) -> Result<Batch> {
+        Batch::builder()
+            .base_timestamp(1_234_567_890 * 1_000)
+            .record(Record::builder().value(Some(Bytes::from(serde_json::to_vec(&value)?))))
+            .build()
+            .map_err(Into::into)
+    }
+
+    /// Returns whether the lake's store holds a Parquet file.
+    async fn holds_a_file(lake: &InMemory) -> Result<bool> {
+        lake.list(None)
+            .try_next()
+            .await
+            .map(|file| file.is_some())
+            .map_err(Into::into)
+    }
+
+    #[tokio::test]
+    async fn sink_write_refuses_a_property_that_the_schema_no_longer_declares() -> Result<()> {
+        let schemas = schema_store(&["id", "note"]).await?;
+        let record = batch(json!({ "id": "1", "note": "keep" }))?;
+
+        Registry::new(schemas.clone())
+            .with_lake(LakeHouseType::Parquet)
+            .validate_for_lake(TOPIC, &record, true)
+            .await?;
+
+        // The schema loses `note` after the batch passed validation, while the batch waits to be
+        // written. The lake reads the new schema through a registry of its own.
+        put_schema(&schemas, &["id"]).await?;
+        let files = Arc::new(InMemory::new());
+        let lake = Parquet {
+            object_store: files.clone(),
+            schema_registry: Registry::new(schemas),
+        };
+
+        assert_matches!(
+            lake.store(TOPIC, 0, 0, &record, lake_sink(true)).await,
+            Err(Error::UnstorableValue { column, reason: Unstorable::Undeclared })
+                if column == "value"
+        );
+        assert!(!holds_a_file(&files).await?);
+
+        // A topic that keeps its log stores the declared properties only.
+        lake.store(TOPIC, 0, 0, &record, lake_sink(false)).await?;
+        assert!(holds_a_file(&files).await?);
+
+        Ok(())
     }
 }

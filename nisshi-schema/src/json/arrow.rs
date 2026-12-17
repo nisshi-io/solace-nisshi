@@ -583,9 +583,8 @@ impl Schema {
     /// [`Registry::validate_for_lake`](crate::Registry::validate_for_lake) describes, by
     /// converting it to the lake's columns.
     ///
-    /// With `sink`, the lake holds the only copy of the records, so the function also refuses a
-    /// record with a key or a value that the schema has no column for, or with a property that
-    /// its struct does not declare.
+    /// With `sink`, the lake holds the only copy of the records, so the function also checks the
+    /// batch as [`Schema::check_sink`] does.
     pub(crate) async fn check_lake(
         &self,
         batch: &Batch,
@@ -594,10 +593,17 @@ impl Schema {
     ) -> Result<()> {
         _ = self.as_arrow("", 0, batch, lake_type).await?;
 
-        if !sink {
-            return Ok(());
+        if sink {
+            self.check_sink(batch, lake_type)
+        } else {
+            Ok(())
         }
+    }
 
+    /// Refuses a record with a key or a value that the schema has no column for, or with a
+    /// property that its struct does not declare, because a lake that holds the only copy of
+    /// the records would leave it out.
+    pub(crate) fn check_sink(&self, batch: &Batch, lake_type: LakeHouseType) -> Result<()> {
         let columns = self.columns(lake_type)?;
 
         for record in &batch.records {

@@ -824,14 +824,23 @@ impl Registry {
 }
 
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-impl AsArrow for Registry {
+impl Registry {
+    /// Returns the batch in the columns of the lake of `lake_type`, converted through the topic's
+    /// schema.
+    ///
+    /// With `sink`, the lake holds the only copy of the records. So a JSON Schema topic's
+    /// conversion refuses a record with a key, a value or a property that the schema has no
+    /// column for, as [`Registry::validate_for_lake`] does, instead of leaving it out. The lake
+    /// writes a batch some time after its validation, and the topic's schema can change in
+    /// between.
     #[instrument(skip(self, batch))]
-    async fn as_arrow(
+    async fn as_arrow_for_lake(
         &self,
         topic: &str,
         partition: i32,
         batch: &Batch,
         lake_type: lake::LakeHouseType,
+        sink: bool,
     ) -> Result<RecordBatch> {
         let start = SystemTime::now();
 
@@ -839,6 +848,10 @@ impl AsArrow for Registry {
             .schema(topic)
             .await
             .and_then(|schema| schema.ok_or(Error::TopicWithoutSchema(topic.to_owned())))?;
+
+        if sink && let Schema::Json(schema) = &schema {
+            schema.check_sink(batch, lake_type)?;
+        }
 
         schema
             .as_arrow(topic, partition, batch, lake_type)

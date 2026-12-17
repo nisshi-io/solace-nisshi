@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    ARROW_LIST_FIELD_NAME, AsArrow as _, Error, METER, Registry, Result,
+    ARROW_LIST_FIELD_NAME, Error, METER, Registry, Result,
     lake::LakeHouseType,
     sql::{GeneratedExpr, parse_generated_expr, validate_generated_column_name},
 };
@@ -59,7 +59,7 @@ use parquet::file::properties::WriterProperties;
 use tracing::{debug, instrument, warn};
 use url::Url;
 
-use super::{House, LakeHouse, nested_column};
+use super::{House, LakeHouse, is_sink, nested_column};
 
 #[derive(Clone, Debug, Default)]
 pub struct Builder<L = PhantomData<Url>, R = PhantomData<Registry>> {
@@ -705,12 +705,13 @@ impl LakeHouse for Delta {
         inflated: &Batch,
         config: DescribeConfigsResult,
     ) -> Result<()> {
+        let sink = is_sink(&config);
         let config = Config::from(config);
         debug!(?config);
 
         let record_batch = self
             .schema_registry
-            .as_arrow(topic, partition, inflated, LakeHouseType::Delta)
+            .as_arrow_for_lake(topic, partition, inflated, LakeHouseType::Delta, sink)
             .await?;
 
         let record_batch = if config.is_normalized() {
