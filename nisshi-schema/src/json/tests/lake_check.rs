@@ -100,6 +100,35 @@ async fn broker_without_a_lake_only_validates() -> Result<()> {
     .await
 }
 
+/// Returns the result of validating a batch of one record for a topic that has no schema, on a
+/// broker with `lake`.
+async fn validate_without_a_schema(lake: LakeHouseType, sink: bool) -> Result<()> {
+    Registry::new(InMemory::new())
+        .with_lake(lake)
+        .validate_for_lake(TOPIC, &batch(&[(None, Some(r#"{"id":1}"#))])?, sink)
+        .await
+}
+
+#[tokio::test]
+async fn sink_without_a_schema_is_an_invalid_record() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    assert_matches!(
+        validate_without_a_schema(LakeHouseType::Parquet, true).await,
+        Err(Error::Api(ErrorCode::InvalidRecord))
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn topic_without_a_schema_that_keeps_its_log_or_has_no_lake_is_not_checked() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    validate_without_a_schema(LakeHouseType::Parquet, false).await?;
+    validate_without_a_schema(LakeHouseType::None, true).await
+}
+
 #[tokio::test]
 async fn record_that_breaks_the_schema_is_an_invalid_record() -> Result<()> {
     let _guard = init_tracing()?;

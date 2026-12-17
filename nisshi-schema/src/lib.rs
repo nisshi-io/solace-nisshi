@@ -752,12 +752,21 @@ impl Registry {
     ///   `batch.size`, so a batch within it would come back whole until the producer's delivery
     ///   timeout, and Kafka's producers do not retry `INVALID_RECORD`.
     ///
-    /// A broker without a lake, and a topic of another schema type, only validate.
+    /// A sink topic without a schema, on a broker with a lake, is `INVALID_RECORD` too. A broker
+    /// without a lake, and a topic of another schema type, only validate.
     #[instrument(skip(self, batch))]
     pub async fn validate_for_lake(&self, topic: &str, batch: &Batch, sink: bool) -> Result<()> {
         let Some(schema) = self.schema(topic).await? else {
             debug!(no_schema_for_topic = %topic);
-            return Ok(());
+
+            // The lake converts a sink topic's batch through its schema, so the registry
+            // refuses the batch here instead of after storage has reserved its offsets.
+            return if sink && self.lake != lake::LakeHouseType::None {
+                warn!(%topic, "a lake sink topic has no schema");
+                Err(Error::Api(ErrorCode::InvalidRecord))
+            } else {
+                Ok(())
+            };
         };
 
         Self::validate_with(topic, &schema, batch)?;
