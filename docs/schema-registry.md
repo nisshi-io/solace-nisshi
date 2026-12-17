@@ -72,7 +72,10 @@ A record that breaks the schema fails its produce with `INVALID_RECORD`, and the
 send it again once it is fixed. A key or value schema that does not compile, such as one with a
 `type` that JSON Schema does not define, fails every produce to a topic that validates with
 `UNKNOWN_SERVER_ERROR`, whether or not the broker writes a lake, and the broker logs the reason.
-Correct the schema file in the registry to accept records again.
+A schema that compiles, but whose columns take the broker past the
+[limits on declaring columns](data-lake.md#limits-on-declaring-columns), fails every produce in
+the same way only on a broker that writes a lake. Correct the schema file in the registry to
+accept records again.
 
 A schema that covers the message key, but allows any message value could look like:
 

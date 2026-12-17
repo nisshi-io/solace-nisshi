@@ -116,6 +116,34 @@ impl Shapes {
     }
 }
 
+/// The columns of a JSON schema topic's table in each lake.
+#[derive(Debug)]
+pub(crate) struct LakeColumns {
+    /// The columns in Delta and in Parquet files.
+    pub(crate) columns: Columns,
+
+    /// The columns in Iceberg. They differ only in the name of the UTC time zone of a
+    /// `date-time` column.
+    #[cfg(feature = "iceberg")]
+    pub(crate) iceberg_columns: Columns,
+}
+
+impl LakeColumns {
+    /// Returns the columns of a topic whose key and value have the given schemas.
+    ///
+    /// Returns [`Error::InvalidJsonSchema`] for a schema whose columns would take the resolver
+    /// past [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`].
+    pub(crate) fn declared(key: Option<&Value>, value: Option<&Value>) -> Result<Self> {
+        let shapes = Shapes::of(key, value)?;
+
+        Ok(Self {
+            columns: Columns::declared(&shapes, UTC),
+            #[cfg(feature = "iceberg")]
+            iceberg_columns: Columns::declared(&shapes, ICEBERG_UTC),
+        })
+    }
+}
+
 impl Columns {
     /// Returns the columns of the shapes of a record's key and value, after the column of the
     /// record's metadata.

@@ -1266,7 +1266,7 @@ fn values_taken(schema: Value, value: Value) -> Result<usize> {
             .map(Bytes::from)
             .and_then(Schema::try_from)?;
     let column = schema
-        .columns
+        .columns(LakeHouseType::Delta)?
         .value
         .as_ref()
         .ok_or_else(|| Error::Message(String::from("value column")))?;

@@ -24,7 +24,7 @@ use crate::{
     AsArrow, Error, Result, Unstorable,
     json::{
         MessageKind, Schema,
-        declared::{Column, ColumnKind, Columns, MAP_ENTRIES},
+        declared::{Column, ColumnKind, Columns, LakeColumns, MAP_ENTRIES},
     },
     lake::LakeHouseType,
 };
@@ -426,15 +426,38 @@ fn check_declared(column: &Column, value: &Value) -> Result<()> {
 }
 
 impl Schema {
-    /// Returns the columns of the topic's table in the lake of `lake_type`.
-    fn columns(&self, lake_type: LakeHouseType) -> &Columns {
+    /// Returns the columns of the topic's table in the lake of `lake_type`, which the first call
+    /// declares for every lake.
+    ///
+    /// Returns [`Error::InvalidJsonSchema`] for a schema whose columns would take the resolver
+    /// past its limits, on this call and on every later one.
+    fn columns(&self, lake_type: LakeHouseType) -> Result<&Columns> {
+        let lake_columns = match self.lake_columns.get_or_init(|| {
+            LakeColumns::declared(self.key_schema.as_ref(), self.value_schema.as_ref())
+        }) {
+            Ok(lake_columns) => lake_columns,
+
+            // The cell keeps the first error, which `Error` can't clone, so each call builds its
+            // own copy.
+            Err(Error::InvalidJsonSchema {
+                message_kind,
+                reason,
+            }) => {
+                return Err(Error::InvalidJsonSchema {
+                    message_kind: message_kind.to_owned(),
+                    reason: reason.to_owned(),
+                });
+            }
+            Err(other) => return Err(Error::Message(other.to_string())),
+        };
+
         #[cfg(feature = "iceberg")]
         if lake_type.is_iceberg() {
-            return &self.iceberg_columns;
+            return Ok(&lake_columns.iceberg_columns);
         }
 
         let _ = lake_type;
-        &self.columns
+        Ok(&lake_columns.columns)
     }
 
     /// Checks that the lake of `lake_type` can store the batch, as
@@ -456,7 +479,7 @@ impl Schema {
             return Ok(());
         }
 
-        let columns = self.columns(lake_type);
+        let columns = self.columns(lake_type)?;
 
         for record in &batch.records {
             for (column, encoded, side) in [
@@ -488,7 +511,7 @@ impl AsArrow for Schema {
         batch: &Batch,
         lake_type: LakeHouseType,
     ) -> Result<RecordBatch> {
-        let columns = self.columns(lake_type);
+        let columns = self.columns(lake_type)?;
 
         let meta_column = &columns.meta;
         let mut meta_builder = builder(meta_column);

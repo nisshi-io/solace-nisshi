@@ -297,3 +297,58 @@ async fn sink_refuses_an_undeclared_property_in_a_map_value() -> Result<()> {
     assert_matches!(refusal, (column, Unstorable::Undeclared) if column == "value.value");
     Ok(())
 }
+
+/// Returns a topic schema whose value's columns take the resolver past its work limit: each
+/// definition uses the next twice, so the value declares 2^30 fields.
+fn schema_past_the_work_limit() -> Value {
+    let definitions = (0..30)
+        .map(|level| {
+            let next = json!({ "$ref": format!("#/$defs/d{}", level + 1) });
+            (
+                format!("d{level}"),
+                json!({ "type": "object", "properties": { "a": next, "b": next } }),
+            )
+        })
+        .chain([(String::from("d30"), json!({ "type": "integer" }))])
+        .collect::<Map<_, _>>();
+
+    json!({
+        "type": "object",
+        "properties": {
+            "value": { "$defs": definitions, "$ref": "#/$defs/d0" }
+        }
+    })
+}
+
+#[tokio::test]
+async fn broker_without_a_lake_validates_a_schema_past_the_resolver_limits() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    validate_for_lake(
+        &schema_past_the_work_limit(),
+        LakeHouseType::None,
+        &[(None, Some(r#"{"a": {}}"#))],
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn broker_with_a_lake_refuses_a_schema_past_the_resolver_limits() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let result = validate_for_lake(
+        &schema_past_the_work_limit(),
+        LakeHouseType::Delta,
+        &[(None, Some(r#"{"a": {}}"#))],
+        false,
+    )
+    .await;
+
+    assert_matches!(
+        result,
+        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+    );
+
+    Ok(())
+}

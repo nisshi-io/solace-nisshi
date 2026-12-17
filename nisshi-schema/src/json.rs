@@ -37,14 +37,19 @@ pub struct Schema {
     key: Option<jsonschema::Validator>,
     value: Option<jsonschema::Validator>,
 
-    /// The columns of the topic's table in Delta and in Parquet files.
+    /// The JSON schema of the record's key, which the lake's columns are declared from.
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    columns: declared::Columns,
+    key_schema: Option<Value>,
 
-    /// The columns of the topic's table in Iceberg. They differ only in the name of the UTC time
-    /// zone of a `date-time` column.
-    #[cfg(feature = "iceberg")]
-    iceberg_columns: declared::Columns,
+    /// The JSON schema of the record's value, which the lake's columns are declared from.
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    value_schema: Option<Value>,
+
+    /// The columns of the topic's table in each lake, declared the first time that a lake needs
+    /// them. A schema whose columns take the resolver past its limits then fails only on a broker
+    /// that writes a lake, instead of refusing every produce to the topic.
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    lake_columns: std::sync::OnceLock<Result<declared::LakeColumns>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -144,16 +149,15 @@ impl TryFrom<Bytes> for Schema {
             .map(|value| validator(MessageKind::Value, value))
             .transpose()?;
 
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        let shapes = declared::Shapes::of(key_schema, value_schema)?;
-
         Ok(Self {
             key,
             value,
             #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-            columns: declared::Columns::declared(&shapes, declared::UTC),
-            #[cfg(feature = "iceberg")]
-            iceberg_columns: declared::Columns::declared(&shapes, declared::ICEBERG_UTC),
+            key_schema: key_schema.cloned(),
+            #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+            value_schema: value_schema.cloned(),
+            #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+            lake_columns: std::sync::OnceLock::new(),
         })
     }
 }

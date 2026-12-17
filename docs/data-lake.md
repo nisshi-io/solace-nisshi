@@ -113,6 +113,14 @@ Apache Parquet has no table, and the broker checks nothing against earlier files
 file with the column types of its own schema. Files of different types can then share a topic's
 directory, and a reader that merges their schemas may fail.
 
+### Limits on declaring columns
+
+The broker declares a topic's columns from its schema the first time that a produce to the topic
+needs them, and it stops at two limits: 100,000 units of work, and a nesting depth of 128. On a
+broker that writes a lake, a schema past either limit fails every produce to the topic with
+`UNKNOWN_SERVER_ERROR`, before the broker reserves the batch's offsets, and the broker logs the
+reason. A broker without a lake does not declare columns, so it only validates the records.
+
 ### Upgrading from a broker that took types from the values
 
 An earlier version of the broker took a JSON Schema topic's column types from each batch's values,
