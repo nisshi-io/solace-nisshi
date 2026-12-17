@@ -227,17 +227,18 @@ pub enum Error {
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unstorable {
-    /// An `integer` column holds an `i64`, and the integer is outside its range.
+    /// An `integer` column holds an `i64`, and the integer is outside its range, -2^63 through
+    /// 2^63 - 1.
     IntegerOutOfRange,
-
-    /// An `integer` column refuses an integer written with a fraction or an exponent, such as
-    /// `9007199254740993.0`, when it is larger than 2^53. The JSON parser has already rounded it
-    /// to a float, which can't show whether the rounding changed it.
-    InexactInteger,
 
     /// A `number` column holds a float, and the float would round the integer, as it rounds
     /// 2^53 + 1 to 2^53.
     RoundedInteger,
+
+    /// The record writes a number that the JSON parser's 64-bit float changes, positive or
+    /// negative: an integer that the float rounds, whatever its spelling, or a fraction that the
+    /// float rounds to an integer. The error's column is the side that holds the number.
+    InexactNumber,
 
     /// The value is a `date-time` or a `date` outside the range that its column holds, or a
     /// string that is not one.

@@ -223,9 +223,8 @@ fn append_to_column(
     }
 }
 
-/// 2^53. A float holds every integer below this magnitude exactly. From 2^53 up, a float can be
-/// the rounding of a larger integer, as 2^53 is the rounding of 2^53 + 1.
-const EXACT_IN_A_FLOAT: f64 = 9_007_199_254_740_992.0;
+/// 2^63, the first integer above the range of `i64`. A float holds it, and -2^63, exactly.
+const TWO_TO_THE_63: f64 = 9_223_372_036_854_775_808.0;
 
 /// Returns a JSON number of an `integer` column as an `i64`.
 ///
@@ -233,9 +232,9 @@ const EXACT_IN_A_FLOAT: f64 = 9_007_199_254_740_992.0;
 /// in an unsigned column, because a float loses precision, and Delta and Iceberg have no unsigned
 /// 64-bit type.
 ///
-/// JSON Schema counts a number with a zero fraction, such as `1.0`, as an integer. serde_json
-/// parses a number written with a fraction or an exponent as a float, so the function stores it
-/// only below 2^53, where the float still holds the integer that the record wrote.
+/// JSON Schema counts a number with a zero fraction, such as `1.0` or `1e18`, as an integer, and
+/// serde_json parses it as a float. [`parse`] has already refused a float that differs from the
+/// number that the record wrote, so the function stores the float's integer.
 fn integer(value: &serde_json::Number) -> Result<i64> {
     if let Some(value) = value.as_i64() {
         Ok(value)
@@ -243,11 +242,13 @@ fn integer(value: &serde_json::Number) -> Result<i64> {
         Err(Error::unstorable(Unstorable::IntegerOutOfRange))
     } else {
         match value.as_f64() {
-            Some(float) if float.fract() == 0.0 && float.abs() < EXACT_IN_A_FLOAT => {
+            Some(float)
+                if float.fract() == 0.0 && (-TWO_TO_THE_63..TWO_TO_THE_63).contains(&float) =>
+            {
                 Ok(float as i64)
             }
             Some(float) if float.fract() == 0.0 => {
-                Err(Error::unstorable(Unstorable::InexactInteger))
+                Err(Error::unstorable(Unstorable::IntegerOutOfRange))
             }
             _ => Err(Error::unstorable(Unstorable::Kind {
                 column: DataType::Int64,
@@ -262,8 +263,8 @@ fn integer(value: &serde_json::Number) -> Result<i64> {
 /// A float holds every integer up to 2^53 exactly, but rounds some larger ones, such as
 /// 2^53 + 1 to 2^53. The function rejects an integer written without a fraction or an exponent,
 /// in the range of `i64` or `u64`, that the float would round. serde_json parses any other number
-/// as the nearest float, as it parses `0.1`, so the function stores that float: a number written
-/// with a fraction or an exponent, and an integer outside both ranges.
+/// as the nearest float, as it parses `0.1`, and [`parse`] has already refused a float that
+/// differs from an integer that the record wrote, so the function stores that float.
 fn number(value: &serde_json::Number) -> Result<f64> {
     let integer = value
         .as_i64()
@@ -338,11 +339,129 @@ fn downcast<T: ArrayBuilder>(builder: &mut dyn ArrayBuilder) -> Result<&mut T> {
         .ok_or(Error::Downcast)
 }
 
-/// Parses an encoded key or value as JSON. A record without one has a null.
-fn parse(encoded: Option<&bytes::Bytes>) -> Result<Value> {
+/// Parses the encoded key or value of the column as JSON. A record without one has a null.
+///
+/// Returns [`Unstorable::InexactNumber`] for a document with a number that the parser's 64-bit
+/// float changes, so that no column stores a number that the record does not hold. The function
+/// checks every number of the document, also one in a property that no column stores, because
+/// serde_json keeps no number's text to tell which column holds the number.
+fn parse(column: &Column, encoded: Option<&bytes::Bytes>) -> Result<Value> {
     encoded.map_or(Ok(Value::Null), |encoded| {
-        serde_json::from_slice(&encoded[..]).map_err(Into::into)
+        let value = serde_json::from_slice(&encoded[..])?;
+
+        if numbers(encoded).all(is_exact) {
+            Ok(value)
+        } else {
+            Err(Error::unstorable(Unstorable::InexactNumber).within(column.field.name()))
+        }
     })
+}
+
+/// Returns the text of each number in a JSON document that has parsed, leaving out the text of
+/// its strings.
+fn numbers(json: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut position = 0;
+
+    std::iter::from_fn(move || {
+        while let Some(&byte) = json.get(position) {
+            match byte {
+                b'"' => position = string_end(json, position + 1),
+
+                b'-' | b'0'..=b'9' => {
+                    let start = position;
+                    while json.get(position).is_some_and(|byte| {
+                        matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    }) {
+                        position += 1;
+                    }
+                    return Some(&json[start..position]);
+                }
+
+                _ => position += 1,
+            }
+        }
+
+        None
+    })
+}
+
+/// Returns the position after the quote that closes the string whose text starts at `position`.
+fn string_end(json: &[u8], mut position: usize) -> usize {
+    while let Some(&byte) = json.get(position) {
+        position += 1;
+        match byte {
+            // An escape takes the next byte, which can be a quote.
+            b'\\' => position += 1,
+            b'"' => break,
+            _ => (),
+        }
+    }
+
+    position
+}
+
+/// Returns whether serde_json parses the JSON number `text` to the number that it writes, or to a
+/// float that is an integer only when `text` writes an integer.
+///
+/// serde_json holds an integer written without a fraction or an exponent in an `i64` or a `u64`
+/// when it fits, so only a float can differ. The function compares an integer with the float's
+/// exact decimal digits, which `{:.0}` formats. It can't compare a fraction exactly, so it only
+/// checks that the float kept a fraction, as it does for `0.1`.
+fn is_exact(text: &[u8]) -> bool {
+    let Ok(number) = serde_json::from_slice::<serde_json::Number>(text) else {
+        return false;
+    };
+
+    let Some(float) = number.as_f64().filter(|_| number.is_f64()) else {
+        return true;
+    };
+
+    match integer_digits(text) {
+        Some(digits) => format!("{:.0}", float.abs()) == digits,
+        None => float.fract() != 0.0,
+    }
+}
+
+/// Returns the decimal digits of the magnitude of the JSON number `text` when it writes an
+/// integer, whatever its spelling, as `100e-2` writes 1, or `None` when it writes a fraction.
+///
+/// `text` must be a number that a float holds without overflow, so that the digits number at most
+/// 309: the function writes each zero that the exponent adds.
+fn integer_digits(text: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(text).ok()?;
+    let text = text.strip_prefix('-').unwrap_or(text);
+
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+
+    // An exponent beyond the range of an `i64` saturates, which keeps the result: serde_json
+    // parses a large positive one only with a mantissa of zero, and a large negative one makes any
+    // other mantissa a fraction.
+    let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    });
+
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(String::from("0"));
+    }
+
+    let trailing_zeros = significant.len() - significant.trim_end_matches('0').len();
+    let shift = exponent.saturating_sub(i64::try_from(fraction.len()).ok()?);
+
+    if shift.saturating_add(i64::try_from(trailing_zeros).ok()?) < 0 {
+        None
+    } else if let Ok(zeros) = usize::try_from(shift) {
+        Some(format!("{significant}{}", "0".repeat(zeros)))
+    } else {
+        let dropped = usize::try_from(shift.unsigned_abs()).ok()?;
+        Some(significant[..significant.len() - dropped].to_owned())
+    }
 }
 
 /// Appends the metadata of a record to the builder of the `meta` column: its partition, and the
@@ -491,7 +610,7 @@ impl Schema {
                         return Err(Error::unstorable(Unstorable::Undeclared).within(side.as_ref()));
                     }
                     (Some(column), Some(encoded)) => {
-                        check_declared(column, &parse(Some(encoded))?)?;
+                        check_declared(column, &parse(column, Some(encoded))?)?;
                     }
                     (_, None) => (),
                 }
@@ -537,7 +656,7 @@ impl AsArrow for Schema {
             if let Some((column, builder)) = &mut key {
                 append(
                     column,
-                    parse(record.key.as_ref())?,
+                    parse(column, record.key.as_ref())?,
                     builder.as_mut(),
                     &mut budget,
                 )?;
@@ -546,7 +665,7 @@ impl AsArrow for Schema {
             if let Some((column, builder)) = &mut value {
                 append(
                     column,
-                    parse(record.value.as_ref())?,
+                    parse(column, record.value.as_ref())?,
                     builder.as_mut(),
                     &mut budget,
                 )?;

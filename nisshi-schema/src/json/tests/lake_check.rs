@@ -118,6 +118,32 @@ async fn record_that_breaks_the_schema_is_an_invalid_record() -> Result<()> {
 }
 
 #[tokio::test]
+async fn integer_that_the_float_rounds_in_json_text_is_an_invalid_record() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    // Without an outer `type`, the lake stores the value as JSON text. The parser reads 2^64 + 1
+    // as the float 2^64.
+    let json_text = json!({
+        "type": "object",
+        "properties": {
+            "value": { "properties": { "id": { "type": "integer" } } }
+        }
+    });
+
+    let result = validate_for_lake(
+        &json_text,
+        LakeHouseType::Delta,
+        &[(None, Some(r#"{"id": 18446744073709551617}"#))],
+        true,
+    )
+    .await;
+
+    assert_matches!(result, Err(Error::Api(ErrorCode::InvalidRecord)));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn batch_over_the_value_limit_is_too_large() -> Result<()> {
     let _guard = init_tracing()?;
 

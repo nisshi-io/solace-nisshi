@@ -993,7 +993,7 @@ async fn integer_above_i64_max_beside_one_written_with_a_fraction_is_an_error() 
 }
 
 #[tokio::test]
-async fn integers_written_with_a_fraction_or_an_exponent_below_2_53_are_stored() -> Result<()> {
+async fn integers_written_with_a_fraction_or_an_exponent_are_stored() -> Result<()> {
     let _guard = init_tracing()?;
 
     let schema = json!({
@@ -1021,7 +1021,7 @@ async fn integers_written_with_a_fraction_or_an_exponent_below_2_53_are_stored()
 }
 
 #[tokio::test]
-async fn integer_written_with_a_fraction_or_an_exponent_from_2_53_is_an_error() -> Result<()> {
+async fn integer_that_the_float_rounds_is_an_error_in_an_integer_column() -> Result<()> {
     let _guard = init_tracing()?;
 
     let schema = json!({
@@ -1029,8 +1029,8 @@ async fn integer_written_with_a_fraction_or_an_exponent_from_2_53_is_an_error() 
         "properties": { "value": { "type": "integer" } }
     });
 
-    // serde_json parses each as a float that differs from the integer written, or that can't show
-    // whether it does: -2^63, 2^53, 2^53 and 2^63.
+    // serde_json parses each as a float that differs from the integer written: -2^63, 2^53, 2^53
+    // and 2^63.
     for encoded in [
         "-9223372036854775809",
         "9007199254740993.0",
@@ -1042,7 +1042,33 @@ async fn integer_written_with_a_fraction_or_an_exponent_from_2_53_is_an_error() 
         assert_matches!(
             result,
             Err(Error::UnstorableValue {
-                reason: Unstorable::InexactInteger,
+                reason: Unstorable::InexactNumber,
+                ..
+            }),
+            "{encoded}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn integer_written_with_an_exponent_outside_the_range_of_i64_is_an_error() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "value": { "type": "integer" } }
+    });
+
+    // A float holds each exactly: 2^63 and -2^63 - 2^11.
+    for encoded in ["9223372036854775808.0", "-9223372036854777856e0"] {
+        let result = value_array(schema.clone(), &[encoded]).await;
+
+        assert_matches!(
+            result,
+            Err(Error::UnstorableValue {
+                reason: Unstorable::IntegerOutOfRange,
                 ..
             }),
             "{encoded}"
@@ -1163,30 +1189,6 @@ async fn integer_that_a_float_rounds_is_an_error_in_a_number_column() -> Result<
             "{value}"
         );
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn number_written_with_a_fraction_or_an_exponent_is_stored_as_the_nearest_float() -> Result<()>
-{
-    let _guard = init_tracing()?;
-
-    let schema = json!({
-        "type": "object",
-        "properties": { "value": { "type": "number" } }
-    });
-
-    let values = value_array(schema, &["9007199254740993.0", "9007199254740993e0", "0.1"]).await?;
-
-    assert_eq!(
-        values.as_any().downcast_ref::<arrow::array::Float64Array>(),
-        Some(&arrow::array::Float64Array::from(vec![
-            9_007_199_254_740_992.0,
-            9_007_199_254_740_992.0,
-            0.1
-        ]))
-    );
 
     Ok(())
 }
@@ -1402,3 +1404,5 @@ async fn null_and_missing_strings_are_nulls_and_the_string_null_is_a_string() ->
 
     Ok(())
 }
+
+mod exact_numbers;
