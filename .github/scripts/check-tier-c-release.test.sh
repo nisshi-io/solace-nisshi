@@ -8,7 +8,8 @@
 # build step, and the tag costs its version.
 #
 # A fake `gh` on PATH answers from JSON files in a directory, so the cases
-# need no network.
+# need no network. A small git repository gives the runs real commits, so the
+# check can tell which of them the tag includes.
 #
 # Run manually:  .github/scripts/check-tier-c-release.test.sh
 # Runs in CI in workflow-lint.yml's actionlint job.
@@ -36,8 +37,18 @@ esac
 SH
 chmod +x "$WORK/bin/gh"
 
-MERGE_SHA=1111111111111111111111111111111111111111
-OTHER_SHA=2222222222222222222222222222222222222222
+# Three commits on one line: the tag includes PARENT_SHA and MERGE_SHA, and
+# not OTHER_SHA, which landed on main after MERGE_SHA.
+REPO="$WORK/repo"
+git init -q "$REPO"
+commit() {
+  git -C "$REPO" -c user.name=test -c user.email=test@example.invalid \
+    commit -q --allow-empty -m "$1"
+  git -C "$REPO" rev-parse HEAD
+}
+PARENT_SHA=$(commit parent)
+MERGE_SHA=$(commit release)
+OTHER_SHA=$(commit later)
 # 2026-12-17T12:00:00Z. Each case's runs are dated relative to it.
 NOW=1797508800
 
@@ -75,8 +86,8 @@ fail_count=0
 expect() {
   local case="$1" want="$2" pattern="$3" dir="$4" got=0
   shift 4
-  PATH="$WORK/bin:$PATH" FAKE_GH_DIR="$dir" NOW="$NOW" \
-    "$BASH" "$CHECK" "$MERGE_SHA" "$@" > "$WORK/out.log" 2>&1 || got=$?
+  (cd "$REPO" && PATH="$WORK/bin:$PATH" FAKE_GH_DIR="$dir" NOW="$NOW" \
+    "$BASH" "$CHECK" "$MERGE_SHA" "$@") > "$WORK/out.log" 2>&1 || got=$?
   local result="$got"
   if ! grep -q -i -e "$pattern" "$WORK/out.log"; then result="$got without [$pattern]"; fi
   if [ "$result" = "$want" ]; then
@@ -146,8 +157,40 @@ case_dir=$(new_case dispatched-unknown)
 add_run "$case_dir" 30 schedule main "$OTHER_SHA" completed 2 success success
 expect "the given run does not exist" 2 'could not read run 99' "$case_dir" 99
 
-PATH="$WORK/bin:$PATH" FAKE_GH_DIR="$WORK/scheduled-green" NOW="$NOW" \
-  "$BASH" "$CHECK" 1111111 > "$WORK/out.log" 2>&1 && got=0 || got=$?
+case_dir=$(new_case failure-on-merge-sha-then-later-pass)
+add_run "$case_dir" 40 schedule main "$OTHER_SHA" completed 1 success success
+add_run "$case_dir" 30 schedule main "$MERGE_SHA" completed 3 failure success
+expect "a pass on a later commit leaves a failure of MERGE_SHA in place" 1 'run 30 tested .* which the tag includes' "$case_dir"
+
+case_dir=$(new_case failure-on-parent-then-later-pass)
+add_run "$case_dir" 40 schedule main "$OTHER_SHA" completed 1 success success
+add_run "$case_dir" 30 schedule main "$PARENT_SHA" completed 3 success failure
+expect "a pass on a later commit leaves a failure of an earlier commit in place" 1 'run 30 tested .* which the tag includes' "$case_dir"
+
+case_dir=$(new_case failure-on-parent-then-pass-on-merge-sha)
+add_run "$case_dir" 40 workflow_dispatch main "$MERGE_SHA" completed 1 success success
+add_run "$case_dir" 30 schedule main "$PARENT_SHA" completed 3 failure success
+expect "a pass of MERGE_SHA clears a failure of an earlier commit" 0 'run 40 passed' "$case_dir" 40
+
+case_dir=$(new_case given-run-failed-later-pass-elsewhere)
+add_run "$case_dir" 70 schedule main "$OTHER_SHA" completed 1 success success
+add_run "$case_dir" 60 workflow_dispatch main "$MERGE_SHA" completed 2 failure success
+expect "a failed given run is refused when a later commit passed" 1 'run 60 did not pass' "$case_dir" 60
+
+case_dir=$(new_case given-run-failed-later-pass-on-merge-sha)
+add_run "$case_dir" 70 schedule main "$MERGE_SHA" completed 1 success success
+add_run "$case_dir" 60 workflow_dispatch main "$MERGE_SHA" completed 2 failure success
+expect "a failed given run is refused when a later run of MERGE_SHA passed" 1 'run 60 did not pass' "$case_dir" 60
+
+case_dir=$(new_case unknown-merge-sha)
+add_run "$case_dir" 30 schedule main "$OTHER_SHA" completed 2 success success
+saved_merge_sha="$MERGE_SHA"
+MERGE_SHA=3333333333333333333333333333333333333333
+expect "a MERGE_SHA missing from the checkout is refused" 2 'not in this checkout' "$case_dir"
+MERGE_SHA="$saved_merge_sha"
+
+(cd "$REPO" && PATH="$WORK/bin:$PATH" FAKE_GH_DIR="$WORK/scheduled-green" NOW="$NOW" \
+  "$BASH" "$CHECK" 1111111) > "$WORK/out.log" 2>&1 && got=0 || got=$?
 if [ "$got" = 2 ] && grep -q 'full commit SHA' "$WORK/out.log"; then
   pass_count=$((pass_count + 1)); echo "ok   - a short commit is refused: exit 2"
 else

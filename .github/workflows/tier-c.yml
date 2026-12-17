@@ -340,8 +340,9 @@ jobs:
       - run: .github/scripts/windows-smoke.ps1 -Exe "target/$env:TARGET/release/nisshi.exe"
   # The release profile, the linker, and the install of the tools that a tag's
   # build uses, which the `macos` and `windows` jobs in ci.yml skip off a tag.
-  # tier-c-release-tools.test.py checks that both jobs here install the same
-  # tools as those jobs. It uploads nothing.
+  # tier-c-release.test.py checks that both jobs here install the same
+  # tools, with the same install-action release, as those jobs. It uploads
+  # nothing.
   macos-release:
     if: github.ref == 'refs/heads/main'
     runs-on: macos-latest

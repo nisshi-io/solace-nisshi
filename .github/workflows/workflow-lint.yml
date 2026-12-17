@@ -72,7 +72,7 @@ jobs:
       - run: bash .github/scripts/check-tier-c-release.test.sh
       # Tier C's release jobs are the only run of the tag build's tool
       # installs before a tag, so they must install the same tools.
-      - run: python3 -I .github/scripts/tier-c-release-tools.test.py
+      - run: python3 -I .github/scripts/tier-c-release.test.py
       # A release runs cargo-deny-advisories.sh in strict mode, and a pull request
       # runs it in warn mode on a lockfile that rarely has a finding, so both
       # modes' failure paths are tested here.
