@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use iceberg::memory::MemoryCatalogBuilder;
 use iceberg::{
     Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent,
+    arrow::FieldMatchMode,
     io::{
         S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
         S3_SESSION_TOKEN,
@@ -472,9 +473,13 @@ impl LakeHouse for Iceberg {
             return Err(err);
         }
 
-        let parquet_writer_builder = ParquetWriterBuilder::new(
+        // The check has matched each of the batch's fields with the table's field of the same
+        // name, so the writer matches them by name. Matching by field id, the writer's default,
+        // fails the write if the table's ids differ from the batch's.
+        let parquet_writer_builder = ParquetWriterBuilder::new_with_match_mode(
             WriterProperties::default(),
             table.metadata().current_schema().clone(),
+            FieldMatchMode::Name,
         );
 
         let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(

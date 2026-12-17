@@ -259,6 +259,98 @@ async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
     store_value(&lake, &topic, 2, serde_json::json!({ "country": "Canada" })).await
 }
 
+/// Returns the strings in the `value.city` column of the topic's table.
+async fn cities(catalog: &dyn Catalog, namespace: &str, topic: &str) -> Result<Vec<String>> {
+    use arrow::array::{Array as _, AsArray as _};
+    use futures::TryStreamExt as _;
+
+    let table = catalog
+        .load_table(&TableIdent::new(
+            NamespaceIdent::new(namespace.to_owned()),
+            topic.to_owned(),
+        ))
+        .await?;
+
+    let batches = table
+        .scan()
+        .select(["value"])
+        .build()?
+        .to_arrow()
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            let city = batch
+                .column(0)
+                .as_struct()
+                .column(0)
+                .as_string::<i32>()
+                .clone();
+            (0..city.len())
+                .filter(|row| city.is_valid(*row))
+                .map(|row| city.value(row).to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+#[tokio::test]
+async fn table_with_other_field_ids_stores_the_values_under_their_names() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
+    let namespace = alphanumeric_string(5);
+    let topic = alphanumeric_string(5);
+
+    store_value(
+        &lake_with(catalog.clone(), &namespace, &topic, strings(&["city"])).await?,
+        &topic,
+        0,
+        serde_json::json!({ "city": "Ottawa" }),
+    )
+    .await?;
+
+    // Dropping `value.city` and adding it again gives the table's column a new field id, with
+    // the same name, position and type, so the table's field ids differ from the batch's.
+    let table = catalog
+        .load_table(&TableIdent::new(
+            NamespaceIdent::new(namespace.clone()),
+            topic.clone(),
+        ))
+        .await?;
+    let transaction = Transaction::new(&table);
+    _ = transaction
+        .update_schema()
+        .delete_column("value.city")
+        .add_column(
+            iceberg::transaction::AddColumn::builder()
+                .parent("value")
+                .name("city")
+                .field_type(Type::Primitive(PrimitiveType::String))
+                .build(),
+        )
+        .apply(transaction)?
+        .commit(catalog.as_ref())
+        .await?;
+
+    store_value(
+        &lake_with(catalog.clone(), &namespace, &topic, strings(&["city"])).await?,
+        &topic,
+        1,
+        serde_json::json!({ "city": "Perth" }),
+    )
+    .await?;
+
+    let mut stored = cities(catalog.as_ref(), &namespace, &topic).await?;
+    stored.sort();
+    assert_eq!(vec![String::from("Ottawa"), String::from("Perth")], stored);
+
+    Ok(())
+}
+
 /// An earlier version of the broker stored `meta.timestamp` as a string. A JSON Schema
 /// topic's batch now holds a timestamp there, so the table refuses it.
 #[tokio::test]
