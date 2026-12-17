@@ -16,6 +16,7 @@ use std::str::FromStr as _;
 
 use nisshi_sans_io::{
     ConfigResource, ErrorCode, TimestampType, describe_configs_response::DescribeConfigsResult,
+    topic_config,
 };
 use tracing::debug;
 
@@ -87,13 +88,10 @@ impl TopicConfiguration {
         )
     }
 
-    /// Returns whether the topic's `lake.sink` is `true`. A topic that does not set the key, or
-    /// sets a value that is not a boolean, has no lake sink.
+    /// Returns whether the topic is a lake sink, as [`topic_config::is_lake_sink`] reads its
+    /// `nisshi.lake.sink`.
     pub fn lake_sink(&self) -> bool {
-        self.configs
-            .stored_value(ReadConfig::LakeSink)
-            .and_then(|value| bool::from_str(value).ok())
-            .unwrap_or(false)
+        topic_config::is_lake_sink(self.configs.stored_value(ReadConfig::LakeSink))
     }
 
     /// Returns the topic's `message.timestamp.type`, as [`message_timestamp_type::described`]
@@ -127,7 +125,6 @@ impl TopicConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nisshi_sans_io::topic_config;
 
     use crate::service::{
         counting_storage::{CountingStorage, Listing},
