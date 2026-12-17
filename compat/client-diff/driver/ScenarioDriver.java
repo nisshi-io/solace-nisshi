@@ -62,6 +62,16 @@ public class ScenarioDriver {
     static final Duration BARRIER_TIMEOUT = Duration.ofSeconds(120);
     static final Set<String> SUFFIXED_CONFIGS =
         Set.of("group.id", "group.instance.id", "transactional.id");
+    /**
+     * The settings that the driver sets for each client: a scenario that changed them would
+     * bypass the recording proxy, or hide a consumer's requests from the comparison.
+     */
+    static final Set<String> RESERVED_CONFIGS = Set.of("bootstrap.servers", "client.id");
+    /**
+     * The form of an actor's or a barrier's name. A barrier file is named `BARRIER.ACTOR`, so a
+     * name of this form keeps the file in the barrier folder and names one pair.
+     */
+    static final java.util.regex.Pattern NAME = java.util.regex.Pattern.compile("[A-Za-z0-9_-]+");
 
     record Actor(String kind, String name, Map<String, String> config, List<List<String>> steps) {}
 
@@ -140,11 +150,22 @@ public class ScenarioDriver {
                 continue;
             }
             List<String> words = List.of(trimmed.split("\\s+"));
+            if (words.size() < 2) {
+                throw new IllegalArgumentException("a line needs an actor and a step: " + line);
+            }
             if (words.get(0).equals("consumer") || words.get(0).equals("producer")) {
+                checkName("actor", words.get(1), line);
                 Map<String, String> config = new LinkedHashMap<>();
                 for (String setting : words.subList(2, words.size())) {
                     int equals = setting.indexOf('=');
-                    config.put(setting.substring(0, equals), setting.substring(equals + 1));
+                    if (equals < 0) {
+                        throw new IllegalArgumentException("not key=value: " + setting);
+                    }
+                    String key = setting.substring(0, equals);
+                    if (RESERVED_CONFIGS.contains(key)) {
+                        throw new IllegalArgumentException("the driver sets " + key + ": " + line);
+                    }
+                    config.put(key, setting.substring(equals + 1));
                 }
                 actors.put(words.get(1), new Actor(words.get(0), words.get(1), config, new ArrayList<>()));
                 continue;
@@ -156,8 +177,16 @@ public class ScenarioDriver {
             List<String> step = words.subList(1, words.size());
             actor.steps.add(step);
             if (step.get(0).equals("barrier")) {
+                checkName("barrier", step.size() > 1 ? step.get(1) : "", line);
                 barrierParties.computeIfAbsent(step.get(1), name -> new ArrayList<>()).add(actor.name);
             }
+        }
+    }
+
+    static void checkName(String what, String name, String line) {
+        if (!NAME.matcher(name).matches()) {
+            throw new IllegalArgumentException("the " + what + " name \"" + name
+                + "\" may hold only ASCII letters, digits, - and _: " + line);
         }
     }
 
@@ -306,8 +335,10 @@ public class ScenarioDriver {
             properties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
             properties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
             properties.put(ProducerConfig.ACKS_CONFIG, "all");
-            // The producer sends the records of a step only when the step flushes them, so that
-            // they make one batch, at the same offsets in every run.
+            // The producer sends the records of a step when the step flushes them, so that the
+            // records of a small step make one batch, at the same offsets in every run. A step
+            // whose records exceed `batch.size` fills a batch, which Kafka sends before the
+            // linger ends, so its records span batches.
             properties.put(ProducerConfig.LINGER_MS_CONFIG, "60000");
             boolean transactional = properties.containsKey(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
 

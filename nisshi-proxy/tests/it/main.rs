@@ -14,9 +14,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod common;
+pub mod entry_point;
 pub mod produce_acks_zero;
 pub mod record;
 pub mod sasl;
+pub mod shutdown;
 
 // Cargo only builds the modules declared above, so a file in `tests/it/` without a
 // `pub mod` line would never compile or run. Fail instead of skipping it silently.

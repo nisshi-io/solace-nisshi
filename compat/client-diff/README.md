@@ -47,8 +47,11 @@ there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, ma
 
 ## Reading a failure
 
-`report.txt` names the folder of each run under its scenario, and gives each request of a
-difference with its recording, connection and correlation id. A run folder holds:
+`report.txt` names the folder of each run under its scenario. A difference of the requests in
+order, or of a distinct Heartbeat, Metadata, FindCoordinator or Fetch request, gives the first
+such request with its recording, connection and correlation id. A difference of the fetch
+sessions, of the API versions or of the outcomes is a summary of the whole run, without them. A
+run folder holds:
 
 | File | Holds |
 | --- | --- |
@@ -73,7 +76,8 @@ recording's first line names its format and its id, which the report shows short
 - `driver/ScenarioDriver.java` runs the producers of every run and the Java consumers.
   `nisshi-client/examples/consumer_scenario.rs` runs the Nisshi consumers. Each consumer is
   named by its `client.id`, which is its name in the scenario, so a recording tells the members
-  apart.
+  apart. The drivers set `client.id` and `bootstrap.servers`, and refuse a scenario that sets
+  either.
 - Every run uses topics and groups of its own: the drivers add a suffix to topic names,
   `group.id`, `group.instance.id` and `transactional.id`, and print the names without it.
 - A warm-up run first creates the broker's offsets topic, so that no scenario waits for it.
@@ -83,9 +87,12 @@ recording's first line names its format and its id, which the report shows short
 A scenario declares its actors, then lists the steps of each actor. The actors run at once, and
 wait for each other at barriers. `#` starts a comment, and `#!` a directive:
 
-- `#! mixed` also runs the scenario with mixed groups: in `mixed`, every other consumer,
-  starting with the first, which leads the group, is a Java consumer, and in `mixed-swapped`
-  every other consumer starting with the second.
+- `#! mixed` adds two runs with mixed groups, which give each consumer the opposite driver: in
+  `mixed`, every other consumer in the order of declaration, starting with the first, is a
+  Java consumer, and in `mixed-swapped` every other consumer starting with the second. The
+  order of declaration does not decide which consumer leads the group: the scenario's barriers
+  make the intended leader join first, so that one run has a Java leader and the other a
+  Nisshi leader.
 - `#! skip TARGET | SECTION: ROW` skips the scenario against `TARGET`, because of the row of
   `FINDINGS.md`, which the report prints.
 - `#! group-records` compares the records of the whole group instead of each member's, for a
@@ -101,18 +108,21 @@ consumer NAME [KEY=VALUE ...]     a consumer with this configuration
 NAME STEP [ARGUMENT ...]          a step of the actor NAME
 ```
 
+The name of an actor or a barrier holds only ASCII letters, digits, `-` and `_`, because each
+barrier is a file named after both.
+
 A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 
 | Step | Actor | Does |
 | --- | --- | --- |
 | `topic T N` | producer | creates topic `T` with `N` partitions |
-| `produce T P N [commit\|abort]` | producer | sends `N` records to `T:P` as one batch, in a transaction that it commits or aborts when given |
+| `produce T P N [commit\|abort]` | producer | sends `N` records to `T:P` and flushes them, in a transaction that it commits or aborts when given; the records make one batch unless they exceed `batch.size` |
 | `start` | consumer | creates the consumer (again after a `close`) |
 | `subscribe T[,T...]` | consumer | subscribes, with a listener that prints each callback |
 | `assign P[,P...]` | consumer | assigns partitions by hand |
-| `poll records=N\|assigned=N\|ms=N [timeout=MS]` | consumer | polls until the consumer received `N` records since `start`, owns `N` partitions, or `N` ms passed; 30 s by default |
+| `poll records=N\|assigned=N\|ms=N [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, or `N` ms passed; the timeout is 30 s by default |
 | `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
-| `commit-async` | consumer | commits the positions without waiting, and prints the outcome |
+| `commit-async` | consumer | starts an asynchronous commit of the positions, waits for the result or the timeout before the next step, and prints the outcome |
 | `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets |
 | `seek P OFFSET`, `seek-beginning P[,...]`, `seek-end P[,...]` | consumer | moves positions |
 | `pause P[,...]`, `resume P[,...]` | consumer | stops and starts fetching |
@@ -153,7 +163,8 @@ consumed a record twice (`mixed:`) is never expected.
 Each consumer prints one JSON object per line, with `member` and `event`: `started`,
 `assigned`, `revoked` and `lost` (the listener's callbacks), `record`, `poll` (the end of a
 `poll` step), `commit`, `position`, `committed`, `assignment`, `error` (the step and the simple
-name of the Java exception; the Rust driver maps each error to that name) and `closed`. A producer
+name of the Java exception; the Rust driver prints the name of the corresponding Java exception
+when it knows one, and the Rust error's debug form otherwise) and `closed`. A producer
 prints `produced` for each record: its partition, its offset and the outcome of its transaction.
 
 ## What diff.py compares
@@ -184,10 +195,11 @@ Each difference is printed with its key, such as `trace:m1:group:JoinGroup.sessi
 and the entries on both sides. `expected-diffs.txt` lists the keys of the differences that are
 expected, each with the row of `FINDINGS.md` that records it.
 
-The proxy records byte fields as their length and SHA-256, so the comparison sees whether two
-batches hold the same records, and reads the records themselves from the consumers' output. It
-keeps the consumer protocol's JoinGroup and SyncGroup bytes whole, to decode the subscriptions
-and assignments.
+The proxy records byte fields as their length and SHA-256, which a reader of a recording can use
+to tell whether two batches hold the same records. The comparison does not compare the hashes:
+it checks which partitions of the Fetch requests returned batches, and compares the records
+that the consumers printed. The proxy keeps the consumer protocol's JoinGroup and SyncGroup
+bytes whole, to decode the subscriptions and assignments.
 
 ## Future work
 

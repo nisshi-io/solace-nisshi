@@ -17,10 +17,13 @@
 //!
 //! The file starts with a header line, `{"format":1,"recording":ID,...}`. Each byte field of a
 //! message body is written as `{"len":N,"sha256":HEX}`, except in the consumer protocol's
-//! JoinGroup and SyncGroup bodies, where it is written as `{"len":N,"hex":HEX}`, and in the
-//! bodies of the APIs that carry secrets, where it is written as `{"len":N}`.
+//! JoinGroup and SyncGroup bodies, where it is written whole as `{"len":N,"hex":HEX}`, and in
+//! the bodies of the APIs that carry secrets, where it is written as `{"len":N}`. Each
+//! configuration value of an AlterConfigs or IncrementalAlterConfigs request is written as
+//! `"[hidden]"`.
 
 use std::{
+    borrow::Cow,
     io,
     path::Path,
     sync::{
@@ -33,7 +36,8 @@ use nisshi_sans_io::{
     AlterUserScramCredentialsRequest, ApiKey as _, Body, CreateDelegationTokenRequest,
     DescribeDelegationTokenRequest, DescribeUserScramCredentialsRequest,
     ExpireDelegationTokenRequest, Frame, FrameInput, Header, JoinGroupRequest,
-    RenewDelegationTokenRequest, SaslAuthenticateRequest, SyncGroupRequest,
+    RenewDelegationTokenRequest, SaslAuthenticateRequest, SuppressResponseExtension,
+    SyncGroupRequest,
 };
 use rama::{
     Layer, Service,
@@ -56,8 +60,12 @@ use crate::Error;
 /// The version of the recording's line format, which the header line names.
 const FORMAT: u32 = 1;
 
-/// The most bytes of lines that wait for the writer. A client request waits while they fill
-/// the budget, so a slow disk slows the proxy down, and the recording keeps every line.
+/// The most bytes of encoded lines in memory, from the start of their encoding until the writer
+/// writes them. A client request waits while they fill the budget, so a slow disk slows the
+/// proxy down, and the recording keeps every line.
+///
+/// A line longer than the budget takes all of it. It waits until the writer has written every
+/// other line, and it is then the only encoded line in memory.
 const QUEUED_BYTES: u32 = 64 * 1024 * 1024;
 
 /// The most lines that wait for the writer, whatever their size.
@@ -80,6 +88,16 @@ const SECRET_APIS: [i16; 7] = [
 /// The APIs whose byte fields the recording keeps whole: the consumer protocol's subscriptions
 /// and assignments, which are small.
 const WHOLE_BYTES_APIS: [i16; 2] = [JoinGroupRequest::KEY, SyncGroupRequest::KEY];
+
+/// The text that the recording writes in place of each configuration value of an AlterConfigs
+/// or IncrementalAlterConfigs request, the text that Kafka's request log writes for a sensitive
+/// value ([`Password.HIDDEN`]).
+///
+/// [`Password.HIDDEN`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/config/types/Password.java#L24
+const HIDDEN_CONFIG_VALUE: &str = "[hidden]";
+
+/// The number of hexadecimal digits of a SHA-256 hash.
+const SHA256_HEX_DIGITS: usize = 64;
 
 /// A line of the recording and the share of the byte budget that it holds until it is written.
 type QueuedLine = (Vec<u8>, OwnedSemaphorePermit);
@@ -119,39 +137,40 @@ impl Recorder {
         file.write_all(&header).await?;
         file.flush().await?;
 
-        let (lines, receiver) = mpsc::channel(QUEUED_LINES);
-        let writer = tokio::spawn(write_lines(receiver, file));
+        let (recorder, queue) = Self::new();
+        let writer = tokio::spawn(write_lines(queue, file));
+        Ok((recorder, writer))
+    }
 
-        Ok((
+    /// Returns a recorder and the receiving end of its queue of lines.
+    fn new() -> (Self, mpsc::Receiver<QueuedLine>) {
+        let (lines, queue) = mpsc::channel(QUEUED_LINES);
+        (
             Self {
                 lines,
                 budget: Arc::new(Semaphore::new(QUEUED_BYTES as usize)),
                 started: Instant::now(),
                 connections: Arc::new(AtomicU64::new(0)),
             },
-            writer,
-        ))
+            queue,
+        )
     }
 
     /// Queues one line of the recording, and waits while the queue is full.
     async fn write(&self, line: &Line<'_>) -> Result<(), Error> {
-        let mut encoded = Vec::new();
-        line.serialize(&mut Serializer::with_formatter(
-            &mut encoded,
-            BytesFormatter::for_api(line.api_key),
-        ))
-        .map_err(json_error)?;
-        encoded.push(b'\n');
+        let length = line.encoded_length()?;
 
-        // A line larger than the whole budget takes all of it, and waits until the queue is
-        // empty.
-        let share = u32::try_from(encoded.len())
+        // The share is taken before the line is encoded, so that each encoded line in memory
+        // holds its share of the budget, also while it waits for space in the queue.
+        let share = u32::try_from(length)
             .unwrap_or(QUEUED_BYTES)
             .min(QUEUED_BYTES);
         let permit = Arc::clone(&self.budget)
             .acquire_many_owned(share)
             .await
             .map_err(|_closed| Error::Message("recording: the budget closed".into()))?;
+
+        let encoded = line.encoded(length)?;
 
         self.lines
             .send((encoded, permit))
@@ -193,6 +212,91 @@ struct Line<'a> {
     error: Option<String>,
 }
 
+impl Line<'_> {
+    /// Returns the length of the encoded line, its newline included. It neither hashes nor
+    /// keeps a byte field.
+    fn encoded_length(&self) -> Result<usize, Error> {
+        let mut counter = ByteCounter::default();
+        self.serialize(&mut Serializer::with_formatter(
+            &mut counter,
+            BytesFormatter::measuring(self.api_key),
+        ))
+        .map_err(json_error)?;
+        Ok(counter.0 + 1)
+    }
+
+    /// Returns the encoded line, followed by a newline, in a buffer of `length` bytes, the
+    /// length that [`Self::encoded_length`] returns.
+    fn encoded(&self, length: usize) -> Result<Vec<u8>, Error> {
+        let mut encoded = Vec::with_capacity(length);
+        self.serialize(&mut Serializer::with_formatter(
+            &mut encoded,
+            BytesFormatter::for_api(self.api_key),
+        ))
+        .map_err(json_error)?;
+        encoded.push(b'\n');
+        Ok(encoded)
+    }
+}
+
+/// Returns `body` with each configuration value of an AlterConfigs or IncrementalAlterConfigs
+/// request replaced by [`HIDDEN_CONFIG_VALUE`], and any other body unchanged.
+///
+/// Kafka's request log hides a value only when its configuration is a password, or when Kafka
+/// does not know its type ([`RequestChannel`], [`KafkaConfig.loggableValue`]). The recording
+/// hides every value, because the proxy does not know the type of a configuration.
+///
+/// [`RequestChannel`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/network/RequestChannel.scala#L186-L208
+/// [`KafkaConfig.loggableValue`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaConfig.scala#L143-L157
+fn with_config_values_hidden(body: &Body) -> Cow<'_, Body> {
+    fn hide(value: &mut Option<String>) {
+        if value.is_some() {
+            *value = Some(HIDDEN_CONFIG_VALUE.into());
+        }
+    }
+
+    match body {
+        Body::AlterConfigsRequest(request) => {
+            let mut request = request.clone();
+            request
+                .resources
+                .iter_mut()
+                .flatten()
+                .flat_map(|resource| resource.configs.iter_mut().flatten())
+                .for_each(|config| hide(&mut config.value));
+            Cow::Owned(request.into())
+        }
+
+        Body::IncrementalAlterConfigsRequest(request) => {
+            let mut request = request.clone();
+            request
+                .resources
+                .iter_mut()
+                .flatten()
+                .flat_map(|resource| resource.configs.iter_mut().flatten())
+                .for_each(|config| hide(&mut config.value));
+            Cow::Owned(request.into())
+        }
+
+        _ => Cow::Borrowed(body),
+    }
+}
+
+/// An [`io::Write`] that keeps only the number of bytes written to it.
+#[derive(Debug, Default)]
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// How a [`BytesFormatter`] writes a byte field.
 #[derive(Clone, Copy, Debug)]
 enum BytesForm {
@@ -201,21 +305,57 @@ enum BytesForm {
     Redacted,
 }
 
+impl BytesForm {
+    fn for_api(api_key: i16) -> Self {
+        if SECRET_APIS.contains(&api_key) {
+            Self::Redacted
+        } else if WHOLE_BYTES_APIS.contains(&api_key) {
+            Self::Whole
+        } else {
+            Self::Hashed
+        }
+    }
+}
+
 /// A JSON formatter that writes each byte field as an object of its length and, by the form of
 /// its API, its bytes, their SHA-256 or nothing, instead of serde_json's array of numbers.
 #[derive(Clone, Copy, Debug)]
-struct BytesFormatter(BytesForm);
+struct BytesFormatter {
+    form: BytesForm,
+    measuring: bool,
+}
 
 impl BytesFormatter {
     fn for_api(api_key: i16) -> Self {
-        Self(if SECRET_APIS.contains(&api_key) {
-            BytesForm::Redacted
-        } else if WHOLE_BYTES_APIS.contains(&api_key) {
-            BytesForm::Whole
-        } else {
-            BytesForm::Hashed
-        })
+        Self {
+            form: BytesForm::for_api(api_key),
+            measuring: false,
+        }
     }
+
+    /// Returns a formatter that writes each byte field at the length that [`Self::for_api`]
+    /// writes it, with placeholder digits in place of its hexadecimal bytes or hash.
+    fn measuring(api_key: i16) -> Self {
+        Self {
+            form: BytesForm::for_api(api_key),
+            measuring: true,
+        }
+    }
+}
+
+/// Writes `count` placeholder digits to `writer`.
+fn write_placeholder<W>(writer: &mut W, mut count: usize) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+{
+    const DIGITS: [u8; 4096] = [b'0'; 4096];
+
+    while count > 0 {
+        let chunk = count.min(DIGITS.len());
+        writer.write_all(&DIGITS[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
 }
 
 impl Formatter for BytesFormatter {
@@ -224,23 +364,37 @@ impl Formatter for BytesFormatter {
         W: ?Sized + io::Write,
     {
         write!(writer, "{{\"len\":{}", value.len())?;
-        match self.0 {
+        match self.form {
             BytesForm::Whole => {
                 writer.write_all(b",\"hex\":\"")?;
-                for byte in value {
-                    write!(writer, "{byte:02x}")?;
+                if self.measuring {
+                    write_placeholder(writer, 2 * value.len())?;
+                } else {
+                    for byte in value {
+                        write!(writer, "{byte:02x}")?;
+                    }
                 }
                 writer.write_all(b"\"")?;
             }
-            BytesForm::Hashed => write!(writer, ",\"sha256\":\"{:x}\"", Sha256::digest(value))?,
+            BytesForm::Hashed => {
+                writer.write_all(b",\"sha256\":\"")?;
+                if self.measuring {
+                    write_placeholder(writer, SHA256_HEX_DIGITS)?;
+                } else {
+                    write!(writer, "{:x}", Sha256::digest(value))?;
+                }
+                writer.write_all(b"\"")?;
+            }
             BytesForm::Redacted => {}
         }
         writer.write_all(b"}")
     }
 }
 
-/// Writes each line of `lines` to `file`, and flushes the file after each batch of lines that it
-/// takes from the queue, so that the file holds every written line also when the proxy is killed.
+/// Writes each line of `lines` to `file`. The writer flushes the file after each batch of lines
+/// that it takes from the queue, and after the last recorder is dropped it writes every queued
+/// line before it ends. So a proxy that stops gracefully keeps every line. A proxy that is killed
+/// loses the batch that the writer is writing and the lines still in the queue.
 async fn write_lines(
     mut lines: mpsc::Receiver<QueuedLine>,
     mut file: BufWriter<File>,
@@ -366,25 +520,33 @@ where
             return self.inner.serve(input).await;
         };
         let client_id = client_id.clone();
+        let connection = input
+            .extensions
+            .get_ref::<ConnectionNumber>()
+            .map(|number| number.0);
 
-        let request = Line {
-            connection: input
-                .extensions
-                .get_ref::<ConnectionNumber>()
-                .map(|number| number.0),
+        self.record(&Line {
+            connection,
             direction: "request",
             time_us: self.recorder.elapsed_micros(),
             api_key,
             api_version,
             correlation_id,
             client_id: client_id.as_deref(),
-            body: Some(&input.frame.body),
+            body: Some(&with_config_values_hidden(&input.frame.body)),
             error: None,
-        };
-        self.record(&request).await;
-        let connection = request.connection;
+        })
+        .await;
 
+        let extensions = input.extensions.clone();
         let response = self.inner.serve(input).await;
+
+        // The connection writes no response to the client when the inner service marks it as
+        // suppressed, as it does for a successful `acks=0` Produce, so the recording leaves the
+        // response out too. A failed request is still recorded.
+        if response.is_ok() && SuppressResponseExtension::is_marked(&extensions) {
+            return response;
+        }
 
         let (direction, body, error) = match &response {
             Ok(frame) => ("response", Some(&frame.body), None),
@@ -408,244 +570,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-    use nisshi_sans_io::{
-        MetadataRequest, MetadataResponse, ProduceRequest,
-        join_group_request::JoinGroupRequestProtocol,
-    };
-    use nisshi_service::FrameService;
-    use rama::extensions::Extensions;
-    use serde_json::Value;
-
-    use super::*;
-
-    fn request(api_key: i16, api_version: i16, correlation_id: i32, body: Body) -> Frame {
-        Frame {
-            size: 0,
-            header: Header::Request {
-                api_key,
-                api_version,
-                correlation_id,
-                client_id: Some("member-1".into()),
-            },
-            body,
-        }
-    }
-
-    fn temporary_path() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("record-{}.jsonl", uuid::Uuid::new_v4()))
-    }
-
-    /// Returns the lines of the recording at `path` after its writer ended, and removes it.
-    async fn recorded(
-        path: &Path,
-        writer: JoinHandle<Result<(), Error>>,
-    ) -> Result<Vec<Value>, Error> {
-        writer.await??;
-        let recording = tokio::fs::read_to_string(path).await?;
-        tokio::fs::remove_file(path).await?;
-        recording
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(json_error)
-    }
-
-    /// Returns the request line of a recording of `body`, sent as a request of `api_key`.
-    async fn recorded_request(api_key: i16, body: Body) -> Result<Value, Error> {
-        let path = temporary_path();
-        let (recorder, writer) = Recorder::create(&path).await?;
-        let service =
-            RecordLayer::new(recorder).into_layer(FrameService::new(|input: FrameInput| {
-                Ok::<_, Error>(Frame {
-                    size: 0,
-                    header: Header::Response {
-                        correlation_id: input.frame.correlation_id()?,
-                    },
-                    body: MetadataResponse::default().into(),
-                })
-            }));
-        _ = service
-            .serve(FrameInput {
-                frame: request(api_key, 0, 1, body),
-                extensions: Extensions::default(),
-            })
-            .await?;
-        drop(service);
-
-        recorded(&path, writer)
-            .await?
-            .into_iter()
-            .find(|line| line["direction"] == "request")
-            .ok_or_else(|| Error::Message("no request line".into()))
-    }
-
-    #[tokio::test]
-    async fn each_request_and_its_response_are_one_line_each() -> Result<(), Error> {
-        let path = temporary_path();
-        let (recorder, writer) = Recorder::create(&path).await?;
-
-        let service =
-            RecordLayer::new(recorder).into_layer(FrameService::new(|input: FrameInput| {
-                Ok::<_, Error>(Frame {
-                    size: 0,
-                    header: Header::Response {
-                        correlation_id: input.frame.correlation_id()?,
-                    },
-                    body: MetadataResponse::default()
-                        .cluster_id(Some("origin".into()))
-                        .into(),
-                })
-            }));
-
-        let extensions = Extensions::default();
-        _ = extensions.insert(ConnectionNumber(7));
-        _ = service
-            .serve(FrameInput {
-                frame: request(
-                    MetadataRequest::KEY,
-                    12,
-                    5,
-                    MetadataRequest::default().topics(Some([].into())).into(),
-                ),
-                extensions,
-            })
-            .await?;
-
-        // The writer flushes and ends when the last recorder, inside the service, is dropped.
-        drop(service);
-        let lines = recorded(&path, writer).await?;
-
-        assert_eq!(3, lines.len());
-        assert_eq!(1, lines[0]["format"]);
-        assert!(lines[0]["recording"].is_string());
-
-        for (line, direction) in lines[1..].iter().zip(["request", "response"]) {
-            assert_eq!(direction, line["direction"]);
-            assert_eq!(7, line["connection"]);
-            assert_eq!(i64::from(MetadataRequest::KEY), line["api_key"]);
-            assert_eq!(12, line["api_version"]);
-            assert_eq!(5, line["correlation_id"]);
-            assert_eq!("member-1", line["client_id"]);
-        }
-
-        assert!(lines[1]["body"].to_string().contains("topics"));
-        assert!(lines[2]["body"].to_string().contains("origin"));
-        assert!(lines[1]["time_us"].as_u64() <= lines[2]["time_us"].as_u64());
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_existing_file_is_not_overwritten() -> Result<(), Error> {
-        let path = temporary_path();
-        tokio::fs::write(&path, b"kept").await?;
-
-        assert!(Recorder::create(&path).await.is_err());
-        assert_eq!("kept", tokio::fs::read_to_string(&path).await?);
-
-        tokio::fs::remove_file(&path).await?;
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn only_the_owner_reads_the_file() -> Result<(), Error> {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let path = temporary_path();
-        let (recorder, writer) = Recorder::create(&path).await?;
-        let mode = tokio::fs::metadata(&path).await?.permissions().mode();
-        drop(recorder);
-        _ = recorded(&path, writer).await?;
-
-        assert_eq!(0o600, mode & 0o777);
-        Ok(())
-    }
-
-    #[test]
-    fn record_bytes_are_written_as_their_length_and_hash() -> Result<(), Error> {
-        let mut formatted = Vec::new();
-        Bytes::from_static(b"abc")
-            .serialize(&mut Serializer::with_formatter(
-                &mut formatted,
-                BytesFormatter::for_api(ProduceRequest::KEY),
-            ))
-            .map_err(json_error)?;
-
-        assert_eq!(
-            r#"{"len":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#,
-            String::from_utf8_lossy(&formatted)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn sasl_authentication_bytes_are_redacted() -> Result<(), Error> {
-        let line = recorded_request(
-            SaslAuthenticateRequest::KEY,
-            SaslAuthenticateRequest::default()
-                .auth_bytes(Bytes::from_static(b"\0user\0password"))
-                .into(),
-        )
-        .await?;
-
-        assert_eq!(
-            serde_json::json!({ "len": 14 }),
-            line["body"]["SaslAuthenticateRequest"]["auth_bytes"]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn consumer_protocol_bytes_are_kept_whole() -> Result<(), Error> {
-        let line = recorded_request(
-            JoinGroupRequest::KEY,
-            JoinGroupRequest::default()
-                .protocols(Some(vec![
-                    JoinGroupRequestProtocol::default()
-                        .name("range".into())
-                        .metadata(Bytes::from_static(&[0, 3, 255])),
-                ]))
-                .into(),
-        )
-        .await?;
-
-        assert_eq!(
-            serde_json::json!({ "len": 3, "hex": "0003ff" }),
-            line["body"]["JoinGroupRequest"]["protocols"][0]["metadata"]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_full_queue_waits_for_the_writer_instead_of_dropping_a_line() -> Result<(), Error> {
-        let path = temporary_path();
-        let (recorder, writer) = Recorder::create(&path).await?;
-        let body = Body::from(MetadataRequest::default());
-
-        // More lines than the queue holds, so that some writes wait for the writer.
-        let written = QUEUED_LINES + 1_000;
-        for correlation_id in 0..written {
-            recorder
-                .write(&Line {
-                    connection: None,
-                    direction: "request",
-                    time_us: 0,
-                    api_key: MetadataRequest::KEY,
-                    api_version: 12,
-                    correlation_id: i32::try_from(correlation_id)
-                        .map_err(|error| Error::Message(error.to_string()))?,
-                    client_id: None,
-                    body: Some(&body),
-                    error: None,
-                })
-                .await?;
-        }
-
-        drop(recorder);
-        assert_eq!(written + 1, recorded(&path, writer).await?.len());
-        Ok(())
-    }
-}
+mod tests;

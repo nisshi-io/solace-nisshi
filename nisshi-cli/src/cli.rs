@@ -259,13 +259,15 @@ impl Cli {
             Command::Cat { command } => command.main().await.map(Outcome::from),
             Command::Generator(arg) => arg.main().await.map(Outcome::from),
             Command::Perf(arg) => arg.main().await.map(Outcome::from),
-            Command::Proxy(arg) => nisshi_proxy::Proxy::main(
+            Command::Proxy(arg) => nisshi_proxy::Proxy::new(
                 arg.listener_url.into_inner(),
                 arg.advertised_listener_url.into_inner(),
                 arg.origin_url.into_inner(),
+            )
+            .record(arg.record)
+            .run(
                 arg.otlp_endpoint_url
                     .map(|otlp_endpoint_url| otlp_endpoint_url.into_inner()),
-                arg.record,
             )
             .await
             .map(Outcome::from)

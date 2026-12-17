@@ -46,6 +46,24 @@ const BARRIER_TIMEOUT: Duration = Duration::from_secs(120);
 /// The configuration keys whose values get the run's suffix, so that each run has its own group.
 const SUFFIXED_CONFIGS: [&str; 3] = ["group.id", "group.instance.id", "transactional.id"];
 
+/// The configuration keys that the driver sets for each consumer. A scenario that changed them
+/// would bypass the recording proxy, or hide the consumer's requests from the comparison.
+const RESERVED_CONFIGS: [&str; 2] = ["bootstrap.servers", "client.id"];
+
+/// Fails unless `name`, the name of an actor or a barrier, holds only ASCII letters, digits,
+/// `-` and `_`. A barrier file is named `BARRIER.ACTOR`, so such a name keeps the file in the
+/// barrier folder and names one pair.
+fn check_name(kind: &str, name: &str, line: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        bail!("the {kind} name {name:?} may hold only ASCII letters, digits, - and _: {line}");
+    }
+    Ok(())
+}
+
 /// An actor of the scenario: a consumer or a producer, its configuration and its steps.
 #[derive(Clone, Debug)]
 struct Actor {
@@ -83,13 +101,17 @@ impl Run {
             };
 
             if first == "consumer" || first == "producer" {
+                check_name("actor", second, line)?;
                 let config = rest
                     .iter()
                     .map(|setting| {
-                        setting
+                        let (key, value) = setting
                             .split_once('=')
-                            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                            .ok_or_else(|| anyhow!("not key=value: {setting}"))
+                            .ok_or_else(|| anyhow!("not key=value: {setting}"))?;
+                        if RESERVED_CONFIGS.contains(&key) {
+                            bail!("the driver sets {key}: {line}");
+                        }
+                        Ok((key.to_owned(), value.to_owned()))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 _ = actors.insert(
@@ -109,8 +131,10 @@ impl Run {
                 .ok_or_else(|| anyhow!("step for an undeclared actor: {line}"))?;
             let step = words[1..].to_vec();
             if second == "barrier" {
+                let name = rest.first().map(String::as_str).unwrap_or_default();
+                check_name("barrier", name, line)?;
                 barrier_parties
-                    .entry(rest.first().cloned().unwrap_or_default())
+                    .entry(name.to_owned())
                     .or_default()
                     .push(first.clone());
             }
@@ -230,7 +254,8 @@ fn emit(member: &str, event: &str, fields: Value) {
 }
 
 /// Returns the simple name of the Java exception that Kafka's consumer throws for `error`, so
-/// that the two drivers print the same name.
+/// that the two drivers print the same name, or the debug form of `error` when no Java
+/// exception corresponds to it.
 fn java_exception(error: &Error) -> String {
     match error {
         Error::Protocol(nisshi_sans_io::Error::Consumer(error)) => match error {
