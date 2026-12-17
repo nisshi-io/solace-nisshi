@@ -61,6 +61,10 @@ This schema is stored in the root directory of the registry as `person.json`:
 
 The schema must be an object, with properties for the message "key" and/or "value".
 
+The key and the value are separate schemas, each with its own draft. Put `$schema` inside
+`properties.key` or `properties.value`: the broker ignores a `$schema` at the top of the file,
+and uses draft 2020-12 for a side without one.
+
 The broker checks each `format` that the schema's draft defines, such as `date-time`, `email` or,
 from draft 2019-09, `uuid`, and rejects a record whose key or value breaks one with
 `INVALID_RECORD`. It ignores a format that the draft does not define, such as a misspelled one

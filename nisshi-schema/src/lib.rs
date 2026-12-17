@@ -266,7 +266,8 @@ pub enum Unstorable {
 
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 impl Error {
-    /// Returns an [`Error::UnstorableValue`] for the column that holds the value.
+    /// Returns an [`Error::UnstorableValue`] with an empty column path. [`Error::within`] puts the
+    /// name of each enclosing column in front as the error passes out of it.
     pub(crate) fn unstorable(reason: Unstorable) -> Self {
         Self::UnstorableValue {
             column: String::new(),

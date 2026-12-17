@@ -38,7 +38,7 @@ so every batch of a topic has the same columns. A table has a `key` column if th
 | `string` with `format` `date-time` | Timestamp in microseconds, in UTC. The broker converts an offset to UTC and drops any digits after the microsecond. |
 | `string` with `format` `date` | Date |
 | `string` with any other `format` | String |
-| `const`, or an `enum` whose values one type holds | That type: a string, boolean, 64-bit integer or 64-bit float. An `enum` of integers and numbers is a float. |
+| A string, Boolean or numeric `const`, or an `enum` whose values one of those types holds | That type: a string, boolean, 64-bit integer or 64-bit float. An `enum` of integers and numbers is a float. |
 | A type and `null`, in a type list or in `oneOf` or `anyOf` | The type, which holds a JSON `null` as a null |
 | `object` with `properties` | Struct of the declared properties. The table does not store a property that the schema does not declare. |
 | `object` with only `additionalProperties` | Map from string keys to the values' type |
@@ -46,7 +46,7 @@ so every batch of a topic has the same columns. A table has a `key` column if th
 | `array` without `items` | List of each item's JSON text |
 | `allOf` | The type that all of its schemas share. For objects, a struct of the properties of each. |
 | `anyOf` or `oneOf` of types that one type holds | That type, for example a float for an integer or a number |
-| `then` and `else`, a dependent schema | The type that the value has whichever applies. A property that only one of them declares, or that a `then` without an `else` declares, is JSON text, because a value that the other admits can hold anything there, unless the object forbids other properties. |
+| `then` and `else`, a dependent schema | A type that holds the value of either branch. If only one branch declares a property and the other allows any value for it, the property's column holds JSON text. A `then` without an `else` allows any value, unless the object forbids other properties. |
 | `$ref` to `#`, `#/$defs/...`, `#/definitions/...` or an `$anchor` | The referenced schema's type. Where a `$ref` refers to a schema that it is part of, the column holds JSON text from there down. |
 | Any other schema | String of the value's JSON text |
 
@@ -113,7 +113,8 @@ an `integer` column stores an integer written with a fraction or an exponent, su
 A table keeps the column types of the schema that created it. If a later schema gives a column
 another type, each produce to the topic fails with `UNKNOWN_SERVER_ERROR`, and the broker's log
 names the column and both types. An Apache Iceberg table also refuses a batch whose fields differ
-from its own in name or in order. The broker does not migrate a table.
+from its own in name or in order. The broker never changes a column's type. It adds a column to a
+Delta Lake table for a new top-level property.
 
 Apache Parquet has no table, and the broker checks nothing against earlier files: each batch is a
 file with the column types of its own schema. Files of different types can then share a topic's
@@ -171,8 +172,9 @@ describes.
 A topic with `nisshi.lake.sink=true` stores its records only in the table, so the table holds
 the only copy of them. The broker refuses, with `INVALID_RECORD`, a record of a JSON Schema
 topic that the table would not hold whole: a key or a value that the schema has no `key` or
-`value` property for, or an object property that the schema does not declare. Declare every
-property, or set `additionalProperties` to `false`, on such a topic.
+`value` property for, or an object property that its struct column does not declare. A struct
+column must declare every property that a producer sends. A map column and a JSON text column
+keep every key of their object, so the broker accepts any key there.
 
 ## Removing data from a table
 
