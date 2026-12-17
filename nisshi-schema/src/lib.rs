@@ -764,7 +764,7 @@ impl Registry {
             // The lake converts a sink topic's batch through its schema, so the registry
             // refuses the batch here instead of after storage has reserved its offsets.
             return if sink && self.lake != lake::LakeHouseType::None {
-                warn!(%topic, "a lake sink topic has no schema");
+                debug!(%topic, "a lake sink topic has no schema");
                 Err(Error::Api(ErrorCode::InvalidRecord))
             } else {
                 Ok(())
