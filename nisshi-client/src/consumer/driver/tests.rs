@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use super::*;
+use std::assert_matches;
+
 use nisshi_sans_io::{
-    MetadataRequest,
+    FetchRequest, MetadataRequest,
     consumer::{
         classic::ConsumerConfig,
         member::Partition,
@@ -27,6 +29,8 @@ use crate::{
     Consumer, Security,
     consumer::{ConfigError, PollStep, RebalanceEvent},
 };
+
+mod held_revocation;
 
 fn settings() -> ConnectionSettings {
     ConnectionSettings {
@@ -43,6 +47,7 @@ fn connections(outcomes: mpsc::Sender<Outcome<RequestId>>) -> Connections {
     Connections {
         settings: settings(),
         outcomes,
+        is_abandoned: Arc::new(|_| false),
         open: BTreeMap::new(),
     }
 }
@@ -61,6 +66,7 @@ fn add(connections: &mut Connections, key: ConnectionKey, in_flight: usize, last
         key.clone(),
         &connections.settings,
         connections.outcomes.clone(),
+        Arc::clone(&connections.is_abandoned),
     );
     _ = connections.open.insert(
         key,
@@ -131,7 +137,8 @@ async fn stopped_connection_is_forgotten() {
     };
 
     connections.dispatch(request, now).unwrap();
-    assert!(connections.flush().is_empty());
+    let flushed = connections.flush(now);
+    assert!(flushed.stopped.is_empty() && flushed.dropped.is_empty());
     let key = key(1);
     while !connections
         .open
@@ -394,7 +401,8 @@ async fn burst_of_requests_waits_in_the_backlog() {
         }
     }
 
-    assert!(connections.flush().is_empty());
+    let flushed = connections.flush(now);
+    assert!(flushed.stopped.is_empty() && flushed.dropped.is_empty());
     assert!(
         connections
             .open
@@ -475,4 +483,254 @@ async fn rebalance_comes_before_a_refusal() {
         .unwrap();
 
     assert!(matches!(consumer.try_poll(), Ok(PollStep::Rebalance(_))));
+}
+
+/// Each consumer's rebalance events have ids of their own, so a handle from one consumer does
+/// not complete the event of another.
+#[tokio::test]
+async fn rebalance_handle_of_another_consumer_changes_nothing() {
+    let partitions = BTreeSet::from([Partition::new("topic", 0)]);
+    let consumers = [
+        Consumer::new([("bootstrap.servers", "127.0.0.1:1")]).unwrap(),
+        Consumer::new([("bootstrap.servers", "127.0.0.1:1")]).unwrap(),
+    ];
+    for consumer in &consumers {
+        consumer
+            .shared
+            .update(|state| {
+                state.queue_rebalance(ConsumerEvent::PartitionsRevoked(partitions.clone()));
+            })
+            .unwrap();
+    }
+
+    let PollStep::Rebalance(first) = consumers[0].try_poll().unwrap() else {
+        panic!("expected a rebalance");
+    };
+    assert!(!consumers[1].complete_rebalance(&first).unwrap());
+    assert!(matches!(
+        consumers[1].try_poll().unwrap(),
+        PollStep::Rebalance(_)
+    ));
+    assert!(consumers[0].complete_rebalance(&first).unwrap());
+}
+
+/// Returns `count` requests of one consumer, with ids of their own, each to the bootstrap
+/// brokers.
+fn bootstrap_requests(count: i32, now: Instant) -> Vec<OutboundRequest> {
+    let mut consumer = fetching_from_many_brokers(count, now.into_std());
+    std::iter::from_fn(|| consumer.next_request(now.into_std()))
+        .map(|request| OutboundRequest {
+            destination: Destination::AnyBroker,
+            ..request
+        })
+        .collect()
+}
+
+/// A request leaves a connection's backlog unsent once its deadline passes or the consumer
+/// stops waiting for it, so that expired requests do not pile up while the connection is
+/// busy, and a commit that the application has seen fail never reaches the broker.
+#[tokio::test]
+async fn backlog_drops_expired_and_abandoned_requests() {
+    let (sender, _receiver) = mpsc::channel(OUTCOME_CAPACITY);
+    let mut connections = connections(sender);
+    let now = Instant::now();
+
+    // The first 32 requests fill the connection's queue, so the rest wait in its backlog, and
+    // the last 4 of those time out after a millisecond.
+    let requests = bootstrap_requests(40, now);
+    assert_eq!(40, requests.len());
+    let waiting = requests[32..]
+        .iter()
+        .map(|request| request.id)
+        .collect::<Vec<_>>();
+    for (index, request) in requests.into_iter().enumerate() {
+        let timeout = if index < 36 {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(1)
+        };
+        connections
+            .dispatch(OutboundRequest { timeout, ..request }, now)
+            .unwrap();
+    }
+    let flushed = connections.flush(now);
+    assert!(flushed.stopped.is_empty() && flushed.dropped.is_empty());
+
+    // The consumer stops waiting for the first request of the backlog.
+    let abandoned = waiting[0];
+    connections.is_abandoned = Arc::new(move |id| *id == abandoned);
+    let flushed = connections.flush(now + Duration::from_millis(10));
+    assert_eq!(
+        BTreeSet::from([waiting[0], waiting[4], waiting[5], waiting[6], waiting[7]]),
+        flushed.dropped.into_iter().collect::<BTreeSet<_>>()
+    );
+    let entry = &connections.open[&ConnectionKey::Bootstrap];
+    assert_eq!(3, entry.backlog.len());
+    assert_eq!(35, entry.in_flight);
+}
+
+/// A connection's backlog holds at most [`MAX_BACKLOG`] requests, and refuses the next.
+#[tokio::test]
+async fn full_backlog_refuses_a_request() {
+    let (sender, _receiver) = mpsc::channel(OUTCOME_CAPACITY);
+    let mut connections = connections(sender);
+    let now = Instant::now();
+
+    let mut requests = bootstrap_requests(i32::try_from(MAX_BACKLOG).unwrap() + 1, now);
+    let refused = requests.pop().unwrap();
+    for request in requests {
+        connections.dispatch(request, now).unwrap();
+    }
+    let id = refused.id;
+    assert_eq!(Err(id), connections.dispatch(refused, now));
+}
+
+/// A commit or a lookup of committed offsets fails with a refusal of the coordinator or of
+/// the bootstrap brokers, and not with one of another broker, such as a former partition
+/// leader, which only a poll raises.
+#[test]
+fn group_calls_fail_only_with_failures_of_the_group() {
+    let shared = Shared::new(
+        ClassicConsumer::new(ConsumerConfig::new(None)).unwrap(),
+        Duration::from_secs(10),
+    );
+    let now = Instant::now();
+    let coordinator = ConnectionKey::Coordinator {
+        node_id: 1,
+        host: "127.0.0.1".into(),
+        port: 1,
+    };
+
+    let (poll, group) = shared
+        .update(|state| {
+            state.record(&key(1), false, Some(Error::Tls("refused".into())), now);
+            (state.refusal().is_some(), state.group_failure().is_some())
+        })
+        .unwrap();
+    assert!(poll);
+    assert!(!group);
+
+    for group_key in [ConnectionKey::Bootstrap, coordinator] {
+        let group = shared
+            .update(|state| {
+                state.record(&group_key, false, Some(Error::Tls("refused".into())), now);
+                let group = state.group_failure().is_some();
+                state.record(&group_key, true, None, now);
+                group
+            })
+            .unwrap();
+        assert!(group, "{group_key:?}");
+    }
+}
+
+/// A bootstrap broker that supports no version of FindCoordinator fails the waiting commits
+/// and lookups at once, as Kafka throws a non-retriable failure of the lookup to the caller,
+/// until a request to the coordinator succeeds.
+#[test]
+fn unsupported_coordinator_lookup_fails_group_calls() {
+    let shared = Shared::new(
+        ClassicConsumer::new(ConsumerConfig::new(None)).unwrap(),
+        Duration::from_secs(10),
+    );
+    let now = Instant::now();
+    let unsupported = |api_key| Error::UnsupportedVersion {
+        api_key,
+        max_version: None,
+    };
+
+    let (group, deferred) = shared
+        .update(|state| {
+            state.record(
+                &ConnectionKey::Bootstrap,
+                false,
+                Some(unsupported(FindCoordinatorRequest::KEY)),
+                now,
+            );
+            (state.group_failure(), state.deferred.take())
+        })
+        .unwrap();
+    assert_matches!(group, Some(Error::UnsupportedVersion { .. }));
+    assert_matches!(deferred, Some(Error::UnsupportedVersion { .. }));
+
+    let group = shared
+        .update(|state| {
+            state.record(
+                &ConnectionKey::Coordinator {
+                    node_id: 1,
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                },
+                true,
+                None,
+                now,
+            );
+            state.group_failure()
+        })
+        .unwrap();
+    assert_matches!(group, None);
+
+    // A partition leader that supports no version of Fetch concerns only the poll.
+    let group = shared
+        .update(|state| {
+            state.record(&key(1), false, Some(unsupported(FetchRequest::KEY)), now);
+            state.group_failure()
+        })
+        .unwrap();
+    assert_matches!(group, None);
+}
+
+/// With a request timeout of zero, a request still reaches the broker, because each request
+/// has at least a millisecond, which the driver and the connection share with the consumer.
+#[tokio::test]
+async fn zero_request_timeout_still_reaches_the_broker() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    _ = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            _ = counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let consumer = Consumer::new([
+        ("bootstrap.servers", address.to_string()),
+        ("request.timeout.ms", "0".into()),
+        ("retry.backoff.ms", "0".into()),
+        ("retry.backoff.max.ms", "0".into()),
+    ])
+    .unwrap();
+    consumer.assign([Partition::new("topic", 0)]).unwrap();
+
+    sleep(Duration::from_millis(500)).await;
+    assert!(accepted.load(Ordering::SeqCst) > 0);
+}
+
+/// A coordinator lookup that failed for want of a common version stops failing the commits
+/// and lookups once the refusal lifetime passes without another such failure, such as after
+/// the broker was upgraded.
+#[test]
+fn unsupported_coordinator_lookup_ends_after_the_refusal_lifetime() {
+    let lifetime = Duration::from_secs(10);
+    let shared = Shared::new(
+        ClassicConsumer::new(ConsumerConfig::new(None)).unwrap(),
+        lifetime,
+    );
+
+    let group = shared
+        .update(|state| {
+            state.record(
+                &ConnectionKey::Bootstrap,
+                false,
+                Some(Error::UnsupportedVersion {
+                    api_key: FindCoordinatorRequest::KEY,
+                    max_version: None,
+                }),
+                Instant::now() - lifetime,
+            );
+            state.group_failure()
+        })
+        .unwrap();
+    assert_matches!(group, None);
 }

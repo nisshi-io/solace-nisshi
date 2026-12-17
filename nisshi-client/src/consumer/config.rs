@@ -722,15 +722,19 @@ fn read_store(key: &str, location: String) -> Result<String, ConfigError> {
     fs::read_to_string(&location).map_err(|error| invalid(key, location, &error.to_string()))
 }
 
-/// Returns the options of the first login module entry of a JAAS configuration, such as
+/// Returns the options of the one login module entry of a JAAS configuration, such as
 /// `org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="p";`,
 /// as Kafka's [`JaasConfig`] reads it with its `StreamTokenizer`: a module name, a control
 /// flag, then `name=value` options up to a `;`. A value is a word or a quoted string, in which a
-/// backslash escapes the next character, and `//` and `/* */` start comments.
+/// backslash starts an escape as in Java, and `//` and `/* */` start comments.
+///
+/// A configuration with more than one entry is refused, as Kafka's [`JaasContext`] refuses
+/// it.
 ///
 /// The errors leave out every value, so that none holds a part of a password.
 ///
 /// [`JaasConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/security/JaasConfig.java#L52-L122
+/// [`JaasContext`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/security/JaasContext.java#L92-L103
 fn jaas_options(jaas: &str) -> Result<BTreeMap<String, String>, String> {
     let mut tokens = JaasTokens {
         chars: jaas.chars().peekable(),
@@ -752,7 +756,16 @@ fn jaas_options(jaas: &str) -> Result<BTreeMap<String, String>, String> {
     let mut options = BTreeMap::new();
     loop {
         let name = match tokens.next()? {
-            Some(JaasToken::Symbol(';')) => return Ok(options),
+            Some(JaasToken::Symbol(';')) => {
+                return match tokens.next()? {
+                    None => Ok(options),
+                    Some(_) => Err(
+                        "JAAS config property holds more after its login module entry, should \
+                         be 1 module"
+                            .into(),
+                    ),
+                };
+            }
             Some(JaasToken::Word(name) | JaasToken::Quoted(name)) => name,
             Some(JaasToken::Symbol(_)) => return Err("Unexpected symbol in JAAS config".into()),
             None => return Err("JAAS config entry not terminated by semi-colon".into()),
@@ -790,6 +803,25 @@ struct JaasTokens<'a> {
 }
 
 impl JaasTokens<'_> {
+    /// Returns the character of the octal escape that starts with `first`, as Java's
+    /// `StreamTokenizer` reads it: up to three octal digits, and only two when the first is
+    /// above `3`, so that the value fits in a byte.
+    fn octal(&mut self, first: char) -> char {
+        let digit = |c: char| c.to_digit(8);
+        let mut code = digit(first).unwrap_or_default();
+        let most = if first <= '3' { 3 } else { 2 };
+        for _ in 1..most {
+            match self.chars.peek().copied().and_then(digit) {
+                Some(next) => {
+                    _ = self.chars.next();
+                    code = code * 8 + next;
+                }
+                None => break,
+            }
+        }
+        char::from_u32(code).unwrap_or_default()
+    }
+
     fn is_word(c: char) -> bool {
         c.is_alphanumeric() || matches!(c, '-' | '_' | '$' | '.') || !c.is_ascii()
     }
@@ -828,9 +860,14 @@ impl JaasTokens<'_> {
                         match self.chars.next() {
                             Some(c) if c == quote => return Ok(Some(JaasToken::Quoted(value))),
                             Some('\\') => match self.chars.next() {
+                                Some(digit @ '0'..='7') => value.push(self.octal(digit)),
+                                Some('a') => value.push('\u{7}'),
+                                Some('b') => value.push('\u{8}'),
+                                Some('f') => value.push('\u{c}'),
                                 Some('n') => value.push('\n'),
-                                Some('t') => value.push('\t'),
                                 Some('r') => value.push('\r'),
+                                Some('t') => value.push('\t'),
+                                Some('v') => value.push('\u{b}'),
                                 Some(escaped) => value.push(escaped),
                                 None => break,
                             },

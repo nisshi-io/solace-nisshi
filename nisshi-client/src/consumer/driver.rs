@@ -18,14 +18,22 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use nisshi_sans_io::consumer::{
-    classic::{ClassicConsumer, CommitHandle, CommittedHandle, ConsumerEvent, OffsetAndMetadata},
-    member::Partition,
-    request::{OutboundRequest, RequestFailure, RequestId},
+use nisshi_sans_io::{
+    ApiKey as _, FindCoordinatorRequest, OffsetCommitRequest, OffsetFetchRequest,
+    consumer::{
+        classic::{
+            ClassicConsumer, CommitHandle, CommittedHandle, ConsumerEvent, OffsetAndMetadata,
+        },
+        member::Partition,
+        request::{OutboundRequest, RequestFailure, RequestId},
+    },
 };
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
@@ -36,7 +44,7 @@ use tracing::{debug, error, warn};
 
 use super::{
     RebalanceListener,
-    connection::{ConnectionKey, ConnectionSettings, Job, NodeConnection, Outcome},
+    connection::{ConnectionKey, ConnectionSettings, IsAbandoned, Job, NodeConnection, Outcome},
 };
 use crate::Error;
 
@@ -58,6 +66,18 @@ const MAX_BATCH: usize = 64;
 /// The shortest time that the driver sleeps for. A deadline that the consumer reports at or
 /// before the time of its last step would otherwise make the driver spin.
 const MIN_SLEEP: Duration = Duration::from_millis(1);
+
+/// The most requests that wait in the backlog of one connection. The driver drops a request
+/// once its deadline passes or the consumer stops waiting for it, which bounds the backlog by
+/// the requests that the consumer still waits for. While the backlog is full, the driver
+/// refuses each further request to the connection as a disconnection, rather than take more
+/// memory for it, and the consumer handles that as a lost connection: for the coordinator's
+/// connection, it forgets the coordinator and fails the requests to it.
+const MAX_BACKLOG: usize = 1024;
+
+/// The id of the next rebalance event of any consumer in the process, so that the
+/// [`Rebalance`](super::Rebalance) of one consumer never completes an event of another.
+static NEXT_REBALANCE: AtomicU64 = AtomicU64::new(0);
 
 /// The committed offsets of each partition, as `committed` returns them.
 pub(super) type CommittedOffsets = BTreeMap<Partition, Option<OffsetAndMetadata>>;
@@ -103,14 +123,20 @@ pub(super) struct State {
     /// front until the application completes it, so that a listener that the application
     /// drops runs again.
     pub(super) rebalance: VecDeque<Queued>,
-    /// The id of the next rebalance event.
-    next_rebalance: u64,
     /// The listener of the subscription, which each rebalance event takes when the consumer
     /// raises it, as Kafka calls the listener that is installed when the rebalance happens.
     pub(super) listener: Option<Listener>,
+    /// Set when the application ended the subscription while an auto-commit holds back its
+    /// revocation event. The listener then stays until the event takes it, so that the
+    /// listener of the subscription that ends hears of the partitions that it gives up.
+    pub(super) listener_ends: bool,
     /// The requests that the driver queued on a connection, and whose outcome has not come
     /// back. The driver adds each request that it queues, and subtracts each outcome.
     pub(super) in_flight: usize,
+    /// The requests that the consumer stopped waiting for, which the driver or a connection
+    /// still holds. A connection drops each of them unsent, and the driver forgets each one
+    /// when its outcome comes back.
+    abandoned: BTreeSet<RequestId>,
     /// The refused TLS handshake or login of each connection, with when it was last refused.
     /// Calls of the application fail with it, as Kafka's `maybeThrowAuthFailure` throws, until
     /// a request on the connection succeeds, or `refusal_lifetime` passes without another
@@ -121,6 +147,12 @@ pub(super) struct State {
     /// to, its longest backoff and setup budget, so a refusal of a broker that the consumer
     /// still wants stays, and one of a former partition leader ends.
     refusal_lifetime: Duration,
+    /// The failure of the last request for the group's coordinator, or to it, when its broker
+    /// supports no version of the request that the client sends, with when it failed. Waiting
+    /// commits and lookups fail with it, as Kafka's `ensureCoordinatorReady` throws a
+    /// non-retriable failure to the caller, until a request to the coordinator succeeds, or
+    /// the refusal lifetime passes without another such failure.
+    group_failure: Option<(Error, Instant)>,
     /// A failure that the next poll raises once.
     pub(super) deferred: Option<Error>,
     /// Why the driver stopped, when it stopped on its own.
@@ -149,16 +181,46 @@ impl State {
     /// Returns the refusal of a connection, when one refused its TLS handshake or login within
     /// the refusal lifetime.
     pub(super) fn refusal(&self) -> Option<Error> {
+        self.refusal_where(|_| true)
+    }
+
+    /// Returns the failure that a commit or a lookup of committed offsets fails with: a
+    /// refusal of the coordinator's connection or of the bootstrap brokers, which find the
+    /// coordinator, or a coordinator that supports no version of its requests. A refusal of
+    /// another broker, such as a former partition leader, does not concern them.
+    pub(super) fn group_failure(&self) -> Option<Error> {
+        self.refusal_where(|key| {
+            matches!(
+                key,
+                ConnectionKey::Bootstrap | ConnectionKey::Coordinator { .. }
+            )
+        })
+        .or_else(|| {
+            let now = Instant::now();
+            self.group_failure
+                .as_ref()
+                .filter(|(_, failed_at)| now.duration_since(*failed_at) < self.refusal_lifetime)
+                .map(|(error, _)| error.clone())
+        })
+    }
+
+    fn refusal_where(&self, concerns: impl Fn(&ConnectionKey) -> bool) -> Option<Error> {
         let now = Instant::now();
         self.refusals
-            .values()
-            .find(|(_, refused_at)| now.duration_since(*refused_at) < self.refusal_lifetime)
-            .map(|(error, _)| error.clone())
+            .iter()
+            .find(|(key, (_, refused_at))| {
+                concerns(key) && now.duration_since(*refused_at) < self.refusal_lifetime
+            })
+            .map(|(_, (error, _))| error.clone())
     }
 
     /// Passes each event of the consumer on: the outcome of a commit or a lookup to whoever
     /// waits for it, and a rebalance event to the queue of the application.
     pub(super) fn route_events(&mut self) {
+        while let Some(id) = self.consumer.next_abandoned() {
+            _ = self.abandoned.insert(id);
+        }
+
         while let Some(event) = self.consumer.next_event() {
             match event {
                 ConsumerEvent::CommitCompleted { handle, result, .. } => {
@@ -181,16 +243,44 @@ impl State {
                         _ = sender.send(result.map_err(Error::from));
                     }
                 }
-                event => {
-                    let id = self.next_rebalance;
-                    self.next_rebalance = self.next_rebalance.wrapping_add(1);
-                    self.rebalance.push_back(Queued {
-                        id,
-                        event,
-                        listener: self.listener.clone(),
-                    });
-                }
+                event => self.queue_rebalance(event),
             }
+        }
+    }
+
+    /// Queues the rebalance event `event` for the application, with the listener installed
+    /// now, under an id that no other event of the process has.
+    fn queue_rebalance(&mut self, event: ConsumerEvent) {
+        let revokes = matches!(
+            event,
+            ConsumerEvent::PartitionsRevoked(_) | ConsumerEvent::PartitionsLost(_)
+        );
+        self.rebalance.push_back(Queued {
+            id: NEXT_REBALANCE.fetch_add(1, Ordering::Relaxed),
+            event,
+            listener: self.listener.clone(),
+        });
+        if revokes && self.listener_ends {
+            self.listener = None;
+            self.listener_ends = false;
+        }
+    }
+
+    /// Ends the listener of a subscription that the application gave up: at once, or, while an
+    /// auto-commit holds back the revocation event, when the event takes the listener.
+    pub(super) fn end_listener(&mut self) {
+        self.route_events();
+        let revocation_queued = self.rebalance.iter().any(|queued| {
+            matches!(
+                queued.event,
+                ConsumerEvent::PartitionsRevoked(_) | ConsumerEvent::PartitionsLost(_)
+            )
+        });
+        if self.consumer.is_revoking() && !revocation_queued {
+            self.listener_ends = true;
+        } else {
+            self.listener = None;
+            self.listener_ends = false;
         }
     }
 
@@ -202,13 +292,33 @@ impl State {
         now: Instant,
     ) {
         match failure {
+            Some(error @ Error::UnsupportedVersion { .. })
+                if matches!(
+                    key,
+                    ConnectionKey::Bootstrap | ConnectionKey::Coordinator { .. }
+                ) && is_group_request(&error) =>
+            {
+                self.group_failure = Some((error.clone(), now));
+                self.deferred = Some(error);
+            }
             Some(error @ (Error::ResponseTooLarge { .. } | Error::UnsupportedVersion { .. })) => {
                 self.deferred = Some(error)
             }
             Some(error) => _ = self.refusals.insert(key.clone(), (error, now)),
-            None if succeeded => _ = self.refusals.remove(key),
+            None if succeeded => {
+                _ = self.refusals.remove(key);
+                if matches!(key, ConnectionKey::Coordinator { .. }) {
+                    self.group_failure = None;
+                }
+            }
             None => {}
         }
+    }
+
+    /// Returns whether the consumer stopped waiting for the request `id`, so that no connection
+    /// sends it.
+    fn is_abandoned(&self, id: RequestId) -> bool {
+        self.abandoned.contains(&id)
     }
 
     /// Forgets each refusal older than the refusal lifetime: the consumer no longer sends to
@@ -287,10 +397,12 @@ impl Shared {
                 commits: BTreeMap::new(),
                 lookups: BTreeMap::new(),
                 rebalance: VecDeque::new(),
-                next_rebalance: 0,
                 listener: None,
+                listener_ends: false,
                 in_flight: 0,
+                abandoned: BTreeSet::new(),
                 refusals: BTreeMap::new(),
+                group_failure: None,
                 refusal_lifetime,
                 deferred: None,
                 stop_reason: None,
@@ -349,7 +461,18 @@ impl Drop for StoppedGuard {
 struct Connections {
     settings: ConnectionSettings,
     outcomes: mpsc::Sender<Outcome<RequestId>>,
+    is_abandoned: IsAbandoned<RequestId>,
     open: BTreeMap<ConnectionKey, Entry>,
+}
+
+/// The requests that leave the backlogs of the connections without being sent.
+#[derive(Debug, Default)]
+struct Flushed {
+    /// The requests whose connection has stopped.
+    stopped: Vec<RequestId>,
+    /// The requests whose deadline passed, or that the consumer stopped waiting for, while
+    /// they waited in a backlog.
+    dropped: Vec<RequestId>,
 }
 
 struct Entry {
@@ -363,10 +486,19 @@ struct Entry {
 }
 
 impl Entry {
-    /// Moves the requests of the backlog to the connection's queue while it has room. Returns
-    /// the id of each request whose connection has stopped.
-    fn flush(&mut self) -> Vec<RequestId> {
-        let mut stopped = Vec::new();
+    /// Drops each request of the backlog whose deadline has passed at `now`, or that the
+    /// consumer stopped waiting for, and moves the rest to the connection's queue while it has
+    /// room.
+    fn flush(&mut self, now: Instant, is_abandoned: &IsAbandoned<RequestId>) -> Flushed {
+        let mut flushed = Flushed::default();
+        self.backlog.retain(|job| {
+            let kept = now < job.deadline && !is_abandoned(&job.id);
+            if !kept {
+                flushed.dropped.push(job.id);
+            }
+            kept
+        });
+
         while let Some(job) = self.backlog.pop_front() {
             match self.connection.try_send(job).map_err(|error| *error) {
                 Ok(()) => {}
@@ -374,17 +506,20 @@ impl Entry {
                     self.backlog.push_front(job);
                     break;
                 }
-                Err(mpsc::error::TrySendError::Closed(job)) => stopped.push(job.id),
+                Err(mpsc::error::TrySendError::Closed(job)) => flushed.stopped.push(job.id),
             }
         }
-        self.in_flight = self.in_flight.saturating_sub(stopped.len());
-        stopped
+        self.in_flight = self
+            .in_flight
+            .saturating_sub(flushed.stopped.len() + flushed.dropped.len());
+        flushed
     }
 }
 
 impl Connections {
     /// Adds `request` to the backlog of its connection, and opens the connection first when it
-    /// isn't open. Returns the request's id when no connection can take it.
+    /// isn't open. Returns the request's id when no connection can take it, or the backlog of
+    /// its connection is full.
     fn dispatch(&mut self, request: OutboundRequest, now: Instant) -> Result<(), RequestId> {
         let id = request.id;
         let Some(key) = ConnectionKey::of(&request.destination) else {
@@ -398,11 +533,21 @@ impl Connections {
         }
 
         let entry = self.open.entry(key.clone()).or_insert_with(|| Entry {
-            connection: NodeConnection::spawn(key, &self.settings, self.outcomes.clone()),
+            connection: NodeConnection::spawn(
+                key.clone(),
+                &self.settings,
+                self.outcomes.clone(),
+                Arc::clone(&self.is_abandoned),
+            ),
             backlog: VecDeque::new(),
             in_flight: 0,
             last_used: now,
         });
+
+        if entry.backlog.len() >= MAX_BACKLOG {
+            warn!(?key, MAX_BACKLOG, "the backlog of the connection is full");
+            return Err(id);
+        }
 
         let job = Job {
             id,
@@ -418,10 +563,15 @@ impl Connections {
         Ok(())
     }
 
-    /// Moves the backlog of each connection to its queue while it has room. Returns the id of
-    /// each request whose connection has stopped.
-    fn flush(&mut self) -> Vec<RequestId> {
-        self.open.values_mut().flat_map(Entry::flush).collect()
+    /// Flushes the backlog of each connection at `now`.
+    fn flush(&mut self, now: Instant) -> Flushed {
+        let mut flushed = Flushed::default();
+        for entry in self.open.values_mut() {
+            let Flushed { stopped, dropped } = entry.flush(now, &self.is_abandoned);
+            flushed.stopped.extend(stopped);
+            flushed.dropped.extend(dropped);
+        }
+        flushed
     }
 
     /// Closes the least recently used idle connection when the consumer has the most
@@ -471,6 +621,7 @@ pub(super) async fn run(
     let mut connections = Connections {
         settings,
         outcomes: outcome_sender,
+        is_abandoned: is_abandoned(Arc::downgrade(&shared)),
         open: BTreeMap::new(),
     };
 
@@ -490,6 +641,9 @@ pub(super) async fn run(
             Ok(step) => step,
             Err(error) => break Err(error),
         };
+        // The step can raise events, such as a revocation that an expired commit released,
+        // so the calls that wait for the consumer look again.
+        shared.changes.notify();
         let full_batch = requests.len() == MAX_BATCH;
 
         let mut refused = BTreeSet::new();
@@ -498,14 +652,24 @@ pub(super) async fn run(
                 _ = refused.insert(id);
             }
         }
-        refused.extend(connections.flush());
+        let Flushed { stopped, dropped } = connections.flush(now);
+        refused.extend(stopped);
 
         if let Err(error) = shared.update(|state| {
-            state.in_flight = state.in_flight.saturating_sub(refused.len());
+            state.in_flight = state
+                .in_flight
+                .saturating_sub(refused.len() + dropped.len());
             for id in &refused {
+                _ = state.abandoned.remove(id);
                 state
                     .consumer
                     .on_response(*id, Err(RequestFailure::Disconnected), now.into_std());
+            }
+            for id in &dropped {
+                _ = state.abandoned.remove(id);
+                state
+                    .consumer
+                    .on_response(*id, Err(RequestFailure::TimedOut), now.into_std());
             }
         }) {
             break Err(error);
@@ -584,6 +748,20 @@ fn take_requests(consumer: &mut ClassicConsumer, now: std::time::Instant) -> Vec
         .collect()
 }
 
+/// Returns whether the consumer of `shared` stopped waiting for a request. A connection asks
+/// while it runs, so the check holds the shared state only weakly, and treats a request of a
+/// consumer that is gone, or whose mutex is poisoned, as abandoned.
+fn is_abandoned(shared: Weak<Shared>) -> IsAbandoned<RequestId> {
+    Arc::new(move |id| {
+        shared.upgrade().is_none_or(|shared| {
+            shared
+                .state
+                .lock()
+                .map_or(true, |state| state.is_abandoned(*id))
+        })
+    })
+}
+
 /// Passes `outcome` back to the consumer, and wakes the waiting calls of the application.
 fn apply(
     shared: &Shared,
@@ -596,6 +774,7 @@ fn apply(
 
     shared.update(|state| {
         state.in_flight = state.in_flight.saturating_sub(1);
+        _ = state.abandoned.remove(&outcome.id);
         state.record(&outcome.key, succeeded, outcome.failure, now);
         state.retire_refusals(now);
         state
@@ -604,6 +783,21 @@ fn apply(
     })?;
     shared.changes.notify();
     Ok(())
+}
+
+/// Returns whether `error` refuses a request that a commit or a lookup of committed offsets
+/// needs: the lookup of the coordinator, or the request to it.
+fn is_group_request(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::UnsupportedVersion { api_key, .. }
+            if [
+                FindCoordinatorRequest::KEY,
+                OffsetCommitRequest::KEY,
+                OffsetFetchRequest::KEY,
+            ]
+            .contains(api_key)
+    )
 }
 
 /// Returns `duration` after `now`, or a year after `now` when that is later than an `Instant`

@@ -31,9 +31,9 @@
 //!
 //! [`Consumer`] owns its task: dropping the consumer or closing it stops the task. A call after
 //! [`Consumer::close`] returns Kafka's `IllegalStateException`, a closed consumer. A call after
-//! the task stopped for another reason returns [`Error::ConsumerStopped`]: the first call that
-//! notices gets the task's panic message when it panicked, and the later ones the reason
-//! without it.
+//! the task stopped for another reason returns [`Error::ConsumerStopped`], with the task's
+//! panic message when it panicked. A call that collects the stopped task keeps the message,
+//! so the calls after it get the message too.
 //!
 //! A caller on a thread of its own, outside a Tokio task, polls with [`Consumer::try_poll`] and
 //! [`Consumer::wait_blocking`], and passes each [`PollStep::Rebalance`] to a listener of its
@@ -392,18 +392,22 @@ impl Consumer {
         self.shared.call(|state| {
             let now = Instant::now().into_std();
             if topics.is_empty() {
-                return state.consumer.subscribe(topics, now).map(|()| {
-                    // The revocation of the unsubscribe goes to the listener of the
-                    // subscription that it ends.
-                    state.route_events();
-                    state.listener = None;
-                });
+                // The revocation of the unsubscribe goes to the listener of the subscription
+                // that it ends.
+                return state
+                    .consumer
+                    .subscribe(topics, now)
+                    .map(|()| state.end_listener());
             }
 
             let previous = state.listener.replace(listener);
-            state.consumer.subscribe(topics, now).inspect_err(|_| {
-                state.listener = previous;
-            })
+            state
+                .consumer
+                .subscribe(topics, now)
+                .map(|()| state.listener_ends = false)
+                .inspect_err(|_| {
+                    state.listener = previous;
+                })
         })??;
         Ok(())
     }
@@ -427,17 +431,17 @@ impl Consumer {
                 state
                     .consumer
                     .assign(partitions, Instant::now().into_std())
-                    .map(|()| {
-                        state.route_events();
-                        state.listener = None;
-                    })
+                    .map(|()| state.end_listener())
             })?
             .map_err(Into::into)
     }
 
     /// Gives up the subscription or the assignment, and leaves the group, as Kafka's
     /// [`unsubscribe`] does. The rebalance listener runs for the partitions that the consumer
-    /// gives up. The consumer does not commit offsets first.
+    /// gives up, before the call returns. The consumer does not commit offsets first.
+    ///
+    /// When an auto-commit of a rebalance holds back a revocation, the call waits for the
+    /// commit to end, at most `max.poll.interval.ms`, and then runs the listener for it.
     ///
     /// [`unsubscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L543-L556
     pub async fn unsubscribe(&self) -> Result<(), Error> {
@@ -447,12 +451,18 @@ impl Consumer {
             state
                 .consumer
                 .unsubscribe(Instant::now().into_std())
-                .map(|()| {
-                    state.route_events();
-                    state.listener = None;
-                })
+                .map(|()| state.end_listener())
         })??;
-        self.run_rebalances().await
+
+        loop {
+            self.run_rebalances().await?;
+            let seen = self.shared.changes.seen();
+            if !self.shared.update(|state| state.consumer.is_revoking())? {
+                return Ok(());
+            }
+            self.wait(seen, later(Instant::now(), Duration::MAX))
+                .await?;
+        }
     }
 
     /// Returns the records that the consumer fetched, up to `max.poll.records`, and waits up
@@ -751,8 +761,9 @@ impl Consumer {
         // Kafka acquires the consumer before it starts the close, so a close that a poll
         // refuses changes nothing.
         let _polling = self.enter()?;
-        let deadline = later(Instant::now(), timeout.min(self.request_timeout));
-        let closing = self.close_within(deadline).await;
+        let started = Instant::now();
+        let timeout = timeout.min(self.request_timeout);
+        let closing = self.close_within(started, timeout).await;
 
         // Kafka marks the consumer closed also when its close fails.
         self.closed.store(true, Ordering::Release);
@@ -774,10 +785,11 @@ impl Consumer {
         closing.and(stopped)
     }
 
-    async fn close_within(&self, deadline: Instant) -> Result<(), Error> {
+    async fn close_within(&self, started: Instant, timeout: Duration) -> Result<(), Error> {
+        let deadline = later(started, timeout);
         self.ensure_running().await?;
         self.shared
-            .call(|state| state.consumer.close(Instant::now().into_std()))?;
+            .call(|state| state.consumer.close_within(timeout, started.into_std()))?;
 
         loop {
             self.run_rebalances().await?;
@@ -790,6 +802,14 @@ impl Consumer {
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                // The close runs the listener also when its last commit runs out of time, as
+                // Kafka prepares to leave the group with the time that is left, also none. The
+                // consumer fails the commit at the deadline, which releases the revocation, so
+                // the close does that here, rather than wait for the driver's next step.
+                self.shared
+                    .call(|state| state.consumer.expire(Instant::now().into_std()))?;
+                self.run_rebalances().await?;
+
                 let in_flight = self.shared.update(|state| state.in_flight)?;
                 warn!(
                     in_flight,
@@ -915,13 +935,14 @@ impl Consumer {
         }
     }
 
-    /// Returns the outcome that `receiver` gets, or an error when the driver stopped first or
-    /// a connection refused its TLS handshake or login.
+    /// Returns the outcome of a commit or a lookup of committed offsets that `receiver` gets,
+    /// or an error when the driver stopped first, or when the coordinator's connection, or the
+    /// bootstrap brokers that find it, refused the client or support no version of its request.
     async fn outcome<T>(&self, mut receiver: oneshot::Receiver<T>) -> Result<T, Error> {
         loop {
             let seen = self.shared.changes.seen();
-            if let Some(refusal) = self.shared.update(|state| state.refusal())? {
-                return Err(refusal);
+            if let Some(failure) = self.shared.update(|state| state.group_failure())? {
+                return Err(failure);
             }
 
             tokio::select! {

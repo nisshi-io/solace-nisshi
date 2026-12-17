@@ -515,12 +515,13 @@ impl Connection {
     }
 }
 
-/// Returns `broker` for a metric label, without any user name or password that it holds.
-fn broker_label(broker: &Url) -> String {
-    let mut broker = broker.clone();
+/// Returns `broker` without any user name or password that it holds. The client takes its
+/// credentials from its [`Security`], never from the URL, so the URL that the client keeps,
+/// and that its metrics and logs show, holds none.
+fn without_credentials(mut broker: Url) -> Url {
     _ = broker.set_username("");
     _ = broker.set_password(None);
-    broker.to_string()
+    broker
 }
 
 /// Manager of supported API versions for a broker
@@ -568,7 +569,7 @@ impl managed::Manager for ConnectionManager {
     type Error = Error;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
-        let label = broker_label(&self.broker);
+        let label = self.broker.to_string();
         debug!(broker = label);
 
         let attributes = [KeyValue::new("broker", label)];
@@ -744,10 +745,10 @@ const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Builder {
-    /// Broker URL
+    /// Broker URL. The builder drops any user name or password in it.
     pub fn broker(broker: Url) -> Self {
         Self {
-            broker,
+            broker: without_credentials(broker),
             client_id: None,
             security: Security::default(),
             max_size: None,
@@ -1712,6 +1713,15 @@ mod tests {
     use tracing_subscriber::EnvFilter;
 
     use super::*;
+
+    /// The URL that a pool keeps, and passes to its DNS lookup, metrics and logs, holds no
+    /// credentials.
+    #[test]
+    fn builder_drops_credentials_from_the_broker_url() -> Result<(), Error> {
+        let builder = Builder::broker(Url::parse("tcp://user:secret@localhost:9092")?);
+        assert_eq!("tcp://localhost:9092", builder.broker.as_str());
+        Ok(())
+    }
 
     fn init_tracing() -> Result<DefaultGuard, Error> {
         Ok(tracing::subscriber::set_default(

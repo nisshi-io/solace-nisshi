@@ -226,6 +226,54 @@ impl Topic {
         consumer.subscribe([self.name.clone()], listener)?;
         Ok(consumer)
     }
+
+    /// Returns a consumer of the topic that commits its positions automatically.
+    fn auto_committing_consumer(
+        &self,
+        listener: impl RebalanceListener + 'static,
+    ) -> Result<Consumer> {
+        let mut config = config(&self.broker, Some(&self.group));
+        config.retain(|(key, _)| key != "enable.auto.commit");
+        config.push(("enable.auto.commit".to_owned(), "true".to_owned()));
+        let consumer = Consumer::new(config)?;
+        consumer.subscribe([self.name.clone()], listener)?;
+        Ok(consumer)
+    }
+}
+
+/// Polls `consumer` from its first poll until it has read a record of each partition of
+/// `topic`, after it appended a marker to each, at offset 5, and checks that the first record
+/// of each partition is the marker. Unlike [`resumes_at_the_marker`], the check starts before
+/// the consumer owns the partitions, so it sees every record that the consumer returns.
+async fn resumes_at_the_marker_from_its_first_poll(
+    topic: &Topic,
+    consumer: &Consumer,
+) -> Result<()> {
+    let all = topic.all.iter().cloned().collect::<Vec<_>>();
+    _ = produce_to_each(&topic.broker, &all, 1).await?;
+
+    let mut first = std::collections::BTreeMap::new();
+    timeout(TEST_TIMEOUT, async {
+        while first.len() < topic.all.len() {
+            for record in consumer.poll(POLL).await? {
+                _ = first
+                    .entry(Partition::new(record.topic.clone(), record.partition))
+                    .or_insert(record.offset);
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    assert_eq!(
+        topic
+            .all
+            .iter()
+            .map(|partition| (partition.clone(), 5))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        first
+    );
+    Ok(())
 }
 
 /// Kafka's eager protocol, which the default assignors use, revokes every partition before the
@@ -615,8 +663,7 @@ async fn next_owner_resumes_where_the_unsubscribe_listener_committed() -> Result
     assert_eq!(vec![Ok(())], listener.commits());
 
     let second = topic.consumer(NoRebalanceListener)?;
-    poll_until(&second, |consumer| owns(consumer, 4)).await?;
-    resumes_at_the_marker(&topic, &second).await?;
+    resumes_at_the_marker_from_its_first_poll(&topic, &second).await?;
 
     second.close(Duration::from_secs(5)).await?;
     first.close(Duration::from_secs(5)).await?;
@@ -716,6 +763,42 @@ async fn close_listener_reads_positions() -> Result<()> {
     .await??;
 
     consumer.close(Duration::from_secs(5)).await?;
+    assert_eq!(
+        vec![Ok(5); 4],
+        *listener
+            .positions
+            .lock()
+            .expect("the test does not panic while it holds the lock")
+    );
+    Ok(())
+}
+
+/// A close with auto-commit and no time left still runs the listener, after its last commit
+/// fails, as Kafka prepares to leave the group with the time that is left, also none.
+#[tokio::test]
+async fn close_without_time_left_runs_the_listener_after_its_commit() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = topic().await?;
+
+    let listener = Recorder {
+        read_positions_on_revoke: true,
+        ..Recorder::default()
+    };
+    let consumer = topic.auto_committing_consumer(listener.clone())?;
+    let mut consumed = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        while consumed.len() < 20 {
+            consumed.extend(consumer.poll(POLL).await?);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    consumer.close(Duration::ZERO).await?;
+    assert_eq!(
+        Some(&RebalanceEvent::Revoked(topic.all.clone())),
+        listener.events().last()
+    );
     assert_eq!(
         vec![Ok(5); 4],
         *listener
