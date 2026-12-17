@@ -338,7 +338,7 @@ fn a_property_that_one_branch_adds_is_json() -> Result<()> {
 
 /// Each definition uses the next twice, so the schema declares 2^30 fields.
 #[test]
-fn a_schema_that_declares_too_many_fields_does_not_compile() {
+fn a_schema_that_declares_too_many_fields_reaches_the_work_limit() {
     let definitions = (0..30)
         .map(|level| {
             let next = json!({ "$ref": format!("#/$defs/d{}", level + 1) });
@@ -354,13 +354,14 @@ fn a_schema_that_declares_too_many_fields_does_not_compile() {
 
     assert_matches!(
         Shapes::of(None, Some(&schema)),
-        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+        Err(Error::InvalidJsonSchema { message_kind, reason })
+            if message_kind == "value" && reason.contains("units of work")
     );
 }
 
 /// Each definition nests the next in a property, 200 deep.
 #[test]
-fn a_schema_that_nests_too_deep_does_not_compile() {
+fn a_schema_that_nests_too_deep_reaches_the_depth_limit() {
     let definitions = (0..200)
         .map(|level| {
             (
@@ -378,7 +379,10 @@ fn a_schema_that_nests_too_deep_does_not_compile() {
 
     assert_matches!(
         Shapes::of(None, Some(&schema)),
-        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+        Err(Error::InvalidJsonSchema { message_kind, reason })
+            if message_kind == "value"
+                && reason.contains("128 deep")
+                && !reason.contains("work")
     );
 }
 
@@ -491,7 +495,7 @@ fn an_anchor_in_a_default_names_nothing() -> Result<()> {
 /// Each dependent schema copies and merges the shape of every property, so many of them beside
 /// many properties count toward the limit, and the schema does not compile.
 #[test]
-fn many_dependent_schemas_beside_many_properties_do_not_compile() {
+fn many_dependent_schemas_beside_many_properties_reach_the_work_limit() {
     let properties = (0..2_000)
         .map(|index| (format!("p{index}"), json!({ "type": "integer" })))
         .collect::<serde_json::Map<_, _>>();
@@ -507,7 +511,8 @@ fn many_dependent_schemas_beside_many_properties_do_not_compile() {
 
     assert_matches!(
         Shapes::of(None, Some(&schema)),
-        Err(Error::InvalidJsonSchema { message_kind, .. }) if message_kind == "value"
+        Err(Error::InvalidJsonSchema { message_kind, reason })
+            if message_kind == "value" && reason.contains("units of work")
     );
 }
 
@@ -562,5 +567,34 @@ fn an_anchor_in_a_nested_resource_is_its_own() -> Result<()> {
     });
 
     assert_eq!(value_kind(schema)?, "struct<cost: json, entry: json>");
+    Ok(())
+}
+
+/// Returns a schema of `count` object alternatives, each of which declares a property of its own.
+fn disjoint_object_alternatives(count: usize) -> Value {
+    json!({
+        "anyOf": (0..count)
+            .map(|index| json!({
+                "type": "object",
+                "properties": { format!("p{index}"): { "type": "integer" } }
+            }))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// Each merge of an alternative copies the properties of the alternatives before it, so the work
+/// grows with the square of their number.
+#[test]
+fn many_disjoint_object_alternatives_reach_the_work_limit() {
+    assert_matches!(
+        Shapes::of(None, Some(&disjoint_object_alternatives(10_000))),
+        Err(Error::InvalidJsonSchema { message_kind, reason })
+            if message_kind == "value" && reason.contains("units of work")
+    );
+}
+
+#[test]
+fn a_few_hundred_disjoint_object_alternatives_declare_a_struct() -> Result<()> {
+    assert!(value_kind(disjoint_object_alternatives(300))?.starts_with("struct<p0: json, "));
     Ok(())
 }

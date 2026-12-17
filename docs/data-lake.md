@@ -118,8 +118,21 @@ directory, and a reader that merges their schemas may fail.
 The broker declares a topic's columns from its schema the first time that a produce to the topic
 needs them, and it stops at two limits: 100,000 units of work, and a nesting depth of 128. On a
 broker that writes a lake, a schema past either limit fails every produce to the topic with
-`UNKNOWN_SERVER_ERROR`, before the broker reserves the batch's offsets, and the broker logs the
-reason. A broker without a lake does not declare columns, so it only validates the records.
+`UNKNOWN_SERVER_ERROR`, and the broker logs the reason. A broker without a lake does not declare
+columns, so it only validates the records.
+
+The log names the limit that the schema reached:
+
+- **Work.** Each subschema that the broker visits counts one, so a definition counts once for
+  each `$ref` that reaches it, also through other definitions. Each property shape that the
+  broker copies or merges counts one as well: for `if`, `then` and `else`, for each dependent
+  schema, and for each `anyOf` or `oneOf` alternative that it merges with the ones before it. A
+  schema of a few hundred subschemas can reach the limit this way.
+- **Depth.** Each subschema nested in another, and each `$ref` that the broker follows, counts one
+  level.
+
+To bring a schema within the limits, reuse fewer definitions inside other reused definitions, or
+use fewer object alternatives and conditionals.
 
 ### Upgrading from a broker that took types from the values
 

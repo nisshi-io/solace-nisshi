@@ -95,7 +95,7 @@ impl Shapes {
     /// has a schema for.
     ///
     /// Returns [`Error::InvalidJsonSchema`] for a schema whose columns would take the resolver
-    /// past [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`].
+    /// past [`MAX_WORK`] or [`MAX_DEPTH`].
     pub(crate) fn of(key: Option<&Value>, value: Option<&Value>) -> Result<Self> {
         let meta = serde_json::from_slice::<Value>(include_bytes!("../meta.json"))?;
 
@@ -132,7 +132,7 @@ impl LakeColumns {
     /// Returns the columns of a topic whose key and value have the given schemas.
     ///
     /// Returns [`Error::InvalidJsonSchema`] for a schema whose columns would take the resolver
-    /// past [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`].
+    /// past [`MAX_WORK`] or [`MAX_DEPTH`].
     pub(crate) fn declared(key: Option<&Value>, value: Option<&Value>) -> Result<Self> {
         let shapes = Shapes::of(key, value)?;
 
@@ -580,14 +580,27 @@ fn subschemas<'a>(
         .filter(|schema| schema.is_object())
 }
 
-/// The most subschemas that the resolver visits for one schema, following each `$ref` as often
-/// as the schema uses it. A schema that reuses a definition in sibling properties, which reuse
-/// another, would otherwise declare a number of columns that grows exponentially with its size.
-const MAX_SUBSCHEMAS: usize = 100_000;
+/// The most work that the resolver does for one schema. Each subschema that it visits counts
+/// one, so a definition counts once for each `$ref` that reaches it, and each shape that it
+/// copies or merges counts its size. A schema that reuses a definition in sibling properties,
+/// which reuse another, would otherwise declare a number of columns that grows exponentially
+/// with its size, and many object alternatives would merge a number of properties that grows
+/// with the square of their number.
+const MAX_WORK: usize = 100_000;
 
 /// The deepest that the resolver nests while it follows a schema, so that a long chain of
 /// references can't exhaust the stack.
 const MAX_DEPTH: usize = 128;
+
+/// A limit at which the resolver stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Limit {
+    /// [`MAX_WORK`].
+    Work,
+
+    /// [`MAX_DEPTH`].
+    Depth,
+}
 
 /// Finds the shape of a part of a schema, following each local `$ref`.
 struct Resolver<'a> {
@@ -604,14 +617,14 @@ struct Resolver<'a> {
     /// in, to stop at a recursive one.
     following: Vec<(*const Value, String)>,
 
-    /// The subschemas that the resolver has visited, out of [`MAX_SUBSCHEMAS`].
-    visited: usize,
+    /// The work that the resolver has done, out of [`MAX_WORK`].
+    work: usize,
 
     /// How deep the resolver is, out of [`MAX_DEPTH`].
     depth: usize,
 
-    /// Whether the resolver stopped at [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`].
-    exceeded: bool,
+    /// The limit at which the resolver stopped, if it did.
+    exceeded: Option<Limit>,
 
     /// The `$dynamicRef`s and `$recursiveRef`s that the resolver has met, and not followed.
     dynamic_references: usize,
@@ -619,8 +632,8 @@ struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     /// Returns the shape of the values that the schema accepts, or the reason that the resolver
-    /// stopped, at [`MAX_SUBSCHEMAS`] or [`MAX_DEPTH`]. A `$ref` resolves against `schema`, as
-    /// the validator resolves it.
+    /// stopped, at [`MAX_WORK`] or [`MAX_DEPTH`]. A `$ref` resolves against `schema`, as the
+    /// validator resolves it.
     fn resolve(schema: &'a Value) -> Result<Shape, String> {
         // The resolver starts in the root, so a `$ref` of `#` recurses.
         let mut resolver = Self {
@@ -628,37 +641,42 @@ impl<'a> Resolver<'a> {
             draft: Draft::of(schema),
             resources: vec![schema],
             following: vec![(std::ptr::from_ref(schema), String::from("#"))],
-            visited: 0,
+            work: 0,
             depth: 0,
-            exceeded: false,
+            exceeded: None,
             dynamic_references: 0,
         };
 
         let shape = resolver.shape(schema);
 
-        if resolver.exceeded {
-            Err(format!(
-                "declaring its columns visits more than {MAX_SUBSCHEMAS} subschemas, or nests \
-                 more than {MAX_DEPTH} deep"
-            ))
-        } else {
-            Ok(shape)
+        match resolver.exceeded {
+            None => Ok(shape),
+            Some(Limit::Work) => Err(format!(
+                "declaring its columns takes more than {MAX_WORK} units of work: one for each \
+                 subschema that it visits, and the size of each shape that it copies or merges"
+            )),
+            Some(Limit::Depth) => Err(format!(
+                "declaring its columns nests more than {MAX_DEPTH} deep"
+            )),
         }
     }
 
-    /// Counts `work` more subschemas toward [`MAX_SUBSCHEMAS`], for the shapes that a conditional
-    /// or a dependent schema copies and merges.
+    /// Counts `work` more toward [`MAX_WORK`], for the shapes that a conditional, a dependent
+    /// schema or an `anyOf` or `oneOf` alternative copies and merges. The intersection of `allOf`
+    /// needs no charge, because it walks only the shape that it adds.
     fn charge(&mut self, work: usize) {
-        self.visited = self.visited.saturating_add(work);
-        if self.visited > MAX_SUBSCHEMAS {
-            self.exceeded = true;
+        self.work = self.work.saturating_add(work);
+        if self.work > MAX_WORK {
+            self.exceeded = self.exceeded.or(Some(Limit::Work));
         }
     }
 
     fn shape(&mut self, schema: &'a Value) -> Shape {
-        self.visited += 1;
-        if self.exceeded || self.visited > MAX_SUBSCHEMAS || self.depth >= MAX_DEPTH {
-            self.exceeded = true;
+        self.charge(1);
+        if self.depth >= MAX_DEPTH {
+            self.exceeded = self.exceeded.or(Some(Limit::Depth));
+        }
+        if self.exceeded.is_some() {
             return Shape::Json;
         }
 
@@ -765,7 +783,7 @@ impl<'a> Resolver<'a> {
             let otherwise = keywords.get("else").map(|otherwise| self.shape(otherwise));
 
             self.charge(2 * shape.size());
-            if !self.exceeded {
+            if self.exceeded.is_none() {
                 let otherwise = otherwise.map_or_else(
                     || shape.to_owned(),
                     |otherwise| shape.to_owned().intersection(otherwise),
@@ -780,7 +798,7 @@ impl<'a> Resolver<'a> {
         for dependent in self.dependent_schemas(keywords) {
             let dependent = self.shape(dependent);
             self.charge(shape.size());
-            if self.exceeded {
+            if self.exceeded.is_some() {
                 break;
             }
             shape = shape.to_owned().intersection(dependent).union(shape);
@@ -830,10 +848,25 @@ impl<'a> Resolver<'a> {
     }
 
     fn union(&mut self, schemas: impl Iterator<Item = &'a Value>) -> Shape {
-        schemas
-            .map(|schema| self.shape(schema))
-            .reduce(Shape::union)
-            .unwrap_or(Shape::Any)
+        let mut union: Option<Shape> = None;
+
+        for schema in schemas {
+            let shape = self.shape(schema);
+            union = Some(match union {
+                None => shape,
+                Some(union) => {
+                    // A merge of two structs builds a new struct of the properties of both, so
+                    // each merge counts the size of both shapes.
+                    self.charge(union.size() + shape.size());
+                    if self.exceeded.is_some() {
+                        return Shape::Json;
+                    }
+                    Shape::union(union, shape)
+                }
+            });
+        }
+
+        union.unwrap_or(Shape::Any)
     }
 
     fn types(&mut self, keywords: &'a serde_json::Map<String, Value>, types: &Value) -> Shape {
