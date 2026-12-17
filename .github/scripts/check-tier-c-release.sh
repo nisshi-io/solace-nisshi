@@ -16,7 +16,8 @@
 # later run stops the tag even when an earlier run passed. A pass of a commit
 # that the tag doesn't include can't clear a failure of one that it does,
 # because the fix may be in the later commit only, so the newest run of
-# MERGE_SHA or of a commit before it must pass too. The check passes over a
+# MERGE_SHA or of a commit before it must pass too, and the check fails when
+# it finds no such run. The check passes over a
 # run in which either job was skipped or cancelled. Tier C runs twice a day,
 # so a run older than 12 hours missed the latest scheduled run, and a
 # `gh workflow run tier-c.yml --ref main` gives a new one.
@@ -34,6 +35,11 @@
 set -euo pipefail
 
 FRESH_SECONDS=$((12 * 3600))
+# The most runs that the check lists, newest first. It reads them until it
+# finds a decisive run of a commit that the tag includes, so it must reach
+# past every run of a later commit. At two runs a day, 1000 runs go back more
+# than a year.
+RUN_LIMIT=1000
 RELEASE_JOBS='["windows-release", "macos-release"]'
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
@@ -96,7 +102,7 @@ if [ -n "$given_run" ]; then
   fi
 fi
 
-runs=$(gh run list --repo nisshi-io/solace-nisshi --workflow tier-c.yml --branch main --limit 20 \
+runs=$(gh run list --repo nisshi-io/solace-nisshi --workflow tier-c.yml --branch main --limit "$RUN_LIMIT" \
   --json databaseId,event,headSha,status,createdAt 2>/dev/null) || {
   echo "::error::The check could not list the tier-c runs with gh." >&2
   exit 2
@@ -126,7 +132,7 @@ for id in $(jq -r '.[].databaseId' <<<"$runs"); do
 done
 
 if [ -z "$newest" ]; then
-  echo "::error::There is no tier-c run on main in the last 20 that ran both release jobs. Start one with 'gh workflow run tier-c.yml --ref main', and check that run."
+  echo "::error::There is no tier-c run on main in the last ${RUN_LIMIT} that ran both release jobs. Start one with 'gh workflow run tier-c.yml --ref main', and check that run."
   exit 1
 fi
 
@@ -144,13 +150,15 @@ if [ "$age" -gt "$FRESH_SECONDS" ]; then
   exit 1
 fi
 
-if [ -n "$newest_included" ]; then
-  included_verdict=$(verdict <<<"$newest_included")
-  if [ "$included_verdict" != pass ]; then
-    read -r _ job conclusion <<<"$included_verdict"
-    echo "::error::Run $(jq -r .databaseId <<<"$newest_included") tested $(jq -r .headSha <<<"$newest_included"), which the tag includes, and ${job} ended in ${conclusion}. A pass of a later commit doesn't clear it: only a passing run of ${merge_sha} or of a commit before it does. Do not tag."
-    exit 1
-  fi
+if [ -z "$newest_included" ]; then
+  echo "::error::There is no tier-c run of ${merge_sha} or of a commit before it, in the last ${RUN_LIMIT} runs on main, that ran both release jobs. A pass of a later commit doesn't show that the tag builds. Start a run on ${merge_sha} with 'gh workflow run tier-c.yml --ref main' while main is at it, and check that run."
+  exit 1
+fi
+included_verdict=$(verdict <<<"$newest_included")
+if [ "$included_verdict" != pass ]; then
+  read -r _ job conclusion <<<"$included_verdict"
+  echo "::error::Run $(jq -r .databaseId <<<"$newest_included") tested $(jq -r .headSha <<<"$newest_included"), which the tag includes, and ${job} ended in ${conclusion}. A pass of a later commit doesn't clear it: only a passing run of ${merge_sha} or of a commit before it does. Do not tag."
+  exit 1
 fi
 
 echo "Run ${id} passed windows-release and macos-release at $(jq -r .headSha <<<"$newest"), started at ${created}."

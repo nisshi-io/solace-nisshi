@@ -22,15 +22,22 @@ CHECK="${SCRIPT_DIR}/check-tier-c-release.sh"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# The fake answers `gh run list ...` with list.json and `gh run view <id> ...`
-# with run-<id>.json, from $FAKE_GH_DIR. A missing file is an error, as gh
-# gives for an unknown run.
+# The fake answers `gh run list ...` with list.json, cut to `--limit` runs as
+# gh cuts it, and `gh run view <id> ...` with run-<id>.json, from
+# $FAKE_GH_DIR. A missing file is an error, as gh gives for an unknown run.
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$1 $2" in
-  "run list") cat "$FAKE_GH_DIR/list.json" ;;
+  "run list")
+    limit=20
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --limit ]; then limit="$2"; fi
+      shift
+    done
+    jq --argjson limit "$limit" '.[:$limit]' "$FAKE_GH_DIR/list.json"
+    ;;
   "run view") cat "$FAKE_GH_DIR/run-$3.json" ;;
   *) echo "fake gh: unexpected arguments: $*" >&2; exit 1 ;;
 esac
@@ -103,6 +110,7 @@ new_case() { mkdir -p "$WORK/$1"; echo "$WORK/$1"; }
 case_dir=$(new_case scheduled-green)
 add_run "$case_dir" 30 schedule main "$OTHER_SHA" completed 3 success success
 add_run "$case_dir" 20 schedule main "$OTHER_SHA" completed 15 failure success
+add_run "$case_dir" 10 schedule main "$MERGE_SHA" completed 20 success success
 expect "the newest scheduled run passed both jobs" 0 'run 30 passed' "$case_dir"
 
 case_dir=$(new_case scheduled-red)
@@ -121,7 +129,7 @@ expect "the newest decisive run is older than 12 hours" 1 'more than 12 hours' "
 
 case_dir=$(new_case skipped-jobs)
 add_run "$case_dir" 40 workflow_dispatch main "$OTHER_SHA" completed 1 skipped cancelled
-add_run "$case_dir" 30 schedule main "$OTHER_SHA" completed 2 success success
+add_run "$case_dir" 30 schedule main "$MERGE_SHA" completed 2 success success
 expect "a run whose release jobs did not run is passed over" 0 'run 30 passed' "$case_dir"
 
 case_dir=$(new_case none-decisive)
@@ -171,6 +179,17 @@ case_dir=$(new_case failure-on-parent-then-pass-on-merge-sha)
 add_run "$case_dir" 40 workflow_dispatch main "$MERGE_SHA" completed 1 success success
 add_run "$case_dir" 30 schedule main "$PARENT_SHA" completed 3 failure success
 expect "a pass of MERGE_SHA clears a failure of an earlier commit" 0 'run 40 passed' "$case_dir" 40
+
+case_dir=$(new_case failure-on-merge-sha-then-20-later-passes)
+for id in $(seq 60 -1 41); do
+  add_run "$case_dir" "$id" schedule main "$OTHER_SHA" completed 1 success success
+done
+add_run "$case_dir" 30 schedule main "$MERGE_SHA" completed 3 failure success
+expect "a failure of MERGE_SHA stays in place behind 20 later passes" 1 'run 30 tested .* which the tag includes' "$case_dir"
+
+case_dir=$(new_case no-run-of-an-included-commit)
+add_run "$case_dir" 40 schedule main "$OTHER_SHA" completed 1 success success
+expect "a pass of later commits alone does not clear the tag" 1 'no tier-c run of' "$case_dir"
 
 case_dir=$(new_case given-run-failed-later-pass-elsewhere)
 add_run "$case_dir" 70 schedule main "$OTHER_SHA" completed 1 success success
