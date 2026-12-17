@@ -16,7 +16,7 @@ adds rows to a table. It does not update or delete them.
 | --- | --- |
 | Apache Iceberg | The table named after the topic, in the namespace `--namespace` (default `nisshi`), in the catalog `--catalog`. |
 | Delta Lake | The table at `<location>/<database>.<topic>`, where `<location>` is `--location` and `<database>` is `--database` (default `nisshi`). The broker does not register the table in a catalog, so a query engine reads it by its path. |
-| Apache Parquet | One file for each batch of records, under `<location>/<topic>/<partition>/`, where `<location>` is `--location` and `<partition>` is the partition number, padded with zeros. |
+| Apache Parquet | One file for each batch of records, under `<location>/<topic>/<partition>/`, where `<location>` is `--location` and `<partition>` is the partition number, padded with zeros. For an `s3://` location, `<location>` is the bucket alone: the broker ignores the location's path. |
 
 Each row has a `meta` column with the record's partition (`meta.partition`) and a timestamp
 (`meta.timestamp`). The type of `meta.timestamp` depends on the topic's schema:
@@ -147,8 +147,11 @@ and stored `meta.timestamp` as a string. Its table refuses the batches of this v
 produce to the topic fails. Write the topic to a new destination instead:
 
 1. Choose a new destination: a new `--namespace` for Apache Iceberg, a new `--database` or
-   `--location` for Delta Lake, or a new `--location` for Apache Parquet. The option applies to
-   every topic that the broker writes.
+   `--location` for Delta Lake, or, for Apache Parquet, a `--location` in another S3 bucket or
+   another local directory. The Parquet writer uses only the bucket of an `s3://` location, and
+   starts each file's name at the topic, so a new path in the same bucket puts the new files
+   among the old ones.
+   The option applies to every topic that the broker writes.
 2. Upgrade every broker that writes the topic, and point each at the new destination at the same
    time. A broker of the earlier version has no check, and would write its own types into the new
    table.
