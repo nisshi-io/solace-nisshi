@@ -89,6 +89,13 @@ pub enum Error {
 
     Api(ErrorCode),
 
+    /// A produce fails with `error_code`, and its response carries `message`, which tells the
+    /// producer how to send the batch so that the broker accepts it.
+    Rejected {
+        error_code: ErrorCode,
+        message: String,
+    },
+
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
     Arrow(#[from] ArrowError),
 
@@ -739,8 +746,11 @@ impl Registry {
     /// - `INVALID_RECORD` for a value that its column can't store, such as an integer outside the
     ///   range of `i64`, and, on a topic whose lake holds the only copy of its records (`sink`),
     ///   for a key, value or property that no column holds;
-    /// - `MESSAGE_TOO_LARGE` for a batch whose columns would hold too many values. The Java
-    ///   producer splits a batch that fails with it, and sends each half again.
+    /// - `INVALID_RECORD` for a batch whose columns would hold too many values, as
+    ///   [`Error::Rejected`] with a message that says to send fewer records in each batch. The
+    ///   Java producer splits a batch that fails with `MESSAGE_TOO_LARGE` only to fit its
+    ///   `batch.size`, so a batch within it would come back whole until the producer's delivery
+    ///   timeout, and Kafka's producers do not retry `INVALID_RECORD`.
     ///
     /// A broker without a lake, and a topic of another schema type, only validate.
     #[instrument(skip(self, batch))]
@@ -762,7 +772,13 @@ impl Registry {
                 .inspect_err(|err| warn!(%topic, ?err))
                 .map_err(|err| match err {
                     Error::UnstorableValue { .. } => Error::Api(ErrorCode::InvalidRecord),
-                    Error::TooManyArrowValues { .. } => Error::Api(ErrorCode::MessageTooLarge),
+                    Error::TooManyArrowValues { limit } => Error::Rejected {
+                        error_code: ErrorCode::InvalidRecord,
+                        message: format!(
+                            "The batch's columns in the lake would hold more than {limit} values. \
+                             Send fewer records in each batch, with a smaller batch.size."
+                        ),
+                    },
                     other => other,
                 })?;
         }

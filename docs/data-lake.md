@@ -100,10 +100,12 @@ A produce to the topic fails, although the batch is valid for the schema, when t
 
 The broker checks these before it reserves the batch's offsets, and before it merges the batch
 with other producers' batches, so a refused batch takes no offsets and fails no other producer.
-It answers a batch with one of these values with `INVALID_RECORD`, and a batch with too many
-values with `MESSAGE_TOO_LARGE`. The Java producer splits a batch that fails with
-`MESSAGE_TOO_LARGE`, and sends each half again. The broker's log names the column of a refused
-value, such as `value.order.amount`, and the reason.
+It answers each of these with `INVALID_RECORD`, which a producer does not retry. For a batch with
+too many values, the response's error message says to send fewer records in each batch: lower the
+producer's `batch.size`. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java
+producer splits a batch that fails with it only to fit `batch.size`, so it sends a batch that
+already fits again unchanged until its delivery timeout. The broker's log names the column of a
+refused value, such as `value.order.amount`, and the reason.
 
 A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1`, and
 an `integer` column stores an integer written with a fraction or an exponent, such as `1e18`.

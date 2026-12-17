@@ -144,7 +144,8 @@ async fn integer_that_the_float_rounds_in_json_text_is_an_invalid_record() -> Re
 }
 
 #[tokio::test]
-async fn batch_over_the_value_limit_is_too_large() -> Result<()> {
+async fn batch_over_the_value_limit_is_an_invalid_record_that_says_to_send_fewer_records()
+-> Result<()> {
     let _guard = init_tracing()?;
 
     // A value of 1,000 properties that a record leaves out takes 1,001 values, 1 for the struct
@@ -166,7 +167,11 @@ async fn batch_over_the_value_limit_is_too_large() -> Result<()> {
 
     let result = validate_for_lake(&wide, LakeHouseType::Delta, &records, false).await;
 
-    assert_matches!(result, Err(Error::Api(ErrorCode::MessageTooLarge)));
+    assert_matches!(
+        result,
+        Err(Error::Rejected { error_code: ErrorCode::InvalidRecord, message })
+            if message.contains("fewer records")
+    );
 
     Ok(())
 }

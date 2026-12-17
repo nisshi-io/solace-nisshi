@@ -107,19 +107,47 @@ where
                 .inspect(|validation| debug!(?validation))
                 .inspect_err(|err| debug!(?err))
         {
-            return Ok(response::produce_failure(
+            return Ok(validation_failure(
                 &request.topic,
                 request.index,
-                batch.producer_id,
-                batch.producer_epoch,
-                batch.base_sequence,
-                error.into(),
+                &batch,
+                error,
             ));
         }
 
         self.inner
             .serve(request.with_batch((batch, inflated)))
             .await
+    }
+}
+
+/// Returns the response for `batch`, sent for the partition at `index` of `topic`, that the schema
+/// validation refused with `error`. The response carries the message of an
+/// [`nisshi_schema::Error::Rejected`], which the producer's exception shows.
+fn validation_failure(
+    topic: &str,
+    index: i32,
+    batch: &deflated::Batch,
+    error: nisshi_schema::Error,
+) -> PartitionProduceResponse {
+    let message = match &error {
+        nisshi_schema::Error::Rejected { message, .. } => Some(message.to_owned()),
+        _ => None,
+    };
+
+    let response = response::produce_failure(
+        topic,
+        index,
+        batch.producer_id,
+        batch.producer_epoch,
+        batch.base_sequence,
+        error.into(),
+    );
+
+    if message.is_some() {
+        response.error_message(message)
+    } else {
+        response
     }
 }
 
@@ -247,6 +275,29 @@ mod tests {
 
         assert_eq!(ErrorCode::None, error_code(&response));
         assert_eq!(1, inner.served().len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_with_a_message_answers_its_error_code_and_carries_the_message() -> Result<()> {
+        let (batch, _) = person(21)?;
+
+        let response = validation_failure(
+            "abc",
+            3,
+            &batch,
+            nisshi_schema::Error::Rejected {
+                error_code: ErrorCode::InvalidRecord,
+                message: String::from("Send fewer records in each batch."),
+            },
+        );
+
+        assert_eq!(ErrorCode::InvalidRecord, error_code(&response));
+        assert_eq!(
+            Some("Send fewer records in each batch."),
+            response.error_message.as_deref()
+        );
 
         Ok(())
     }

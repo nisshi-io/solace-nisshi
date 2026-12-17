@@ -925,10 +925,10 @@ impl From<Arc<tokio_postgres::error::Error>> for Error {
 
 impl From<nisshi_schema::Error> for Error {
     fn from(value: nisshi_schema::Error) -> Self {
-        if let nisshi_schema::Error::Api(error_code) = value {
-            Self::Api(error_code)
-        } else {
-            Self::Schema(Arc::new(value))
+        match value {
+            nisshi_schema::Error::Api(error_code)
+            | nisshi_schema::Error::Rejected { error_code, .. } => Self::Api(error_code),
+            value => Self::Schema(Arc::new(value)),
         }
     }
 }
