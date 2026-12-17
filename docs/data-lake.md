@@ -60,7 +60,7 @@ is any of these:
 - an object property that one `anyOf` or `oneOf` branch declares, where another branch allows
   other properties
 - a tuple: `prefixItems`, or a draft 7 `items` array
-- an object with `patternProperties`
+- an object with `patternProperties`, also in an `allOf` branch without a `type`
 - an object with neither `properties` nor `additionalProperties`
 - an object with `additionalProperties` or `unevaluatedProperties` other than `false` beside
   `properties`, or `unevaluatedProperties` beside a `$dynamicRef` or a `$recursiveRef`
@@ -68,6 +68,8 @@ is any of these:
   or `items` without `"type": "array"`, because the schema then admits a value of any other type
 - a schema with no keyword that gives a type
 - a `$ref` to another file, or through a nested schema with an `$id` of its own
+- a nested schema with an `$id` of its own and a `$schema` that names another draft than the
+  root's
 
 The broker reads each keyword as the schema's draft (`$schema`, default 2020-12) defines it:
 

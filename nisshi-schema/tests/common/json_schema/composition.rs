@@ -261,3 +261,26 @@ pub(crate) fn unevaluated_properties_beside_all_of() -> Case {
         },
     )
 }
+
+/// An `allOf` branch without a `type` applies `patternProperties` to an object, which then holds
+/// keys that no struct declares, so the object is JSON text with every property.
+pub(crate) fn all_of_branch_of_pattern_properties_is_json_text() -> Case {
+    Case::new(
+        json!({
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "allOf": [{ "patternProperties": { "^x-": { "type": "string" } } }]
+        }),
+        vec![vec![json!({"id": 1, "x-name": "A"})]],
+        Expected::Stored {
+            data_type: "Utf8",
+            rows: &[
+                "+-----------------------+",
+                "| value                 |",
+                "+-----------------------+",
+                "| {\"id\":1,\"x-name\":\"A\"} |",
+                "+-----------------------+",
+            ],
+        },
+    )
+}

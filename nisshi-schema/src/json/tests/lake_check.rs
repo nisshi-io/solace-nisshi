@@ -352,3 +352,27 @@ async fn broker_with_a_lake_refuses_a_schema_past_the_resolver_limits() -> Resul
 
     Ok(())
 }
+
+#[tokio::test]
+async fn sink_accepts_a_property_that_an_untyped_all_of_branch_allows() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "value": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "allOf": [{ "patternProperties": { "^x-": { "type": "string" } } }]
+            }
+        }
+    });
+
+    validate_for_lake(
+        &schema,
+        LakeHouseType::Delta,
+        &[(None, Some(r#"{"id": 1, "x-name": "A"}"#))],
+        true,
+    )
+    .await
+}

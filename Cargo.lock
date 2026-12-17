@@ -6333,6 +6333,7 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "ordered-float 5.5.1",
  "parquet",
+ "percent-encoding",
  "pretty_assertions",
  "protobuf",
  "protobuf-json-mapping",

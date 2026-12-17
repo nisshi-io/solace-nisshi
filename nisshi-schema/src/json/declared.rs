@@ -217,7 +217,7 @@ impl Column {
             Shape::Date => (ColumnKind::Date, DataType::Date32),
 
             // Neither lake has a type that holds only nulls, nor one that holds any JSON value.
-            Shape::Any | Shape::Null | Shape::Json | Shape::IfContainer(_) => {
+            Shape::Any | Shape::Null | Shape::Json | Shape::IfObject(_) | Shape::IfArray(_) => {
                 (ColumnKind::Json, DataType::Utf8)
             }
 
@@ -324,10 +324,14 @@ enum Shape {
 
     Map(Box<Shape>),
 
-    /// A value of any type, of which an object or an array must have the shape. The keywords of
-    /// an object, such as `properties`, and of an array, such as `items`, apply to a value of that
-    /// type only, so without a `type` they accept any other value as well.
-    IfContainer(Box<Shape>),
+    /// A value of any type, of which an object must have the shape. The keywords of an object,
+    /// such as `properties`, apply to an object only, so without a `type` they accept any other
+    /// value as well.
+    IfObject(Box<Shape>),
+
+    /// A value of any type, of which an array must have the shape, as [`Shape::IfObject`]
+    /// describes for an object and the keywords of an array, such as `items`.
+    IfArray(Box<Shape>),
 }
 
 impl Shape {
@@ -335,9 +339,10 @@ impl Shape {
     /// copying or merging it.
     fn size(&self) -> usize {
         match self {
-            Self::List(element) | Self::Map(element) | Self::IfContainer(element) => {
-                1 + element.size()
-            }
+            Self::List(element)
+            | Self::Map(element)
+            | Self::IfObject(element)
+            | Self::IfArray(element) => 1 + element.size(),
             Self::Struct { properties, .. } => {
                 1 + properties.values().map(Self::size).sum::<usize>()
             }
@@ -401,29 +406,28 @@ impl Shape {
                 properties: intersect_properties(left, right),
                 closed: left_closed || right_closed,
             },
-            (Self::IfContainer(left), Self::IfContainer(right)) => {
-                Self::IfContainer(Box::new(left.intersection(*right)))
+            (Self::IfObject(left), Self::IfObject(right)) => {
+                Self::IfObject(Box::new(left.intersection(*right)))
             }
-            (Self::IfContainer(container), other) | (other, Self::IfContainer(container)) => {
-                container.within(other)
+            (Self::IfArray(left), Self::IfArray(right)) => {
+                Self::IfArray(Box::new(left.intersection(*right)))
             }
+            (Self::IfObject(object), other @ (Self::Struct { .. } | Self::Map(_)))
+            | (other @ (Self::Struct { .. } | Self::Map(_)), Self::IfObject(object)) => {
+                object.intersection(other)
+            }
+            (Self::IfArray(array), other @ Self::List(_))
+            | (other @ Self::List(_), Self::IfArray(array)) => array.intersection(other),
+
+            (Self::IfObject(_), Self::IfArray(_)) | (Self::IfArray(_), Self::IfObject(_)) => {
+                Self::Json
+            }
+
+            // The keywords of an object do not apply to a value of another type, nor those of an
+            // array.
+            (Self::IfObject(_) | Self::IfArray(_), other)
+            | (other, Self::IfObject(_) | Self::IfArray(_)) => other,
             _ => Self::Json,
-        }
-    }
-
-    /// Returns the shape of a value of `other` that must also have the shape of `self` if it is
-    /// an object or an array of the same kind as `self`, as [`Shape::IfContainer`] describes.
-    fn within(self, other: Self) -> Self {
-        let both_objects = matches!(self, Self::Struct { .. } | Self::Map(_))
-            && matches!(other, Self::Struct { .. } | Self::Map(_));
-        let both_arrays = matches!(self, Self::List(_)) && matches!(other, Self::List(_));
-
-        if both_objects || both_arrays {
-            self.intersection(other)
-        } else if other == Self::Json {
-            Self::Json
-        } else {
-            other
         }
     }
 
@@ -688,6 +692,15 @@ impl<'a> Resolver<'a> {
         // The root is the outermost resource, whatever its `$id`.
         let starts_resource = !std::ptr::eq(schema, self.root) && self.starts_resource(schema);
 
+        // The validator reads the keywords of a resource as the draft that the resource's own
+        // `$schema` names, and the resolver reads every keyword as the root's draft. So a
+        // resource of another draft is JSON text, which holds any value that the resource
+        // accepts. Mixed drafts are rare, and reading each resource as its own draft would change
+        // how the resolver finds resources, anchors and the keywords beside a `$ref`.
+        if starts_resource && keywords.contains_key("$schema") && Draft::of(schema) != self.draft {
+            return Shape::Json;
+        }
+
         self.depth += 1;
         if starts_resource {
             self.resources.push(schema);
@@ -731,12 +744,12 @@ impl<'a> Resolver<'a> {
             .iter()
             .any(|keyword| keywords.contains_key(*keyword))
         {
-            shapes.push(Shape::IfContainer(Box::new(self.object(keywords))));
+            shapes.push(Shape::IfObject(Box::new(self.object(keywords))));
         } else if ["items", "prefixItems"]
             .iter()
             .any(|keyword| keywords.contains_key(*keyword))
         {
-            shapes.push(Shape::IfContainer(Box::new(self.array(keywords))));
+            shapes.push(Shape::IfArray(Box::new(self.array(keywords))));
         }
 
         if self.draft >= Draft::Draft6
@@ -993,7 +1006,14 @@ impl<'a> Resolver<'a> {
 
     /// Returns the subschema at the JSON pointer within `resource`, or `None` if the pointer
     /// passes through a nested resource, whose own `$ref`s resolve within it.
+    ///
+    /// The pointer is the fragment of a URI, so it is percent-encoded. The resolver decodes it
+    /// before it splits it into tokens, as the validator does, so that both find the same
+    /// subschema. A pointer that does not decode to UTF-8 names nothing.
     fn pointer(&self, resource: &'a Value, pointer: &str) -> Option<&'a Value> {
+        let pointer = percent_encoding::percent_decode_str(pointer)
+            .decode_utf8()
+            .ok()?;
         let mut target = resource;
 
         for (index, token) in pointer.split('/').enumerate() {

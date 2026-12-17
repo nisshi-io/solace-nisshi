@@ -598,3 +598,111 @@ fn a_few_hundred_disjoint_object_alternatives_declare_a_struct() -> Result<()> {
     assert!(value_kind(disjoint_object_alternatives(300))?.starts_with("struct<p0: json, "));
     Ok(())
 }
+
+/// An `allOf` branch without a `type` applies its object keywords to an object only. When they
+/// need JSON text, the object is JSON text, as it is with `"type": "object"` in the branch.
+#[test]
+fn an_untyped_branch_of_pattern_properties_makes_the_object_json() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "properties": { "id": { "type": "integer" } },
+        "allOf": [{ "patternProperties": { "^x-": { "type": "string" } } }]
+    });
+
+    assert_eq!(value_kind(schema)?, "json");
+    Ok(())
+}
+
+#[test]
+fn an_untyped_branch_that_allows_other_properties_makes_the_object_json() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "properties": { "id": { "type": "integer" } },
+        "allOf": [{
+            "properties": { "name": { "type": "string" } },
+            "additionalProperties": true
+        }]
+    });
+
+    assert_eq!(value_kind(schema)?, "json");
+    Ok(())
+}
+
+/// A `$ref` fragment is a percent-encoded JSON pointer, so the resolver decodes `%20` and `%25`
+/// before it splits the pointer, and `~1` and `~0` in each token after, as the validator does.
+#[test]
+fn a_percent_encoded_ref_names_the_decoded_definition() -> Result<()> {
+    let schema = json!({
+        "$defs": {
+            "a b": { "type": "string" },
+            "a%20b": { "type": "integer" },
+            "c/d": { "type": "boolean" },
+            "e~f": { "type": "number" }
+        },
+        "type": "object",
+        "properties": {
+            "space": { "$ref": "#/$defs/a%20b" },
+            "percent": { "$ref": "#/$defs/a%2520b" },
+            "slash": { "$ref": "#/$defs/c~1d" },
+            "tilde": { "$ref": "#/$defs/e%7E0f" }
+        }
+    });
+
+    assert_eq!(
+        value_kind(schema)?,
+        "struct<percent: integer, slash: boolean, space: string, tilde: number>"
+    );
+    Ok(())
+}
+
+/// Returns a schema whose property `a` is a draft 7 resource, in which the `type` beside a `$ref`
+/// does not apply, so `a.x` accepts any number.
+fn draft_7_resource_in_a_2020_12_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "a": {
+                "$id": "https://example.com/a",
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "definitions": { "x": { "type": "number" } },
+                "properties": { "x": { "$ref": "#/definitions/x", "type": "integer" } }
+            },
+            "b": { "type": "integer" }
+        }
+    })
+}
+
+/// The validator reads a resource's keywords as the draft that its own `$schema` names. The
+/// resolver reads them as the root's draft, so such a resource is JSON text.
+#[test]
+fn a_resource_of_another_draft_is_json() -> Result<()> {
+    let schema = draft_7_resource_in_a_2020_12_schema();
+
+    // The validator accepts a fraction in `a.x`, which an integer column can't hold.
+    assert!(
+        jsonschema::validator_for(&schema)
+            .map_err(|err| Error::Message(err.to_string()))?
+            .is_valid(&json!({"a": {"x": 3.5}}))
+    );
+
+    assert_eq!(value_kind(schema)?, "struct<a: json, b: integer>");
+    Ok(())
+}
+
+#[test]
+fn a_resource_of_the_root_draft_keeps_its_type() -> Result<()> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "a": {
+                "$id": "https://example.com/a",
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "integer"
+            }
+        }
+    });
+
+    assert_eq!(value_kind(schema)?, "struct<a: integer>");
+    Ok(())
+}

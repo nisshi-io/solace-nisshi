@@ -361,6 +361,7 @@ macro_rules! json_schema_cases {
             @module $store_and_select;
             composition;
             all_of_a_string_and_a_length_is_a_string,
+            all_of_branch_of_pattern_properties_is_json_text,
             all_of_objects_is_a_struct_of_their_properties,
             any_of_a_string_or_a_number_is_json_text,
             any_of_branches_that_allow_other_properties,

@@ -13,9 +13,9 @@ version.workspace = true
 
 [features]
 default = ["delta", "iceberg", "parquet"]
-delta = ["dep:arrow", "dep:buoyant_kernel_derive", "dep:deltalake", "dep:datafusion", "dep:parquet"]
-iceberg = ["dep:arrow", "dep:iceberg-catalog-rest", "dep:iceberg-datafusion", "dep:iceberg", "dep:iceberg-storage-opendal", "dep:datafusion", "dep:parquet"]
-parquet = ["dep:arrow", "dep:parquet"]
+delta = ["dep:arrow", "dep:buoyant_kernel_derive", "dep:deltalake", "dep:datafusion", "dep:parquet", "dep:percent-encoding"]
+iceberg = ["dep:arrow", "dep:iceberg-catalog-rest", "dep:iceberg-datafusion", "dep:iceberg", "dep:iceberg-storage-opendal", "dep:datafusion", "dep:parquet", "dep:percent-encoding"]
+parquet = ["dep:arrow", "dep:parquet", "dep:percent-encoding"]
 
 
 [lints]
@@ -47,6 +47,7 @@ opentelemetry-semantic-conventions.workspace = true
 opentelemetry.workspace = true
 ordered-float.workspace = true
 parquet = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
 protobuf-json-mapping.workspace = true
 protobuf-parse.workspace = true
 protobuf.workspace = true
