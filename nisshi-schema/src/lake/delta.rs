@@ -412,14 +412,11 @@ impl Delta {
     async fn write_with_datafusion(
         &self,
         name: &str,
+        table: DeltaTable,
         batches: impl Iterator<Item = RecordBatch>,
         config: &Config,
     ) -> Result<()> {
         let start = SystemTime::now();
-
-        let table_url = Url::parse(&self.table_uri(name))?;
-        let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
-        table.load().await.inspect_err(|err| debug!(?err))?;
 
         // Compute generated columns using DataFusion's programmatic
         // expression builder rather than building and executing SQL
@@ -621,11 +618,12 @@ impl Delta {
             },
         );
 
-        let table_url = Url::parse(&self.table_uri(name))?;
-        let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
-        table.load().await?;
-
-        let (table, metrics) = table.optimize().with_type(optimize_type).await?;
+        let (table, metrics) = self
+            .load_table(name)
+            .await?
+            .optimize()
+            .with_type(optimize_type)
+            .await?;
 
         let properties = [
             KeyValue::new("table_uri", table.table_url().to_string()),
@@ -679,6 +677,14 @@ impl Delta {
         }
     }
 
+    /// Loads the latest version of the table at the topic's location, without the cache.
+    async fn load_table(&self, name: &str) -> Result<DeltaTable> {
+        let table_url = Url::parse(&self.table_uri(name))?;
+        let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
+        table.load().await.inspect_err(|err| debug!(?err))?;
+        Ok(table)
+    }
+
     /// Drops the cached table of the topic, so that the next store loads the table again.
     fn forget(&self, name: &str) -> Result<()> {
         self.tables
@@ -723,6 +729,16 @@ impl LakeHouse for Delta {
                     .await?
             };
 
+        // The write with generated columns commits on the table at its location now, so the
+        // check runs on that table, and the write then uses the table that the check passed.
+        // Loading the cached table again would keep its schema if an operator replaced the
+        // table, because the new table's versions start again from 0.
+        let table = if config.generated_fields().is_empty() {
+            table
+        } else {
+            self.load_table(topic).await?
+        };
+
         // The table also holds the generated columns, which the write computes from the batch,
         // so their types take part in the check.
         let expected = ArrowSchema::new(
@@ -752,7 +768,7 @@ impl LakeHouse for Delta {
             _ = self.write(topic, table, record_batch).await?;
         } else {
             _ = self
-                .write_with_datafusion(topic, [record_batch].into_iter(), &config)
+                .write_with_datafusion(topic, table, [record_batch].into_iter(), &config)
                 .await
                 .inspect(|delta_table| debug!(?delta_table))
                 .inspect_err(|err| debug!(?err))?;

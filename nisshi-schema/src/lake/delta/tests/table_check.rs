@@ -165,6 +165,37 @@ async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn table_replaced_under_a_cached_table_is_a_mismatch_with_generated_columns() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let location = tempdir()?;
+    let day = || generating(&[("day", "cast(meta.timestamp as date)")]);
+
+    let lake = lake_with(location.path(), score("integer")).await?;
+    store(&lake, 0, json!({ "score": 40 }), day()).await?;
+
+    // An operator replaces the table with one whose `score` is a double, while `lake` still
+    // holds the table that it created.
+    std::fs::remove_dir_all(location.path().join(format!("{DATABASE}.{TOPIC}")))?;
+    store(
+        &lake_with(location.path(), score("number")).await?,
+        0,
+        json!({ "score": 40.5 }),
+        day(),
+    )
+    .await?;
+
+    assert_matches!(
+        store(&lake, 1, json!({ "score": 41 }), day()).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.score" && table == "double" && batch == "long"
+    );
+    assert_eq!(1, rows(location.path()).await?);
+
+    Ok(())
+}
+
 /// An earlier version of the broker stored `meta.timestamp` as a string. A JSON Schema topic's
 /// batch now holds a timestamp there, so the table refuses it.
 #[tokio::test]
