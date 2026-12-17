@@ -811,14 +811,12 @@ impl LakeHouse for Delta {
 /// Primitive types must be equal: a `long` column refuses an `integer` batch, although it could
 /// hold its values.
 fn check_column_type(column: &str, table: &DeltaDataType, batch: &DeltaDataType) -> Result<()> {
-    let nested = |name: &str| nested_column(column, name);
-
     match (table, batch) {
         (DeltaDataType::Struct(table), DeltaDataType::Struct(batch)) => {
             for field in batch.fields() {
                 if let Some(existing) = table.field(field.name()) {
                     check_column_type(
-                        &nested(field.name()),
+                        &nested_column(column, field.name()),
                         existing.data_type(),
                         field.data_type(),
                     )?;
@@ -828,14 +826,22 @@ fn check_column_type(column: &str, table: &DeltaDataType, batch: &DeltaDataType)
         }
 
         (DeltaDataType::Array(table), DeltaDataType::Array(batch)) => check_column_type(
-            &nested(ARROW_LIST_FIELD_NAME),
+            &nested_column(column, ARROW_LIST_FIELD_NAME),
             table.element_type(),
             batch.element_type(),
         ),
 
         (DeltaDataType::Map(table), DeltaDataType::Map(batch)) => {
-            check_column_type(&nested("key"), table.key_type(), batch.key_type())?;
-            check_column_type(&nested("value"), table.value_type(), batch.value_type())
+            check_column_type(
+                &nested_column(column, "key"),
+                table.key_type(),
+                batch.key_type(),
+            )?;
+            check_column_type(
+                &nested_column(column, "value"),
+                table.value_type(),
+                batch.value_type(),
+            )
         }
 
         (table, batch) if table == batch => Ok(()),

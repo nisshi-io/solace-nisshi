@@ -348,35 +348,42 @@ fn check_column_types(table: &StructType, batch: &StructType) -> Result<()> {
 /// table and of the batch hold fields of different names or types. `parent` is the path of the
 /// struct, or `None` for the table's top level.
 fn check_fields(parent: Option<&str>, table: &StructType, batch: &StructType) -> Result<()> {
-    let path =
-        |name: &str| parent.map_or_else(|| name.to_owned(), |parent| nested_column(parent, name));
-
     let (table_fields, batch_fields) = (table.fields(), batch.fields());
     for position in 0..table_fields.len().max(batch_fields.len()) {
         match (table_fields.get(position), batch_fields.get(position)) {
-            (Some(existing), Some(field)) if existing.name == field.name => {
-                check_column_type(&path(&field.name), &existing.field_type, &field.field_type)?
-            }
+            (Some(existing), Some(field)) if existing.name == field.name => check_column_type(
+                &field_path(parent, &field.name),
+                &existing.field_type,
+                &field.field_type,
+            )?,
 
             (existing, field) => {
-                let described = |field: Option<&NestedFieldRef>| {
-                    field.map_or_else(
-                        || String::from("no field"),
-                        |field| format!("{}: {}", field.name, field.field_type),
-                    )
-                };
-
                 return Err(Error::ColumnTypeMismatch {
                     column: field
                         .or(existing)
-                        .map_or_else(String::new, |field| path(&field.name)),
-                    table: described(existing),
-                    batch: described(field),
+                        .map_or_else(String::new, |field| field_path(parent, &field.name)),
+                    table: described_field(existing),
+                    batch: described_field(field),
                 });
             }
         }
     }
     Ok(())
+}
+
+/// Returns the path of the field `name` of the struct at `parent`, or `name` alone for a field of
+/// the table's top level.
+fn field_path(parent: Option<&str>, name: &str) -> String {
+    parent.map_or_else(|| name.to_owned(), |parent| nested_column(parent, name))
+}
+
+/// Returns the field's name and type, as a [`Error::ColumnTypeMismatch`] describes it, or
+/// "no field" for a position that the struct does not reach.
+fn described_field(field: Option<&NestedFieldRef>) -> String {
+    field.map_or_else(
+        || String::from("no field"),
+        |field| format!("{}: {}", field.name, field.field_type),
+    )
 }
 
 /// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` differs
@@ -385,25 +392,23 @@ fn check_fields(parent: Option<&str>, table: &StructType, batch: &StructType) ->
 /// Primitive types must be equal: a `long` column refuses an `int` batch, although it could hold
 /// its values.
 fn check_column_type(column: &str, table: &Type, batch: &Type) -> Result<()> {
-    let nested = |name: &str| nested_column(column, name);
-
     match (table, batch) {
         (Type::Struct(table), Type::Struct(batch)) => check_fields(Some(column), table, batch),
 
         (Type::List(table), Type::List(batch)) => check_column_type(
-            &nested(ARROW_LIST_FIELD_NAME),
+            &nested_column(column, ARROW_LIST_FIELD_NAME),
             &table.element_field.field_type,
             &batch.element_field.field_type,
         ),
 
         (Type::Map(table), Type::Map(batch)) => {
             check_column_type(
-                &nested("key"),
+                &nested_column(column, "key"),
                 &table.key_field.field_type,
                 &batch.key_field.field_type,
             )?;
             check_column_type(
-                &nested("value"),
+                &nested_column(column, "value"),
                 &table.value_field.field_type,
                 &batch.value_field.field_type,
             )
