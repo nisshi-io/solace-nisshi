@@ -290,6 +290,20 @@ fn url_parse() -> Result<()> {
     Ok(())
 }
 
+/// Returns an empty in-memory catalog, with its warehouse in memory.
+async fn memory_catalog() -> Result<MemoryCatalog> {
+    MemoryCatalogBuilder::default()
+        .load(
+            "memory",
+            HashMap::from([(
+                MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                String::from("memory://warehouse"),
+            )]),
+        )
+        .await
+        .map_err(Into::into)
+}
+
 /// A catalog whose existence checks answer `false` for a set number of calls, and then ask
 /// its memory catalog. A missed check acts as a check that runs just before another produce
 /// creates the namespace or the table, so a test can lose a create race on demand.
@@ -302,18 +316,8 @@ struct CatalogWithMissedChecks {
 
 impl CatalogWithMissedChecks {
     async fn new(namespace_checks_to_miss: usize, table_checks_to_miss: usize) -> Result<Self> {
-        let memory = MemoryCatalogBuilder::default()
-            .load(
-                "memory",
-                HashMap::from([(
-                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
-                    String::from("memory://warehouse"),
-                )]),
-            )
-            .await?;
-
         Ok(Self {
-            memory,
+            memory: memory_catalog().await?,
             namespace_checks_to_miss: AtomicUsize::new(namespace_checks_to_miss),
             table_checks_to_miss: AtomicUsize::new(table_checks_to_miss),
         })

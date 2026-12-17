@@ -17,22 +17,6 @@
 
 use super::*;
 
-/// Returns an in-memory catalog that the lakes of one test share, as the restarts of a broker
-/// with a new schema share the catalog.
-async fn memory_catalog() -> Result<Arc<dyn Catalog>> {
-    MemoryCatalogBuilder::default()
-        .load(
-            "memory",
-            HashMap::from([(
-                MEMORY_CATALOG_WAREHOUSE.to_owned(),
-                String::from("memory://warehouse"),
-            )]),
-        )
-        .await
-        .map(|catalog| Arc::new(catalog) as Arc<dyn Catalog>)
-        .map_err(Into::into)
-}
-
 /// Returns a lake in `catalog` for a topic whose value has `value_schema`.
 async fn lake_with(
     catalog: Arc<dyn Catalog>,
@@ -105,7 +89,7 @@ async fn store_two_versions(
     first: (serde_json::Value, serde_json::Value),
     second: (serde_json::Value, serde_json::Value),
 ) -> Result<(Result<()>, bool)> {
-    let catalog = memory_catalog().await?;
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
     let namespace = alphanumeric_string(5);
     let topic = alphanumeric_string(5);
 
@@ -247,7 +231,7 @@ async fn batch_of_the_same_fields_is_stored() -> Result<()> {
 async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
     let _guard = init_tracing()?;
 
-    let catalog = memory_catalog().await?;
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
     let namespace = alphanumeric_string(5);
     let topic = alphanumeric_string(5);
 
@@ -281,7 +265,7 @@ async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
 async fn table_with_a_string_timestamp_refuses_a_batch() -> Result<()> {
     let _guard = init_tracing()?;
 
-    let catalog = memory_catalog().await?;
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
     let namespace = alphanumeric_string(5);
     let topic = alphanumeric_string(5);
 
