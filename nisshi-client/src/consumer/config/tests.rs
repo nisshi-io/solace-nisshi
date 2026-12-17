@@ -379,6 +379,14 @@ fn jaas_options_read_whole_tokens() {
 
     let commented = "M /* a comment */ required // to the end of the line\n username=\"a\";";
     assert_eq!(Some("a".to_owned()), option(commented, "username"));
+
+    // Java reads up to three octal digits, and two after a first digit above 3.
+    let octal = r#"M required username="a\040b" password="\1010\477";"#;
+    assert_eq!(Some("a b".to_owned()), option(octal, "username"));
+    assert_eq!(Some("A0'7".to_owned()), option(octal, "password"));
+
+    let trailing = "M required username=\"a\"; // the end\n /* of the entry */ ";
+    assert_eq!(Some("a".to_owned()), option(trailing, "username"));
 }
 
 /// A JAAS configuration that Kafka refuses is refused, and the error holds no value of it.
@@ -393,6 +401,9 @@ fn malformed_jaas_config_is_refused_without_its_values() {
         "M required password=\"never closed;",
         "M required username=\"a\" password=\"pa\"never\"word\";",
         "M required username=a password=hunter2 never;",
+        // A complete first entry, followed by a second entry or a stray token.
+        "M required username=\"a\" password=\"b\"; N required password=\"never\";",
+        "M required username=\"a\" password=\"b\"; never",
     ] {
         let refused = parse(&[
             ("security.protocol", "SASL_PLAINTEXT"),

@@ -22,7 +22,7 @@
 //!
 //! [`SocketServer`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/network/SocketServer.scala#L1164-L1165
 
-use std::{collections::BTreeMap, fmt, ops::RangeInclusive, time::Duration};
+use std::{collections::BTreeMap, fmt, ops::RangeInclusive, sync::Arc, time::Duration};
 
 use deadpool::managed::Manager as _;
 use nisshi_sans_io::{
@@ -157,6 +157,10 @@ pub(super) struct Outcome<I> {
     pub(super) failure: Option<Error>,
 }
 
+/// Returns whether the consumer has stopped waiting for a request, so that the connection
+/// drops it unsent.
+pub(super) type IsAbandoned<I> = Arc<dyn Fn(&I) -> bool + Send + Sync>;
+
 /// The task of one connection, and the queue of its requests. Dropping it stops the task.
 #[derive(Debug)]
 pub(super) struct NodeConnection<I> {
@@ -172,6 +176,7 @@ where
         key: ConnectionKey,
         settings: &ConnectionSettings,
         outcomes: mpsc::Sender<Outcome<I>>,
+        is_abandoned: IsAbandoned<I>,
     ) -> Self {
         let (jobs, receiver) = mpsc::channel(JOB_CAPACITY);
         let worker = Worker {
@@ -184,12 +189,14 @@ where
             setup_failures: 0,
             session: None,
             next_target: 0,
+            refused: None,
         };
         let queue = Queue {
             key,
             jobs: receiver,
             outcomes,
             current: None,
+            is_abandoned,
         };
         let task = tokio::spawn(worker.run(queue).in_current_span());
         Self { jobs, task }
@@ -224,6 +231,7 @@ struct Queue<I> {
     jobs: mpsc::Receiver<Job<I>>,
     outcomes: mpsc::Sender<Outcome<I>>,
     current: Option<I>,
+    is_abandoned: IsAbandoned<I>,
 }
 
 impl<I> Queue<I> {
@@ -292,6 +300,10 @@ struct Worker {
     /// The target that the next connection tries first: the one after the target that the
     /// last attempt tried, so that a target that failed, or hangs, is tried last.
     next_target: usize,
+    /// The first refused TLS handshake or login of the current attempt to open a connection.
+    /// The worker keeps it outside the attempt, so that a request whose deadline cancels the
+    /// attempt, while a later target hangs, still reports the refusal.
+    refused: Option<Error>,
 }
 
 impl Worker {
@@ -306,13 +318,15 @@ impl Worker {
                 deadline,
                 max_version,
             } = job;
+            let drop_unsent = Instant::now() >= deadline || (queue.is_abandoned)(&id);
             queue.current = Some(id);
 
-            // A request whose deadline passed while it waited in the queue fails without being
-            // sent, so that a commit that the consumer has timed out never reaches the broker.
-            // The connection stays open, because nothing was sent on it.
-            if Instant::now() >= deadline {
-                debug!(?queue.key, "request timed out before it was sent");
+            // A request fails without being sent when its deadline passed while it waited in the
+            // queue, or when the consumer stopped waiting for it, so that a commit that the
+            // application has seen fail never reaches the broker. The connection stays open,
+            // because nothing was sent on it.
+            if drop_unsent {
+                debug!(?queue.key, "request dropped before it was sent");
                 let Some(id) = queue.current.take() else {
                     break;
                 };
@@ -360,7 +374,7 @@ impl Worker {
                     Err(_elapsed) => {
                         debug!(?queue.key, "request timed out");
                         self.session = None;
-                        (Err(RequestFailure::TimedOut), None)
+                        (Err(RequestFailure::TimedOut), self.refused.take())
                     }
                 };
 
@@ -444,7 +458,7 @@ impl Worker {
     /// application must hear of, rather than a later failure of another kind.
     async fn open(&mut self) -> Result<Session, Error> {
         let mut last_error = Error::Message("no broker address to connect to".into());
-        let mut refused = None;
+        self.refused = None;
 
         let first = self.next_target;
         for attempt in 0..self.targets.len() {
@@ -465,20 +479,21 @@ impl Worker {
             match attempt {
                 Ok(session) => {
                     self.setup_failures = 0;
+                    self.refused = None;
                     return Ok(session);
                 }
                 Err(error) => {
                     self.setup_failures = self.setup_failures.saturating_add(1);
                     log_failure(&broker, &error);
-                    if refused.is_none() && error.failure_kind() == FailureKind::Refused {
-                        refused = Some(error.clone());
+                    if self.refused.is_none() && error.failure_kind() == FailureKind::Refused {
+                        self.refused = Some(error.clone());
                     }
                     last_error = error;
                 }
             }
         }
 
-        Err(refused.unwrap_or(last_error))
+        Err(self.refused.take().unwrap_or(last_error))
     }
 
     /// Returns the budget of the next attempt: `socket.connection.setup.timeout.ms`, doubled

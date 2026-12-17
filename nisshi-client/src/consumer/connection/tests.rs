@@ -232,6 +232,11 @@ async fn outcomes(port: u16, max_response_bytes: usize, jobs: Vec<Job<u64>>) -> 
     outcomes_on(broker_key(port), &settings(max_response_bytes), jobs).await
 }
 
+/// Returns the check of a consumer that waits for every request.
+fn nothing_abandoned<I>() -> IsAbandoned<I> {
+    Arc::new(|_| false)
+}
+
 /// Sends `jobs`, one after the other's outcome, on the connection `key`, and returns their
 /// outcomes.
 async fn outcomes_on(
@@ -239,8 +244,19 @@ async fn outcomes_on(
     settings: &ConnectionSettings,
     jobs: Vec<Job<u64>>,
 ) -> Vec<Outcome<u64>> {
+    outcomes_unless_abandoned(key, settings, jobs, nothing_abandoned()).await
+}
+
+/// Sends `jobs` as [`outcomes_on`] does, to a connection that asks `is_abandoned` whether the
+/// consumer still waits for each.
+async fn outcomes_unless_abandoned(
+    key: ConnectionKey,
+    settings: &ConnectionSettings,
+    jobs: Vec<Job<u64>>,
+    is_abandoned: IsAbandoned<u64>,
+) -> Vec<Outcome<u64>> {
     let (sender, mut receiver) = mpsc::channel(8);
-    let connection = NodeConnection::spawn(key, settings, sender);
+    let connection = NodeConnection::spawn(key, settings, sender, is_abandoned);
 
     let count = jobs.len();
     for job in jobs {
@@ -370,6 +386,37 @@ async fn request_that_expired_in_the_queue_is_not_sent() {
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
 }
 
+/// A request that the consumer stopped waiting for while it waited in the queue, such as a
+/// commit that the application has seen fail, fails without being sent, and the connection
+/// stays open.
+#[tokio::test]
+async fn abandoned_request_is_not_sent() {
+    let mut broker = fake_broker(Behaviour::Answer).await;
+
+    let outcomes = outcomes_unless_abandoned(
+        broker_key(broker.port),
+        &settings(1024 * 1024),
+        vec![
+            job(1, None, Duration::from_secs(5)),
+            job(2, None, Duration::from_secs(5)),
+            job(3, None, Duration::from_secs(5)),
+        ],
+        Arc::new(|id| *id == 2),
+    )
+    .await;
+
+    assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
+    assert_eq!(
+        Err(RequestFailure::TimedOut),
+        outcomes[1].response.clone().map(|_| ())
+    );
+    assert!(outcomes[2].response.is_ok(), "{outcomes:?}");
+    assert!(broker.versions.recv().await.is_some());
+    assert!(broker.versions.recv().await.is_some());
+    assert!(broker.versions.try_recv().is_err());
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
 /// A broker that answers ApiVersions with an error fails the setup, and the connection tries
 /// the next bootstrap broker.
 #[tokio::test]
@@ -432,6 +479,32 @@ async fn refusal_of_an_earlier_bootstrap_broker_is_surfaced() {
         vec![job(1, None, Duration::from_secs(5))],
     )
     .await;
+    assert_matches!(outcomes[0].failure, Some(Error::Tls(_)));
+}
+
+/// A refused TLS handshake of an earlier bootstrap broker reaches the application also when
+/// a later broker hangs until the request's deadline cancels the setup.
+#[tokio::test]
+async fn refusal_survives_a_setup_that_the_deadline_cancels() {
+    let refusing = fake_broker(Behaviour::NotTls).await;
+    let hanging = fake_broker(Behaviour::Hang).await;
+    let settings = ConnectionSettings {
+        bootstrap: vec![url(refusing.port), url(hanging.port)],
+        security: Security::default().tls(Tls::new(TlsOptions::default()).unwrap()),
+        ..settings(1024 * 1024)
+    };
+
+    // The request's deadline ends before the 10 s setup budget of the hanging broker.
+    let outcomes = outcomes_on(
+        ConnectionKey::Bootstrap,
+        &settings,
+        vec![job(1, None, Duration::from_millis(500))],
+    )
+    .await;
+    assert_eq!(
+        Err(RequestFailure::TimedOut),
+        outcomes[0].response.clone().map(|_| ())
+    );
     assert_matches!(outcomes[0].failure, Some(Error::Tls(_)));
 }
 
@@ -662,6 +735,7 @@ fn setup_budget_doubles_with_each_failure_up_to_the_maximum() {
         setup_failures: 0,
         session: None,
         next_target: 0,
+        refused: None,
     };
 
     let budgets = (0..4)
@@ -684,7 +758,12 @@ fn setup_budget_doubles_with_each_failure_up_to_the_maximum() {
 async fn stopped_task_reports_its_requests() {
     let broker = fake_broker(Behaviour::Silent).await;
     let (sender, mut receiver) = mpsc::channel(8);
-    let connection = NodeConnection::spawn(broker_key(broker.port), &settings(1024), sender);
+    let connection = NodeConnection::spawn(
+        broker_key(broker.port),
+        &settings(1024),
+        sender,
+        nothing_abandoned(),
+    );
 
     connection
         .try_send(job(1, None, Duration::from_secs(30)))
@@ -756,6 +835,7 @@ async fn expiring_session_reconnects() {
         setup_failures: 0,
         session: None,
         next_target: 0,
+        refused: None,
     };
 
     assert!(
