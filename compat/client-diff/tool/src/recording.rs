@@ -54,11 +54,16 @@ struct Header {
     recording: Option<String>,
 }
 
-/// Returns the lines of the recording at `path`, or none when the file does not exist.
+/// Returns the lines of the recording at `path`. Each run starts both proxies, and a proxy
+/// writes the header line when it starts, so a missing or empty recording means that a proxy
+/// failed, and is an error.
 pub(crate) fn read(path: &Path) -> Result<Vec<Line>, Error> {
     let lines = files::read_lines(path)?;
     let Some((header, lines)) = lines.split_first() else {
-        return Ok(Vec::new());
+        return Err(Error::Format(format!(
+            "{}: no recording, or one without its header line",
+            path.display()
+        )));
     };
     let Ok(Header {
         format: Some(FORMAT),

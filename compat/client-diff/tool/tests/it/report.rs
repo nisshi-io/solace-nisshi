@@ -125,6 +125,9 @@ impl Fixture {
             }),
         ];
         fs::write(run.join("trace-host.jsonl"), lines(&recording)).unwrap();
+        // The other proxy recorded nothing but its header.
+        let other = json!({"format": 1, "recording": "fedcba9876543210"});
+        fs::write(run.join("trace-java.jsonl"), lines(&[other])).unwrap();
     }
 
     /// Replaces the events that the actors of the run `name` printed.
