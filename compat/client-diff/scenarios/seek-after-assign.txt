@@ -27,8 +27,10 @@ p barrier produced-again
 
 m1 barrier produced-again
 m1 poll ms=1000
+m1 received 2
 m1 resume t:0
 m1 poll records=4
+m1 received 4
 m1 position t:0
 m1 seek t:0 1
 m1 poll records=7

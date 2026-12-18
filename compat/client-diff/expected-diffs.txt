@@ -65,7 +65,7 @@ kafka cooperative-join librdkafka:trace:*:fields:OffsetCommit.topics[[]].partiti
 * eager-takeover librdkafka:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka commits stored offsets
 * eager-takeover librdkafka:outcome:*:callbacks:only-java:revoked | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover librdkafka:outcome:*:callbacks:only-java:assigned | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
-* eager-takeover librdkafka:outcome:*:events:only-librdkafka:error | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
+* eager-takeover librdkafka:outcome:m1:events:only-librdkafka:error | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover librdkafka:trace:*:fields:SyncGroup.generation_id | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * cooperative-join librdkafka:trace:*:fetch:partitions:* | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join librdkafka:trace:*:fields:JoinGroup.protocols[[]].metadata.owned_partitions[[]].partitions[[]] | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
@@ -87,7 +87,7 @@ kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: T
 * assign-seek-pause* nisshi-rdkafka:trace:*:group:only-java:ListOffsets | Facade: `position()` returns librdkafka's stored position.
 * eager-takeover nisshi-rdkafka:outcome:*:callbacks:only-java:revoked | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:outcome:*:callbacks:only-java:assigned | Facade: `enforce_rebalance` does not exist.
-* eager-takeover nisshi-rdkafka:outcome:*:events:only-nisshi-rdkafka:error | Facade: `enforce_rebalance` does not exist.
+* eager-takeover nisshi-rdkafka:outcome:m1:events:only-nisshi-rdkafka:error | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:trace:*:group:only-java:JoinGroup | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:trace:*:group:only-java:SyncGroup | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:trace:*:group:only-java:OffsetFetch | Facade: `enforce_rebalance` does not exist.

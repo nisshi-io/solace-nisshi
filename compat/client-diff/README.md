@@ -78,7 +78,8 @@ checks list, and it becomes a required check after 10 runs in a row whose step s
 heading for both targets. Read its verdict in
 the job's step summary: a PASS or FAIL heading for each target, the last line of its
 `report.txt`, and each unexpected difference and each run without a Kafka baseline under its
-scenario. When the `kafka` step fails, the `nisshi` heading says "no Kafka comparison". The job
+scenario. When some run of the `nisshi` report has no Kafka baseline, the `nisshi` heading says
+"runs without a Kafka baseline"; the `kafka` heading gives the Kafka step's own verdict. The job
 sets `RUN_SECONDS=45`, the limit of each run. It must exceed the drivers' 30 s poll timeout and
 static-restart's 30 s session timeout, and be small enough that a target whose every run hangs
 ends inside its step's limit, so that each hang fails under its scenario. A warm-up run that
@@ -87,11 +88,12 @@ fails stops the target before any scenario runs, with no `report.txt`. The `comp
 targets' `report.txt` and run folders, which [Reading a failure](#reading-a-failure) describes.
 To reproduce a failure, run the two recipes on a machine with Docker, with the job's `RUNS`.
 
-The `compat-client-diff-librdkafka` job runs the `java`, `librdkafka`, `nisshi-rdkafka` and
-`mixed-librdkafka` runs, experimental in the same way, with its own step summary and its
-`compat-client-diff-librdkafka-results` artifact. It builds librdkafka, so it runs in the merge
+The `compat-client-diff-librdkafka` job runs the `java`, `librdkafka`, `nisshi-rdkafka`,
+`mixed-librdkafka` and `mixed-librdkafka-swapped` runs, experimental in the same way, with its
+own step summary and its `compat-client-diff-librdkafka-results` artifact. It builds librdkafka, so it runs in the merge
 queue, and on a pull request only when the pull request changes `compat/client-diff/`,
-`nisshi-client/`, `nisshi-rdkafka/` or `nisshi-sans-io/src/consumer/`. Its first step builds the
+`nisshi-client/`, `nisshi-rdkafka/`, `nisshi-sans-io/src/consumer.rs` or
+`nisshi-sans-io/src/consumer/`. Its first step builds the
 librdkafka driver alone (`run.sh build-librdkafka`), so that a change to the driver's source that
 breaks its build against rust-rdkafka fails there, apart from the runs. The build is not cached:
 the job does not run on `main`, and GitHub does not share a cache that a pull request or a merge
@@ -204,6 +206,7 @@ A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 | `subscribe T[,T...]` | consumer | subscribes, with a listener that prints each callback |
 | `assign P[,P...]` | consumer | assigns partitions by hand |
 | `poll records=N\|assigned=N\|ms=N\|positioned=P[,P...] [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, `N` ms passed, or knows the position of each `P` (over librdkafka, which knows a position only after it returned a message: owns each `P`); for `records`, `assigned` and `positioned` the timeout is 30 s, and `timeout=MS` replaces it; for `ms`, `timeout=MS` replaces `N` |
+| `received N` | consumer | fails unless the consumer received exactly `N` records since `start` |
 | `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
 | `commit-async` | consumer | starts an asynchronous commit of the positions, waits for the result or the timeout before the next step, and prints the outcome |
 | `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets |
@@ -300,7 +303,7 @@ line, "no Kafka baseline: no run is compared with a run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
 and the entries on both sides. A difference of the `librdkafka` or `nisshi-rdkafka` run has a key
-that starts with the run's name, such as `librdkafka:trace:m1:group:JoinGroup.protocols`. `expected-diffs.txt` lists the keys of the differences that are
+that starts with the run's name, such as `librdkafka:trace:m1:fields:JoinGroup.protocols[].name`. `expected-diffs.txt` lists the keys of the differences that are
 expected, each with the row of `FINDINGS.md` that records it.
 
 The proxy records the length and SHA-256 of each batch's encoded record data, so a reader of a

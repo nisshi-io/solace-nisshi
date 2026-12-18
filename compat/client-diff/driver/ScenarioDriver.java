@@ -472,6 +472,7 @@ public class ScenarioDriver {
                 case "assign" -> consumer.assign(partitions(step.get(1)));
                 case "unsubscribe" -> consumer.unsubscribe();
                 case "poll" -> poll(step);
+                case "received" -> received(Long.parseLong(step.get(1)));
                 case "commit-sync" -> {
                     if (step.size() > 1) {
                         Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
@@ -561,6 +562,13 @@ public class ScenarioDriver {
             emit("poll", "until", step.get(1), "met", condition[0].equals("ms") || met);
             if (!condition[0].equals("ms") && !met) {
                 throw new ScenarioFailure(actor.name + ": poll " + step.get(1) + " did not hold");
+            }
+        }
+
+        /** Fails unless the consumer received exactly `expected` records since start. */
+        void received(long expected) throws ScenarioFailure {
+            if (received != expected) {
+                throw new ScenarioFailure(actor.name + ": received " + received + " records, not " + expected);
             }
         }
 
