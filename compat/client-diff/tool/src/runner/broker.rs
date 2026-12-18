@@ -161,24 +161,23 @@ impl Broker {
     /// Stops a Nisshi broker. [`remove_kafka`] stops Kafka's container.
     pub(crate) async fn stop(self) {
         if let Self::Nisshi { mut process, .. } = self {
-            _ = process.kill().await;
+            process::stop(&mut process).await;
         }
     }
 }
 
-/// Saves the log of this workspace's Kafka container, if the container exists, to
-/// `broker.log` in `results`, and removes the container.
-pub(crate) async fn remove_kafka(settings: &Settings, results: Option<&Path>) {
+/// Saves the log of this workspace's Kafka container, if Docker gives it, to `broker.log` in
+/// `results`, and removes the container. The removal does not depend on the log, so that a
+/// Docker that fails to give the log still removes the container.
+pub(crate) async fn remove_kafka(settings: &Settings, results: Option<&Path>) -> Result<(), Error> {
     let container = settings.container("kafka");
-    if !docker::exists(&container).await {
-        return;
-    }
-    if let (Some(results), Ok(log)) = (results, docker::logs(&container).await)
+    if let Some(results) = results
         && results.is_dir()
+        && let Ok(log) = docker::logs(&container).await
     {
         _ = fs::write(results.join("broker.log"), log);
     }
-    docker::remove(&[&container]).await;
+    docker::remove(&[&container]).await
 }
 
 fn end_of(log: &str) -> String {

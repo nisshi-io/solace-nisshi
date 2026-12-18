@@ -25,10 +25,12 @@ mod process;
 mod proxies;
 mod scenario_file;
 mod settings;
+mod worktree_lock;
 
 use std::{
+    collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -43,9 +45,10 @@ use crate::{
     runner::{
         broker::Broker,
         preparation::create_folder,
-        proxies::Proxies,
+        proxies::{Proxies, ProxyRegistry},
         scenario_file::{Actors, ScenarioFile},
         settings::{JAVA_IMAGE, KAFKA_IMAGE, RUST_IMAGE, Settings},
+        worktree_lock::WorktreeLock,
     },
 };
 
@@ -57,6 +60,10 @@ const LIBRDKAFKA_DRIVER: &str = "librdkafka";
 
 /// The time allowed for a container to connect to the containers' proxy.
 const PROBE_TIME: Duration = Duration::from_secs(5);
+
+/// The time allowed for the proxies that a stopped or failed run leaves to write their
+/// recordings and end.
+const PROXY_DRAIN_TIME: Duration = Duration::from_secs(10);
 
 /// The inputs of [`run`].
 #[derive(Debug)]
@@ -81,6 +88,7 @@ pub struct RunOptions {
 pub async fn build_librdkafka() -> Result<(), Error> {
     check_tools(&["docker"])?;
     let settings = Settings::new(None, String::new()).await?;
+    let _lock = WorktreeLock::acquire(&settings.work, "client-diff build-librdkafka")?;
     let outcome = tokio::select! {
         outcome = preparation::build_librdkafka(&settings) => outcome,
         signal = shutdown_signal() => {
@@ -88,9 +96,10 @@ pub async fn build_librdkafka() -> Result<(), Error> {
             Err(Error::Run(format!("stopped by {signal}")))
         }
     };
-    // Only the build's container: a scenario run of this workspace may be running.
-    docker::remove(&[&settings.container("build")]).await;
-    outcome
+    first_error(
+        outcome,
+        docker::remove(&[&settings.container("build")]).await,
+    )
 }
 
 /// Regenerates `nisshi-sans-io/tests/it/assignor/java-assignments.txt` with Apache Kafka's
@@ -106,7 +115,10 @@ pub async fn assignor_oracle() -> Result<String, Error> {
         }
     };
     // Only the oracle's container: a scenario run of this workspace may be running.
-    docker::remove(&[&settings.container("oracle")]).await;
+    let outcome = first_error(
+        outcome,
+        docker::remove(&[&settings.container("oracle")]).await,
+    );
     if outcome.is_err() {
         oracle::remove_partial_output(&settings);
     }
@@ -130,18 +142,38 @@ pub async fn run(options: &RunOptions, log: &RunLog) -> Result<Report, Error> {
     check_tools(&["docker", "curl"])?;
     let settings = Settings::new(options.broker_host.clone(), options.proxy_bind.clone()).await?;
     let results = settings.work.join(options.target.name());
+    let _lock = WorktreeLock::acquire(
+        &settings.work,
+        &format!("client-diff run {}", options.target.name()),
+    )?;
     // A run that was killed can leave containers with this workspace's names, and Docker
     // would then refuse to start this run's.
-    remove_containers(&settings, None).await;
+    remove_containers(&settings, None).await?;
+    let proxies = ProxyRegistry::default();
     let outcome = tokio::select! {
-        outcome = run_and_compare(&settings, options, log, &results) => outcome,
+        outcome = run_and_compare(&settings, options, log, &results, &proxies) => outcome,
         signal = shutdown_signal() => {
             exit_on_next_signal();
             Err(Error::Run(format!("stopped by {signal}")))
         }
     };
-    remove_containers(&settings, Some(&results)).await;
-    outcome
+    let outcome = first_error(outcome, proxies.drain(PROXY_DRAIN_TIME).await);
+    first_error(outcome, remove_containers(&settings, Some(&results)).await)
+}
+
+/// Returns `outcome`, unless only `cleanup` failed: then the error of `cleanup`. An error of
+/// `outcome` stays the result, because it is the cause, and the error of `cleanup` goes to
+/// standard error.
+fn first_error<T>(outcome: Result<T, Error>, cleanup: Result<(), Error>) -> Result<T, Error> {
+    match (outcome, cleanup) {
+        (Err(error), Err(cleanup_error)) => {
+            eprintln!("client-diff: {cleanup_error}");
+            Err(error)
+        }
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
 }
 
 async fn run_and_compare(
@@ -149,9 +181,11 @@ async fn run_and_compare(
     options: &RunOptions,
     log: &RunLog,
     results: &Path,
+    proxies: &ProxyRegistry,
 ) -> Result<Report, Error> {
     let drivers = Drivers::read(&settings.here.join("drivers.json"))?;
     let runs = selected_runs(&drivers, &options.runs)?;
+    check_file_names(&drivers, &runs)?;
     let target = options.target.name();
 
     let mut needed = Vec::new();
@@ -176,16 +210,11 @@ async fn run_and_compare(
     }
 
     let (scenarios, complete) = if options.scenarios.is_empty() {
-        let folder = settings.here.join("scenarios");
-        let scenarios = files::sorted_names(&folder)?
-            .into_iter()
-            .filter(|name| name.ends_with(".txt"))
-            .map(|name| folder.join(name))
-            .collect();
-        (scenarios, true)
+        (discover_scenarios(&settings.here.join("scenarios"))?, true)
     } else {
         (options.scenarios.clone(), false)
     };
+    let scenarios = scenario_names(&scenarios)?;
 
     preparation::fetch_jars(settings).await?;
     let mut images = vec![JAVA_IMAGE];
@@ -215,6 +244,7 @@ async fn run_and_compare(
         options,
         results,
         log,
+        proxies,
         broker: None,
         broker_port: free_port()?,
     };
@@ -254,17 +284,86 @@ fn kafka_baseline(settings: &Settings, target: Target) -> Option<PathBuf> {
     }
 }
 
+/// Returns the scenarios in `folder`: its `.txt` files, in the order of their names. Fails
+/// when it holds none, because a run of no scenario would pass.
+fn discover_scenarios(folder: &Path) -> Result<Vec<PathBuf>, Error> {
+    let scenarios: Vec<PathBuf> = files::sorted_names(folder)?
+        .into_iter()
+        .filter(|name| name.ends_with(".txt"))
+        .map(|name| folder.join(name))
+        .collect();
+    if scenarios.is_empty() {
+        return Err(Error::Run(format!("no scenarios in {}", folder.display())));
+    }
+    Ok(scenarios)
+}
+
+/// Returns each of `scenarios` with its name: its file name without the extension, which
+/// names its folder in the results. Fails when a name is empty, or when two scenarios have
+/// one name, because their runs would then write to one folder.
+fn scenario_names(scenarios: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, Error> {
+    let mut paths_by_name: BTreeMap<String, &PathBuf> = BTreeMap::new();
+    let mut named = Vec::new();
+    for scenario in scenarios {
+        let name = scenario
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err(Error::Run(format!(
+                "the scenario {} has no file name to name its results",
+                scenario.display()
+            )));
+        }
+        if let Some(other) = paths_by_name.insert(name.clone(), scenario) {
+            return Err(Error::Run(format!(
+                "the scenarios {} and {} would both write their results to {name}",
+                other.display(),
+                scenario.display()
+            )));
+        }
+        named.push((name, scenario.clone()));
+    }
+    Ok(named)
+}
+
+/// Fails when a name of `runs`, or of their drivers, is not a single file name, because
+/// a run writes to the folder of its name and to files named after its driver.
+fn check_file_names(drivers: &Drivers, runs: &[String]) -> Result<(), Error> {
+    for run in runs {
+        let (definition, _) = drivers.run(run)?;
+        for (kind, name) in [
+            ("run", run.as_str()),
+            ("driver", definition.driver.as_str()),
+        ] {
+            let mut components = Path::new(name).components();
+            let is_file_name = matches!(
+                (components.next(), components.next()),
+                (Some(Component::Normal(only)), None) if only == name
+            );
+            if !is_file_name {
+                return Err(Error::Run(format!(
+                    "drivers.json names the {kind} {name:?}, which is not a single file name"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Removes this workspace's containers, and saves Kafka's log to `broker.log` in `results`
 /// first. The run removes them by name, so that it also removes a container whose start
-/// failed, or whose `docker run` ran out of time.
-async fn remove_containers(settings: &Settings, results: Option<&Path>) {
-    docker::remove(&[
+/// failed, or whose `docker run` ran out of time. Tries every removal, and returns the first
+/// error.
+async fn remove_containers(settings: &Settings, results: Option<&Path>) -> Result<(), Error> {
+    let drivers = docker::remove(&[
         &settings.container("java"),
         &settings.container("other"),
         &settings.container("build"),
     ])
     .await;
-    broker::remove_kafka(settings, results).await;
+    let kafka = broker::remove_kafka(settings, results).await;
+    first_error(drivers, kafka)
 }
 
 /// The state of one `client-diff run` while it runs the scenarios.
@@ -275,12 +374,18 @@ struct Harness<'a> {
     options: &'a RunOptions,
     results: &'a Path,
     log: &'a RunLog,
+    /// The proxies that the run has started and not stopped.
+    proxies: &'a ProxyRegistry,
     broker: Option<Broker>,
     broker_port: u16,
 }
 
 impl Harness<'_> {
-    async fn run_scenarios(&mut self, scenarios: &[PathBuf], runs: &[String]) -> Result<(), Error> {
+    async fn run_scenarios(
+        &mut self,
+        scenarios: &[(String, PathBuf)],
+        runs: &[String],
+    ) -> Result<(), Error> {
         let target = self.options.target.name();
         let broker = self.broker.insert(
             Broker::launch(
@@ -316,13 +421,18 @@ impl Harness<'_> {
             )));
         }
 
-        for scenario in scenarios {
-            self.run_scenario(scenario, runs).await?;
+        for (name, scenario) in scenarios {
+            self.run_scenario(name, scenario, runs).await?;
         }
         Ok(())
     }
 
-    async fn run_scenario(&self, scenario: &Path, runs: &[String]) -> Result<(), Error> {
+    async fn run_scenario(
+        &self,
+        name: &str,
+        scenario: &Path,
+        runs: &[String],
+    ) -> Result<(), Error> {
         let target = self.options.target.name();
         // A driver in a container reads the scenario at the same absolute path, which must
         // hold no `..`, because the container lacks the folders that it would pass through.
@@ -330,11 +440,7 @@ impl Harness<'_> {
             path: scenario.to_owned(),
             source,
         })?;
-        let name = scenario
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let folder = self.results.join(&name);
+        let folder = self.results.join(name);
         create_folder(&folder)?;
         let text = files::read_text(&scenario)?;
         write(&folder.join("scenario.txt"), &text)?;
@@ -399,7 +505,8 @@ impl Harness<'_> {
             &format!("{}\n", consumers.join(" ")),
         )?;
 
-        let proxies = Proxies::start(self.settings, self.broker_port, out, self.log).await?;
+        let proxies =
+            Proxies::start(self.settings, self.broker_port, out, self.log, self.proxies).await?;
         let java_container = self.settings.container("java");
         let other_container = self.settings.container("other");
         let scenario_text = scenario.to_string_lossy().into_owned();
@@ -515,14 +622,15 @@ impl Harness<'_> {
         let (java, other) = tokio::join!(java, other);
         // A driver that ran out of time leaves its container running, so the run removes the
         // containers by name.
-        docker::remove(&[&java_container, &other_container]).await;
+        let removed = docker::remove(&[&java_container, &other_container]).await;
         let proxies_stopped = proxies.stop().await;
 
         let statuses: Vec<(String, i32)> = [java?, other?].into_iter().flatten().collect();
         write(&out.join("status"), &status_text(&statuses))?;
         write_events(out)?;
-        // A run whose proxy failed keeps its files, so that a reader sees what its drivers did.
-        proxies_stopped?;
+        // A run whose proxy failed, or whose containers stay, keeps its files, so that a
+        // reader sees what its drivers did.
+        first_error(proxies_stopped, removed)?;
         Ok(statuses)
     }
 
@@ -540,7 +648,14 @@ impl Harness<'_> {
             })?;
         }
         create_folder(&probe)?;
-        let proxies = Proxies::start(self.settings, self.broker_port, &probe, self.log).await?;
+        let proxies = Proxies::start(
+            self.settings,
+            self.broker_port,
+            &probe,
+            self.log,
+            self.proxies,
+        )
+        .await?;
         let port = proxies.java_port;
         let mut arguments = vec!["run".to_owned(), "--rm".to_owned()];
         arguments.extend(self.settings.docker_network.iter().cloned());
@@ -553,22 +668,44 @@ impl Harness<'_> {
             format!("</dev/tcp/{}/{port}", self.settings.broker_host),
         ]);
         // The limit covers the container's start as well as the connection.
-        let reached = process::succeeds(
+        let probed = process::output(
             process::command("docker", &arguments),
             PROBE_TIME + docker::COMMAND_TIME,
         )
         .await;
         proxies.stop().await?;
-        if !reached? {
-            return Err(Error::Run(format!(
-                "a container can't reach this machine at {}:{}. Set BROKER_HOST to this \
-                 machine's address as a container sees it (Docker Desktop: \
-                 host.docker.internal; colima: 192.168.5.2), or PROXY_BIND to an address that \
-                 the container reaches.",
-                self.settings.broker_host, port
-            )));
+        let output = probed?;
+        match probe_failure(
+            process::exit_code(output.status),
+            &String::from_utf8_lossy(&output.stderr),
+            &format!("{}:{port}", self.settings.broker_host),
+        ) {
+            Some(failure) => Err(failure),
+            None => Ok(()),
         }
-        Ok(())
+    }
+}
+
+/// Returns the error of a probe that exited with `status` and wrote `stderr`, or none for
+/// a probe that connected to the proxy at `address`.
+///
+/// Only a probe that ran and could not connect gets the advice about the network: `bash`
+/// exits with 1 when its connection fails, and `timeout` with 124 when the connection takes
+/// too long. Any other status comes from `docker run` itself, such as 125 for a container
+/// that did not start, and its standard error says why.
+fn probe_failure(status: i32, stderr: &str, address: &str) -> Option<Error> {
+    match status {
+        0 => None,
+        1 | 124 => Some(Error::Run(format!(
+            "a container can't reach this machine at {address}. Set BROKER_HOST to this \
+             machine's address as a container sees it (Docker Desktop: \
+             host.docker.internal; colima: 192.168.5.2), or PROXY_BIND to an address that \
+             the container reaches."
+        ))),
+        _ => Some(Error::Run(format!(
+            "the probe container did not start: `docker run` exited with {status}: {}",
+            stderr.trim()
+        ))),
     }
 }
 
@@ -608,6 +745,8 @@ m1 close
 
 /// Returns the runs of `wanted`, or every run of `drivers.json` when it is empty, in the order
 /// of the file.
+///
+/// Fails when no run is left, because a run of no driver would pass.
 fn selected_runs(drivers: &Drivers, wanted: &[String]) -> Result<Vec<String>, Error> {
     let all = drivers.run_names();
     let unknown: Vec<&String> = wanted.iter().filter(|name| !all.contains(name)).collect();
@@ -622,11 +761,17 @@ fn selected_runs(drivers: &Drivers, wanted: &[String]) -> Result<Vec<String>, Er
             all.join(", ")
         )));
     }
-    Ok(all
+    let selected: Vec<String> = all
         .iter()
         .filter(|name| wanted.is_empty() || wanted.contains(name))
         .cloned()
-        .collect())
+        .collect();
+    if selected.is_empty() {
+        return Err(Error::Run(
+            "RUNS selects no run; drivers.json has none".to_owned(),
+        ));
+    }
+    Ok(selected)
 }
 
 fn check_tools(tools: &[&str]) -> Result<(), Error> {
@@ -692,27 +837,40 @@ async fn shutdown_signal() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{assert_matches, fs};
 
     use super::*;
 
-    fn drivers() -> (tempfile::TempDir, Drivers) {
+    /// Returns a `drivers.json` whose drivers are `drivers` and whose runs are `runs`, both
+    /// lists of JSON members, and each driver of one kind.
+    fn drivers_of(drivers: &[&str], runs: &str) -> (tempfile::TempDir, Drivers) {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("drivers.json");
         let driver = r#"{"place": "host", "binary": "x", "key_prefix": "", "ordered_requests": true,
             "ordered_events": true, "own_assignors": false, "broker_traced": false}"#;
+        let drivers: Vec<String> = drivers
+            .iter()
+            .map(|name| format!("{name:?}: {driver}"))
+            .collect();
         fs::write(
             &path,
             format!(
-                r#"{{"drivers": {{"java": {driver}}}, "runs": {{
-                    "java": {{"driver": "java", "mixed": null}},
-                    "rust": {{"driver": "java", "mixed": null}},
-                    "mixed": {{"driver": "java", "mixed": "java-leads"}}}}}}"#
+                r#"{{"drivers": {{{}}}, "runs": {{{runs}}}}}"#,
+                drivers.join(", ")
             ),
         )
         .unwrap();
         let drivers = Drivers::read(&path).unwrap();
         (folder, drivers)
+    }
+
+    fn drivers() -> (tempfile::TempDir, Drivers) {
+        drivers_of(
+            &["java"],
+            r#""java": {"driver": "java", "mixed": null},
+                "rust": {"driver": "java", "mixed": null},
+                "mixed": {"driver": "java", "mixed": "java-leads"}"#,
+        )
     }
 
     #[test]
@@ -758,5 +916,110 @@ mod tests {
             error.to_string(),
             "RUNS names no run bogus; the runs: java, rust, mixed"
         );
+    }
+
+    #[test]
+    fn an_empty_runs_table_selects_no_run() {
+        let (_folder, drivers) = drivers_of(&["java"], "");
+        let error = selected_runs(&drivers, &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "RUNS selects no run; drivers.json has none"
+        );
+    }
+
+    #[test]
+    fn an_empty_scenario_folder_is_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        // A file that is not a scenario, because its name does not end in `.txt`.
+        fs::write(folder.path().join("README.md"), "").unwrap();
+        let error = discover_scenarios(folder.path()).unwrap_err();
+        assert!(error.to_string().starts_with("no scenarios in "), "{error}");
+    }
+
+    #[test]
+    fn scenarios_with_one_name_are_rejected() {
+        let scenarios = [
+            PathBuf::from("a/demo.txt"),
+            PathBuf::from("b/other.txt"),
+            PathBuf::from("b/demo.case"),
+        ];
+        let error = scenario_names(&scenarios).unwrap_err().to_string();
+        assert!(error.contains("a/demo.txt"), "{error}");
+        assert!(error.contains("b/demo.case"), "{error}");
+
+        // A path without a file name would name the results folder itself.
+        assert_matches!(scenario_names(&[PathBuf::from("/")]), Err(Error::Run(_)));
+
+        let names = scenario_names(&scenarios[..2]).unwrap();
+        assert_eq!(
+            names,
+            [
+                ("demo".to_owned(), scenarios[0].clone()),
+                ("other".to_owned(), scenarios[1].clone())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_one_file_name_is_rejected() {
+        let (_folder, drivers) = drivers_of(
+            &["java"],
+            r#""/tmp/escape": {"driver": "java", "mixed": null}"#,
+        );
+        let runs = selected_runs(&drivers, &[]).unwrap();
+        let error = check_file_names(&drivers, &runs).unwrap_err().to_string();
+        assert!(error.contains("the run \"/tmp/escape\""), "{error}");
+
+        let (_folder, drivers) = drivers_of(
+            &["java", "../x"],
+            r#""java": {"driver": "java", "mixed": null},
+                "climb": {"driver": "../x", "mixed": null}"#,
+        );
+        let runs = selected_runs(&drivers, &[]).unwrap();
+        let error = check_file_names(&drivers, &runs).unwrap_err().to_string();
+        assert!(error.contains("the driver \"../x\""), "{error}");
+
+        // The java run alone passes, because only the selected runs write files.
+        assert_matches!(check_file_names(&drivers, &["java".to_owned()]), Ok(()));
+    }
+
+    #[test]
+    fn a_probe_that_did_not_start_shows_dockers_error() {
+        let docker_error = "docker: Error response from daemon: pull access denied.";
+        let failure = probe_failure(125, docker_error, "127.0.0.1:1")
+            .unwrap()
+            .to_string();
+        assert!(failure.contains(docker_error), "{failure}");
+        assert!(!failure.contains("BROKER_HOST"), "{failure}");
+
+        let failure = probe_failure(1, "", "127.0.0.1:1").unwrap().to_string();
+        assert!(failure.contains("BROKER_HOST"), "{failure}");
+        assert!(probe_failure(124, "", "127.0.0.1:1").is_some());
+        assert!(probe_failure(0, "", "127.0.0.1:1").is_none());
+    }
+
+    #[test]
+    fn first_error_keeps_the_run_error() {
+        let outcome: Result<(), Error> = Err(Error::Run("the broker did not start".to_owned()));
+        let cleanup = Err(Error::Run("can't remove the containers".to_owned()));
+        assert_eq!(
+            first_error(outcome, cleanup).unwrap_err().to_string(),
+            "the broker did not start"
+        );
+    }
+
+    #[test]
+    fn first_error_reports_a_failed_cleanup_after_a_passing_run() {
+        let cleanup = Err(Error::Run("can't remove the containers".to_owned()));
+        assert_eq!(
+            first_error(Ok(7), cleanup).unwrap_err().to_string(),
+            "can't remove the containers"
+        );
+    }
+
+    #[test]
+    fn first_error_passes_when_both_succeed() {
+        assert_matches!(first_error(Ok(7), Ok(())), Ok(7));
     }
 }

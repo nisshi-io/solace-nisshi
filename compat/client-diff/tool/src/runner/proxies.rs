@@ -17,10 +17,14 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use nisshi_proxy::Proxy;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    task::{self, JoinHandle},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use tracing_subscriber::fmt::MakeWriter;
@@ -36,7 +40,9 @@ pub(crate) struct Proxies {
     pub(crate) java_port: u16,
     pub(crate) host_port: u16,
     cancellation: CancellationToken,
-    tasks: Vec<(&'static str, JoinHandle<Result<(), nisshi_proxy::Error>>)>,
+    /// The ids of this value's tasks, which `registry` holds.
+    tasks: Vec<task::Id>,
+    registry: ProxyRegistry,
     log: RunLog,
     /// The folder of the run, which holds the recordings and `proxies.log`.
     out: PathBuf,
@@ -44,21 +50,24 @@ pub(crate) struct Proxies {
 
 impl Proxies {
     /// Starts the proxies to the broker on `broker_port`. They record into `trace-java.jsonl`
-    /// and `trace-host.jsonl` in `out`, and log into `proxies.log` there.
+    /// and `trace-host.jsonl` in `out`, and log into `proxies.log` there. `registry` holds
+    /// their tasks until [`Proxies::stop`] takes them, so that
+    /// [`ProxyRegistry::drain`] stops the proxies of a dropped value too.
     pub(crate) async fn start(
         settings: &Settings,
         broker_port: u16,
         out: &Path,
         log: &RunLog,
+        registry: &ProxyRegistry,
     ) -> Result<Self, Error> {
         log.write_to(Some(process::create(&out.join("proxies.log"))?));
-        let cancellation = CancellationToken::new();
         let origin = url(&format!("tcp://127.0.0.1:{broker_port}"))?;
         let mut proxies = Self {
             java_port: 0,
             host_port: 0,
-            cancellation,
+            cancellation: registry.cancellation.child_token(),
             tasks: Vec::new(),
+            registry: registry.clone(),
             log: log.clone(),
             out: out.to_owned(),
         };
@@ -104,7 +113,8 @@ impl Proxies {
             async move { proxy.serve(listener).await }
                 .instrument(tracing::error_span!("proxy", side)),
         );
-        self.tasks.push((side, task));
+        self.tasks.push(task.id());
+        self.registry.add(side, task);
         Ok(address.port())
     }
 
@@ -114,7 +124,7 @@ impl Proxies {
     pub(crate) async fn stop(self) -> Result<(), Error> {
         self.cancellation.cancel();
         let mut failures = Vec::new();
-        for (side, task) in self.tasks {
+        for (side, task) in self.registry.take(&self.tasks) {
             match task.await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -137,6 +147,63 @@ impl Proxies {
                 self.out.join("proxies.log").display()
             )))
         }
+    }
+}
+
+/// The proxies that one `client-diff run` has started and not stopped, so that the run can
+/// stop them after it drops their [`Proxies`]: when a signal stops the run, or when a proxy
+/// fails to start after the other one started.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProxyRegistry {
+    /// The parent of each proxy's cancellation token.
+    cancellation: CancellationToken,
+    tasks: Arc<Mutex<Vec<ProxyTask>>>,
+}
+
+type ProxyTask = (&'static str, JoinHandle<Result<(), nisshi_proxy::Error>>);
+
+impl ProxyRegistry {
+    fn add(&self, side: &'static str, task: JoinHandle<Result<(), nisshi_proxy::Error>>) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((side, task));
+    }
+
+    /// Removes the tasks `ids`, and returns them.
+    fn take(&self, ids: &[task::Id]) -> Vec<ProxyTask> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let (taken, kept) = tasks
+            .drain(..)
+            .partition(|(_, task)| ids.contains(&task.id()));
+        *tasks = kept;
+        taken
+    }
+
+    /// Cancels every proxy, and waits at most `limit` for the proxies that no [`Proxies::stop`]
+    /// took to write their recordings and end. Fails when one is still running then.
+    pub(crate) async fn drain(&self, limit: Duration) -> Result<(), Error> {
+        self.cancellation.cancel();
+        let tasks: Vec<ProxyTask> = self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        let sides: Vec<&str> = tasks.iter().map(|(side, _)| *side).collect();
+        let ended = tokio::time::timeout(limit, async {
+            for (_, task) in tasks {
+                _ = task.await;
+            }
+        })
+        .await;
+        ended.map_err(|_| {
+            Error::Run(format!(
+                "the proxies {} did not end in {}s",
+                sides.join(", "),
+                limit.as_secs()
+            ))
+        })
     }
 }
 
@@ -187,5 +254,44 @@ impl<'a> MakeWriter<'a> for RunLog {
 
     fn make_writer(&'a self) -> Self {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_proxies_stop_when_drained() {
+        // A broker that accepts each connection and never answers, so that a proxy waits for
+        // its origin until it is cancelled.
+        let broker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_port = broker.local_addr().unwrap().port();
+        let silent_broker = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((connection, _)) = broker.accept().await {
+                connections.push(connection);
+            }
+        });
+        let settings = Settings::new(None, "127.0.0.1".to_owned()).await.unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let registry = ProxyRegistry::default();
+        let proxies = Proxies::start(
+            &settings,
+            broker_port,
+            out.path(),
+            &RunLog::default(),
+            &registry,
+        )
+        .await
+        .unwrap();
+
+        drop(proxies);
+
+        assert_matches!(registry.drain(Duration::from_secs(5)).await, Ok(()));
+        assert!(registry.tasks.lock().unwrap().is_empty());
+        silent_broker.abort();
     }
 }

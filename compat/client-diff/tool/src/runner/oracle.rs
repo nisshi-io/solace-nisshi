@@ -23,7 +23,7 @@ use std::{
 };
 
 use crate::runner::{
-    Error, docker, process,
+    self, Error, docker, process,
     settings::{JAVA_IMAGE, Settings},
 };
 
@@ -76,8 +76,7 @@ pub(crate) async fn regenerate(settings: &Settings) -> Result<String, Error> {
     })?);
     let status = process::run_with_limit(command, ORACLE_TIME, &part, &log).await;
     // A `docker run` that ran out of time leaves its container running.
-    docker::remove(&[&container]).await;
-    match status? {
+    match runner::first_error(status, docker::remove(&[&container]).await)? {
         0 => {}
         status => {
             let log_text = fs::read_to_string(&log).unwrap_or_default();

@@ -31,6 +31,13 @@ use crate::runner::Error;
 /// GNU `timeout` uses too.
 pub(crate) const TIMED_OUT: i32 = 124;
 
+/// The time allowed for a child to exit after this process kills it.
+const KILL_TIME: Duration = Duration::from_secs(10);
+
+/// The start of the broker's storage engine argument, whose whole value an error hides,
+/// because a password can be in any part of the URL.
+const STORAGE_ENGINE_ARGUMENT: &str = "--storage-engine=";
+
 /// Returns a command for `program` with `arguments`, whose child the runtime kills if the
 /// command's handle is dropped first.
 pub(crate) fn command<S: AsRef<OsStr>>(program: &str, arguments: &[S]) -> Command {
@@ -40,14 +47,22 @@ pub(crate) fn command<S: AsRef<OsStr>>(program: &str, arguments: &[S]) -> Comman
 }
 
 /// Returns the text of `command`'s program and arguments, for an error message, with the
-/// user and password of each URL left out, such as those of a PostgreSQL storage engine.
+/// value of the storage engine argument and the user and password of each URL left out.
 fn described(command: &Command) -> String {
     let command = command.as_std();
     std::iter::once(command.get_program())
         .chain(command.get_args())
-        .map(|part| without_credentials(&part.to_string_lossy()))
+        .map(|part| without_secrets(&part.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn without_secrets(argument: &str) -> String {
+    if argument.starts_with(STORAGE_ENGINE_ARGUMENT) {
+        format!("{STORAGE_ENGINE_ARGUMENT}***")
+    } else {
+        without_credentials(argument)
+    }
 }
 
 fn without_credentials(argument: &str) -> String {
@@ -81,7 +96,7 @@ pub(crate) async fn succeeds(mut command: Command, limit: Duration) -> Result<bo
             source,
         }),
         Err(_) => {
-            _ = child.kill().await;
+            stop(&mut child).await;
             Ok(false)
         }
     }
@@ -106,7 +121,7 @@ pub(crate) async fn check(
             source,
         }),
         Err(_) => {
-            _ = child.kill().await;
+            stop(&mut child).await;
             Err(Error::Run(format!(
                 "{failure}: `{}` ran for more than {}s",
                 described(&command),
@@ -164,7 +179,7 @@ pub(crate) async fn run_with_limit(
             source,
         }),
         Err(_) => {
-            _ = child.kill().await;
+            stop(&mut child).await;
             Ok(TIMED_OUT)
         }
     }
@@ -178,7 +193,17 @@ pub(crate) fn create(path: &Path) -> Result<File, Error> {
     })
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
+/// Kills `child`, and waits at most [`KILL_TIME`] for it to exit. A child that still runs
+/// then is left to the runtime, which reaps it in the background on Unix, so that a child
+/// stuck in the kernel can't hold the run.
+pub(crate) async fn stop(child: &mut Child) {
+    _ = child.start_kill();
+    _ = tokio::time::timeout(KILL_TIME, child.wait()).await;
+}
+
+/// Returns the exit status of a child as a shell reports it: 128 plus the signal for one
+/// that a signal stopped.
+pub(crate) fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
@@ -216,5 +241,54 @@ mod tests {
         );
         // An `@` in the path is not a credential.
         assert_eq!(without_credentials("s3://bucket/a@b"), "s3://bucket/a@b");
+    }
+
+    #[test]
+    fn the_storage_engine_is_hidden() {
+        let described = described(&command(
+            "nisshi",
+            &[
+                "broker",
+                "--storage-engine=postgres://db/n?password=sekret",
+                "--listener-url=tcp://127.0.0.1:1",
+            ],
+        ));
+        assert!(!described.contains("sekret"), "{described}");
+        assert!(
+            described.contains("--storage-engine=*** --listener-url=tcp://127.0.0.1:1"),
+            "{described}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_that_runs_out_of_time_is_timed_out() {
+        let out = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let status = run_with_limit(
+            command("sleep", &["30"]),
+            Duration::from_millis(200),
+            &out.path().join("stdout"),
+            &out.path().join("stderr"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, TIMED_OUT);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_nonzero_exit_is_its_status() {
+        let out = tempfile::tempdir().unwrap();
+        let status = run_with_limit(
+            command("sh", &["-c", "exit 3"]),
+            Duration::from_secs(30),
+            &out.path().join("stdout"),
+            &out.path().join("stderr"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 3);
     }
 }

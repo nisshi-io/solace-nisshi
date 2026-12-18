@@ -45,21 +45,31 @@ pub(crate) async fn pull_if_missing(image: &str) -> Result<(), Error> {
 }
 
 /// Removes the containers `names`, running or not, and ignores a name that no container has.
-pub(crate) async fn remove(names: &[&str]) {
+/// Fails when a container stays, or when Docker does not answer in time.
+pub(crate) async fn remove(names: &[&str]) -> Result<(), Error> {
     let mut arguments = vec!["rm", "-f"];
     arguments.extend_from_slice(names);
-    // A name that no container has fails `docker rm`, and is what this function expects.
-    _ = process::succeeds(process::command("docker", &arguments), COMMAND_TIME).await;
+    let output = process::output(process::command("docker", &arguments), COMMAND_TIME).await?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Docker 29 exits with 0 for a name that no container has, and older Docker CLIs exit
+    // with 1 and say `No such container`.
+    if output.status.success() || is_absent(&stderr) {
+        return Ok(());
+    }
+    Err(Error::Run(format!(
+        "can't remove the containers {}: {}",
+        names.join(" "),
+        stderr.trim()
+    )))
 }
 
-/// Returns whether a container named `name` exists.
-pub(crate) async fn exists(name: &str) -> bool {
-    process::succeeds(
-        process::command("docker", &["container", "inspect", name]),
-        COMMAND_TIME,
-    )
-    .await
-    .unwrap_or(false)
+/// Returns whether `stderr` of a failed `docker rm` says only that no container has a name.
+fn is_absent(stderr: &str) -> bool {
+    let mut lines = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    lines.peek().is_some() && lines.all(|line| line.contains("No such container"))
 }
 
 /// Returns the log of the container `name`: its standard output, then its standard error.
@@ -68,4 +78,22 @@ pub(crate) async fn logs(name: &str) -> Result<String, Error> {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_container_is_not_a_failure() {
+        assert!(is_absent(
+            "Error response from daemon: No such container: x\n"
+        ));
+        assert!(!is_absent(
+            "Error response from daemon: No such container: x\n\
+             Error response from daemon: cannot remove container y: device busy\n"
+        ));
+        // A failure that printed nothing is not an absent container.
+        assert!(!is_absent(""));
+    }
 }
