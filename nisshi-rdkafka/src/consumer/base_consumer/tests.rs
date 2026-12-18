@@ -19,6 +19,7 @@ use crate::{client::ClientContext, message::Message as _};
 
 mod assignment;
 mod callbacks;
+mod commits;
 
 /// A callback of the context: before or after, assign or revoke, its partitions, and the
 /// value of `assignment_lost` during the call.
@@ -79,6 +80,51 @@ fn partitions(indexes: &[i32]) -> BTreeSet<Partition> {
         .iter()
         .map(|index| Partition::new("orders", *index))
         .collect()
+}
+
+/// How long a test waits for a call that would deadlock without its fix.
+const DEADLOCK: Duration = Duration::from_secs(5);
+
+/// Adds an asynchronous commit of `partition` to `consumer`, which ends with `outcome` when
+/// the returned sender sends.
+fn pending_commit<C: ConsumerContext>(
+    consumer: &BaseConsumer<C>,
+    partition: i32,
+) -> tokio::sync::oneshot::Sender<KafkaResult<()>> {
+    let (end, ended) = tokio::sync::oneshot::channel();
+    let outcome = consumer
+        .inner
+        .client
+        .spawn(async move { ended.await.unwrap_or(Err(KafkaError::Canceled)) });
+    _ = consumer.inner.commits.push(
+        outcome,
+        TopicPartitionList::of_partitions(&partitions(&[partition])),
+        false,
+    );
+    end
+}
+
+/// Adds an asynchronous commit of `offsets` to `consumer` that ended with `outcome`.
+fn ended_commit<C: ConsumerContext>(
+    consumer: &BaseConsumer<C>,
+    offsets: TopicPartitionList,
+    outcome: KafkaResult<()>,
+) {
+    let outcome = consumer.inner.client.spawn(async move { outcome });
+    let deadline = Instant::now() + DEADLOCK;
+    while !outcome.is_finished() {
+        assert!(Instant::now() < deadline, "the commit's task did not end");
+        thread::sleep(Duration::from_millis(1));
+    }
+    _ = consumer.inner.commits.push(outcome, offsets, false);
+}
+
+/// Returns a list of `orders` with `partition`, at `offset`.
+fn orders(partition: i32, offset: i64) -> TopicPartitionList {
+    let mut list = TopicPartitionList::new();
+    list.add_partition_offset("orders", partition, Offset::Offset(offset))
+        .unwrap();
+    list
 }
 
 #[test]

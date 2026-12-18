@@ -81,3 +81,51 @@ fn retried_seek_that_succeeds_clears_its_error() {
     let retried = consumer.seek_partitions(sought, Duration::ZERO).unwrap();
     assert_matches!(retried.elements()[0].error(), Ok(()));
 }
+
+#[test]
+fn incremental_assignment_keeps_the_position_of_a_partition_already_assigned() {
+    let consumer = consumer();
+    assign_orders_0(&consumer);
+    consumer
+        .seek("orders", 0, Offset::Offset(10), Duration::ZERO)
+        .unwrap();
+
+    consumer.incremental_assign(&orders(1, 0)).unwrap();
+
+    let positions = consumer.position().unwrap();
+    assert_eq!(
+        Offset::Offset(10),
+        positions.find_partition("orders", 0).unwrap().offset()
+    );
+}
+
+#[test]
+fn unassign_that_succeeds_clears_the_loss_of_the_assignment() {
+    let consumer = consumer();
+    assign_orders_0(&consumer);
+    consumer
+        .inner
+        .assignment_lost
+        .store(true, Ordering::Release);
+
+    consumer.unassign().unwrap();
+
+    assert!(!consumer.assignment_lost());
+}
+
+#[test]
+fn unassign_that_fails_keeps_the_loss_of_the_assignment() {
+    let consumer = consumer();
+    assign_orders_0(&consumer);
+    consumer
+        .inner
+        .assignment_lost
+        .store(true, Ordering::Release);
+    let native = Arc::clone(&consumer.inner.consumer);
+    _ = consumer
+        .block_on(async move { native.close(Duration::ZERO).await })
+        .unwrap();
+
+    assert_matches!(consumer.unassign(), Err(_));
+    assert!(consumer.assignment_lost());
+}

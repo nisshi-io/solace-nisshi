@@ -15,7 +15,7 @@
 //! A consumer that the application polls, as rust-rdkafka's `BaseConsumer`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
     future::Future,
     sync::{
@@ -61,6 +61,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an unsubscribe waits while another call polls the consumer.
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many commits may wait for their callbacks before an asynchronous commit waits for the
+/// commits before it, so that a callback that blocks can't let the queue grow without bound.
+const MOST_PENDING_COMMITS: usize = 1024;
 
 /// The reason that a consumer without a group refuses a call of the group, as Kafka's
 /// `InvalidGroupIdException` gives it.
@@ -109,11 +113,11 @@ pub(super) struct Inner<C: ConsumerContext> {
     /// Held while a call waits for an unsubscribe or a close, so that one call at a time owns
     /// [`Inner::caller`].
     caller_gate: Gate,
-    /// The asynchronous commits whose `commit_callback` has not run yet.
+    /// The commits whose `commit_callback` has not run yet.
     commits: Commits,
-    /// The thread whose callback asked to leave while the thread held [`Inner::step`] or ran
-    /// commit callbacks, so that the leave runs on that thread once that call ends.
-    leave_deferred: Mutex<Option<thread::ThreadId>>,
+    /// The threads whose callbacks asked to leave while the thread held [`Inner::step`] or ran
+    /// commit callbacks, so that each leave runs on its thread once that call ends.
+    leave_deferred: Mutex<HashSet<thread::ThreadId>>,
 }
 
 /// A rebalance that the listener hears of.
@@ -185,7 +189,7 @@ impl<C: ConsumerContext> FromClientConfigAndContext<C> for BaseConsumer<C> {
                 caller: Mutex::new(None),
                 caller_gate: Gate::default(),
                 commits: Commits::default(),
-                leave_deferred: Mutex::new(None),
+                leave_deferred: Mutex::new(HashSet::new()),
             }),
             owner: true,
         })
@@ -556,13 +560,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
 
     /// Returns whether a callback of this thread asked for a leave, and forgets the request.
     fn take_deferred_leave(&self) -> bool {
-        let mut deferred = lock(&self.inner.leave_deferred);
-        if *deferred == Some(thread::current().id()) {
-            *deferred = None;
-            true
-        } else {
-            false
-        }
+        lock(&self.inner.leave_deferred).remove(&thread::current().id())
     }
 
     /// Gives up the subscription or the assignment, and leaves the group, with the context's
@@ -584,7 +582,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
             return Ok(());
         }
         if self.inner.step.held_here() || self.inner.commits.serving_here() {
-            *lock(&self.inner.leave_deferred) = Some(thread::current().id());
+            _ = lock(&self.inner.leave_deferred).insert(thread::current().id());
             return Ok(());
         }
         let _stepping = self.inner.step.enter();
@@ -607,10 +605,14 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                 }
             }
         });
-        self.inner.assignment_lost.store(false, Ordering::Release);
 
         match outcome {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                // The consumer owns no partitions now, so none of them is lost. A leave that
+                // failed may still own them, lost or not.
+                self.inner.assignment_lost.store(false, Ordering::Release);
+                Ok(())
+            }
             Ok(Err(error)) => Err(KafkaError::Subscription(error.to_string())),
             Err(error) => Err(error),
         }
@@ -634,7 +636,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
         // returns: the consumer closed, so each such commit ends at once.
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         loop {
-            self.run_commit_callbacks(Serve::All);
+            self.run_commit_callbacks(Serve::Through(self.inner.commits.last_number()));
             if self.inner.commits.is_empty() {
                 break;
             }
@@ -644,7 +646,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
             }
         }
         // The consumer left its group, so a leave that a callback asked for has nothing to do.
-        *lock(&self.inner.leave_deferred) = None;
+        lock(&self.inner.leave_deferred).clear();
         match outcome {
             Ok(()) => debug!("the consumer closed"),
             Err(error) => self.context().error(error, "close failed"),
@@ -662,16 +664,31 @@ impl<C: ConsumerContext> BaseConsumer<C> {
         match mode {
             CommitMode::Sync => {
                 let consumer = Arc::clone(&self.inner.consumer);
-                let outcome = self
-                    .block_on(async move { consumer.commit_sync(offsets, None).await })?
-                    .map_err(|error| KafkaError::commit(&error));
-                // The asynchronous commits before this one ended before it, and their
-                // callbacks run before its own, as in Kafka's `commitSync`.
-                self.serve_commits(Serve::All);
-                self.context().commit_callback(outcome.clone(), &committed);
-                outcome
+                let outcome = self.inner.client.spawn(async move {
+                    consumer
+                        .commit_sync(offsets, None)
+                        .await
+                        .map_err(|error| KafkaError::commit(&error))
+                });
+                // The commit takes its place behind the commits before it, whose callbacks
+                // run before its own, as in Kafka's `commitSync`. A commit that a callback
+                // makes meanwhile goes behind it.
+                let number = self.inner.commits.push(outcome, committed, true);
+                self.serve_commits(Serve::Through(number));
+                self.inner
+                    .commits
+                    .take_synchronous_outcome(number)
+                    .unwrap_or(Err(KafkaError::Canceled))
             }
             CommitMode::Async => {
+                // The callbacks of the commits that ended run first, and this commit's runs at
+                // a later call, as in Kafka's `commitAsync`.
+                self.serve_commits(Serve::Ended);
+                if self.inner.commits.len() >= MOST_PENDING_COMMITS
+                    && !self.inner.commits.serving_here()
+                {
+                    self.serve_commits(Serve::Through(self.inner.commits.last_number()));
+                }
                 let commit = self
                     .inner
                     .consumer
@@ -681,8 +698,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                     .inner
                     .client
                     .spawn(async move { commit.await.map_err(|error| KafkaError::commit(&error)) });
-                self.inner.commits.push(outcome, committed);
-                self.serve_commits(Serve::Ended);
+                _ = self.inner.commits.push(outcome, committed, false);
                 Ok(())
             }
         }
@@ -881,6 +897,13 @@ impl<C: ConsumerContext> Consumer<C> for BaseConsumer<C> {
                 )),
             })
             .collect::<KafkaResult<BTreeMap<_, _>>>()?;
+        // A partition named twice would commit only its last offset, and the callback would
+        // report both.
+        if offsets.len() < topic_partition_list.count() {
+            return Err(KafkaError::ConsumerCommit(
+                RDKafkaErrorCode::InvalidArgument,
+            ));
+        }
 
         self.commit_offsets(Some(offsets), topic_partition_list.clone(), mode)
     }
@@ -1062,10 +1085,7 @@ struct ForgetLeaveOnPanic<'a, C: ConsumerContext>(&'a Inner<C>);
 impl<C: ConsumerContext> Drop for ForgetLeaveOnPanic<'_, C> {
     fn drop(&mut self) {
         if thread::panicking() {
-            let mut deferred = lock(&self.0.leave_deferred);
-            if *deferred == Some(thread::current().id()) {
-                *deferred = None;
-            }
+            _ = lock(&self.0.leave_deferred).remove(&thread::current().id());
         }
     }
 }
