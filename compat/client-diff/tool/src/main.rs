@@ -33,8 +33,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the scenarios with each driver against a broker, compare the runs as `diff` does,
-    /// and exit with 1 when a difference is unexpected or an input has a problem, and with 2
-    /// when a step that is not a client's fails
+    /// and exit with 1 when the report fails (a difference is unexpected or the report lists a
+    /// problem), and with 2 when no report is produced: an input can't be read, or a step that
+    /// is not a client's fails
     Run(RunArguments),
 
     /// Build the librdkafka driver alone, in the Rust image
@@ -44,14 +45,15 @@ enum Command {
     AssignorOracle,
 
     /// Compare the runs of the scenarios, report every difference to stdout and to
-    /// RESULTS/report.txt, and exit with 1 when a difference is unexpected or an input has a
-    /// problem
+    /// RESULTS/report.txt, and exit with 1 when the report fails (a difference is unexpected or
+    /// the report lists a problem), and with 2 when no report is produced: an input can't be
+    /// read, or report.txt can't be written
     Diff(DiffArguments),
 }
 
 #[derive(Debug, Args)]
 struct DiffArguments {
-    /// Fail when a line of EXPECTED for this target matches no difference; pass it after a run of every scenario. A `broker:` line fails only if its run was compared with its Kafka run in a scenario that it names, or if it names no scenario
+    /// Fail when a line of EXPECTED for this target matches no difference; pass it after a run of every scenario. A `broker:` line fails only if its run was compared with its Kafka run in a scenario that it names, or if it names no scenario. Any line other than `broker:` fails only if the run that its key names was compared
     #[arg(long)]
     complete: bool,
 
@@ -95,7 +97,7 @@ struct RunArguments {
     proxy_bind: Option<String>,
 
     /// The storage engine URL of the Nisshi broker [default: memory://]
-    #[arg(long, env = "STORAGE_ENGINE")]
+    #[arg(long, env = "STORAGE_ENGINE", hide_env_values = true)]
     storage_engine: Option<String>,
 
     /// The seconds allowed for one run of one scenario [default: 300]
