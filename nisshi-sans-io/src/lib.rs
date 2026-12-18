@@ -370,6 +370,8 @@ pub enum Error {
         field: String,
         api_version: i16,
     },
+    /// A classic consumer refused a call or its configuration, or stopped on a response.
+    Consumer(#[from] consumer::classic::ConsumerError),
     /// A member of a classic consumer group refused its configuration, or stopped on a response.
     Member(#[from] consumer::member::MemberError),
     /// An array or string came off the wire as null at a version where its field is not nullable.
@@ -435,6 +437,7 @@ impl Display for Error {
                     "field {field} was null on the wire at version {api_version}, which does not allow null"
                 )
             }
+            Error::Consumer(error) => write!(f, "{error}"),
             Error::Member(error) => write!(f, "{error}"),
             Error::ApiError(code) => write!(f, "{code:?} ({}): {code}", i16::from(*code)),
             Error::OffsetDeltaOverflow(sum) => {
@@ -2974,6 +2977,50 @@ mod tests {
         encoded.put_i16(-1); // client_id: null
         encoded.put_slice(body);
         encoded.freeze()
+    }
+
+    /// A Produce request frame at version 3 whose records hold a complete batch followed by
+    /// `tail`, with every other field complete.
+    fn produce_frame(tail: impl Fn(&Bytes) -> Bytes) -> Result<Bytes> {
+        let batch = record::inflated::Batch::builder()
+            .record(record::Record::builder().value(Some(Bytes::from_static(b"v"))))
+            .build()
+            .and_then(record::deflated::Batch::try_from)
+            .map(Bytes::from)?;
+        let records = [batch.clone(), tail(&batch)].concat();
+
+        let mut body = BytesMut::new();
+        body.put_i16(-1); // transactional_id: null
+        body.put_i16(1); // acks
+        body.put_i32(1_000); // timeout_ms
+        body.put_i32(1); // topic_data: one topic
+        body.put_i16(1);
+        body.put_slice(b"t");
+        body.put_i32(1); // partition_data: one partition
+        body.put_i32(0);
+        body.put_i32(i32::try_from(records.len()).map_err(|_| Error::Overflow)?);
+        body.put_slice(&records);
+
+        Ok(request_bytes(ProduceRequest::KEY, 3, &body))
+    }
+
+    /// The records of a request fail on an incomplete last batch, as a broker refuses a Produce
+    /// request with a cut batch, whether the batch's body or its prefix is cut. The records of
+    /// a response drop such a batch instead, so this goes through the frame's own choice.
+    #[test]
+    fn request_frame_refuses_an_incomplete_last_batch() -> Result<()> {
+        _ = Frame::request_from_bytes(produce_frame(|_| Bytes::new())?)?;
+
+        for (cut, tail) in [
+            ("body", produce_frame(|batch| batch.slice(..20))?),
+            ("prefix", produce_frame(|batch| batch.slice(..8))?),
+        ] {
+            assert!(
+                Frame::request_from_bytes(tail).is_err(),
+                "a request with a cut batch {cut} decoded"
+            );
+        }
+        Ok(())
     }
 
     /// A list that is nullable only from some version, with `length` -1, fails to decode below

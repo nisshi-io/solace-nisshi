@@ -116,7 +116,7 @@ impl MemberConfig {
     /// [`ConsumerConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerConfig.java#L605-L610
     /// [`GroupRebalanceConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/GroupRebalanceConfig.java#L63-L69
     /// [`getAssignorInstances`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/ConsumerPartitionAssignor.java#L312-L319
-    pub(super) fn validate(&self) -> Result<Validated, Error> {
+    pub(crate) fn validate(&self) -> Result<Validated, Error> {
         if self.heartbeat_interval >= self.session_timeout {
             return Err(MemberError::HeartbeatIntervalNotBelowSessionTimeout.into());
         }
@@ -168,10 +168,10 @@ impl MemberConfig {
 
 /// The values of a valid [`MemberConfig`] that a member sends or decides by.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Validated {
-    pub(super) protocol: RebalanceProtocol,
-    pub(super) session_timeout_ms: i32,
-    pub(super) rebalance_timeout_ms: i32,
+pub(crate) struct Validated {
+    pub(crate) protocol: RebalanceProtocol,
+    pub(crate) session_timeout_ms: i32,
+    pub(crate) rebalance_timeout_ms: i32,
 }
 
 /// Returns the highest protocol in every list of `supported`, or `None` when the lists have no
@@ -191,6 +191,6 @@ pub(super) fn highest_common_protocol(
 }
 
 /// Returns `duration` in whole milliseconds, as the protocol sends a timeout.
-pub(super) fn milliseconds(name: &'static str, duration: Duration) -> Result<i32, Error> {
+pub(crate) fn milliseconds(name: &'static str, duration: Duration) -> Result<i32, Error> {
     i32::try_from(duration.as_millis()).map_err(|_| MemberError::DurationOutOfRange(name).into())
 }

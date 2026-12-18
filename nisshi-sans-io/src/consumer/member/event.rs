@@ -58,6 +58,17 @@ pub enum MemberEvent {
         added: BTreeSet<Partition>,
         assignment: BTreeSet<Partition>,
     },
+    /// The member's lookup of its coordinator failed with this error, which is not retriable.
+    /// Kafka throws the error to each call that waits for the lookup, such as `commitSync` and
+    /// `committed`, so the member raises this event for each lookup that fails. An unread event
+    /// of this kind takes the error of a later failure instead of a second event, so a driver
+    /// that reads events after each call sees each failure. The member then raises
+    /// [`MemberEvent::Fatal`] with the same error, unless it has raised one since the last
+    /// [`poll`], in which case it only logs the error. It looks up the coordinator again after
+    /// its backoff.
+    ///
+    /// [`poll`]: crate::consumer::member::ClassicGroupMember::poll
+    CoordinatorLookupFailed(Error),
     /// The member stopped on an error that Kafka throws out of `poll`. The member keeps its
     /// state, and raises at most one such event until the next [`poll`], after which its join
     /// continues. Work that Kafka does in its background thread goes on meanwhile: the member

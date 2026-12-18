@@ -28,7 +28,7 @@ use std::{
 /// [`ExponentialBackoff`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/utils/ExponentialBackoff.java#L41-L63
 /// [`CommonClientConfigs`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/CommonClientConfigs.java#L99-L109
 #[derive(Clone, Debug)]
-pub(super) struct ExponentialBackoff {
+pub(crate) struct ExponentialBackoff {
     initial: Duration,
     maximum: Duration,
     maximum_exponent: f64,
@@ -38,7 +38,7 @@ impl ExponentialBackoff {
     const BASE: f64 = 2.0;
     const JITTER: f64 = 0.2;
 
-    pub(super) fn new(initial: Duration, maximum: Duration) -> Self {
+    pub(crate) fn new(initial: Duration, maximum: Duration) -> Self {
         let initial = initial.min(maximum);
         let maximum_exponent = if maximum > initial {
             (maximum.as_secs_f64() / initial.as_secs_f64().max(0.001)).log2()
@@ -54,7 +54,7 @@ impl ExponentialBackoff {
     }
 
     /// Returns the delay before the retry that follows `attempts` failed attempts.
-    pub(super) fn delay(&self, attempts: u32) -> Duration {
+    pub(crate) fn delay(&self, attempts: u32) -> Duration {
         if self.maximum_exponent == 0.0 {
             return self.initial;
         }

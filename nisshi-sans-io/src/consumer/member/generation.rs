@@ -40,7 +40,7 @@ impl Generation {
     ///
     /// [`onJoinPrepare`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L773-L783
     /// [`onLeavePrepare`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L841-L868
-    pub(super) fn partitions_are_lost(&self) -> bool {
+    pub(crate) fn partitions_are_lost(&self) -> bool {
         self.generation_id == Self::NONE.generation_id || self.member_id.is_empty()
     }
 }

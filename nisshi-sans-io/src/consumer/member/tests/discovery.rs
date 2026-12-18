@@ -170,7 +170,13 @@ fn error_that_is_not_retriable_is_fatal() -> Result<(), Error> {
 
         assert_matches!(
             events(&mut member).as_slice(),
-            [MemberEvent::Fatal(Error::Member(MemberError::Response { error: raised, .. }))] if *raised == error
+            [
+                MemberEvent::CoordinatorLookupFailed(Error::Member(MemberError::Response {
+                    error: failed,
+                    ..
+                })),
+                MemberEvent::Fatal(Error::Member(MemberError::Response { error: raised, .. })),
+            ] if *failed == error && *raised == error
         );
         assert_eq!(None, member.coordinator());
     }
@@ -221,8 +227,12 @@ fn response_without_exactly_one_coordinator_is_fatal() -> Result<(), Error> {
 
         assert_matches!(
             events(&mut member).as_slice(),
-            [MemberEvent::Fatal(Error::Member(MemberError::CoordinatorCount(found)))]
-                if *found == count
+            [
+                MemberEvent::CoordinatorLookupFailed(Error::Member(
+                    MemberError::CoordinatorCount(failed)
+                )),
+                MemberEvent::Fatal(Error::Member(MemberError::CoordinatorCount(found))),
+            ] if *failed == count && *found == count
         );
         assert_eq!(None, member.coordinator());
     }
@@ -283,10 +293,14 @@ fn lookup_that_times_out_backs_off() -> Result<(), Error> {
     Ok(())
 }
 
-/// Kafka throws one error out of each `poll`. A stable member that looks up its coordinator
-/// again and again without a poll raises one fatal error, and logs the rest.
+/// Four lookups fail with GROUP_AUTHORIZATION_FAILED, and a fifth with a response that names no
+/// coordinator, and the driver reads no event and the application does not poll between them.
+/// The member queues one `CoordinatorLookupFailed`, with the fifth error, and one `Fatal`, with
+/// the first, as Kafka throws one error out of each `poll`. After the
+/// driver reads them, the next failure raises `CoordinatorLookupFailed` again, and no `Fatal`
+/// until the application polls.
 #[test]
-fn repeated_fatal_lookups_raise_one_event_until_the_next_poll() -> Result<(), Error> {
+fn repeated_fatal_lookups_queue_one_event_of_each_kind() -> Result<(), Error> {
     let now = Instant::now();
     let mut member = stable_member(eager(), &[TOPIC1], &[(TOPIC1, 0)], now)?;
     let due = now + Duration::from_secs(3);
@@ -298,25 +312,37 @@ fn repeated_fatal_lookups_raise_one_event_until_the_next_poll() -> Result<(), Er
     );
 
     let mut at = due;
-    for _ in 0..5 {
-        let request = next_request(&mut member, at)?;
-        _ = body::<FindCoordinatorRequest>(&request)?;
-        member.on_response(
-            request.id,
-            Ok(found_coordinator(ErrorCode::GroupAuthorizationFailed)),
-            at,
-        );
-        at = member
-            .next_deadline()
-            .ok_or_else(|| Error::Message("no retry".into()))?;
+    for _ in 0..4 {
+        at = deny_lookup(&mut member, at)?;
     }
+    let request = next_request(&mut member, at)?;
+    _ = body::<FindCoordinatorRequest>(&request)?;
+    member.on_response(
+        request.id,
+        Ok(FindCoordinatorResponse::default()
+            .coordinators(Some(vec![]))
+            .into()),
+        at,
+    );
 
     assert_matches!(
         events(&mut member).as_slice(),
-        [MemberEvent::Fatal(Error::Member(MemberError::Response {
-            api: "FindCoordinator",
-            error: ErrorCode::GroupAuthorizationFailed,
-        }))]
+        [
+            MemberEvent::CoordinatorLookupFailed(Error::Member(MemberError::CoordinatorCount(0))),
+            MemberEvent::Fatal(Error::Member(MemberError::Response {
+                api: "FindCoordinator",
+                error: ErrorCode::GroupAuthorizationFailed,
+            })),
+        ]
+    );
+
+    let at = member
+        .next_deadline()
+        .ok_or_else(|| Error::Message("no retry".into()))?;
+    _ = deny_lookup(&mut member, at)?;
+    assert_matches!(
+        events(&mut member).as_slice(),
+        [MemberEvent::CoordinatorLookupFailed(_)]
     );
     Ok(())
 }
@@ -335,4 +361,19 @@ fn response_delivered_before_expiry_processing_counts() -> Result<(), Error> {
 
     assert!(member.coordinator().is_some());
     Ok(())
+}
+
+/// Answers the member's next request, a coordinator lookup at `at`, with
+/// GROUP_AUTHORIZATION_FAILED, and returns when the member looks up the coordinator again.
+fn deny_lookup(member: &mut ClassicGroupMember, at: Instant) -> Result<Instant, Error> {
+    let request = next_request(member, at)?;
+    _ = body::<FindCoordinatorRequest>(&request)?;
+    member.on_response(
+        request.id,
+        Ok(found_coordinator(ErrorCode::GroupAuthorizationFailed)),
+        at,
+    );
+    member
+        .next_deadline()
+        .ok_or_else(|| Error::Message("no retry".into()))
 }
