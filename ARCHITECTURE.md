@@ -50,6 +50,7 @@ writes it to the socket.
 | | `nisshi-auth` | SASL: mechanism handshake and SCRAM credential checks |
 | Service | `nisshi-service` | Network layers that turn TCP bytes into typed requests and back |
 | | `nisshi-client` | Async Kafka protocol client built on the same layers |
+| | `nisshi-rdkafka` | rust-rdkafka's consumer API over `nisshi-client`'s consumer |
 | Broker | `nisshi-broker` | The broker: request handlers and the consumer group coordinator |
 | | `nisshi-proxy` | Kafka protocol proxy |
 | Storage | `nisshi-storage` | The `Storage` and `StorageFactory` traits, `StorageContainer`, and the handlers that call storage |
