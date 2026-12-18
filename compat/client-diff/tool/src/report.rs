@@ -122,7 +122,6 @@ impl Report {
                 lines.push(format!("   run {}: {}", run.name, run.folder.display()));
             }
             compared_runs.extend(comparison.runs.into_keys());
-            _ = runs_compared_with_kafka.insert(scenario.clone(), comparison.kafka_compared);
             // `client-diff run` writes RUN.skipped for a run that a `#! skip-run RUN | SECTION: ROW` skips.
             for name in files::sorted_names(&folder)? {
                 let Some(run) = name.strip_suffix(".skipped") else {
@@ -136,6 +135,20 @@ impl Report {
                     ));
                 }
             }
+            if baseline.is_some() {
+                let compared: Vec<&str> = comparison
+                    .kafka_compared
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let compared = if compared.is_empty() {
+                    "none".to_owned()
+                } else {
+                    compared.join(", ")
+                };
+                lines.push(format!("   broker comparison of runs: {compared}"));
+            }
+            _ = runs_compared_with_kafka.insert(scenario.clone(), comparison.kafka_compared);
             unbased_runs += comparison.unbased.len();
             for reason in &comparison.unbased {
                 lines.push(format!("  no Kafka baseline for {reason}"));

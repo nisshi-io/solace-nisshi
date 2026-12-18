@@ -25,23 +25,39 @@ use crate::{Error, files, glob};
 /// driver.
 pub(crate) const NEVER_EXPECTED: [&str; 3] = ["run:", "mixed:", "group:"];
 
-/// The text of each `## ` section of `FINDINGS.md`, by its heading.
+/// The first cell of each table row of `FINDINGS.md`, other than a header row, under each
+/// `## ` heading, by the heading.
 #[derive(Debug)]
 pub(crate) struct Findings {
-    sections: HashMap<String, String>,
+    sections: HashMap<String, Vec<String>>,
 }
 
 impl Findings {
     pub(crate) fn read(path: &Path) -> Result<Self, Error> {
-        let mut sections: HashMap<String, String> = HashMap::new();
+        let text = files::read_text(path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let mut sections: HashMap<String, Vec<String>> = HashMap::new();
         let mut section = None;
-        for line in files::read_text(path)?.lines() {
+        for (number, line) in lines.iter().enumerate() {
             if let Some(heading) = line.strip_prefix("## ") {
-                section = Some(heading.trim().to_owned());
-            } else if let Some(section) = &section {
-                let text = sections.entry(section.clone()).or_default();
-                text.push_str(line);
-                text.push('\n');
+                let heading = heading.trim().to_owned();
+                _ = sections.insert(heading.clone(), Vec::new());
+                section = Some(heading);
+                continue;
+            }
+            let header = lines
+                .get(number + 1)
+                .is_some_and(|next| is_table_separator(next));
+            if let Some(section) = &section
+                && line.starts_with('|')
+                && !header
+                && !is_table_separator(line)
+            {
+                let cell = line.split('|').nth(1).unwrap_or_default().trim();
+                sections
+                    .entry(section.clone())
+                    .or_default()
+                    .push(cell.to_owned());
             }
         }
         Ok(Self { sections })
@@ -57,9 +73,14 @@ impl Findings {
             && self
                 .sections
                 .get(section)
-                .is_some_and(|text| text.contains(row));
-        (!found).then(|| format!("FINDINGS.md has no row \"{row}\" in \"{section}\""))
+                .is_some_and(|cells| cells.iter().any(|cell| cell.starts_with(row)));
+        (!found).then(|| format!("FINDINGS.md has no row that starts \"{row}\" in \"{section}\""))
     }
+}
+
+/// Returns whether `line` is the line under a table's header row, such as `| --- | :-: |`.
+fn is_table_separator(line: &str) -> bool {
+    line.starts_with('|') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
 /// A line of `expected-diffs.txt`: `TARGET SCENARIO KEY | SECTION: ROW`, each of the first
@@ -146,40 +167,65 @@ mod tests {
         Findings {
             sections: HashMap::from([(
                 "Consumer".to_owned(),
-                "| The consumer fetches without a fetch session | ... |\n".to_owned(),
+                vec!["The consumer fetches without a fetch session".to_owned()],
             )]),
         }
     }
 
     #[test]
-    fn a_citation_names_a_row_of_its_section() {
+    fn a_citation_starts_the_first_cell_of_a_row_of_its_section() {
         let findings = findings();
         assert_eq!(
             findings.problem_with(" Consumer: The consumer fetches without a fetch session "),
             None
         );
         assert_eq!(
+            findings.problem_with("Consumer: The consumer fetches"),
+            None
+        );
+        assert_eq!(
+            findings.problem_with("Consumer: fetches without"),
+            Some(
+                "FINDINGS.md has no row that starts \"fetches without\" in \"Consumer\"".to_owned()
+            )
+        );
+        assert_eq!(
             findings.problem_with("Broker: The consumer fetches"),
-            Some("FINDINGS.md has no row \"The consumer fetches\" in \"Broker\"".to_owned())
+            Some(
+                "FINDINGS.md has no row that starts \"The consumer fetches\" in \"Broker\""
+                    .to_owned()
+            )
         );
         assert_eq!(
             findings.problem_with("Consumer:"),
-            Some("FINDINGS.md has no row \"\" in \"Consumer\"".to_owned())
+            Some("FINDINGS.md has no row that starts \"\" in \"Consumer\"".to_owned())
         );
     }
 
     #[test]
-    fn findings_sections_hold_the_lines_under_each_heading() {
+    fn findings_sections_hold_the_first_cell_of_each_row_but_the_header() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("FINDINGS.md");
-        fs::write(&path, "# Title\nintro\n## Consumer \n| row one |\n### Sub\n| row two |\n## Broker\n| row three |\n").unwrap();
+        fs::write(
+            &path,
+            concat!(
+                "# Title\n| before | any heading |\n",
+                "## Consumer \nChecked by the memory engine.\n\n",
+                "| Finding | Classification |\n| --- | :-: |\n| row one | Looser |\n",
+                "### Sub\n| row two | Missing |\n",
+                "## Broker\n| row three | x |\n",
+                "## Empty\n",
+            ),
+        )
+        .unwrap();
         let findings = Findings::read(&path).unwrap();
-        assert_eq!(
-            findings.sections["Consumer"],
-            "| row one |\n### Sub\n| row two |\n"
-        );
-        assert_eq!(findings.sections["Broker"], "| row three |\n");
-        assert_eq!(findings.sections.len(), 2);
+        assert_eq!(findings.sections["Consumer"], ["row one", "row two"]);
+        assert_eq!(findings.sections["Broker"], ["row three"]);
+        assert!(findings.sections["Empty"].is_empty());
+        assert_eq!(findings.sections.len(), 3);
+        assert!(findings.problem_with("Consumer: memory engine").is_some());
+        assert!(findings.problem_with("Consumer: Finding").is_some());
+        assert!(findings.problem_with("Consumer: Looser").is_some());
     }
 
     #[test]
@@ -208,7 +254,9 @@ mod tests {
                 format!(
                     "{display}:5: a key that starts with ('run:', 'mixed:', 'group:') can't be expected"
                 ),
-                format!("{display}:6: FINDINGS.md has no row \"missing\" in \"Broker\""),
+                format!(
+                    "{display}:6: FINDINGS.md has no row that starts \"missing\" in \"Broker\""
+                ),
                 format!("{display}:7: needs TARGET SCENARIO KEY | SECTION: ROW"),
             ]
         );

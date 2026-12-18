@@ -197,8 +197,8 @@ mod tests {
 
     #[test]
     fn subscription_decodes_each_field_of_its_version() {
-        // A version 3 subscription to t-r1285320367 that the Java consumer sent: no user data,
-        // no owned partitions, generation -1 and a null rack.
+        // A version 3 subscription to t-r1285320367 that the Java consumer sent: 4 bytes of
+        // user data, no owned partitions, generation -1 and a null rack.
         let decoded = subscription(&recorded(
             "000300000001000d742d723132383533323033363700000004ffffffff00000000ffffffffffff",
         ))
@@ -212,6 +212,26 @@ mod tests {
                 "owned_partitions": [],
                 "generation_id": -1,
                 "rack_id": null,
+            })
+        );
+    }
+
+    #[test]
+    fn subscription_of_version_3_decodes_its_rack_generation_and_owned_partitions() {
+        let decoded = subscription(&recorded(concat!(
+            "0003", "00000001", "0001", "74", "ffffffff", "00000001", "0001", "74", "00000001",
+            "00000002", "00000005", "0002", "7231"
+        )))
+        .unwrap();
+        assert_eq!(
+            decoded,
+            json!({
+                "version": 3,
+                "topics": ["t"],
+                "user_data": null,
+                "owned_partitions": [{"topic": "t", "partitions": [2]}],
+                "generation_id": 5,
+                "rack_id": "r1",
             })
         );
     }

@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, fmt, path::Path};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
+    de::{Error as _, IgnoredAny, MapAccess, Visitor},
 };
 
 use crate::{Error, files};
@@ -35,9 +35,14 @@ pub struct Drivers {
     run_order: Vec<String>,
 }
 
-/// The keys of the `runs` object of `drivers.json`, in the order of the file.
+/// The keys of the `drivers` and `runs` objects of `drivers.json`, in the order of the file.
+///
+/// serde keeps the last of two equal keys of a map, so reading the keys in order is how
+/// [`Drivers::read`] finds a driver or a run that the file names twice.
 #[derive(Deserialize)]
-struct RunOrder {
+struct KeyOrder {
+    #[serde(rename = "drivers")]
+    _drivers: OrderedKeys,
     runs: OrderedKeys,
 }
 
@@ -55,8 +60,11 @@ impl<'de> Deserialize<'de> for OrderedKeys {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OrderedKeys, A::Error> {
-                let mut keys = Vec::new();
+                let mut keys: Vec<String> = Vec::new();
                 while let Some((key, IgnoredAny)) = map.next_entry::<String, IgnoredAny>()? {
+                    if keys.contains(&key) {
+                        return Err(A::Error::custom(format!("{key} is named twice")));
+                    }
                     keys.push(key);
                 }
                 Ok(OrderedKeys(keys))
@@ -130,11 +138,15 @@ impl RunDefinition {
 }
 
 impl Drivers {
-    /// Reads `drivers.json`, and fails when a run names a driver that the file lacks.
+    /// Reads `drivers.json`.
+    ///
+    /// Returns [`Error::Json`] when the file names a driver or a run twice, and
+    /// [`Error::Format`] when a run names a driver that the file lacks, or when a driver other
+    /// than Java's has no `key_prefix`.
     pub fn read(path: &Path) -> Result<Self, Error> {
         let text = files::read_text(path)?;
         let parsed = serde_json::from_str::<Self>(&text).and_then(|drivers| {
-            let order = serde_json::from_str::<RunOrder>(&text)?;
+            let order = serde_json::from_str::<KeyOrder>(&text)?;
             Ok(Self {
                 run_order: order.runs.0,
                 ..drivers
@@ -144,6 +156,16 @@ impl Drivers {
             path: path.to_owned(),
             source,
         })?;
+        for (name, driver) in &drivers.drivers {
+            // The comparison of a run with the Java run starts each key with the run's key
+            // prefix.
+            if name != JAVA_DRIVER && driver.key_prefix.is_none() {
+                return Err(Error::Format(format!(
+                    "{}: the driver {name} has no key_prefix",
+                    path.display()
+                )));
+            }
+        }
         for (name, run) in &drivers.runs {
             if !drivers.drivers.contains_key(&run.driver) {
                 return Err(Error::Format(format!(
@@ -249,5 +271,53 @@ mod tests {
         )
         .unwrap();
         assert_matches!(Drivers::read(&path), Err(Error::Format(_)));
+    }
+
+    /// Returns the result of reading a `drivers.json` with `drivers` and `runs` as the text of
+    /// its two objects.
+    fn read_drivers(drivers: &str, runs: &str) -> Result<Drivers, Error> {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("drivers.json");
+        fs::write(
+            &path,
+            format!(r#"{{"drivers": {{{drivers}}}, "runs": {{{runs}}}}}"#),
+        )
+        .unwrap();
+        Drivers::read(&path)
+    }
+
+    const JAVA: &str = r#""java": {"place": "container", "binary": null, "key_prefix": null,
+        "ordered_requests": true, "ordered_events": true, "own_assignors": false,
+        "broker_traced": true}"#;
+
+    const RUST: &str = r#""rust": {"place": "host", "binary": "x", "key_prefix": "",
+        "ordered_requests": true, "ordered_events": true, "own_assignors": false,
+        "broker_traced": false}"#;
+
+    #[test]
+    fn a_driver_without_a_key_prefix_is_a_format_error() {
+        assert_matches!(read_drivers(&format!("{JAVA}, {RUST}"), ""), Ok(_));
+        let without_prefix = RUST.replace(r#""key_prefix": "","#, "");
+        assert_matches!(
+            read_drivers(&format!("{JAVA}, {without_prefix}"), ""),
+            Err(Error::Format(message)) if message.ends_with("the driver rust has no key_prefix")
+        );
+    }
+
+    #[test]
+    fn a_run_named_twice_is_a_json_error() {
+        let run = r#""rust": {"driver": "rust", "mixed": null}"#;
+        assert_matches!(
+            read_drivers(&format!("{JAVA}, {RUST}"), &format!("{run}, {run}")),
+            Err(Error::Json { source, .. }) if source.to_string().starts_with("rust is named twice")
+        );
+    }
+
+    #[test]
+    fn a_driver_named_twice_is_a_json_error() {
+        assert_matches!(
+            read_drivers(&format!("{JAVA}, {RUST}, {RUST}"), ""),
+            Err(Error::Json { source, .. }) if source.to_string().starts_with("rust is named twice")
+        );
     }
 }

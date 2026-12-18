@@ -46,16 +46,17 @@ pub(crate) struct ScenarioComparison {
     pub(crate) unbased: Vec<String>,
 }
 
-/// Compares the runs that `client-diff run` wrote into `folder` with each other and, given a
-/// `baseline` folder of the same scenario against Kafka, with the same runs against Kafka.
+/// Compares the runs that `client-diff run` wrote into `scenario_folder` with each other and,
+/// given a `baseline` folder of the same scenario against Kafka, with the same runs against
+/// Kafka.
 pub(crate) fn compare(
-    folder: &Path,
+    scenario_folder: &Path,
     baseline: Option<&Path>,
     drivers: &Drivers,
 ) -> Result<ScenarioComparison, Error> {
     let mut runs = BTreeMap::new();
-    for name in files::sorted_names(folder)? {
-        let path = folder.join(&name);
+    for name in files::sorted_names(scenario_folder)? {
+        let path = scenario_folder.join(&name);
         if path.is_dir() {
             _ = runs.insert(name, Run::read(&path)?);
         }
@@ -67,10 +68,10 @@ pub(crate) fn compare(
             python::repr(&serde_json::json!(unknown))
         )));
     }
-    let records_by_group = directives(folder)?
+    let records_by_group = directives(scenario_folder)?
         .iter()
         .any(|words| words == &["group-records"]);
-    let groups = Group::read_all(folder)?;
+    let groups = Group::read_all(scenario_folder)?;
 
     let mut differences = Vec::new();
     for run in runs.values() {
@@ -126,11 +127,8 @@ pub(crate) fn compare(
                 continue;
             }
             let folder = baseline.join(name);
-            if !folder.is_dir() {
-                unbased.push(format!(
-                    "{name}: the Kafka run has no folder {}",
-                    folder.display()
-                ));
+            if let Some(problem) = baseline_problem(scenario_folder, baseline, &folder)? {
+                unbased.push(format!("{name}: {problem}"));
                 continue;
             }
             // A failed driver can leave a damaged recording, so the run's status is read
@@ -147,6 +145,13 @@ pub(crate) fn compare(
                 continue;
             }
             let kafka = Run::read(&folder)?;
+            if kafka.unmet_polls().next().is_some() {
+                unbased.push(format!(
+                    "{name}: a poll of the Kafka run did not hold, see {}",
+                    folder.display()
+                ));
+                continue;
+            }
             _ = kafka_compared.insert(name.clone());
             compare_with_kafka(
                 &mut differences,
@@ -165,6 +170,44 @@ pub(crate) fn compare(
         kafka_compared,
         unbased,
     })
+}
+
+/// Returns why the Kafka results in `baseline` hold no run in `run_folder` to compare a run of
+/// the scenario in `scenario_folder` with: they lack the scenario, skipped it, ran another
+/// version of it, or lack the run.
+fn baseline_problem(
+    scenario_folder: &Path,
+    baseline: &Path,
+    run_folder: &Path,
+) -> Result<Option<String>, Error> {
+    if !baseline.is_dir() {
+        return Ok(Some(format!(
+            "the Kafka results have no folder {}",
+            baseline.display()
+        )));
+    }
+    let skipped = baseline.join("skipped");
+    if skipped.exists() {
+        return Ok(Some(format!(
+            "the Kafka results skipped the scenario: {}",
+            files::read_text(&skipped)?.trim()
+        )));
+    }
+    if files::read_lines(&scenario_folder.join("scenario.txt"))?
+        != files::read_lines(&baseline.join("scenario.txt"))?
+    {
+        return Ok(Some(format!(
+            "the Kafka results ran another version of the scenario, see {}",
+            baseline.join("scenario.txt").display()
+        )));
+    }
+    if !run_folder.is_dir() {
+        return Ok(Some(format!(
+            "the Kafka run has no folder {}",
+            run_folder.display()
+        )));
+    }
+    Ok(None)
 }
 
 /// Checks that each member of the mixed run `run` fails the same steps, and prints the same
@@ -314,17 +357,15 @@ fn check_run(differences: &mut Vec<Difference>, run: &Run) {
             ),
         });
     }
-    for event in &run.events {
-        if *json::get(event, "event") == "poll" && !python::truthy(json::get(event, "met")) {
-            let member = python::text(json::get(event, "member"));
-            differences.push(Difference {
-                key: format!("run:{}:{member}:unmet", run.name),
-                detail: format!(
-                    "{member} poll {} did not hold",
-                    python::text(json::get(event, "until"))
-                ),
-            });
-        }
+    for event in run.unmet_polls() {
+        let member = python::text(json::get(event, "member"));
+        differences.push(Difference {
+            key: format!("run:{}:{member}:unmet", run.name),
+            detail: format!(
+                "{member} poll {} did not hold",
+                python::text(json::get(event, "until"))
+            ),
+        });
     }
 }
 

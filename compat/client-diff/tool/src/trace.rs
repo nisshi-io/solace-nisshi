@@ -111,13 +111,20 @@ impl Trace {
                     .entry(json::label(&body))
                     .or_insert(location);
             } else if api == "Metadata" {
-                let mut topics = json::items(json::field(&body, "topics")?)?
-                    .iter()
-                    .map(|topic| json::field(topic, "name").cloned())
-                    .collect::<Result<Vec<_>, _>>()?;
-                topics.sort_by(python::compare);
+                // `null` asks for every topic, and `[]` for none.
+                let topics = json::field(&body, "topics")?;
+                let topics = if topics.is_null() {
+                    Value::Null
+                } else {
+                    let mut names = json::array(topics)?
+                        .iter()
+                        .map(|topic| json::field(topic, "name").cloned())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    names.sort_by(python::compare);
+                    Value::Array(names)
+                };
                 let mut fields = json::object(&body)?.clone();
-                _ = fields.insert("topics".to_owned(), Value::Array(topics));
+                _ = fields.insert("topics".to_owned(), topics);
                 _ = trace
                     .metadata
                     .entry(json::label(&Value::Object(fields)))
@@ -320,13 +327,13 @@ fn sequenced(api: &str, body: &Value) -> Result<Value, Error> {
     match api {
         "OffsetCommit" | "OffsetFetch" | "ListOffsets" => Ok(sorted_partitions(body)),
         "JoinGroup" => {
+            // The protocols stay in the order of the member's preference.
             let mut fields = json::object(body)?.clone();
             let protocols = json::items(json::field(body, "protocols")?)?
                 .iter()
                 .map(|protocol| {
                     let mut protocol_fields = json::object(protocol)?.clone();
-                    let metadata =
-                        consumer_protocol::subscription(json::field(protocol, "metadata")?)?;
+                    let metadata = sorted_subscription(json::field(protocol, "metadata")?)?;
                     _ = protocol_fields.insert("metadata".to_owned(), metadata);
                     Ok(Value::Object(protocol_fields))
                 })
@@ -340,8 +347,9 @@ fn sequenced(api: &str, body: &Value) -> Result<Value, Error> {
                 .iter()
                 .map(|entry| {
                     let mut entry_fields = json::object(entry)?.clone();
-                    let assignment =
-                        consumer_protocol::assignment(json::field(entry, "assignment")?)?;
+                    let assignment = sorted_partitions(&consumer_protocol::assignment(
+                        json::field(entry, "assignment")?,
+                    )?);
                     _ = entry_fields.insert("assignment".to_owned(), assignment);
                     Ok(Value::Object(entry_fields))
                 })
@@ -354,6 +362,16 @@ fn sequenced(api: &str, body: &Value) -> Result<Value, Error> {
         }
         _ => Ok(body.clone()),
     }
+}
+
+/// Returns the decoded subscription of a JoinGroup protocol's `metadata`, with its topics and
+/// partitions in order.
+fn sorted_subscription(field: &Value) -> Result<Value, Error> {
+    let mut decoded = sorted_partitions(&consumer_protocol::subscription(field)?);
+    if let Some(Value::Array(topics)) = decoded.get_mut("topics") {
+        topics.sort_by_cached_key(python::dumps);
+    }
+    Ok(decoded)
 }
 
 /// Compares the requests of `member` in two runs. With `in_order` false, the group requests
