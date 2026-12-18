@@ -570,6 +570,31 @@ fn an_anchor_in_a_nested_resource_is_its_own() -> Result<()> {
     Ok(())
 }
 
+/// The search for an anchor visits every subschema of its resource, so a resource larger than
+/// the limit reaches it, although no `$ref` names its other definitions.
+#[test]
+fn a_ref_to_an_anchor_in_a_huge_resource_reaches_the_work_limit() {
+    let definitions = (0..=MAX_WORK)
+        .map(|index| (format!("d{index}"), json!({ "type": "integer" })))
+        .chain([(
+            String::from("amount"),
+            json!({ "$anchor": "amount", "type": "integer" }),
+        )])
+        .collect::<serde_json::Map<_, _>>();
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "cost": { "$ref": "#amount" } },
+        "$defs": definitions
+    });
+
+    assert_matches!(
+        Shapes::of(None, Some(&schema)),
+        Err(Error::InvalidJsonSchema { message_kind, reason })
+            if message_kind == "value" && reason.contains("units of work")
+    );
+}
+
 /// Returns a schema of `count` object alternatives, each of which declares a property of its own.
 fn disjoint_object_alternatives(count: usize) -> Value {
     json!({

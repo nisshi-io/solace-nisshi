@@ -19,7 +19,7 @@
 //! `{}` or a `oneOf` of a string and an object, is a column of JSON text.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -631,6 +631,10 @@ struct Resolver<'a> {
     /// in, to stop at a recursive one.
     following: Vec<(*const Value, String)>,
 
+    /// The anchors of each schema resource that a `$ref` has searched, by name, so that the
+    /// resolver walks a resource for its anchors once.
+    anchors: HashMap<*const Value, HashMap<&'a str, &'a Value>>,
+
     /// The work that the resolver has done, out of [`MAX_WORK`].
     work: usize,
 
@@ -655,6 +659,7 @@ impl<'a> Resolver<'a> {
             draft: Draft::of(schema),
             resources: vec![schema],
             following: vec![(std::ptr::from_ref(schema), String::from("#"))],
+            anchors: HashMap::new(),
             work: 0,
             depth: 0,
             exceeded: None,
@@ -1003,7 +1008,7 @@ impl<'a> Resolver<'a> {
         self.resources.last().copied().unwrap_or(self.root)
     }
 
-    fn target(&self, resource: &'a Value, reference: &str) -> Option<&'a Value> {
+    fn target(&mut self, resource: &'a Value, reference: &str) -> Option<&'a Value> {
         let fragment = reference.strip_prefix('#')?;
 
         if fragment.is_empty() {
@@ -1046,29 +1051,49 @@ impl<'a> Resolver<'a> {
     /// Returns the subschema of `resource` that an anchor names `name`: since draft 2019-09
     /// `$anchor`, and in drafts 6 and 7 an `$id` of `#name` (draft 4: `id`). The search does not
     /// enter a nested resource, whose anchors are its own.
-    fn anchor(&self, resource: &'a Value, name: &str) -> Option<&'a Value> {
-        let names_it = |keywords: &serde_json::Map<String, Value>| {
-            if self.draft >= Draft::Draft201909 {
-                keywords.get("$anchor").and_then(Value::as_str) == Some(name)
-            } else {
-                keywords
-                    .get(self.draft.id_keyword())
-                    .and_then(Value::as_str)
-                    .and_then(|id| id.strip_prefix('#'))
-                    == Some(name)
-            }
-        };
+    fn anchor(&mut self, resource: &'a Value, name: &str) -> Option<&'a Value> {
+        let key = std::ptr::from_ref(resource);
+        if !self.anchors.contains_key(&key) {
+            let anchors = self.anchors_of(resource);
+            _ = self.anchors.insert(key, anchors);
+        }
+        self.anchors.get(&key)?.get(name).copied()
+    }
 
+    /// Returns the subschemas of `resource` that anchors name, by name. The walk counts one
+    /// toward [`MAX_WORK`] for each subschema that it visits, and stops at the limit.
+    ///
+    /// When two subschemas have the same anchor, the first that the walk visits keeps the name.
+    fn anchors_of(&mut self, resource: &'a Value) -> HashMap<&'a str, &'a Value> {
+        let mut anchors = HashMap::new();
         let mut pending = vec![resource];
+
         while let Some(schema) = pending.pop() {
+            self.charge(1);
+            if self.exceeded.is_some() {
+                break;
+            }
+
             if let Value::Object(keywords) = schema {
-                if names_it(keywords) {
-                    return Some(schema);
+                if let Some(name) = self.anchor_name(keywords) {
+                    _ = anchors.entry(name).or_insert(schema);
                 }
                 pending.extend(subschemas(keywords).filter(|nested| !self.starts_resource(nested)));
             }
         }
-        None
+        anchors
+    }
+
+    /// Returns the name of the anchor that a schema declares, if it declares one.
+    fn anchor_name(&self, keywords: &'a serde_json::Map<String, Value>) -> Option<&'a str> {
+        if self.draft >= Draft::Draft201909 {
+            keywords.get("$anchor").and_then(Value::as_str)
+        } else {
+            keywords
+                .get(self.draft.id_keyword())
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix('#'))
+        }
     }
 
     /// Returns whether the subschema has a base URI of its own, and so starts a schema resource.
