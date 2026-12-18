@@ -18,7 +18,10 @@ m1 subscribe t,u
 m1 poll records=6
 m1 assignment t-and-u
 m1 subscribe u
-m1 poll assigned=1
+# The poll must outlast the second phase of the cooperative rebalance, so that every client
+# prints its empty assignment in it: Java sends its SyncGroup only after its in-flight fetch
+# returns, up to 500 ms later.
+m1 poll ms=1000
 m1 assignment u
 m1 barrier dropped poll
 p barrier dropped
