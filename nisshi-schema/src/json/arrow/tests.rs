@@ -185,7 +185,7 @@ async fn key_and_value_as_arrow() -> Result<()> {
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -257,7 +257,7 @@ async fn grade() -> Result<()> {
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -333,7 +333,7 @@ async fn key_as_arrow() -> Result<()> {
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -404,7 +404,7 @@ async fn primitive_key_and_value_as_arrow() -> Result<()> {
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -477,7 +477,7 @@ async fn primitive_key_and_array_value_as_arrow() -> Result<()> {
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -567,7 +567,7 @@ async fn primitive_key_and_array_object_value_as_arrow() -> Result<()> {
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -652,7 +652,7 @@ async fn primitive_key_and_struct_with_array_field_value_as_arrow() -> Result<()
     };
 
     let record_batch = schema
-        .as_arrow(topic, 0, &batch, LakeHouseType::Iceberg)
+        .as_arrow_for_lake(topic, 0, &batch, LakeHouseType::Iceberg, false)
         .await?;
     let data_files = iceberg_write(record_batch.clone()).await?;
     assert_eq!(1, data_files.len());
@@ -697,7 +697,7 @@ async fn value_array(schema: Value, encoded: &[&str]) -> Result<arrow::array::Ar
     crate::Validator::validate(&schema, &batch)?;
 
     schema
-        .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+        .as_arrow_for_lake("abc", 0, &batch, LakeHouseType::Parquet, false)
         .await?
         .column_by_name(MessageKind::Value.as_ref())
         .cloned()
@@ -899,7 +899,7 @@ async fn properties_of_objects_in_a_list_have_field_ids() -> Result<()> {
         .build()?;
 
     let record_batch = schema
-        .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+        .as_arrow_for_lake("abc", 0, &batch, LakeHouseType::Parquet, false)
         .await?;
 
     let DataType::List(element) = record_batch
@@ -1226,7 +1226,7 @@ async fn batch_of_empty_objects(records: usize) -> Result<RecordBatch> {
     crate::Validator::validate(&schema, &batch)?;
 
     schema
-        .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+        .as_arrow_for_lake("abc", 0, &batch, LakeHouseType::Parquet, false)
         .await
 }
 
@@ -1327,7 +1327,7 @@ async fn meta_of(timestamp: i64) -> Result<arrow::array::StructArray> {
         .build()?;
 
     schema
-        .as_arrow("abc", 0, &batch, LakeHouseType::Parquet)
+        .as_arrow_for_lake("abc", 0, &batch, LakeHouseType::Parquet, false)
         .await?
         .column_by_name(MessageKind::Meta.as_ref())
         .and_then(|meta| meta.as_any().downcast_ref::<arrow::array::StructArray>())

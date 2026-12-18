@@ -439,18 +439,29 @@ impl Validator for Schema {
 }
 
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-impl AsArrow for Schema {
+impl Schema {
+    /// Converts the batch to the columns of the topic's table in the lake of `lake_type`.
+    ///
+    /// With `sink`, the lake holds the only copy of the records. A JSON Schema topic's conversion
+    /// then refuses a record with a key, a value or a property that the schema has no column
+    /// for, instead of leaving it out. The conversion of an Avro or a Protobuf topic ignores
+    /// `sink`.
     #[instrument(skip(self, batch))]
-    async fn as_arrow(
+    async fn as_arrow_for_lake(
         &self,
         topic: &str,
         partition: i32,
         batch: &Batch,
         lake_type: lake::LakeHouseType,
+        sink: bool,
     ) -> Result<RecordBatch> {
         match self {
             Self::Avro(schema) => schema.as_arrow(topic, partition, batch, lake_type).await,
-            Self::Json(schema) => schema.as_arrow(topic, partition, batch, lake_type).await,
+            Self::Json(schema) => {
+                schema
+                    .as_arrow_for_lake(topic, partition, batch, lake_type, sink)
+                    .await
+            }
             Self::Proto(schema) => schema.as_arrow(topic, partition, batch, lake_type).await,
         }
     }
@@ -985,15 +996,9 @@ impl Registry {
             .await
             .and_then(|schema| schema.ok_or(Error::TopicWithoutSchema(topic.to_owned())))?;
 
-        let converted = if let Schema::Json(schema) = &schema {
-            schema
-                .as_arrow_for_lake(topic, partition, batch, lake_type, sink)
-                .await
-        } else {
-            schema.as_arrow(topic, partition, batch, lake_type).await
-        };
-
-        converted
+        schema
+            .as_arrow_for_lake(topic, partition, batch, lake_type, sink)
+            .await
             .inspect(|_| {
                 lake::AS_ARROW_DURATION.record(
                     start

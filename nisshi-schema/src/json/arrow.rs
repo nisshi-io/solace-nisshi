@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use crate::{
-    AsArrow, Error, Result, Unstorable,
+    Error, Result, Unstorable,
     json::{
         MessageKind, Schema,
         declared::{Column, ColumnKind, Columns, LakeColumns, MAP_ENTRIES},
@@ -661,19 +661,6 @@ impl Schema {
 
         RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), arrays)
             .map_err(Into::into)
-    }
-}
-
-impl AsArrow for Schema {
-    async fn as_arrow(
-        &self,
-        topic: &str,
-        partition: i32,
-        batch: &Batch,
-        lake_type: LakeHouseType,
-    ) -> Result<RecordBatch> {
-        self.as_arrow_for_lake(topic, partition, batch, lake_type, false)
-            .await
     }
 }
 
