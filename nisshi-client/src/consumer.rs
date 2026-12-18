@@ -572,6 +572,21 @@ impl Consumer {
         timeout: Option<Duration>,
     ) -> Result<(), Error> {
         self.ensure_running().await?;
+        let commit = self.queue_commit_sync(offsets, timeout)?;
+        self.sync_commit_outcome(commit).await
+    }
+
+    /// Queues the commit of [`Consumer::commit_sync`] before it returns, behind each commit
+    /// that the consumer queued before it and ahead of each that it queues after, and returns
+    /// the commit for [`Consumer::sync_commit_outcome`]. A caller that must place the commit
+    /// before what it does next, such as a commit that a callback makes, queues it here and
+    /// waits for its outcome later.
+    pub fn queue_commit_sync(
+        &self,
+        offsets: Option<BTreeMap<Partition, OffsetAndMetadata>>,
+        timeout: Option<Duration>,
+    ) -> Result<SyncCommit, Error> {
+        self.ensure_open()?;
         let (sender, receiver) = oneshot::channel();
 
         self.shared.call(|state| {
@@ -581,7 +596,14 @@ impl Consumer {
                 .map(|handle| state.wait_for_commit(handle, sender))
         })??;
 
-        self.outcome(receiver).await?
+        Ok(SyncCommit { receiver })
+    }
+
+    /// Waits for the outcome of `commit`, which [`Consumer::queue_commit_sync`] queued, as
+    /// [`Consumer::commit_sync`] does: the commit retries a retriable error until its timeout,
+    /// and fails when the group fails or the driver stops.
+    pub async fn sync_commit_outcome(&self, commit: SyncCommit) -> Result<(), Error> {
+        self.outcome(commit.receiver).await?
     }
 
     /// Commits `offsets`, or the position of each assigned partition for `None`, without
@@ -1070,6 +1092,13 @@ impl Drop for Consumer {
 /// Returns Kafka's `IllegalStateException` for a call after `close`.
 fn closed() -> Error {
     nisshi_sans_io::Error::from(ConsumerError::Closed).into()
+}
+
+/// A commit that [`Consumer::queue_commit_sync`] queued, whose outcome
+/// [`Consumer::sync_commit_outcome`] waits for.
+#[derive(Debug)]
+pub struct SyncCommit {
+    receiver: oneshot::Receiver<Result<(), Error>>,
 }
 
 /// The outcome of a commit of [`Consumer::commit_async`].
