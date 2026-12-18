@@ -195,16 +195,75 @@ async fn table_replaced_under_a_cached_table_is_a_mismatch_with_generated_column
 }
 
 #[tokio::test]
-async fn commit_refused_after_a_schema_change_drops_the_cached_table() -> Result<()> {
+async fn table_replaced_under_a_cached_table_is_a_mismatch() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let location = tempdir()?;
+
+    let lake = lake_with(location.path(), score("integer")).await?;
+    store(&lake, 0, json!({ "score": 40 }), generating(&[])).await?;
+
+    // An operator replaces the table with one whose `score` is a double, while `lake` still
+    // holds the table that it created. The new table's versions start again from 0.
+    std::fs::remove_dir_all(location.path().join(format!("{DATABASE}.{TOPIC}")))?;
+    store(
+        &lake_with(location.path(), score("number")).await?,
+        0,
+        json!({ "score": 40.5 }),
+        generating(&[]),
+    )
+    .await?;
+
+    assert_matches!(
+        store(&lake, 1, json!({ "score": 41 }), generating(&[])).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.score" && table == "double" && batch == "long"
+    );
+    assert_eq!(1, rows(location.path()).await?);
+
+    Ok(())
+}
+
+/// The replacement's log goes past the cached table's version, so reading only the commits after
+/// that version would apply the replacement's later commits to the cached table.
+#[tokio::test]
+async fn table_replaced_with_more_commits_than_the_cached_table_is_a_mismatch() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let location = tempdir()?;
+
+    let lake = lake_with(location.path(), score("integer")).await?;
+    store(&lake, 0, json!({ "score": 40 }), generating(&[])).await?;
+
+    std::fs::remove_dir_all(location.path().join(format!("{DATABASE}.{TOPIC}")))?;
+    let replacement = lake_with(location.path(), score("number")).await?;
+    for (offset, score) in [(0, 40.5), (1, 41.5), (2, 42.5)] {
+        store(
+            &replacement,
+            offset,
+            json!({ "score": score }),
+            generating(&[]),
+        )
+        .await?;
+    }
+
+    assert_matches!(
+        store(&lake, 1, json!({ "score": 41 }), generating(&[])).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.score" && table == "double" && batch == "long"
+    );
+    assert_eq!(3, rows(location.path()).await?);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_changed_by_another_writer_is_a_mismatch_at_the_next_store() -> Result<()> {
     use arrow::{
         array::{Array as _, ArrayRef, Float64Array, StructArray},
         datatypes::DataType,
     };
-    use deltalake::{
-        DeltaTableError,
-        kernel::transaction::{CommitConflictError, TransactionError},
-        operations::write::SchemaMode,
-    };
+    use deltalake::operations::write::SchemaMode;
 
     let _guard = init_tracing()?;
 
@@ -239,19 +298,9 @@ async fn commit_refused_after_a_schema_change_drops_the_cached_table() -> Result
         .with_schema_mode(SchemaMode::Overwrite)
         .await?;
 
-    // The cached table's commit conflicts with the overwrite's change of the schema.
+    // The cached table reads the overwrite's commit before the check.
     assert_matches!(
         store(&lake, 1, json!({ "score": 41 }), generating(&[])).await,
-        Err(Error::DeltaTable(err)) if matches!(
-            *err,
-            DeltaTableError::Transaction {
-                source: TransactionError::CommitConflict(CommitConflictError::MetadataChanged)
-            }
-        )
-    );
-
-    assert_matches!(
-        store(&lake, 2, json!({ "score": 42 }), generating(&[])).await,
         Err(Error::ColumnTypeMismatch { column, table, batch })
             if column == "value.score" && table == "double" && batch == "long"
     );

@@ -38,8 +38,9 @@ use datafusion::{
     prelude::{Expr, SessionContext, cast, ident},
 };
 use deltalake::{
-    DeltaTable, DeltaTableBuilder, aws,
+    DeltaTable, DeltaTableBuilder, ObjectStoreError, aws,
     kernel::{DataType as DeltaDataType, StructField, engine::arrow_conversion::TryFromArrow},
+    logstore::{commit_uri_from_version, object_store::ObjectStoreExt as _},
     operations::{create::CreateBuilder, optimize::OptimizeType, write::WriteBuilder},
     protocol::SaveMode,
     writer::{DeltaWriter, RecordBatchWriter},
@@ -200,6 +201,9 @@ pub struct Delta {
 struct Table {
     config: Config,
     delta_table: DeltaTable,
+    /// The ETag of the commit file of `delta_table`'s version, read when this broker wrote or
+    /// loaded that version. A replaced table has a different file at that version, or none.
+    commit_tag: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +407,7 @@ impl Delta {
                 .or_insert(Table {
                     delta_table: table.clone(),
                     config,
+                    commit_tag: None,
                 });
         })?;
 
@@ -575,10 +580,16 @@ impl Delta {
                 })?;
         }
 
+        let commit_tag = Self::commit_tag(&table)
+            .await
+            .inspect_err(|error| warn!(?error, name))
+            .unwrap_or_default();
+
         self.tables.lock().map(|mut guard| {
             _ = guard.entry(name.to_string()).and_modify(|existing| {
                 if table.version() > existing.delta_table.version() {
                     existing.delta_table = table;
+                    existing.commit_tag = commit_tag;
                 } else {
                     warn!(
                         name,
@@ -685,6 +696,62 @@ impl Delta {
         Ok(table)
     }
 
+    /// Returns the cached table brought up to date, so that the check sees a schema that another
+    /// writer changed, and sees a table that an operator replaced.
+    ///
+    /// A replaced table's versions start again from 0, so its log may hold a commit at the cached
+    /// version that the cached table never read. The commit file at the cached version then has a
+    /// different ETag, or is missing, and the table is loaded again from its location. Otherwise
+    /// the cached table reads only the commits made since its version. A store then makes two
+    /// HEAD requests, this one and the one that records its own commit's ETag, and one LIST of the
+    /// log, more than the write itself, where a load would read every commit since the table's
+    /// last checkpoint.
+    async fn refresh(&self, name: &str, cached: Table) -> Result<DeltaTable> {
+        let current = Self::commit_tag(&cached.delta_table).await?;
+
+        if cached.commit_tag.is_some() && cached.commit_tag == current {
+            let mut table = cached.delta_table;
+
+            match table.update_incremental(None).await {
+                Ok(()) => return Ok(table),
+                Err(error) => debug!(?error, name, "the cached table is loaded again"),
+            }
+        } else {
+            debug!(name, recorded = ?cached.commit_tag, ?current, "the cached table is loaded again");
+        }
+
+        let table = self.load_table(name).await?;
+        let commit_tag = Self::commit_tag(&table).await?;
+
+        self.tables.lock().map(|mut guard| {
+            if let Some(existing) = guard.get_mut(name) {
+                existing.delta_table = table.clone();
+                existing.commit_tag = commit_tag;
+            }
+        })?;
+
+        Ok(table)
+    }
+
+    /// Returns the ETag of the commit file of `table`'s version, or `None` when the table has no
+    /// version, the file is missing, or the store gives no ETag.
+    async fn commit_tag(table: &DeltaTable) -> Result<Option<String>> {
+        let Some(version) = table.version() else {
+            return Ok(None);
+        };
+
+        match table
+            .log_store()
+            .object_store(None)
+            .head(&commit_uri_from_version(Some(version)))
+            .await
+        {
+            Ok(meta) => Ok(meta.e_tag),
+            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(deltalake::DeltaTableError::from(error).into()),
+        }
+    }
+
     /// Drops the cached table of the topic, so that the next store loads the table again.
     fn forget(&self, name: &str) -> Result<()> {
         self.tables
@@ -722,22 +789,29 @@ impl LakeHouse for Delta {
 
         debug!(%topic, partition, offset, rows = record_batch.num_rows(), columns = record_batch.num_columns(), ?config);
 
-        let table =
-            if let Some(table) = self.tables.lock().map(|guard| guard.get(topic).cloned())? {
-                table.delta_table
-            } else {
-                self.create_initialized_table(topic, record_batch.schema().as_ref(), config.clone())
-                    .await?
-            };
+        let cached = self.tables.lock().map(|guard| guard.get(topic).cloned())?;
 
         // The write with generated columns commits on the table at its location now, so the
         // check runs on that table, and the write then uses the table that the check passed.
-        // Loading the cached table again would keep its schema if an operator replaced the
-        // table, because the new table's versions start again from 0.
-        let table = if config.generated_fields().is_empty() {
-            table
-        } else {
-            self.load_table(topic).await?
+        // Updating the cached table would keep its schema if an operator replaced the table,
+        // because the new table's versions start again from 0. A plain write uses the cached
+        // table, brought up to date by `refresh`.
+        let table = match cached {
+            Some(cached) if config.generated_fields().is_empty() => {
+                self.refresh(topic, cached).await?
+            }
+            Some(_) => self.load_table(topic).await?,
+            None => {
+                let table = self
+                    .create_initialized_table(topic, record_batch.schema().as_ref(), config.clone())
+                    .await?;
+
+                if config.generated_fields().is_empty() {
+                    table
+                } else {
+                    self.load_table(topic).await?
+                }
+            }
         };
 
         // The table also holds the generated columns, which the write computes from the batch,
@@ -773,9 +847,9 @@ impl LakeHouse for Delta {
                 .inspect_err(|err| debug!(?err))
         };
 
-        // A failed write drops the cached table, because Delta refuses each commit on the cached
-        // version after another writer changes the table's schema. The next store then loads the
-        // table from its location and checks the batch against its schema.
+        // A failed write drops the cached table, because Delta refuses a commit on the cached
+        // version when another writer changed the table's schema after `refresh`. The next store
+        // then loads the table from its location and checks the batch against its schema.
         if written.is_err()
             && let Err(forget) = self.forget(topic)
         {
