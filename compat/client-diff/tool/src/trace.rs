@@ -111,15 +111,25 @@ impl Trace {
                     .entry(json::label(&body))
                     .or_insert(location);
             } else if api == "Metadata" {
-                // `null` asks for every topic, and `[]` for none.
+                // `null` asks for every topic, and `[]` for none. Since version 10, a topic
+                // without a name is looked up by its id. `*` and `id:` start no topic name, so
+                // neither label is a topic's.
                 let topics = json::field(&body, "topics")?;
                 let topics = if topics.is_null() {
-                    Value::Null
+                    Value::String("*".to_owned())
                 } else {
                     let mut names = json::array(topics)?
                         .iter()
-                        .map(|topic| json::field(topic, "name").cloned())
-                        .collect::<Result<Vec<_>, _>>()?;
+                        .map(|topic| {
+                            let name = json::field(topic, "name")?;
+                            Ok(if name.is_null() {
+                                let topic_id = json::field(topic, "topic_id")?;
+                                Value::String(format!("id:{}", run.name_of_topic_id(topic_id)))
+                            } else {
+                                name.clone()
+                            })
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
                     names.sort_by(python::compare);
                     Value::Array(names)
                 };

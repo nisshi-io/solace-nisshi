@@ -42,6 +42,9 @@ const POLLING_STEPS: [&str; 5] = ["poll", "barrier", "close", "commit-async", "u
 #[derive(Debug)]
 pub(crate) struct ScenarioComparison {
     pub(crate) runs: BTreeMap<String, Run>,
+    /// The runs that the comparison compared with the scenario's Java run: each run of a
+    /// driver with a key prefix, and each mixed run, when the scenario has a Java run.
+    pub(crate) compared_with_java: BTreeSet<String>,
     pub(crate) differences: Vec<Difference>,
     pub(crate) kafka_compared: BTreeSet<String>,
     pub(crate) unbased: Vec<String>,
@@ -75,6 +78,18 @@ pub(crate) fn compare(
         .any(|words| words == &["group-records"]);
     let groups = Group::read_all(scenario_folder)?;
 
+    for run in runs.values() {
+        let (definition, _) = drivers.run(&run.name)?;
+        let missing = Run::missing_statuses(&run.folder, &definition.drivers())?;
+        if !missing.is_empty() {
+            return Err(Error::Format(format!(
+                "{}/status lacks the exit status of {}",
+                run.folder.display(),
+                missing.join(", ")
+            )));
+        }
+    }
+
     let mut differences = Vec::new();
     let mut unchecked_failures = Vec::new();
     for run in runs.values() {
@@ -102,15 +117,18 @@ pub(crate) fn compare(
             )?;
         }
     }
+    let mut compared_with_java = BTreeSet::new();
     if let Some(java) = java {
         for (name, other) in &runs {
             let (definition, driver) = drivers.run(name)?;
+            if definition.is_mixed() {
+                _ = compared_with_java.insert(name.clone());
+                continue;
+            }
             let Some(prefix) = driver.key_prefix.as_deref() else {
                 continue;
             };
-            if definition.is_mixed() {
-                continue;
-            }
+            _ = compared_with_java.insert(name.clone());
             compare_with_java(
                 &mut differences,
                 prefix,
@@ -133,6 +151,15 @@ pub(crate) fn compare(
             let folder = baseline.join(name);
             if let Some(problem) = baseline_problem(scenario_folder, baseline, &folder)? {
                 unbased.push(format!("{name}: {problem}"));
+                continue;
+            }
+            let missing = Run::missing_statuses(&folder, &definition.drivers())?;
+            if !missing.is_empty() {
+                unbased.push(format!(
+                    "{name}: the Kafka run lacks the exit status of {}, see {}",
+                    missing.join(", "),
+                    folder.display()
+                ));
                 continue;
             }
             // A failed driver can leave a damaged recording, so the run's status is read
@@ -170,6 +197,7 @@ pub(crate) fn compare(
 
     Ok(ScenarioComparison {
         runs,
+        compared_with_java,
         differences,
         kafka_compared,
         unbased,

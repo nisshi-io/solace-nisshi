@@ -29,7 +29,7 @@ mod worktree_lock;
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -58,8 +58,8 @@ const LIBRDKAFKA_DRIVER: &str = "librdkafka";
 /// The time allowed for a container to connect to the containers' proxy.
 const PROBE_TIME: Duration = Duration::from_secs(5);
 
-/// The time allowed for the proxies that a stopped or failed run leaves to write their
-/// recordings and end.
+/// The time allowed for the proxies of a run to write their recordings and end, when the run
+/// stops them, or when a stopped or failed run leaves them.
 const PROXY_DRAIN_TIME: Duration = Duration::from_secs(10);
 
 /// The inputs of [`run`].
@@ -165,7 +165,13 @@ pub async fn run(options: &RunOptions, log: &RunLog) -> Result<Finished, Error> 
     };
     let cleanup = first_error(
         proxies.drain(PROXY_DRAIN_TIME).await,
-        remove_containers(&settings, Some(&results)).await,
+        // Only Kafka's container has a log to save: a Nisshi broker wrote its own to
+        // `broker.log`, which a copy would replace.
+        remove_containers(
+            &settings,
+            (options.target == Target::Kafka).then_some(results.as_path()),
+        )
+        .await,
     );
     match outcome {
         Ok(report) => Ok(Finished { report, cleanup }),
@@ -249,6 +255,7 @@ async fn run_and_compare(
         })?;
     }
     create_folder(results)?;
+    reserve_scenario_folders(results, &scenarios)?;
 
     let mut harness = Harness {
         settings,
@@ -311,7 +318,8 @@ fn discover_scenarios(folder: &Path) -> Result<Vec<PathBuf>, Error> {
 }
 
 /// Returns each of `scenarios` with its name: its file name without the extension, which
-/// names its folder in the results. Fails when a name is empty, or when two scenarios have
+/// names its folder in the results. Fails when a name is not a single file name, such as `..`
+/// of `...txt`, because the runs would write outside the results, or when two scenarios have
 /// one name, because their runs would then write to one folder.
 fn scenario_names(scenarios: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, Error> {
     let mut paths_by_name: BTreeMap<String, &PathBuf> = BTreeMap::new();
@@ -321,9 +329,9 @@ fn scenario_names(scenarios: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, Error
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if name.is_empty() {
+        if !is_file_name(&name) {
             return Err(Error::Run(format!(
-                "the scenario {} has no file name to name its results",
+                "the scenario {} has no file name to name its results: {name:?}",
                 scenario.display()
             )));
         }
@@ -339,6 +347,50 @@ fn scenario_names(scenarios: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, Error
     Ok(named)
 }
 
+/// Returns whether `name` is a single file name: not empty, and neither `.` nor `..`, nor a
+/// path of more than one component.
+fn is_file_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(only)), None) if only == name
+    )
+}
+
+/// Creates the folder of each of `scenarios` in `results`, which holds none yet. Fails when
+/// one exists already: on a case-insensitive volume, names that differ only in case name one
+/// folder, and the later scenario would replace the runs of the earlier one, which the report
+/// would then never see.
+fn reserve_scenario_folders(results: &Path, scenarios: &[(String, PathBuf)]) -> Result<(), Error> {
+    for (index, (name, scenario)) in scenarios.iter().enumerate() {
+        let folder = results.join(name);
+        match fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                let earlier = scenarios[..index]
+                    .iter()
+                    .find(|(other, _)| other.to_lowercase() == name.to_lowercase())
+                    .map_or_else(String::new, |(_, other)| {
+                        format!(" as {} does", other.display())
+                    });
+                return Err(Error::Run(format!(
+                    "the scenario {} would write its results to {}{earlier}; scenario names \
+                     must differ in more than case",
+                    scenario.display(),
+                    folder.display()
+                )));
+            }
+            Err(source) => {
+                return Err(Error::Io {
+                    path: folder,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fails when a name of `runs`, or of their drivers, is not a single file name, because
 /// a run writes to the folder of its name and to files named after its driver.
 fn check_file_names(drivers: &Drivers, runs: &[String]) -> Result<(), Error> {
@@ -348,12 +400,7 @@ fn check_file_names(drivers: &Drivers, runs: &[String]) -> Result<(), Error> {
             ("run", run.as_str()),
             ("driver", definition.driver.as_str()),
         ] {
-            let mut components = Path::new(name).components();
-            let is_file_name = matches!(
-                (components.next(), components.next()),
-                (Some(Component::Normal(only)), None) if only == name
-            );
-            if !is_file_name {
+            if !is_file_name(name) {
                 return Err(Error::Run(format!(
                     "drivers.json names the {kind} {name:?}, which is not a single file name"
                 )));
@@ -635,7 +682,7 @@ impl Harness<'_> {
         // A driver that ran out of time leaves its container running, so the run removes the
         // containers by name.
         let removed = docker::remove(&[&java_container, &other_container]).await;
-        let proxies_stopped = proxies.stop().await;
+        let proxies_stopped = proxies.stop(PROXY_DRAIN_TIME).await;
 
         let statuses: Vec<(String, i32)> = [java?, other?].into_iter().flatten().collect();
         write(&out.join("status"), &status_text(&statuses))?;
@@ -685,7 +732,7 @@ impl Harness<'_> {
             PROBE_TIME + docker::COMMAND_TIME,
         )
         .await;
-        proxies.stop().await?;
+        proxies.stop(PROXY_DRAIN_TIME).await?;
         let output = probed?;
         match probe_failure(
             process::exit_code(output.status),
@@ -966,8 +1013,15 @@ mod tests {
         assert!(error.contains("a/demo.txt"), "{error}");
         assert!(error.contains("b/demo.case"), "{error}");
 
-        // A path without a file name would name the results folder itself.
-        assert_matches!(scenario_names(&[PathBuf::from("/")]), Err(Error::Run(_)));
+        // A path without a file name would name the results folder itself, and the stems
+        // `..` and `.` the folder above it and the results folder.
+        for scenario in ["/", "a/...txt", "a/..txt"] {
+            assert_matches!(
+                scenario_names(&[PathBuf::from(scenario)]),
+                Err(Error::Run(_)),
+                "{scenario}"
+            );
+        }
 
         let names = scenario_names(&scenarios[..2]).unwrap();
         assert_eq!(
@@ -977,6 +1031,30 @@ mod tests {
                 ("other".to_owned(), scenarios[1].clone())
             ]
         );
+    }
+
+    #[test]
+    fn scenarios_whose_folders_are_one_folder_on_the_volume_are_rejected() {
+        let results = tempfile::tempdir().unwrap();
+        let scenarios =
+            scenario_names(&[PathBuf::from("a/Demo.txt"), PathBuf::from("b/demo.txt")]).unwrap();
+        let case_insensitive = {
+            let probe = tempfile::tempdir().unwrap();
+            fs::create_dir(probe.path().join("Demo")).unwrap();
+            probe.path().join("demo").is_dir()
+        };
+
+        let reserved = reserve_scenario_folders(results.path(), &scenarios);
+
+        if case_insensitive {
+            let error = reserved.unwrap_err().to_string();
+            assert!(error.contains("b/demo.txt"), "{error}");
+            assert!(error.contains("a/Demo.txt"), "{error}");
+        } else {
+            reserved.unwrap();
+            assert!(results.path().join("Demo").is_dir());
+            assert!(results.path().join("demo").is_dir());
+        }
     }
 
     #[test]

@@ -657,7 +657,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true' && github.ref != 'refs/heads/main'
     needs: [changes]
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 90
     continue-on-error: true
     env:
       # The limit of each run. It must exceed the drivers' 30 s poll timeout and static-restart's
@@ -695,7 +695,7 @@ jobs:
           RUST_LOG: warn
       - id: nisshi
         if: ${{ !cancelled() }}
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: just compat-client-diff nisshi
         env:
           RUST_BACKTRACE: 1
@@ -763,7 +763,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true' && github.ref != 'refs/heads/main' && (github.event_name != 'pull_request' || needs.changes.outputs.client_diff == 'true')
     needs: [changes]
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 140
     continue-on-error: true
     env:
       # The limit of each run, as in compat-client-diff: above the drivers' 30 s poll timeout and
@@ -799,14 +799,14 @@ jobs:
       # remove the run's containers for each run, with the warm-up, and the recipe's builds.
       # Raise it when scenarios or runs are added.
       - id: kafka
-        timeout-minutes: 35
+        timeout-minutes: 45
         run: just compat-client-diff kafka
         env:
           RUST_BACKTRACE: 1
           RUST_LOG: warn
       - id: nisshi
         if: ${{ !cancelled() }}
-        timeout-minutes: 30
+        timeout-minutes: 45
         run: just compat-client-diff nisshi
         env:
           RUST_BACKTRACE: 1

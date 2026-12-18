@@ -14,7 +14,7 @@
 
 //! Runs the `docker` commands of a run.
 
-use std::time::Duration;
+use std::{process::Output, time::Duration};
 
 use crate::runner::{Error, process};
 
@@ -75,8 +75,21 @@ fn is_absent(stderr: &str) -> bool {
 }
 
 /// Returns the log of the container `name`: its standard output, then its standard error.
+/// Fails when `docker logs` fails, such as for a container that does not exist, whose
+/// standard error is then Docker's error, not a log.
 pub(crate) async fn logs(name: &str) -> Result<String, Error> {
     let output = process::output(process::command("docker", &["logs", name]), COMMAND_TIME).await?;
+    log_of(name, &output)
+}
+
+/// Returns the log that `docker logs name` gave in `output`, or its error.
+fn log_of(name: &str, output: &Output) -> Result<String, Error> {
+    if !output.status.success() {
+        return Err(Error::Run(format!(
+            "can't read the log of the container {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     Ok(text)
@@ -85,6 +98,34 @@ pub(crate) async fn logs(name: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_docker_logs_gives_an_error_not_a_log() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let output = |code: i32, stdout: &str, stderr: &str| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        assert_eq!(
+            log_of("kafka", &output(0, "started\n", "warning\n")).unwrap(),
+            "started\nwarning\n"
+        );
+        let error = log_of(
+            "kafka",
+            &output(
+                1,
+                "",
+                "Error response from daemon: No such container: kafka\n",
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("No such container"), "{error}");
+    }
 
     #[test]
     fn absent_container_is_not_a_failure() {

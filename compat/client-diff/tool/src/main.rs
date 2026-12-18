@@ -34,8 +34,9 @@ struct Cli {
 enum Command {
     /// Run the scenarios with each driver against a broker, compare the runs as `diff` does,
     /// and exit with 1 when the report fails (a difference is unexpected or the report lists a
-    /// problem), and with 2 when no report is produced: an input can't be read, or a step that
-    /// is not a client's fails. When the cleanup after a report that passed fails, it prints
+    /// problem), and with 2 when no report is produced: a file can't be read, `drivers.json` is
+    /// malformed, or a step that is not a client's fails. A malformed line of
+    /// `expected-diffs.txt` is a problem of the report. When the cleanup after a report that passed fails, it prints
     /// the report and exits with 2
     Run(RunArguments),
 
@@ -47,14 +48,15 @@ enum Command {
 
     /// Compare the runs of the scenarios, report every difference to stdout and to
     /// RESULTS/report.txt, and exit with 1 when the report fails (a difference is unexpected or
-    /// the report lists a problem), and with 2 when no report is produced: an input can't be
-    /// read, or report.txt can't be written
+    /// the report lists a problem), and with 2 when no report is produced: a file can't be
+    /// read, `drivers.json` is malformed, or report.txt can't be written. A malformed line of
+    /// expected-diffs.txt is a problem of the report
     Diff(DiffArguments),
 }
 
 #[derive(Debug, Args)]
 struct DiffArguments {
-    /// Fail when a line of EXPECTED for this target matches no difference; pass it after a run of every scenario. A `broker:` line fails only if its run was compared with its Kafka run in a scenario that it names, or if it names no scenario. Any line other than `broker:` fails only if the run that its key names was compared
+    /// Fail when a line of EXPECTED for this target matches no difference; pass it after a run of every scenario. A `broker:` line fails only if a run that its run's glob matches was compared with its Kafka run in a scenario that it names, or if it names no scenario. Any line other than `broker:` fails only if the run that its key names was compared with the Java run
     #[arg(long)]
     complete: bool,
 

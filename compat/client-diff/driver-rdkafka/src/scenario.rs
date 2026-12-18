@@ -401,7 +401,11 @@ fn java_exception_name(error: &KafkaError) -> Option<&'static str> {
 }
 
 /// Returns the name that the driver prints for `error`: the Java exception's, or rdkafka's
-/// error code for an error that has no Java exception.
+/// error code for an error that has no Java exception. One error has neither: librdkafka
+/// refuses a seek of a partition that it has not started to fetch with an error that
+/// rust-rdkafka gives only as text, which the driver renames to `IllegalStateException`,
+/// because Kafka's consumer throws that for a seek of a partition that is not assigned or has
+/// no position.
 fn java_exception(error: &KafkaError) -> String {
     match (java_exception_name(error), error.rdkafka_error_code()) {
         (Some(name), _) => name.to_owned(),

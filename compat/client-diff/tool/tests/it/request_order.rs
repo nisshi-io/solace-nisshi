@@ -89,10 +89,11 @@ impl Fixture {
     }
 
     /// Returns the key of each difference that the report finds: `expected-diffs.txt` is
-    /// empty, so each is unexpected.
+    /// empty, so each is unexpected. Fails when the report lists a problem, such as a
+    /// recording that lacks a field, because the report then skips the scenario.
     fn keys(&self) -> Vec<String> {
         let root = self.folder.path();
-        Report::build(&ReportOptions {
+        let report = Report::build(&ReportOptions {
             results: root.join("kafka"),
             expected: root.join("expected-diffs.txt"),
             findings: root.join("FINDINGS.md"),
@@ -100,12 +101,19 @@ impl Fixture {
             baseline: None,
             complete: false,
         })
-        .unwrap()
-        .lines
-        .iter()
-        .filter_map(|line| line.strip_prefix("  UNEXPECTED "))
-        .map(|line| line.lines().next().unwrap_or_default().to_owned())
-        .collect()
+        .unwrap();
+        let last = report.lines.last().map(String::as_str).unwrap_or_default();
+        assert!(
+            last.ends_with(" 0 other problems"),
+            "the report lists a problem:\n{}",
+            report.lines.join("\n")
+        );
+        report
+            .lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("  UNEXPECTED "))
+            .map(|line| line.lines().next().unwrap_or_default().to_owned())
+            .collect()
     }
 }
 
@@ -223,9 +231,39 @@ fn metadata_for_every_topic_differs_from_metadata_for_none() {
         fixture.keys(),
         [
             "trace:m1:metadata:only-java:allow_auto_topic_creation=true,topics=",
-            "trace:m1:metadata:only-rust:allow_auto_topic_creation=true,topics=null",
+            "trace:m1:metadata:only-rust:allow_auto_topic_creation=true,topics=*",
         ]
     );
+}
+
+#[test]
+fn metadata_for_every_topic_differs_from_metadata_for_one() {
+    // A topic named `null`, which a label of `null` for every topic would be equal to, and a
+    // topic that a request names by its id alone.
+    let one_topic = [
+        (
+            json!([{"name": "null-r1", "topic_id": "AAAAAAAAAAAAAAAAAAAAAA"}]),
+            "null",
+        ),
+        (
+            json!([{"name": null, "topic_id": "8Tv5GX3dQIWV7Lw1XWfaFw"}]),
+            "id:8Tv5GX3dQIWV7Lw1XWfaFw",
+        ),
+    ];
+    for (topics, label) in one_topic {
+        let fixture = Fixture::new();
+        fixture.write_trace("java", &[metadata("m1", Value::Null)]);
+        fixture.write_trace("rust", &[metadata("m1", topics)]);
+        assert_eq!(
+            fixture.keys(),
+            [
+                "trace:m1:metadata:only-java:allow_auto_topic_creation=true,topics=*".to_owned(),
+                format!(
+                    "trace:m1:metadata:only-rust:allow_auto_topic_creation=true,topics={label}"
+                ),
+            ]
+        );
+    }
 }
 
 #[test]

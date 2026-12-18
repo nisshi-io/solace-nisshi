@@ -120,6 +120,21 @@ impl Run {
         Ok(failed)
     }
 
+    /// Returns each of `drivers` that the `status` file of the run in `folder` gives no exit
+    /// status of: a run whose file is missing or lacks a driver did not finish, and its
+    /// recordings may lack what that driver did.
+    pub(crate) fn missing_statuses(folder: &Path, drivers: &[&str]) -> Result<Vec<String>, Error> {
+        let ran: Vec<String> = files::read_lines(&folder.join("status"))?
+            .iter()
+            .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+            .collect();
+        Ok(drivers
+            .iter()
+            .filter(|driver| !ran.iter().any(|ran| ran == *driver))
+            .map(|driver| (*driver).to_owned())
+            .collect())
+    }
+
     /// Reads the run that `client-diff run` wrote into `folder`.
     pub(crate) fn read(folder: &Path) -> Result<Self, Error> {
         let failed = Self::failed_drivers(folder)?;
@@ -225,16 +240,22 @@ impl Run {
     /// `topic`, or the name of its `topic_id`, or the id when the run never learned its name.
     pub(crate) fn topic_name(&self, topic: &Value) -> Result<String, Error> {
         let name = json::field(topic, "topic")?;
-        let chosen = if python::truthy(name) {
-            name.clone()
+        if python::truthy(name) {
+            Ok(python::text(&self.normal(name)))
         } else {
-            let topic_id = python::text(json::field(topic, "topic_id")?);
-            match self.topic_ids.get(&topic_id) {
-                Some(name) if python::truthy(name) => name.clone(),
-                _ => Value::String(topic_id),
-            }
+            Ok(self.name_of_topic_id(json::field(topic, "topic_id")?))
+        }
+    }
+
+    /// Returns the name of the topic `topic_id`, without the suffix, or the id when the run
+    /// never learned its name.
+    pub(crate) fn name_of_topic_id(&self, topic_id: &Value) -> String {
+        let topic_id = python::text(topic_id);
+        let chosen = match self.topic_ids.get(&topic_id) {
+            Some(name) if python::truthy(name) => name.clone(),
+            _ => Value::String(topic_id),
         };
-        Ok(python::text(&self.normal(&chosen)))
+        python::text(&self.normal(&chosen))
     }
 
     /// Returns each `poll` event whose condition did not hold.
