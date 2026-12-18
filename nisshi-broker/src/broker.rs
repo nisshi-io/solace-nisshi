@@ -1559,6 +1559,8 @@ mod tests {
         let config = GroupCoordinatorConfig {
             initial_rebalance_delay: Duration::from_millis(1_234),
             poll_interval: Duration::from_millis(567),
+            min_session_timeout: Duration::from_millis(890),
+            max_session_timeout: Duration::from_secs(1_011),
         };
         assert_ne!(GroupCoordinatorConfig::default(), config);
 

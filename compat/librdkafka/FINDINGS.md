@@ -97,7 +97,11 @@ Sweeps of the librdkafka integration test suite against
 
 8. **CreateTopics corner cases** — 0081 (admin) fails waiting for a
    metadata update after creating topics with mixed valid/invalid
-   configs.
+   configs. Its DescribeConsumerGroups case with static members
+   (`0081-admin.c:3163` at v2.14.2) also joins with
+   `session.timeout.ms=5000`, below the broker's 6 s default
+   `--group-min-session-timeout`, so it gets `INVALID_SESSION_TIMEOUT`
+   unless the broker lowers that floor.
 
 ## Not nisshi issues (environmental skips/failures)
 

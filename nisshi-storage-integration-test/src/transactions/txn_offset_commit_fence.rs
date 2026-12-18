@@ -54,6 +54,7 @@ const COMMITTED_OFFSET: i64 = 32_123;
 const GROUP_COORDINATOR: GroupCoordinatorConfig = GroupCoordinatorConfig {
     initial_rebalance_delay: Duration::from_millis(100),
     poll_interval: Duration::from_millis(500),
+    ..GroupCoordinatorConfig::DEFAULT
 };
 
 /// A transactional producer that has added `group` to its transaction, a topic with one

@@ -130,6 +130,14 @@ pub(super) struct Arg {
     #[arg(long, env = "GROUP_POLL_INTERVAL", default_value = "500ms", value_parser = positive_duration)]
     group_poll_interval: Duration,
 
+    /// The shortest session timeout that a consumer may ask for when it joins a group, as Kafka's group.min.session.timeout.ms
+    #[arg(long, env = "GROUP_MIN_SESSION_TIMEOUT", default_value = "6s", value_parser = humantime::parse_duration)]
+    group_min_session_timeout: Duration,
+
+    /// The longest session timeout that a consumer may ask for when it joins a group, as Kafka's group.max.session.timeout.ms
+    #[arg(long, env = "GROUP_MAX_SESSION_TIMEOUT", default_value = "30m", value_parser = humantime::parse_duration)]
+    group_max_session_timeout: Duration,
+
     /// Whether Metadata creates a topic that it does not know, as Kafka's auto.create.topics.enable
     #[arg(long, env = "AUTO_CREATE_TOPICS_ENABLE", default_value_t = true, action = ArgAction::Set)]
     auto_create_topics_enable: bool,
@@ -602,6 +610,8 @@ impl Arg {
             .group_coordinator(GroupCoordinatorConfig {
                 initial_rebalance_delay: self.group_initial_rebalance_delay,
                 poll_interval: self.group_poll_interval,
+                min_session_timeout: self.group_min_session_timeout,
+                max_session_timeout: self.group_max_session_timeout,
             })
             .topic_creation(TopicCreationConfig {
                 auto_create_topics_enable: self.auto_create_topics_enable,

@@ -1144,6 +1144,7 @@ async fn version_0_join_uses_the_session_timeout_as_the_rebalance_timeout() -> R
         GroupCoordinatorConfig {
             initial_rebalance_delay: Duration::from_millis(10),
             poll_interval: Duration::from_millis(10),
+            ..GroupCoordinatorConfig::default()
         },
     );
 
@@ -1186,6 +1187,7 @@ async fn join_stores_the_member_client_id_and_host() -> Result<()> {
         GroupCoordinatorConfig {
             initial_rebalance_delay: Duration::from_millis(10),
             poll_interval: Duration::from_millis(10),
+            ..GroupCoordinatorConfig::default()
         },
     );
 

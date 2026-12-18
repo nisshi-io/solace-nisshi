@@ -82,14 +82,6 @@ mod subscription;
 
 use subscription::{ChangeMap, Subscription};
 
-// Kafka's own `group.max.session.timeout.ms` default. There is no corresponding
-// nisshi config, so we hardcode it. We deliberately do NOT enforce Kafka's
-// `group.min.session.timeout.ms` default (6000): librdkafka's own compat test
-// suite (e.g. 0106-cgrp_sess_timeout.c, 0113-cooperative_rebalance.cpp) uses
-// session.timeout.ms as low as 5000. The actual bug class is non-positive
-// values, so the floor here is simply "greater than zero".
-const MAX_SESSION_TIMEOUT_MS: i32 = 1_800_000;
-
 /// [Kafka] starts a read for every group and answers in request order. Limit concurrent reads
 /// per request to bound the number of storage connections one batch can hold.
 ///
@@ -114,6 +106,10 @@ const MEMBER_ID_REQUIRED_VERSION: i16 = 4;
 /// [`supportsSkippingAssignment`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/requests/JoinGroupRequest.java#L154
 const SKIP_ASSIGNMENT_VERSION: i16 = 9;
 
+/// The message of the event that the coordinator logs when a `JoinGroup` sets the session timeout
+/// of a group.
+const GROUP_SESSION_TIMEOUT_SET: &str = "a joining member set the group's session timeout";
+
 static COORDINATOR_REQUESTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
         .u64_counter("nisshi_group_coordinator_requests")
@@ -132,14 +128,44 @@ pub struct GroupCoordinatorConfig {
     /// storage again. A change by this broker wakes the request at once, and a change by another
     /// broker that shares the storage reaches it only by this read.
     pub poll_interval: Duration,
+
+    /// The shortest session timeout that a `JoinGroup` may ask for, as Kafka's
+    /// `group.min.session.timeout.ms` sets it.
+    pub min_session_timeout: Duration,
+
+    /// The longest session timeout that a `JoinGroup` may ask for, as Kafka's
+    /// `group.max.session.timeout.ms` sets it.
+    pub max_session_timeout: Duration,
+}
+
+impl GroupCoordinatorConfig {
+    /// The default settings. Each setting that Kafka also has takes Kafka's default.
+    pub const DEFAULT: Self = Self {
+        initial_rebalance_delay: Duration::from_secs(3),
+        poll_interval: Duration::from_millis(500),
+        min_session_timeout: Duration::from_secs(6),
+        max_session_timeout: Duration::from_secs(30 * 60),
+    };
+
+    /// Returns whether the coordinator accepts a `JoinGroup` that asks for `session_timeout_ms`:
+    /// a value from `min_session_timeout` to `max_session_timeout`, both included, as Kafka's
+    /// [`handleJoinGroup`] checks it.
+    ///
+    /// The coordinator refuses a value at or below zero also when `min_session_timeout` is zero,
+    /// which is stricter than Kafka. It uses `FALLBACK_SESSION_TIMEOUT` for a stored timeout that
+    /// is not positive, so the group would not keep the value that it accepted.
+    ///
+    /// [`handleJoinGroup`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L181-L183
+    pub fn accepts_session_timeout(&self, session_timeout_ms: i32) -> bool {
+        positive_millis(session_timeout_ms).is_some_and(|session_timeout| {
+            (self.min_session_timeout..=self.max_session_timeout).contains(&session_timeout)
+        })
+    }
 }
 
 impl Default for GroupCoordinatorConfig {
     fn default() -> Self {
-        Self {
-            initial_rebalance_delay: Duration::from_secs(3),
-            poll_interval: Duration::from_millis(500),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -962,27 +988,18 @@ where
         );
 
         // Validate before touching any group state or storage: a session timeout outside
-        // this range must never be persisted, because nothing downstream re-validates it.
-        if session_timeout_ms <= 0 || session_timeout_ms > MAX_SESSION_TIMEOUT_MS {
-            debug!(join_outcome = ?ErrorCode::InvalidSessionTimeout, session_timeout_ms);
-
+        // the configured bounds must never be persisted, because nothing downstream
+        // re-validates it.
+        if !self.config.accepts_session_timeout(session_timeout_ms) {
             COORDINATOR_REQUESTS.add(
                 1,
                 &[KeyValue::new("method", "join_invalid_session_timeout")],
             );
 
-            let join_group_response = JoinGroupResponse::default()
-                .throttle_time_ms(Some(0))
-                .error_code(ErrorCode::InvalidSessionTimeout.into())
-                .generation_id(-1)
-                .protocol_type(None)
-                .protocol_name(Some("".into()))
-                .leader("".into())
-                .skip_assignment(Some(false))
-                .member_id(member_id.to_owned())
-                .members(Some([].into()));
-
-            return Ok(join_group_response.into());
+            return Ok(join_error_response(
+                member_id,
+                ErrorCode::InvalidSessionTimeout,
+            ));
         }
 
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join")]);
@@ -1019,10 +1036,11 @@ where
                     reason,
                 };
 
-                let (updated, reply) = stored
-                    .clone()
-                    .settle(group_id, now)
-                    .join(now, &request, self.config.initial_rebalance_delay);
+                let settled = stored.clone().settle(group_id, now);
+                let was_without_protocol = settled.protocol_name().is_none();
+
+                let (updated, reply) =
+                    settled.join(now, &request, self.config.initial_rebalance_delay);
 
                 debug!(%updated, ?version, ?reply);
 
@@ -1033,6 +1051,22 @@ where
                 {
                     max_age = self.config.poll_interval;
                     continue;
+                }
+
+                // The first member of an empty group sets the session timeout of every member
+                // until the group is empty again, and becomes the group's leader. The
+                // coordinator logs the timeout only after the store succeeds, because a store
+                // that loses a race to another broker keeps the other broker's value.
+                if was_without_protocol && updated.protocol_name().is_some() {
+                    info!(
+                        group_id,
+                        session_timeout_ms = updated.session_timeout_ms(),
+                        member_id = updated.leader(),
+                        ?client_id,
+                        ?client_host,
+                        ?group_instance_id,
+                        "{GROUP_SESSION_TIMEOUT_SET}"
+                    );
                 }
 
                 match reply {
@@ -3952,6 +3986,8 @@ fn offset_fetch_error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod session_timeout;
 
     #[test]
     fn partitions_by_topic_sorts_topics_and_keeps_partition_order() {
