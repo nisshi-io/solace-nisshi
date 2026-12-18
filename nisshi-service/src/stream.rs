@@ -351,7 +351,9 @@ where
                                         }
                                     }
                                 }
-                                .instrument(span!(Level::INFO, "peer", %addr)),
+                                // When INFO is off, the task keeps the accept loop's span, so
+                                // that a warning from the connection still names its listener.
+                                .instrument(span!(Level::INFO, "peer", %addr).or_current()),
                             );
 
                             debug!(?handle);
@@ -1773,6 +1775,95 @@ mod tests {
         cancellation.cancel();
         handle.await??;
 
+        Ok(())
+    }
+
+    /// Holds what a `tracing` subscriber writes.
+    #[derive(Clone, Debug, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            let bytes = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_keeps_the_listeners_span_when_info_is_off()
+    -> Result<(), Box<dyn error::Error>> {
+        #[derive(Clone, Copy, Debug, Default)]
+        struct Warns;
+
+        impl Service<TcpStream> for Warns {
+            type Output = ();
+            type Error = Error;
+
+            async fn serve(&self, _stream: TcpStream) -> Result<(), Error> {
+                tracing::warn!("served");
+                Ok(())
+            }
+        }
+
+        let log = CapturedLog::default();
+        // At WARN the subscriber disables the connection's INFO span.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::WARN)
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        // The test runs on one thread, so the default subscriber covers the spawned tasks.
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let cancellation = CancellationToken::new();
+        let service = TcpListenerLayer::new(cancellation.clone()).layer(Warns);
+        let accepting = spawn(
+            async move { service.accept_loop(listener, Extensions::default()).await }
+                .instrument(tracing::error_span!("listener")),
+        );
+        let _client = TokioTcpStream::connect(address).await?;
+        timeout(Duration::from_secs(5), async {
+            while !log.text().contains("served") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        cancellation.cancel();
+        accepting.await??;
+
+        let text = log.text();
+        let served = text
+            .lines()
+            .find(|line| line.contains("served"))
+            .unwrap_or_default();
+        assert!(served.contains("listener"), "{text}");
         Ok(())
     }
 

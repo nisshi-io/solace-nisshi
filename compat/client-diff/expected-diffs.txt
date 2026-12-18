@@ -1,14 +1,14 @@
-# Differences that compat/client-diff/run.sh reports without failing, each with the row of
+# Differences that `client-diff run` and `client-diff diff` report without failing, each with the row of
 # FINDINGS.md that records it.
 #
 # Format: TARGET SCENARIO KEY | SECTION: ROW
 
-# TARGET is kafka, nisshi or *, SCENARIO a scenario name, and KEY a key that diff.py prints; each
-# may use the wildcards * and ?. SECTION is a "## " heading of FINDINGS.md, and ROW the start of
-# a row under it, which diff.py checks.
+# TARGET is kafka, nisshi or *, SCENARIO a scenario name, and KEY a key that `client-diff diff`
+# prints; each may use the wildcards * and ?. SECTION is a "## " heading of FINDINGS.md, and ROW
+# the start of a row under it, which `client-diff diff` checks.
 #
-# Name exactly the difference that the row describes: diff.py puts the differing entry in the
-# key, and with every scenario run it fails on a line for its target that matched nothing. A key
+# Name exactly the difference that the row describes: `client-diff diff` puts the differing entry
+# in the key, and with every scenario run it fails on a line for its target that matched nothing. A key
 # that starts with run: or mixed: can't be expected; skip a scenario on a target with a
 # `#! skip TARGET | SECTION: ROW` line in the scenario instead.
 
@@ -65,7 +65,7 @@ kafka cooperative-join librdkafka:trace:*:fields:OffsetCommit.topics[[]].partiti
 * eager-takeover librdkafka:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka commits stored offsets
 * eager-takeover librdkafka:outcome:*:callbacks:only-java:revoked | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover librdkafka:outcome:*:callbacks:only-java:assigned | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
-* eager-takeover librdkafka:outcome:m1:events:only-librdkafka:error | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
+* eager-takeover librdkafka:outcome:m1:events:only-librdkafka:error:enforce-rebalance:Unsupported | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover librdkafka:trace:*:fields:SyncGroup.generation_id | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * cooperative-join librdkafka:trace:*:fetch:partitions:* | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join librdkafka:trace:*:fields:JoinGroup.protocols[[]].metadata.owned_partitions[[]].partitions[[]] | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
@@ -87,14 +87,14 @@ kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: T
 * assign-seek-pause* nisshi-rdkafka:trace:*:group:only-java:ListOffsets | Facade: `position()` returns librdkafka's stored position.
 * eager-takeover nisshi-rdkafka:outcome:*:callbacks:only-java:revoked | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:outcome:*:callbacks:only-java:assigned | Facade: `enforce_rebalance` does not exist.
-* eager-takeover nisshi-rdkafka:outcome:m1:events:only-nisshi-rdkafka:error | Facade: `enforce_rebalance` does not exist.
+* eager-takeover nisshi-rdkafka:outcome:m1:events:only-nisshi-rdkafka:error:enforce-rebalance:Unsupported | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:trace:*:group:only-java:JoinGroup | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:trace:*:group:only-java:SyncGroup | Facade: `enforce_rebalance` does not exist.
 * eager-takeover nisshi-rdkafka:trace:*:group:only-java:OffsetFetch | Facade: `enforce_rebalance` does not exist.
 
 * cooperative-join librdkafka:outcome:*:callbacks:commit.error | librdkafka: librdkafka commits stored offsets
 
-# How many requests of each API librdkafka sent, against Java (REQUEST_COUNT_TOLERANCE in diff.py).
+# How many requests of each API librdkafka sent, against Java.
 * auto-commit librdkafka:trace:*:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * commit-restart librdkafka:trace:*:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * eager-takeover librdkafka:trace:m2:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
@@ -108,7 +108,7 @@ kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: T
 * eager-takeover librdkafka:trace:*:counts:OffsetFetch:java=5:librdkafka=4 | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 
 # seek-after-assign: librdkafka's seek right after `assign` fails.
-* seek-after-assign librdkafka:outcome:*:events:only-librdkafka:error | librdkafka: A seek right after `assign` fails
+* seek-after-assign librdkafka:outcome:m1:events:only-librdkafka:error:seek:IllegalStateException | librdkafka: A seek right after `assign` fails
 * seek-after-assign librdkafka:outcome:*:events:only-librdkafka:position | librdkafka: A seek right after `assign` fails
 * seek-after-assign librdkafka:outcome:*:events:only-java:position | librdkafka: A seek right after `assign` fails
 * seek-after-assign librdkafka:outcome:group:records:t-0 | librdkafka: A seek right after `assign` fails

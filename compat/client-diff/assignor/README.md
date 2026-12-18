@@ -26,13 +26,15 @@ needs no JVM.
 ## Regenerating
 
 ```shell
-compat/client-diff/assignor/run.sh
+cargo run -p nisshi-client-diff -- assignor-oracle
 ```
 
-It needs Java 17 or later, and fetches `kafka-clients` 3.9.1 and `slf4j-api` from Maven Central
-into `target/compat/client-diff/` on the first run. The oracle's log, with each case on which a
-Java assignor threw, goes to `target/compat/client-diff/assignor-oracle.log`. Commit the
-regenerated `java-assignments.txt` with the change that caused it.
+It needs Docker and curl. It fetches `kafka-clients` 3.9.1 and `slf4j-api` from Maven Central
+into `target/compat/client-diff/` on the first run, and checks them against pinned SHA-256s, then
+runs the oracle in the `eclipse-temurin:17-jdk` image that the client-diff Java driver uses. The
+oracle's log, with each case on which a Java assignor threw, goes to
+`target/compat/client-diff/assignor-oracle.log`. Commit the regenerated `java-assignments.txt`
+with the change that caused it.
 
 ## Cases
 

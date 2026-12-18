@@ -1,0 +1,193 @@
+== eager-takeover: 79 differences
+   run java: kafka/eager-takeover/java
+   run librdkafka: kafka/eager-takeover/librdkafka
+   run mixed: kafka/eager-takeover/mixed
+   run mixed-librdkafka: kafka/eager-takeover/mixed-librdkafka
+   run mixed-librdkafka-swapped: kafka/eager-takeover/mixed-librdkafka-swapped
+   run mixed-swapped: kafka/eager-takeover/mixed-swapped
+   run nisshi-rdkafka: kafka/eager-takeover/nisshi-rdkafka
+   run rust: kafka/eager-takeover/rust
+  UNEXPECTED librdkafka:outcome:m1:callbacks:only-java:assigned
+    java[6] {"event": "assigned", "partitions": 4}
+  UNEXPECTED librdkafka:outcome:m1:callbacks:only-java:revoked
+    java[7] {"event": "revoked", "partitions": 4}
+  UNEXPECTED librdkafka:outcome:m1:events:only-librdkafka:error:enforce-rebalance:Unsupported
+    librdkafka[6] {"error": "Unsupported", "event": "error", "step": "enforce-rebalance"}
+  UNEXPECTED librdkafka:trace:m1:fields:JoinGroup.protocols[].metadata.generation_id
+    java ["-1", "1", "2", "3"]
+    librdkafka ["-1"]
+  UNEXPECTED librdkafka:trace:m1:fields:JoinGroup.protocols[].metadata.rack_id
+    java ["null"]
+    librdkafka ["\"\""]
+  UNEXPECTED librdkafka:trace:m1:fields:JoinGroup.protocols[].metadata.user_data
+    java ["\"ffffffff\"", "null"]
+    librdkafka ["\"\""]
+  UNEXPECTED librdkafka:trace:m1:fields:JoinGroup.protocols[].name
+    java ["\"cooperative-sticky\"", "\"range\""]
+    librdkafka ["\"range\"", "\"roundrobin\""]
+  UNEXPECTED librdkafka:trace:m1:fields:LeaveGroup.member_id
+    java ["null"]
+    librdkafka ["\"<m1>\""]
+  UNEXPECTED librdkafka:trace:m1:fields:LeaveGroup.members
+    java ["absent"]
+    librdkafka ["null"]
+  UNEXPECTED librdkafka:trace:m1:fields:LeaveGroup.members[].group_instance_id
+    java ["null"]
+    librdkafka ["absent"]
+  UNEXPECTED librdkafka:trace:m1:fields:LeaveGroup.members[].member_id
+    java ["\"<m1>\""]
+    librdkafka ["absent"]
+  UNEXPECTED librdkafka:trace:m1:fields:ListOffsets.isolation_level
+    java ["0"]
+    librdkafka ["1"]
+  UNEXPECTED librdkafka:trace:m1:fields:OffsetCommit.topics[].partitions[].partition_index
+    java ["0", "1", "2", "3"]
+    librdkafka ["0", "1", "3"]
+  UNEXPECTED librdkafka:trace:m1:fields:SyncGroup.assignments[].assignment.user_data
+    java ["null"]
+    librdkafka ["\"\""]
+  UNEXPECTED librdkafka:trace:m1:fields:SyncGroup.assignments[].assignment.version
+    java ["3"]
+    librdkafka ["0"]
+  UNEXPECTED librdkafka:trace:m1:fields:SyncGroup.generation_id
+    java ["1", "2", "3", "4"]
+    librdkafka ["1", "2", "3"]
+  UNEXPECTED librdkafka:trace:m1:fields:SyncGroup.protocol_name
+    java ["\"range\""]
+    librdkafka ["null"]
+  UNEXPECTED librdkafka:trace:m1:fields:SyncGroup.protocol_type
+    java ["\"consumer\""]
+    librdkafka ["null"]
+  UNEXPECTED librdkafka:trace:m1:counts:JoinGroup:java=5:librdkafka=4
+    java sent 5 JoinGroup requests, librdkafka 4
+  UNEXPECTED librdkafka:trace:m1:counts:ListOffsets:java=2:librdkafka=4
+    java sent 2 ListOffsets requests, librdkafka 4
+  UNEXPECTED librdkafka:trace:m1:counts:OffsetFetch:java=5:librdkafka=4
+    java sent 5 OffsetFetch requests, librdkafka 4
+  UNEXPECTED librdkafka:trace:m1:counts:SyncGroup:java=4:librdkafka=3
+    java sent 4 SyncGroup requests, librdkafka 3
+  UNEXPECTED librdkafka:trace:m1:metadata:only-java:allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+    java[0] (dfe6c4ee connection 4 correlation 2) allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+  UNEXPECTED librdkafka:trace:m1:metadata:only-librdkafka:allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=
+    librdkafka[0] (872a3457 connection 4 correlation 2) allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=
+  UNEXPECTED librdkafka:trace:m1:metadata:only-librdkafka:allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+    librdkafka[0] (872a3457 connection 5 correlation 5) allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+  UNEXPECTED librdkafka:trace:m1:coordinator:only-java:coordinator_keys=g,key=null,key_type=0
+    java[0] (dfe6c4ee connection 4 correlation 0) coordinator_keys=g,key=null,key_type=0
+  UNEXPECTED librdkafka:trace:m1:coordinator:only-librdkafka:coordinator_keys=null,key=g,key_type=0
+    librdkafka[0] (872a3457 connection 4 correlation 3) coordinator_keys=null,key=g,key_type=0
+  UNEXPECTED librdkafka:trace:m1:fetch:shape:only-java:isolation_level=0,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+    java[0] (dfe6c4ee connection 6 correlation 11) isolation_level=0,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+  UNEXPECTED librdkafka:trace:m1:fetch:shape:only-librdkafka:isolation_level=1,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+    librdkafka[0] (872a3457 connection 5 correlation 10) isolation_level=1,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+  UNEXPECTED librdkafka:trace:m1:fetch:sessions
+    java True, librdkafka False
+  UNEXPECTED librdkafka:trace:m1:apis:only-java:OffsetForLeaderEpoch
+    java[0] (dfe6c4ee connection 6 correlation 34) OffsetForLeaderEpoch
+  UNEXPECTED librdkafka:trace:m1:versions:ApiVersions:java=4:librdkafka=3
+    java 4, librdkafka 3
+  UNEXPECTED librdkafka:trace:m1:versions:Fetch:java=17:librdkafka=16
+    java 17, librdkafka 16
+  UNEXPECTED librdkafka:trace:m1:versions:FindCoordinator:java=6:librdkafka=2
+    java 6, librdkafka 2
+  UNEXPECTED librdkafka:trace:m1:versions:Heartbeat:java=4:librdkafka=3
+    java 4, librdkafka 3
+  UNEXPECTED librdkafka:trace:m1:versions:JoinGroup:java=9:librdkafka=5
+    java 9, librdkafka 5
+  UNEXPECTED librdkafka:trace:m1:versions:LeaveGroup:java=5:librdkafka=1
+    java 5, librdkafka 1
+  UNEXPECTED librdkafka:trace:m1:versions:ListOffsets:java=9:librdkafka=7
+    java 9, librdkafka 7
+  UNEXPECTED librdkafka:trace:m1:versions:SyncGroup:java=5:librdkafka=3
+    java 5, librdkafka 3
+  UNEXPECTED librdkafka:trace:m2:fields:JoinGroup.protocols[].metadata.rack_id
+    java ["null"]
+    librdkafka ["\"\""]
+  UNEXPECTED librdkafka:trace:m2:fields:JoinGroup.protocols[].metadata.user_data
+    java ["\"ffffffff\"", "null"]
+    librdkafka ["\"\""]
+  UNEXPECTED librdkafka:trace:m2:fields:JoinGroup.protocols[].name
+    java ["\"cooperative-sticky\"", "\"range\""]
+    librdkafka ["\"range\"", "\"roundrobin\""]
+  UNEXPECTED librdkafka:trace:m2:fields:LeaveGroup.member_id
+    java ["null"]
+    librdkafka ["\"<m2>\""]
+  UNEXPECTED librdkafka:trace:m2:fields:LeaveGroup.members
+    java ["absent"]
+    librdkafka ["null"]
+  UNEXPECTED librdkafka:trace:m2:fields:LeaveGroup.members[].group_instance_id
+    java ["null"]
+    librdkafka ["absent"]
+  UNEXPECTED librdkafka:trace:m2:fields:LeaveGroup.members[].member_id
+    java ["\"<m2>\""]
+    librdkafka ["absent"]
+  UNEXPECTED librdkafka:trace:m2:fields:ListOffsets.isolation_level
+    java ["0"]
+    librdkafka ["1"]
+  UNEXPECTED librdkafka:trace:m2:fields:SyncGroup.protocol_name
+    java ["\"range\""]
+    librdkafka ["null"]
+  UNEXPECTED librdkafka:trace:m2:fields:SyncGroup.protocol_type
+    java ["\"consumer\""]
+    librdkafka ["null"]
+  UNEXPECTED librdkafka:trace:m2:counts:ListOffsets:java=1:librdkafka=2
+    java sent 1 ListOffsets requests, librdkafka 2
+  UNEXPECTED librdkafka:trace:m2:heartbeat:only-librdkafka:group_id=g,group_instance_id=null,member_id=<m2>
+    librdkafka[0] (872a3457 connection 9 correlation 5) group_id=g,group_instance_id=null,member_id=<m2>
+  UNEXPECTED librdkafka:trace:m2:metadata:only-java:allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+    java[0] (dfe6c4ee connection 7 correlation 2) allow_auto_topic_creation=true,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+  UNEXPECTED librdkafka:trace:m2:metadata:only-librdkafka:allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=
+    librdkafka[0] (872a3457 connection 7 correlation 2) allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=
+  UNEXPECTED librdkafka:trace:m2:metadata:only-librdkafka:allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+    librdkafka[0] (872a3457 connection 8 correlation 5) allow_auto_topic_creation=false,include_cluster_authorized_operations=null,include_topic_authorized_operations=false,topics=t
+  UNEXPECTED librdkafka:trace:m2:coordinator:only-java:coordinator_keys=g,key=null,key_type=0
+    java[0] (dfe6c4ee connection 7 correlation 0) coordinator_keys=g,key=null,key_type=0
+  UNEXPECTED librdkafka:trace:m2:coordinator:only-librdkafka:coordinator_keys=null,key=g,key_type=0
+    librdkafka[0] (872a3457 connection 7 correlation 3) coordinator_keys=null,key=g,key_type=0
+  UNEXPECTED librdkafka:trace:m2:fetch:shape:only-java:isolation_level=0,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+    java[0] (dfe6c4ee connection 9 correlation 11) isolation_level=0,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+  UNEXPECTED librdkafka:trace:m2:fetch:shape:only-librdkafka:isolation_level=1,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+    librdkafka[0] (872a3457 connection 8 correlation 8) isolation_level=1,max_bytes=52428800,max_wait_ms=500,min_bytes=1,rack_id=,replica_id=null,tagged_fields=
+  UNEXPECTED librdkafka:trace:m2:fetch:sessions
+    java True, librdkafka False
+  UNEXPECTED librdkafka:trace:m2:apis:only-librdkafka:Heartbeat
+    librdkafka[0] (872a3457 connection 9 correlation 5) Heartbeat
+  UNEXPECTED librdkafka:trace:m2:versions:ApiVersions:java=4:librdkafka=3
+    java 4, librdkafka 3
+  UNEXPECTED librdkafka:trace:m2:versions:Fetch:java=17:librdkafka=16
+    java 17, librdkafka 16
+  UNEXPECTED librdkafka:trace:m2:versions:FindCoordinator:java=6:librdkafka=2
+    java 6, librdkafka 2
+  UNEXPECTED librdkafka:trace:m2:versions:JoinGroup:java=9:librdkafka=5
+    java 9, librdkafka 5
+  UNEXPECTED librdkafka:trace:m2:versions:LeaveGroup:java=5:librdkafka=1
+    java 5, librdkafka 1
+  UNEXPECTED librdkafka:trace:m2:versions:ListOffsets:java=9:librdkafka=7
+    java 9, librdkafka 7
+  UNEXPECTED librdkafka:trace:m2:versions:SyncGroup:java=5:librdkafka=3
+    java 5, librdkafka 3
+  UNEXPECTED nisshi-rdkafka:outcome:m1:callbacks:only-java:assigned
+    java[6] {"event": "assigned", "partitions": ["t-0", "t-1", "t-2", "t-3"]}
+  UNEXPECTED nisshi-rdkafka:outcome:m1:callbacks:only-java:revoked
+    java[7] {"event": "revoked", "partitions": ["t-0", "t-1", "t-2", "t-3"]}
+  UNEXPECTED nisshi-rdkafka:outcome:m1:events:only-nisshi-rdkafka:error:enforce-rebalance:Unsupported
+    nisshi-rdkafka[6] {"error": "Unsupported", "event": "error", "step": "enforce-rebalance"}
+  UNEXPECTED nisshi-rdkafka:trace:m1:group:only-java:JoinGroup
+    java[15] (dfe6c4ee connection 5 correlation 39) {"api": "JoinGroup", "group_id": "g", "group_instance_id": null, "member_id": "<m1>", "protocol_type": "consumer", "protocols": [{"metadata": {"generation_id": 3, "owned_partitions": [], "rack_id": null, "topics": ["t"], "user_data": null, "version": 3}, "name": "range"}, {"metadata": {"generation_i...
+  UNEXPECTED nisshi-rdkafka:trace:m1:group:only-java:SyncGroup
+    java[16] (dfe6c4ee connection 5 correlation 40) {"api": "SyncGroup", "assignments": [{"assignment": {"assigned_partitions": [{"partitions": [0, 1, 2, 3], "topic": "t"}], "user_data": null, "version": 3}, "member_id": "<m1>"}], "generation_id": 4, "group_id": "g", "group_instance_id": null, "member_id": "<m1>", "protocol_name": "range", "protocol_...
+  UNEXPECTED nisshi-rdkafka:trace:m1:group:only-java:OffsetFetch
+    java[17] (dfe6c4ee connection 5 correlation 41) {"api": "OffsetFetch", "group_id": null, "groups": [{"group_id": "g", "member_epoch": -1, "member_id": null, "topics": [{"name": "t", "partition_indexes": [0, 1, 2, 3]}]}], "require_stable": true, "topics": null}
+  UNEXPECTED nisshi-rdkafka:trace:m1:fetch:sessions
+    java True, nisshi-rdkafka False
+  UNEXPECTED nisshi-rdkafka:trace:m1:apis:only-java:OffsetForLeaderEpoch
+    java[0] (dfe6c4ee connection 6 correlation 34) OffsetForLeaderEpoch
+  UNEXPECTED nisshi-rdkafka:trace:m2:fetch:sessions
+    java True, nisshi-rdkafka False
+  UNEXPECTED trace:m1:fetch:sessions
+    java True, rust False
+  UNEXPECTED trace:m1:apis:only-java:OffsetForLeaderEpoch
+    java[0] (dfe6c4ee connection 6 correlation 34) OffsetForLeaderEpoch
+  UNEXPECTED trace:m2:fetch:sessions
+    java True, rust False
+kafka: 79 unexpected differences, 0 other problems
