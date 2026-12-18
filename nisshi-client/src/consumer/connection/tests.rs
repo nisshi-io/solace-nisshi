@@ -632,8 +632,10 @@ async fn api_versions_error_fails_the_setup() {
     )
     .await;
     assert!(outcomes[0].response.is_ok(), "{outcomes:?}");
-    assert_matches!(refusing.api_versions.recv().await, Some((version, _)) if version > 0);
-    assert_matches!(refusing.api_versions.recv().await, Some((0, _)));
+    // The fake broker queues each request before it answers, so both are queued by now, and a
+    // client that skips the retry fails this at once instead of waiting.
+    assert_matches!(refusing.api_versions.try_recv(), Ok((version, _)) if version > 0);
+    assert_matches!(refusing.api_versions.try_recv(), Ok((0, _)));
     assert_eq!(1, refusing.connections.load(Ordering::SeqCst));
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
 }

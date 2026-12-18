@@ -71,7 +71,7 @@ public class ScenarioDriver {
      * The form of an actor's or a barrier's name. A barrier file is named `BARRIER.ACTOR`, so a
      * name of this form keeps the file in the barrier folder and names one pair.
      */
-    static final java.util.regex.Pattern NAME = java.util.regex.Pattern.compile("[A-Za-z0-9_-]+");
+    static final java.util.regex.Pattern NAME = java.util.regex.Pattern.compile("[a-z0-9_-]+");
 
     record Actor(String kind, String name, Map<String, String> config, List<List<String>> steps) {}
 
@@ -186,7 +186,7 @@ public class ScenarioDriver {
     static void checkName(String what, String name, String line) {
         if (!NAME.matcher(name).matches()) {
             throw new IllegalArgumentException("the " + what + " name \"" + name
-                + "\" may hold only ASCII letters, digits, - and _: " + line);
+                + "\" may hold only lowercase ASCII letters, digits, - and _: " + line);
         }
     }
 

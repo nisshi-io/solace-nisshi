@@ -277,7 +277,9 @@ async fn a_full_queue_waits_for_the_writer_instead_of_dropping_a_line() -> Resul
 
     let next = metadata_line(&body, QUEUED_LINES)?;
     let mut waiting = Box::pin(recorder.write(&next));
-    assert!(is_pending(&mut waiting).await);
+    // Tokio's cooperative budget can make any poll pending, also with room in the queue, so
+    // this poll runs without it.
+    assert!(tokio::task::unconstrained(is_pending(&mut waiting)).await);
 
     let drained = tokio::spawn(drained(queue));
     waiting.await?;
