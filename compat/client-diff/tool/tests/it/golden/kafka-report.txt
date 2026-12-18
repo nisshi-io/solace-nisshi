@@ -11,7 +11,7 @@
     java[6] {"event": "assigned", "partitions": 4}
   UNEXPECTED librdkafka:outcome:m1:callbacks:only-java:revoked
     java[7] {"event": "revoked", "partitions": 4}
-  UNEXPECTED librdkafka:outcome:m1:events:only-librdkafka:error
+  UNEXPECTED librdkafka:outcome:m1:events:only-librdkafka:error:enforce-rebalance:Unsupported
     librdkafka[6] {"error": "Unsupported", "event": "error", "step": "enforce-rebalance"}
   UNEXPECTED librdkafka:trace:m1:fields:JoinGroup.protocols[].metadata.generation_id
     java ["-1", "1", "2", "3"]
@@ -170,7 +170,7 @@
     java[6] {"event": "assigned", "partitions": ["t-0", "t-1", "t-2", "t-3"]}
   UNEXPECTED nisshi-rdkafka:outcome:m1:callbacks:only-java:revoked
     java[7] {"event": "revoked", "partitions": ["t-0", "t-1", "t-2", "t-3"]}
-  UNEXPECTED nisshi-rdkafka:outcome:m1:events:only-nisshi-rdkafka:error
+  UNEXPECTED nisshi-rdkafka:outcome:m1:events:only-nisshi-rdkafka:error:enforce-rebalance:Unsupported
     nisshi-rdkafka[6] {"error": "Unsupported", "event": "error", "step": "enforce-rebalance"}
   UNEXPECTED nisshi-rdkafka:trace:m1:group:only-java:JoinGroup
     java[15] (dfe6c4ee connection 5 correlation 39) {"api": "JoinGroup", "group_id": "g", "group_instance_id": null, "member_id": "<m1>", "protocol_type": "consumer", "protocols": [{"metadata": {"generation_id": 3, "owned_partitions": [], "rack_id": null, "topics": ["t"], "user_data": null, "version": 3}, "name": "range"}, {"metadata": {"generation_i...

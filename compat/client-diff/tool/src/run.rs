@@ -237,6 +237,18 @@ impl Run {
         Ok(python::text(&self.normal(&chosen)))
     }
 
+    /// Returns each step of `member` that failed, and each commit that it printed as failed,
+    /// as [`Run::member_events`] returns them.
+    pub(crate) fn failures(&self, member: &str) -> Vec<Value> {
+        self.member_events(member)
+            .into_iter()
+            .filter(|event| {
+                let name = json::get(event, "event");
+                *name == "error" || (*name == "commit" && !json::get(event, "error").is_null())
+            })
+            .collect()
+    }
+
     /// Returns the events of `member`, without the member and the step that a callback ran
     /// during, which only some drivers print.
     pub(crate) fn member_events(&self, member: &str) -> Vec<Value> {

@@ -14,5 +14,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod expected_errors;
+pub mod fixture;
 pub mod golden;
+pub mod mixed_group;
 pub mod report;

@@ -621,3 +621,35 @@ fn a_complete_run_holds_a_broker_line_by_the_scenarios_it_names() {
         report.lines
     );
 }
+
+#[test]
+fn group_records_differ_across_brokers() {
+    let fixture = Fixture::new();
+    for target in ["kafka", "nisshi"] {
+        let scenario = fixture.path(&format!("{target}/fetch-offsets/scenario.txt"));
+        let text = fs::read_to_string(&scenario).unwrap();
+        fs::write(&scenario, format!("#! group-records\n{text}")).unwrap();
+        fixture.write_run_of(target, "java", true, 0);
+    }
+    // m1 receives the same offset from Nisshi as from Kafka, with another value.
+    fs::write(
+        fixture.path("nisshi/fetch-offsets/java/events.jsonl"),
+        lines(&[
+            json!({"member": "m1", "event": "started"}),
+            json!({"member": "m1", "event": "record", "partition": "t-0", "offset": 0,
+                   "value": "changed"}),
+            json!({"member": "m1", "event": "poll", "until": "records=1", "met": true}),
+            json!({"member": "m1", "event": "closed"}),
+        ]),
+    )
+    .unwrap();
+
+    let keys: Vec<String> = fixture
+        .nisshi_report(true, false)
+        .lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("  UNEXPECTED "))
+        .map(|line| line.lines().next().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(keys, ["broker:java:outcome:group:records:t-0"]);
+}
