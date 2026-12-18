@@ -4,7 +4,9 @@
 # pauses it while new records arrive, resumes it and seeks again. librdkafka needs the group.id to
 # assign. nisshi_client's consumers look up the committed offset as soon as they are assigned, and
 # whether that lookup ends before the seek depends on timing, so their runs are skipped:
-# assign-seek-pause covers them without a group.
+# assign-seek-pause covers them without a group. The last poll waits for 9 records: the records
+# produced while the partition was paused arrive only after the resume, so a run without them stops
+# at 7.
 producer p
 consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false
 
@@ -33,5 +35,6 @@ m1 poll records=4
 m1 received 4
 m1 position t:0
 m1 seek t:0 1
-m1 poll records=7
+m1 poll records=9
+m1 received 9
 m1 close

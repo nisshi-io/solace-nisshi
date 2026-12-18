@@ -292,13 +292,12 @@ own disjoint partitions that cover what the Java run's members owned, or, for a 
 `own_assignors`, as many partitions. These keys start with `mixed:` for a mixed run and `group:`
 for another, and no line of `expected-diffs.txt` can accept them. For a driver without
 `ordered_events`, each callback must run inside its member's session and during a step that
-polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, `diff.py` also compares each run with the
-same run against Kafka, under keys that start with `broker:` and the run's name: the outcomes of
-every run, and the requests of the runs of a `broker_traced` driver. `run.sh` passes the Kafka
-results only when the `kafka` run
-finished and wrote its `report.txt`. Only the runs that are not mixed are compared with Kafka: the report
-lists under "no Kafka baseline" each of them whose Kafka run is missing or has a driver that
-failed, and its last line counts them. Without the Kafka results, the report instead has one
+polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, for each run that is not mixed and has a
+Kafka baseline, `diff.py` compares its outcomes with the same run against Kafka, and also its
+requests if its driver sets `broker_traced`, under keys that start with `broker:` and the run's
+name. `run.sh` passes the Kafka results only when the `kafka` run finished and wrote its
+`report.txt`. The report lists under "no Kafka baseline" each run that is not mixed and whose
+Kafka run is missing or has a driver that failed, and its last line counts them. Without the Kafka results, the report instead has one
 line, "no Kafka baseline: no run is compared with a run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
