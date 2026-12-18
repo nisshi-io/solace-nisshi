@@ -618,9 +618,25 @@ fn many_disjoint_object_alternatives_reach_the_work_limit() {
     );
 }
 
+/// Each alternative is open, so a property that it does not declare can hold any value in it,
+/// and every property of the struct is JSON text.
 #[test]
 fn a_few_hundred_disjoint_object_alternatives_declare_a_struct() -> Result<()> {
-    assert!(value_kind(disjoint_object_alternatives(300))?.starts_with("struct<p0: json, "));
+    // The struct holds its fields in the order of their names as strings, so `p10` comes before
+    // `p2`.
+    let names = (0..300)
+        .map(|index| format!("p{index}"))
+        .collect::<BTreeSet<_>>();
+    let expected = format!(
+        "struct<{}>",
+        names
+            .iter()
+            .map(|name| format!("{name}: json"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    assert_eq!(value_kind(disjoint_object_alternatives(300))?, expected);
     Ok(())
 }
 
