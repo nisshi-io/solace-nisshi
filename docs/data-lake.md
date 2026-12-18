@@ -104,7 +104,8 @@ The broker checks these before it reserves the batch's offsets, and before it me
 with other producers' batches, so a refused batch takes no offsets and fails no other producer.
 It answers each of these with `INVALID_RECORD`, which a producer does not retry. For a batch with
 too many values, the response's error message says to send fewer records in each batch: lower the
-producer's `batch.size`. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java
+producer's `batch.size`. If the batch holds one record, the message says instead that no batch can
+hold the record, and that the record or the topic's schema has to change. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java
 producer splits a batch that fails with it only to fit `batch.size`, so it sends a batch that
 already fits again unchanged until its delivery timeout. The broker's log names the column of a
 refused value, such as `value.order.amount`, and the reason.

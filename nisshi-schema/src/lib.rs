@@ -847,8 +847,9 @@ impl Registry {
     ///   range of `i64`, and, on a topic whose lake holds the only copy of its records (`sink`),
     ///   for a key, value or property that no column holds;
     /// - `INVALID_RECORD` for a batch whose columns would hold too many values, as
-    ///   [`Error::Rejected`] with a message that says to send fewer records in each batch. The
-    ///   Java producer splits a batch that fails with `MESSAGE_TOO_LARGE` only to fit its
+    ///   [`Error::Rejected`] with a message that says to send fewer records in each batch, or, for
+    ///   a batch of one record, that the record or the topic's schema has to change. The Java
+    ///   producer splits a batch that fails with `MESSAGE_TOO_LARGE` only to fit its
     ///   `batch.size`, so a batch within it would come back whole until the producer's delivery
     ///   timeout, and Kafka's producers do not retry `INVALID_RECORD`.
     ///
@@ -892,6 +893,16 @@ impl Registry {
                 .inspect_err(|err| warn!(%topic, ?err))
                 .map_err(|err| match err {
                     Error::UnstorableValue { .. } => Error::Api(ErrorCode::InvalidRecord),
+                    Error::TooManyArrowValues { limit } if batch.records.len() == 1 => {
+                        Error::Rejected {
+                            error_code: ErrorCode::InvalidRecord,
+                            message: format!(
+                                "The record's columns in the lake would hold more than {limit} \
+                                 values, so no batch can hold the record. Change the record, or \
+                                 the topic's schema, so that its columns hold fewer values."
+                            ),
+                        }
+                    }
                     Error::TooManyArrowValues { limit } => Error::Rejected {
                         error_code: ErrorCode::InvalidRecord,
                         message: format!(

@@ -210,6 +210,54 @@ async fn batch_over_the_value_limit_is_an_invalid_record_that_says_to_send_fewer
 }
 
 #[tokio::test]
+async fn record_over_the_value_limit_alone_is_an_invalid_record_that_no_batch_can_hold()
+-> Result<()> {
+    let _guard = init_tracing()?;
+
+    // An item of 1,000 properties that the record leaves out takes 1,001 values, 1 for the
+    // struct and 1 for each null. So 13,108 items take more than the limit of 13,107,200 values.
+    let items = json!({
+        "type": "object",
+        "properties": {
+            "key": { "type": "string" },
+            "value": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": (0..1_000)
+                                .map(|property| {
+                                    (property.to_string(), json!({ "type": "integer" }))
+                                })
+                                .collect::<Map<_, _>>()
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let value = json!({ "items": vec![json!({}); 13_108] }).to_string();
+
+    let result = validate_for_lake(
+        &items,
+        LakeHouseType::Delta,
+        &[(Some(r#""a""#), Some(&value))],
+        false,
+    )
+    .await;
+
+    assert_matches!(
+        result,
+        Err(Error::Rejected { error_code: ErrorCode::InvalidRecord, message })
+            if message.contains("no batch can hold") && !message.contains("fewer records")
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn sink_refuses_a_side_that_the_schema_does_not_declare() -> Result<()> {
     let _guard = init_tracing()?;
 
