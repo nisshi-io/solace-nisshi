@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The asynchronous commits whose callbacks have not run yet.
+//! The commits whose callbacks have not run yet.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -23,21 +23,23 @@ use std::{
 use tokio::task::JoinHandle;
 use tracing::error;
 
-use super::gate::Gate;
+use super::gate::{Entry, Gate};
 use crate::{
     client::{Client, ClientContext},
     error::{KafkaError, KafkaResult},
     topic_partition_list::TopicPartitionList,
 };
 
-/// The asynchronous commits of a consumer, in the order of the calls, until their callbacks
-/// run.
+/// The commits of a consumer, synchronous and asynchronous, in the order of the calls, until
+/// their callbacks run.
 ///
 /// Kafka's Java consumer runs the callback of an asynchronous commit inside a later call of
 /// the application, in the order of the commits, and a synchronous commit first runs the
-/// callbacks of the earlier ones ([`ConsumerCoordinator`]). rust-rdkafka runs it inside a
-/// poll. Running the callbacks here, on the threads of the application, keeps them in order,
-/// and keeps a callback that blocks off the threads that run the consumers' drivers.
+/// callbacks of the earlier ones ([`ConsumerCoordinator`]). rust-rdkafka also calls the
+/// callback for a synchronous commit, so a synchronous commit takes its place in the same
+/// queue, and its callback runs in that place. Running the callbacks here, on the threads of
+/// the application, keeps them in order, and keeps a callback that blocks off the threads
+/// that run the consumers' drivers.
 ///
 /// [`ConsumerCoordinator`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L1101-L1127
 #[derive(Debug, Default)]
@@ -47,34 +49,48 @@ pub(super) struct Commits {
     serving: Gate,
 }
 
-/// The commits whose callbacks have not run, and how many commits the queue took.
+/// The commits whose callbacks have not run, how many commits the queue took, and the outcome
+/// of each synchronous commit whose callback ran before its own call read it.
 #[derive(Debug, Default)]
 struct Queue {
     commits: VecDeque<Pending>,
     pushed: u64,
+    synchronous_outcomes: BTreeMap<u64, KafkaResult<()>>,
 }
 
-/// An asynchronous commit, and the offsets that its callback receives.
+/// A commit, and the offsets that its callback receives.
 #[derive(Debug)]
 struct Pending {
     /// The position of the commit among the commits of the consumer, from 1.
     number: u64,
     outcome: JoinHandle<KafkaResult<()>>,
     offsets: TopicPartitionList,
+    /// Whether a synchronous commit waits for the outcome, which the queue then keeps for it.
+    synchronous: bool,
 }
 
-/// How long [`Commits::serve`] waits for a commit that has not ended.
+/// Which callbacks [`Commits::serve`] runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Serve {
-    /// Runs the callbacks of the commits that ended, up to the first that has not.
+    /// Runs the callbacks of the commits that ended, up to the first that has not, or the
+    /// first synchronous commit, whose own call runs its callback. Inside a callback, and
+    /// while another thread runs callbacks, it runs none.
     Ended,
-    /// Waits for each commit made before the call, and runs its callback.
-    All,
+    /// Waits for each commit up to the commit with this number, and runs its callback, also
+    /// inside a callback.
+    Through(u64),
 }
 
 impl Commits {
-    /// Adds a commit whose task returns its outcome, behind the commits before it.
-    pub(super) fn push(&self, outcome: JoinHandle<KafkaResult<()>>, offsets: TopicPartitionList) {
+    /// Adds a commit whose task returns its outcome, behind the commits before it, and returns
+    /// its number. The queue keeps the outcome of a `synchronous` commit for
+    /// [`Commits::take_synchronous_outcome`].
+    pub(super) fn push(
+        &self,
+        outcome: JoinHandle<KafkaResult<()>>,
+        offsets: TopicPartitionList,
+        synchronous: bool,
+    ) -> u64 {
         let mut queue = self.queue();
         queue.pushed += 1;
         let number = queue.pushed;
@@ -82,7 +98,19 @@ impl Commits {
             number,
             outcome,
             offsets,
+            synchronous,
         });
+        number
+    }
+
+    /// Returns the number of the last commit that the queue took.
+    pub(super) fn last_number(&self) -> u64 {
+        self.queue().pushed
+    }
+
+    /// Returns how many commits wait for their callbacks.
+    pub(super) fn len(&self) -> usize {
+        self.queue().commits.len()
     }
 
     /// Returns whether no commit waits for its callback.
@@ -95,39 +123,50 @@ impl Commits {
         self.serving.held_here()
     }
 
+    /// Takes the outcome of the synchronous commit `number`, once its callback has run.
+    pub(super) fn take_synchronous_outcome(&self, number: u64) -> Option<KafkaResult<()>> {
+        self.queue().synchronous_outcomes.remove(&number)
+    }
+
     /// Runs `callback` for the commits at the front, in their order, as `serve` says.
     ///
-    /// A callback may commit again, on the same thread: that call serves the commits behind
-    /// this one, before this call goes on. With [`Serve::Ended`], the call returns at once
-    /// while another thread runs callbacks. A panic of `callback` is logged, not raised,
-    /// because the call that serves it, such as a poll, did not make the commit.
+    /// With [`Serve::Through`], a callback may commit synchronously on the same thread: that
+    /// call runs the callbacks behind this one up to its own, before this call goes on. A
+    /// panic of `callback` is logged, not raised, because the call that serves it, such as a
+    /// poll, did not make the commit.
     pub(super) fn serve<C: ClientContext>(
         &self,
         client: &Client<C>,
         serve: Serve,
         mut callback: impl FnMut(KafkaResult<()>, &TopicPartitionList),
     ) {
-        let _serving = match serve {
+        // A callback that commits asynchronously, or polls, leaves the callbacks behind its
+        // own to the call that runs it, so that a chain of such commits can't nest callbacks
+        // until the stack overflows.
+        let (_serving, last) = match serve {
             Serve::Ended => match self.serving.try_enter() {
-                Some(entry) => entry,
-                None => return,
+                Some(entry @ Entry::Took(_)) => (entry, self.last_number()),
+                Some(Entry::Again) | None => return,
             },
-            Serve::All => self.serving.enter(),
+            Serve::Through(number) => (self.serving.enter(), number),
         };
 
-        // A commit that another thread, or a callback, makes during the call is left to a
-        // later call, so that a stream of commits can't hold a synchronous commit for ever.
-        let last = match serve {
-            Serve::Ended => u64::MAX,
-            Serve::All => self.queue().pushed,
-        };
         while let Some(Pending {
-            outcome, offsets, ..
+            number,
+            outcome,
+            offsets,
+            synchronous,
         }) = self.next(serve, last)
         {
             let outcome = client
                 .block_on(outcome)
                 .and_then(|joined| joined.unwrap_or(Err(KafkaError::Canceled)));
+            if synchronous {
+                _ = self
+                    .queue()
+                    .synchronous_outcomes
+                    .insert(number, outcome.clone());
+            }
             if catch_unwind(AssertUnwindSafe(|| callback(outcome, &offsets))).is_err() {
                 error!("commit_callback panicked");
             }
@@ -139,7 +178,11 @@ impl Commits {
     fn next(&self, serve: Serve, last: u64) -> Option<Pending> {
         let mut queue = self.queue();
         let front = queue.commits.front()?;
-        if front.number <= last && (serve == Serve::All || front.outcome.is_finished()) {
+        let ready = match serve {
+            Serve::Ended => !front.synchronous && front.outcome.is_finished(),
+            Serve::Through(_) => true,
+        };
+        if front.number <= last && ready {
             queue.commits.pop_front()
         } else {
             None
@@ -167,10 +210,14 @@ mod tests {
     use crate::consumer::DefaultConsumerContext;
 
     #[test]
-    fn serving_all_leaves_a_commit_made_during_the_call_to_a_later_call() {
+    fn serving_through_a_commit_leaves_a_commit_made_during_the_call_to_a_later_call() {
         let client = Client::new(Arc::new(DefaultConsumerContext)).unwrap();
         let commits = Arc::new(Commits::default());
-        commits.push(client.spawn(async { Ok(()) }), TopicPartitionList::new());
+        _ = commits.push(
+            client.spawn(async { Ok(()) }),
+            TopicPartitionList::new(),
+            false,
+        );
 
         // The commit that the callback makes never ends while the test runs.
         let (_running, ended) = oneshot::channel::<()>();
@@ -178,14 +225,15 @@ mod tests {
         drop(thread::spawn(move || {
             let mut ended = Some(ended);
             let mut served = 0;
-            commits.serve(&client, Serve::All, |_, _| {
+            let last = commits.last_number();
+            commits.serve(&client, Serve::Through(last), |_, _| {
                 served += 1;
                 if let Some(ended) = ended.take() {
                     let outcome = client.spawn(async move {
                         _ = ended.await;
                         Ok(())
                     });
-                    commits.push(outcome, TopicPartitionList::new());
+                    _ = commits.push(outcome, TopicPartitionList::new(), false);
                 }
             });
             _ = done.send(served);

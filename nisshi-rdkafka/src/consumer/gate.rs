@@ -101,7 +101,10 @@ impl Drop for Held<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
 
     use super::*;
 
@@ -117,19 +120,29 @@ mod tests {
     #[test]
     fn another_thread_waits_until_the_holder_releases() {
         let gate = Arc::new(Gate::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
         let took = gate.enter();
 
         let other = Arc::clone(&gate);
+        let recorded = Arc::clone(&events);
+        let (entering, about_to_enter) = mpsc::channel();
         let waiting = thread::spawn(move || {
             assert!(other.try_enter().is_none());
             assert!(!other.held_here());
-            matches!(other.enter(), Entry::Took(_))
+            _ = entering.send(());
+            let entry = other.enter();
+            recorded.lock().unwrap().push("entered");
+            matches!(entry, Entry::Took(_))
         });
 
+        // The other thread enters only after the release, whenever it reaches `enter`; the
+        // pause lets it reach `enter` first, so that the test checks that it waits there.
+        about_to_enter.recv().unwrap();
         thread::sleep(Duration::from_millis(50));
-        assert!(!waiting.is_finished());
+        events.lock().unwrap().push("released");
         drop(took);
         assert!(waiting.join().unwrap());
+        assert_eq!(vec!["released", "entered"], *events.lock().unwrap());
         assert!(!gate.held_here());
     }
 }

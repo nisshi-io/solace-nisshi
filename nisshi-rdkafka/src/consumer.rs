@@ -86,21 +86,30 @@ pub trait ConsumerContext: ClientContext + Sized + 'static {
     /// [`Consumer::commit_message`] ends, with its outcome and the partitions that it named.
     /// For `commit` and `commit_message`, `offsets` holds the committed offsets. For
     /// `commit_consumer_state`, it holds each assigned partition with [`Offset::Invalid`],
-    /// because the consumer commits its positions without reporting them. A commit that fails
-    /// before the consumer sends it, such as one with an element that has no
-    /// [`Offset::Offset`], returns its error from the call and does not run this callback.
+    /// because the consumer commits its positions without reporting them.
     ///
-    /// The callbacks run in the order of the commits, on the application's threads, as
-    /// Kafka's Java consumer runs them. A synchronous commit runs the callbacks of the
-    /// asynchronous commits before it, then its own, before it returns. An asynchronous
-    /// commit's callback runs inside a later poll, commit or close of the consumer, once the
-    /// commit ended, so an application that stops polling sees it at its next commit or at the
-    /// drop. A drop that blocks runs every callback before it returns. A drop on a
+    /// A call whose list has an element without an [`Offset::Offset`], or names a partition
+    /// twice, returns [`InvalidArgument`][crate::error::RDKafkaErrorCode::InvalidArgument] and
+    /// does not run this callback. An asynchronous commit that the consumer refuses before it
+    /// sends it, such as one of a consumer without a group, also returns its error without
+    /// the callback. A synchronous commit runs the callback with every other error.
+    ///
+    /// The callbacks run one at a time, in the order of the commits, synchronous and
+    /// asynchronous, on the application's threads, as Kafka's Java consumer runs them. A
+    /// synchronous commit runs the callbacks of the commits before it, waiting for those that
+    /// have not ended, then its own, before it returns; a commit that a callback or another
+    /// thread makes meanwhile reports after it. An asynchronous commit first runs the
+    /// callbacks of the earlier commits that ended. Its own callback runs inside a later poll,
+    /// commit or close of the consumer, once the commit ended, so an application that stops
+    /// polling sees it at its next commit or at the drop. While 1,024 commits wait for their
+    /// callbacks, an asynchronous commit waits for the commits before it and runs their
+    /// callbacks before it sends, unless it is made inside this callback. A drop that blocks
+    /// runs every callback before it returns. A drop on a
     /// current-thread Tokio runtime returns at once, and its close runs the callbacks later,
     /// on a thread of its own: to know that they ran, make the last commit synchronous before
     /// the drop, or drop the consumer outside the runtime and wait for that thread. An
     /// auto-commit does not call it, as Kafka's Java consumer calls no callback for one. The
-    /// consumer logs a panic of the callback of an asynchronous commit.
+    /// consumer logs a panic of this callback, and goes on.
     fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
         _ = (result, offsets);
     }

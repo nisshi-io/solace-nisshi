@@ -14,30 +14,7 @@
 
 //! When and where the consumer runs the context's callbacks.
 
-use tokio::sync::oneshot;
-
 use super::*;
-
-/// How long a test waits for a call that would deadlock without its fix.
-const DEADLOCK: Duration = Duration::from_secs(5);
-
-/// Adds an asynchronous commit of `partition` to `consumer`, which ends with `outcome` when
-/// the returned sender sends.
-fn pending_commit(
-    consumer: &BaseConsumer<Recorder>,
-    partition: i32,
-) -> oneshot::Sender<KafkaResult<()>> {
-    let (end, ended) = oneshot::channel();
-    let outcome = consumer
-        .inner
-        .client
-        .spawn(async move { ended.await.unwrap_or(Err(KafkaError::Canceled)) });
-    consumer.inner.commits.push(
-        outcome,
-        TopicPartitionList::of_partitions(&partitions(&[partition])),
-    );
-    end
-}
 
 #[test]
 fn callbacks_of_asynchronous_commits_run_in_order_before_a_synchronous_commit_returns() {
@@ -45,9 +22,11 @@ fn callbacks_of_asynchronous_commits_run_in_order_before_a_synchronous_commit_re
     let me = thread::current().id();
 
     let first = pending_commit(&consumer, 0);
-    let second = pending_commit(&consumer, 1);
-    second.send(Ok(())).unwrap();
-    thread::sleep(Duration::from_millis(50));
+    ended_commit(
+        &consumer,
+        TopicPartitionList::of_partitions(&partitions(&[1])),
+        Ok(()),
+    );
 
     // The second commit ended, but the first did not, so neither callback runs yet.
     consumer.serve_commits(Serve::Ended);
@@ -81,10 +60,11 @@ fn callback_of_an_asynchronous_commit_runs_in_a_later_poll_of_the_caller() {
     let consumer = consumer();
     let me = thread::current().id();
 
-    pending_commit(&consumer, 0)
-        .send(Err(KafkaError::Canceled))
-        .unwrap();
-    thread::sleep(Duration::from_millis(50));
+    ended_commit(
+        &consumer,
+        TopicPartitionList::of_partitions(&partitions(&[0])),
+        Err(KafkaError::Canceled),
+    );
     assert!(lock(&consumer.context().0).is_empty());
 
     // The commit's task may end after a poll looks, so the test polls until the callback ran.
@@ -183,17 +163,7 @@ fn commit_callback_that_unsubscribes_while_a_rebalance_callback_commits_does_not
     let (running, callback_runs) = mpsc::channel();
     *lock(&consumer.context().running) = Some(running);
 
-    let (end, ended) = oneshot::channel();
-    let outcome = consumer
-        .inner
-        .client
-        .spawn(async move { ended.await.unwrap_or(Err(KafkaError::Canceled)) });
-    consumer
-        .inner
-        .commits
-        .push(outcome, TopicPartitionList::new());
-    end.send(Ok(())).unwrap();
-    thread::sleep(Duration::from_millis(50));
+    ended_commit(&consumer, TopicPartitionList::new(), Ok(()));
 
     // This thread holds the step, as a poll that runs a rebalance does, and its callback
     // commits synchronously while the other thread runs the commit callback.
