@@ -135,7 +135,7 @@ pub(super) struct Arg {
     group_min_session_timeout: Duration,
 
     /// The longest session timeout that a consumer may ask for when it joins a group, as Kafka's group.max.session.timeout.ms
-    #[arg(long, env = "GROUP_MAX_SESSION_TIMEOUT", default_value = "30m", value_parser = humantime::parse_duration)]
+    #[arg(long, env = "GROUP_MAX_SESSION_TIMEOUT", default_value = "30m", value_parser = positive_duration)]
     group_max_session_timeout: Duration,
 
     /// Whether Metadata creates a topic that it does not know, as Kafka's auto.create.topics.enable
@@ -477,14 +477,20 @@ impl Arg {
             .map_err(Into::into)
     }
 
-    /// Returns the settings of the group coordinator that the options set.
-    fn group_coordinator(&self) -> GroupCoordinatorConfig {
-        GroupCoordinatorConfig {
+    fn group_coordinator_config(&self) -> Result<GroupCoordinatorConfig> {
+        // Kafka 3.9.1's [`GroupCoordinatorConfig`] checks the bounds for the new consumer protocol.
+        // Nisshi checks classic groups too, because the broker would refuse every join.
+        // [`GroupCoordinatorConfig`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L342-L343
+        if self.group_min_session_timeout > self.group_max_session_timeout {
+            return Err(Error::ReversedGroupSessionTimeoutBounds);
+        }
+
+        Ok(GroupCoordinatorConfig {
             initial_rebalance_delay: self.group_initial_rebalance_delay,
             poll_interval: self.group_poll_interval,
             min_session_timeout: self.group_min_session_timeout,
             max_session_timeout: self.group_max_session_timeout,
-        }
+        })
     }
 
     async fn build(self) -> Result<Broker> {
@@ -514,7 +520,7 @@ impl Arg {
             );
         }
 
-        let group_coordinator = self.group_coordinator();
+        let group_coordinator_config = self.group_coordinator_config()?;
         let cluster_id = self.cluster_id;
         let incarnation_id = Uuid::now_v7();
         let otlp_endpoint_url = self
@@ -618,7 +624,7 @@ impl Arg {
             .authentication(self.authentication)
             .tls_server_config(tls_server_config)
             .silent(self.silent)
-            .group_coordinator(group_coordinator)
+            .group_coordinator(group_coordinator_config)
             .topic_creation(TopicCreationConfig {
                 auto_create_topics_enable: self.auto_create_topics_enable,
                 num_partitions: self.num_partitions,
@@ -732,7 +738,7 @@ impl Default for Sheet {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{assert_matches, fs, path::PathBuf};
 
     use tempfile::TempDir;
 
@@ -768,6 +774,37 @@ mod tests {
         Arg::try_parse_from(std::iter::once("nisshi").chain(args.iter().copied()))
     }
 
+    #[tokio::test]
+    async fn broker_refuses_reversed_session_timeout_bounds_at_startup() {
+        let arg = parse(&[
+            "--group-min-session-timeout=1m",
+            "--group-max-session-timeout=30s",
+        ])
+        .expect("both durations parse");
+
+        assert_matches!(
+            arg.build().await.err(),
+            Some(Error::ReversedGroupSessionTimeoutBounds)
+        );
+    }
+
+    #[test]
+    fn maximum_session_timeout_must_be_positive() {
+        let error = parse(&["--group-max-session-timeout=0s"]).expect_err("zero maximum");
+        assert_eq!(clap::error::ErrorKind::ValueValidation, error.kind());
+    }
+
+    #[test]
+    fn equal_session_timeout_bounds_are_valid() {
+        let arg = parse(&[
+            "--group-min-session-timeout=1s",
+            "--group-max-session-timeout=1s",
+        ])
+        .expect("both durations parse");
+
+        assert!(arg.group_coordinator_config().is_ok());
+    }
+
     #[test]
     fn group_options_set_the_group_coordinator() {
         temp_env::with_vars_unset(
@@ -793,7 +830,7 @@ mod tests {
                         min_session_timeout: Duration::from_millis(100),
                         max_session_timeout: Duration::from_secs(60),
                     },
-                    arg.group_coordinator()
+                    arg.group_coordinator_config().expect("valid bounds")
                 );
             },
         );
@@ -810,7 +847,10 @@ mod tests {
             ],
             || {
                 let arg = parse(&[]).expect("defaults parse");
-                assert_eq!(GroupCoordinatorConfig::DEFAULT, arg.group_coordinator());
+                assert_eq!(
+                    GroupCoordinatorConfig::DEFAULT,
+                    arg.group_coordinator_config().expect("valid defaults")
+                );
             },
         );
     }

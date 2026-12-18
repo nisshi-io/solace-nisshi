@@ -51,6 +51,10 @@ pub enum Error {
     Proxy(#[from] nisshi_proxy::Error),
     #[error(transparent)]
     Regex(#[from] regex::Error),
+    #[error(
+        "--group-min-session-timeout must be less than or equal to --group-max-session-timeout"
+    )]
+    ReversedGroupSessionTimeoutBounds,
     #[error(transparent)]
     SansIo(#[from] nisshi_sans_io::Error),
     /// `--sasl-password-file` and the `SASL_PASSWORD` environment variable are both set.

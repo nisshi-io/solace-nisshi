@@ -15,21 +15,25 @@
 //! The bounds of the session timeout that a `JoinGroup` may ask for, and the event that the
 //! coordinator logs when a join sets the session timeout of a group.
 
-use std::sync::{Arc, Mutex};
+use std::assert_matches;
 
-use nisshi_storage::ArcDynStorage;
+use nisshi_storage::{
+    ArcDynStorage, Request, RequestChannelService, RequestStorageService, Response,
+};
 use pretty_assertions::assert_eq;
+use rama::Service as _;
 use tracing::{
-    Event, Subscriber,
+    Event, Level, Subscriber,
     field::{Field, Visit},
 };
 use tracing_subscriber::{Layer, layer::Context, layer::SubscriberExt as _};
 
 use super::*;
-use crate::coordinator::group::administrator::rebalance_tests::null_storage;
+use crate::coordinator::group::administrator::rebalance_tests::{
+    CLIENT_HOST, CLIENT_ID, GROUP, controller_without_delay, join, join_member, null_storage,
+};
 
-const CLIENT_ID: &str = "client";
-const GROUP: &str = "group";
+const INSTANCE_ID: &str = "instance";
 
 #[test]
 fn default_bounds_are_kafkas_6_seconds_to_30_minutes_both_included() {
@@ -44,18 +48,30 @@ fn default_bounds_are_kafkas_6_seconds_to_30_minutes_both_included() {
     }
 }
 
-#[test]
-fn configured_bounds_replace_the_defaults() {
+#[tokio::test]
+async fn join_accepts_the_configured_bounds_and_refuses_values_outside_them() -> Result<()> {
     let config = GroupCoordinatorConfig {
+        initial_rebalance_delay: Duration::ZERO,
         min_session_timeout: Duration::from_millis(100),
         max_session_timeout: Duration::from_secs(1),
         ..GroupCoordinatorConfig::default()
     };
 
-    assert!(!config.accepts_session_timeout(99));
-    assert!(config.accepts_session_timeout(100));
-    assert!(config.accepts_session_timeout(1_000));
-    assert!(!config.accepts_session_timeout(1_001));
+    for (session_timeout_ms, expected) in [
+        (99, ErrorCode::InvalidSessionTimeout),
+        (100, ErrorCode::None),
+        (1_000, ErrorCode::None),
+        (1_001, ErrorCode::InvalidSessionTimeout),
+    ] {
+        let controller = Controller::new(null_storage().await?, config);
+        let response = join(&controller, session_timeout_ms, "").await?;
+        assert_eq!(
+            i16::from(expected),
+            response.error_code,
+            "{session_timeout_ms}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -70,13 +86,36 @@ fn a_session_timeout_at_or_below_zero_is_refused_with_a_minimum_of_zero() {
     assert!(config.accepts_session_timeout(1));
 }
 
-/// The fields of each event that has the message [`GROUP_SESSION_TIMEOUT_SET`].
+#[derive(Clone, Debug)]
+struct SessionTimeoutEvent {
+    level: Level,
+    fields: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Default)]
-struct SessionTimeoutEvents(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+struct SessionTimeoutEvents(Arc<Mutex<Vec<SessionTimeoutEvent>>>);
 
 impl SessionTimeoutEvents {
-    fn recorded(&self) -> Vec<BTreeMap<String, String>> {
+    fn capture(&self) -> DefaultGuard {
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
+    fn recorded(&self) -> Vec<SessionTimeoutEvent> {
         self.0.lock().expect("the lock is not poisoned").clone()
+    }
+
+    #[track_caller]
+    fn assert_only_event(&self, member_id: &str, session_timeout_ms: i32) {
+        let recorded = self.recorded();
+        assert_eq!(1, recorded.len(), "{recorded:?}");
+        let event = &recorded[0];
+        assert_eq!(Level::INFO, event.level);
+        assert_eq!(GROUP, event.fields["group_id"]);
+        assert_eq!(member_id, event.fields["member_id"]);
+        assert_eq!(
+            session_timeout_ms.to_string(),
+            event.fields["session_timeout_ms"]
+        );
     }
 }
 
@@ -102,56 +141,20 @@ impl<S: Subscriber> Layer<S> for SessionTimeoutEvents {
             self.0
                 .lock()
                 .expect("the lock is not poisoned")
-                .push(fields.0);
+                .push(SessionTimeoutEvent {
+                    level: *event.metadata().level(),
+                    fields: fields.0,
+                });
         }
     }
-}
-
-/// Returns a controller that ends the first join phase at once.
-async fn controller() -> Result<Controller<ArcDynStorage>> {
-    Ok(Controller::new(
-        null_storage().await?,
-        GroupCoordinatorConfig {
-            initial_rebalance_delay: Duration::ZERO,
-            ..GroupCoordinatorConfig::default()
-        },
-    ))
-}
-
-/// Sends a `JoinGroup` v3 for [`GROUP`], which adds a member without `MEMBER_ID_REQUIRED`.
-async fn join(
-    controller: &Controller<ArcDynStorage>,
-    session_timeout_ms: i32,
-    member_id: &str,
-) -> Result<JoinGroupResponse> {
-    let body = controller
-        .join(
-            3,
-            Some(CLIENT_ID),
-            Some("/192.0.2.7"),
-            GROUP,
-            session_timeout_ms,
-            Some(300_000),
-            member_id,
-            None,
-            "consumer",
-            Some(&[JoinGroupRequestProtocol::default()
-                .name("range".into())
-                .metadata(Bytes::new())]),
-            None,
-        )
-        .await?;
-
-    Ok(JoinGroupResponse::try_from(body)?)
 }
 
 #[tokio::test]
 async fn a_join_outside_the_bounds_is_refused_and_keeps_no_group() -> Result<()> {
     let events = SessionTimeoutEvents::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+    let _guard = events.capture();
 
-    let controller = controller().await?;
+    let controller = controller_without_delay().await?;
 
     for session_timeout_ms in [1, 5_999, 1_800_001] {
         let response = join(&controller, session_timeout_ms, "member-1").await?;
@@ -167,42 +170,147 @@ async fn a_join_outside_the_bounds_is_refused_and_keeps_no_group() -> Result<()>
     }
 
     assert_eq!(0, controller.wrappers.lock().expect("a lock").len());
-    assert_eq!(Vec::<BTreeMap<String, String>>::new(), events.recorded());
+    assert!(events.recorded().is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn the_join_that_forms_a_group_logs_the_session_timeout_and_its_member() -> Result<()> {
     let events = SessionTimeoutEvents::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+    let _guard = events.capture();
 
-    let controller = controller().await?;
+    let controller = controller_without_delay().await?;
 
+    let first = join_member(&controller, 5, 6_000, "", Some(INSTANCE_ID)).await?;
+    assert_eq!(i16::from(ErrorCode::None), first.error_code);
+
+    let again = join_member(&controller, 5, 45_000, &first.member_id, Some(INSTANCE_ID)).await?;
+    assert_eq!(i16::from(ErrorCode::None), again.error_code);
+
+    events.assert_only_event(&first.member_id, 6_000);
+    let fields = &events.recorded()[0].fields;
+    assert_eq!(CLIENT_ID, fields["client_id"]);
+    assert_eq!(CLIENT_HOST, fields["client_host"]);
+    assert_eq!(INSTANCE_ID, fields["group_instance_id"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_four_logs_the_timeout_only_when_the_pending_member_joins() -> Result<()> {
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    let controller = controller_without_delay().await?;
+
+    let pending = join_member(&controller, 4, 6_000, "", None).await?;
+    assert_eq!(i16::from(ErrorCode::MemberIdRequired), pending.error_code);
+    assert!(events.recorded().is_empty());
+
+    let joined = join_member(&controller, 4, 45_000, &pending.member_id, None).await?;
+    assert_eq!(i16::from(ErrorCode::None), joined.error_code);
+    events.assert_only_event(&pending.member_id, 45_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_join_logs_the_timeout_before_the_group_finishes_forming() -> Result<()> {
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    let controller = Controller::with_storage(null_storage().await?)?;
+    let held = join(&controller, 6_000, "");
+    tokio::pin!(held);
+    assert!(futures::poll!(&mut held).is_pending());
+
+    let (detail, _) = controller
+        .storage
+        .group_with_version(GROUP)
+        .await?
+        .expect("stored group");
+    let member_id = detail.members.keys().next().expect("joining member");
+    events.assert_only_event(member_id, 6_000);
+    let response = held.await?;
+    assert_eq!(i16::from(ErrorCode::None), response.error_code);
+    events.assert_only_event(&response.member_id, 6_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_join_that_expires_the_last_member_logs_the_new_timeout() -> Result<()> {
+    let controller = controller_without_delay().await?;
     let first = join(&controller, 6_000, "").await?;
     assert_eq!(i16::from(ErrorCode::None), first.error_code);
 
-    // The member joins again with a longer timeout. The group keeps the first member's timeout,
-    // so the coordinator logs nothing more.
-    let again = join(&controller, 45_000, &first.member_id).await?;
-    assert_eq!(i16::from(ErrorCode::None), again.error_code);
+    // The group still has a protocol in storage. The next join removes the expired member.
+    let (mut detail, version) = controller
+        .storage
+        .group_with_version(GROUP)
+        .await?
+        .expect("stored group");
+    detail
+        .members
+        .get_mut(&first.member_id)
+        .expect("first member")
+        .last_contact = Some(SystemTime::UNIX_EPOCH);
+    _ = controller
+        .storage
+        .update_group(GROUP, detail, Some(version))
+        .await
+        .expect("expire member");
 
-    let recorded = events.recorded();
-    assert_eq!(1, recorded.len(), "{recorded:?}");
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    let joined = join(&controller, 45_000, "").await?;
+    assert_eq!(i16::from(ErrorCode::None), joined.error_code);
+    events.assert_only_event(&joined.member_id, 45_000);
+    Ok(())
+}
 
-    let event = &recorded[0];
-    assert_eq!(Some(GROUP), event.get("group_id").map(String::as_str));
-    assert_eq!(
-        Some("6000"),
-        event.get("session_timeout_ms").map(String::as_str)
-    );
-    assert_eq!(
-        Some(first.member_id.as_str()),
-        event.get("member_id").map(String::as_str)
-    );
-    assert_eq!(
-        Some("Some(\"client\")"),
-        event.get("client_id").map(String::as_str)
-    );
+#[tokio::test]
+async fn only_the_broker_that_wins_the_first_store_logs_the_session_timeout() -> Result<()> {
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    let winner = controller_without_delay().await?;
+    let storage = RequestStorageService::new(winner.storage.clone());
+    let (sender, mut requests) = nisshi_storage::bounded_channel(1);
+    let channel: ArcDynStorage = Arc::new(RequestChannelService::new(sender));
+    let loser = Controller::new(channel, winner.config);
+
+    // Both brokers see the same static member. On retry it can replace its earlier
+    // instance without waiting for another member to rejoin.
+    let losing_join = async move { join_member(&loser, 5, 45_000, "", Some(INSTANCE_ID)).await };
+    let serve_requests = async {
+        let mut winning_member = None;
+        while let Some(request) = requests.recv().await {
+            _ = request.started.send(());
+            if winning_member.is_none() && matches!(request.request, Request::UpdateGroup { .. }) {
+                // The other broker forms the group after the first read and before the write.
+                let joined = join_member(&winner, 5, 6_000, "", Some(INSTANCE_ID)).await?;
+                assert_eq!(i16::from(ErrorCode::None), joined.error_code);
+                winning_member = Some(joined.member_id);
+
+                let response = storage.serve(request.request).await?;
+                assert_matches!(
+                    response,
+                    Response::UpdateGroup(Err(UpdateError::Outdated { .. }))
+                );
+                request.response.send(Ok(response)).expect("stale write");
+            } else {
+                request
+                    .response
+                    .send(storage.serve(request.request).await)
+                    .expect("storage response");
+            }
+        }
+        Ok::<_, Error>(winning_member.expect("first conditional write"))
+    };
+
+    let (retried, winning_member) = tokio::try_join!(losing_join, serve_requests)?;
+    assert_eq!(i16::from(ErrorCode::None), retried.error_code);
+    events.assert_only_event(&winning_member, 6_000);
+    let (detail, _) = winner
+        .storage
+        .group_with_version(GROUP)
+        .await?
+        .expect("stored group");
+    assert_eq!(6_000, detail.session_timeout_ms);
     Ok(())
 }
