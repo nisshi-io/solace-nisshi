@@ -521,4 +521,5 @@ async fn load_or_create_table_returns_the_create_error_when_the_table_is_missing
     Ok(())
 }
 
+mod sink;
 mod table_check;
