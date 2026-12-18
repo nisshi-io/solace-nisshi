@@ -648,7 +648,8 @@ jobs:
   # The client-diff scenarios (compat/client-diff), with Kafka 3.9.1's Java consumer and
   # nisshi_client::Consumer, against apache/kafka:3.9.1 and then a broker on the memory engine.
   # Experimental like compat-kafka-java: the verdict is the PASS or FAIL heading of each target in
-  # the step summary, and the job drops `continue-on-error` after 10 green runs in a row. One job
+  # the step summary, not the job's colour, which `continue-on-error` keeps green. The job drops
+  # `continue-on-error` after 10 runs in a row whose summary has PASS for both targets. One job
   # runs both targets, because the nisshi run compares each of its runs with the same run against
   # Kafka, which it reads from the kafka run's results folder.
   compat-client-diff:
@@ -658,10 +659,11 @@ jobs:
     timeout-minutes: 70
     continue-on-error: true
     env:
-      # The longest run took 14 s on a laptop. 45 s is above the drivers' 30 s poll timeout and
-      # static-restart's 30 s session timeout, and keeps a target whose every run hangs (23 runs
-      # with the warm-up, about 17 minutes) inside its step's timeout, so that a hang is recorded
-      # as a failed run under its scenario.
+      # The limit of each run. It must exceed the drivers' 30 s poll timeout and static-restart's
+      # 30 s session timeout, so that a run that is slow but alive ends, and it must be small
+      # enough that a target whose every run hangs ends inside its step's limit, so that each
+      # hang is reported as a failed run under its scenario. A warm-up run that fails stops the
+      # target before any scenario runs, with no report.
       RUN_SECONDS: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -677,8 +679,9 @@ jobs:
         with:
           cache-shared-key: dev
           cache-save-if: false
-      # RUST_* on the step, not the job, for the cache key (see `test`). The kafka step also
-      # builds nisshi and the Rust driver. Each target took under 3 minutes on a laptop.
+      # RUST_* on the step, not the job, for the cache key (see `test`). Each step's limit must
+      # exceed RUN_SECONDS times its target's runs, with the warm-up, and its builds: the kafka
+      # step also builds nisshi and the Rust driver. Raise it when scenarios are added.
       - id: kafka
         timeout-minutes: 40
         run: just compat-client-diff kafka
@@ -724,7 +727,7 @@ jobs:
                 # The other problems: the lines outside every scenario, but the last.
                 grep -vE '^(==| |note: )' "$report" | sed '$d' || true
               else
-                echo "no report.txt (step outcome: $outcome): run.sh did not reach the comparison; read the step's log"
+                echo "no report.txt (step outcome: $outcome): no report was written; check the step's log"
               fi
             } >"$summary"
             # A summary over 1 MiB fails the step, so each target shows at most 300 lines.
