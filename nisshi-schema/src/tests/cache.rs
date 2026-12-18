@@ -148,7 +148,7 @@ async fn validation_answers_a_failed_schema_read_with_a_storage_error() -> Resul
 }
 
 #[tokio::test(start_paused = true)]
-async fn lookup_never_returns_an_older_schema_after_a_newer_one() -> Result<()> {
+async fn lookup_that_waits_for_another_lookup_uses_the_schema_it_read() -> Result<()> {
     let (object_store, registry) = registry_over_scripted_store("pqr").await?;
 
     // The first lookup fetches the JSON schema, and is held before it caches it.
@@ -160,25 +160,19 @@ async fn lookup_never_returns_an_older_schema_after_a_newer_one() -> Result<()> 
     object_store.read_is_held().await;
 
     // The schema changes to Avro while the first lookup is held, and a second lookup starts.
-    // It has a second, on the paused clock, to finish while the first lookup is still held.
+    // On the paused clock, the timeout fires only once the second lookup can make no progress.
     replace_with_avro(object_store.as_ref(), "pqr").await?;
     let mut second = pin!(registry.schema("pqr"));
-    let second_before_release = timeout(Duration::from_secs(1), &mut second).await;
+    assert!(
+        timeout(Duration::from_secs(1), &mut second).await.is_err(),
+        "the second lookup waits while the first one reads the store"
+    );
 
+    // Once the first lookup has cached the schema it read, the second one takes that schema from
+    // the cache rather than reading Avro from the store, and so does every later lookup.
     object_store.release();
     assert_matches!(first.await.expect("first lookup")?, Some(Schema::Json(_)));
-    let second = match second_before_release {
-        Ok(second) => second?,
-        Err(_elapsed) => second.await?,
-    };
-
-    // Whatever the second lookup returned, a later lookup returns the same schema, not an older
-    // one.
-    let later = registry.schema("pqr").await?;
-    assert_matches!(
-        (second, later),
-        (Some(Schema::Json(_)), Some(Schema::Json(_)))
-            | (Some(Schema::Avro(_)), Some(Schema::Avro(_)))
-    );
+    assert_matches!(second.await?, Some(Schema::Json(_)));
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
     Ok(())
 }
