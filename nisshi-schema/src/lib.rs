@@ -67,6 +67,7 @@ use parquet::errors::ParquetError;
 use nisshi_sans_io::{ErrorCode, record::inflated::Batch};
 use rhai::EvalAltResult;
 use serde_json::Value;
+use tokio::time::Instant;
 use tracing::{debug, instrument, warn};
 use tracing_subscriber::filter::ParseError;
 use url::Url;
@@ -299,7 +300,9 @@ pub enum Schema {
 
 #[derive(Clone, Debug)]
 struct CachedSchema {
-    loaded_at: SystemTime,
+    /// When the registry read the schema, on Tokio's monotonic clock, so that a change to the
+    /// wall clock does not change the schema's age.
+    loaded_at: Instant,
     schema: Schema,
 }
 
@@ -307,7 +310,7 @@ impl CachedSchema {
     fn new(schema: Schema) -> Self {
         Self {
             schema,
-            loaded_at: SystemTime::now(),
+            loaded_at: Instant::now(),
         }
     }
 }
@@ -578,12 +581,10 @@ impl Registry {
             return Ok(None);
         };
 
-        if self.cache_expiry_after.is_none_or(|cache_expiry_after| {
-            SystemTime::now()
-                .duration_since(cached.loaded_at)
-                .unwrap_or_default()
-                <= cache_expiry_after
-        }) {
+        if self
+            .cache_expiry_after
+            .is_none_or(|cache_expiry_after| cached.loaded_at.elapsed() <= cache_expiry_after)
+        {
             Ok(Some(cached.schema))
         } else {
             debug!(cache_expiry = topic);

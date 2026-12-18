@@ -22,16 +22,16 @@ use nisshi_sans_io::{
     ErrorCode,
     record::{Record, inflated::Batch},
 };
-use object_store::{ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path};
 use serde_json::json;
 
 use super::scripted_store::ScriptedStore;
 use crate::{Error, Registry, Result, Schema};
-use tokio::time::timeout;
+use tokio::time::{advance, timeout};
 
-/// Replaces the JSON schema of `topic` with an Avro schema, which the registry returns only if it
-/// reads the store again.
-async fn replace_with_avro(object_store: &ScriptedStore, topic: &str) -> Result<()> {
+/// Changes only the store, not the registry's cache: replaces the JSON schema of `topic` with an
+/// Avro schema, which the registry returns only if it reads the store again.
+async fn replace_with_avro(object_store: &impl ObjectStore, topic: &str) -> Result<()> {
     object_store
         .delete(&Path::from(format!("{topic}.json")))
         .await?;
@@ -40,6 +40,26 @@ async fn replace_with_avro(object_store: &ScriptedStore, topic: &str) -> Result<
         .put(&Path::from(format!("{topic}.avsc")), payload)
         .await?;
     Ok(())
+}
+
+/// Puts a JSON schema for `topic` in an empty store, and returns the store and a registry over
+/// it that has already read the schema, so the schema is in the registry's cache from now on.
+async fn registry_with_cached_json_schema(
+    topic: &str,
+    cache_expiry_after: Option<Duration>,
+) -> Result<(Arc<InMemory>, Registry)> {
+    let object_store = Arc::new(InMemory::new());
+    let payload = PutPayload::from(serde_json::to_vec(&json!({"type": "object"}))?);
+    _ = object_store
+        .put(&Path::from(format!("{topic}.json")), payload)
+        .await?;
+
+    let registry = Registry::builder(Arc::clone(&object_store))
+        .with_cache_expiry_after(cache_expiry_after)
+        .build();
+    assert_matches!(registry.schema(topic).await?, Some(Schema::Json(_)));
+
+    Ok((object_store, registry))
 }
 
 /// Returns a store holding a JSON schema for `topic`, and a registry over it that has not read
@@ -54,6 +74,53 @@ async fn registry_over_scripted_store(topic: &str) -> Result<(Arc<ScriptedStore>
     let object_store = Arc::new(ScriptedStore::new(in_memory));
     let registry = Registry::new(Arc::clone(&object_store));
     Ok((object_store, registry))
+}
+
+const EXPIRY: Duration = Duration::from_secs(3_600);
+
+#[tokio::test(start_paused = true)]
+async fn schema_without_an_expiry_is_read_once() -> Result<()> {
+    let (object_store, registry) = registry_with_cached_json_schema("pqr", None).await?;
+    replace_with_avro(object_store.as_ref(), "pqr").await?;
+    advance(Duration::from_secs(365 * 24 * 3_600)).await;
+
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_is_not_read_again_until_its_expiry_has_passed() -> Result<()> {
+    let (object_store, registry) = registry_with_cached_json_schema("pqr", Some(EXPIRY)).await?;
+    replace_with_avro(object_store.as_ref(), "pqr").await?;
+    advance(EXPIRY).await;
+
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_past_its_expiry_is_read_again() -> Result<()> {
+    let (object_store, registry) = registry_with_cached_json_schema("pqr", Some(EXPIRY)).await?;
+    replace_with_avro(object_store.as_ref(), "pqr").await?;
+    advance(EXPIRY + Duration::from_millis(1)).await;
+
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Avro(_)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_read_again_is_cached_for_a_new_expiry() -> Result<()> {
+    let (object_store, registry) = registry_with_cached_json_schema("pqr", Some(EXPIRY)).await?;
+    replace_with_avro(object_store.as_ref(), "pqr").await?;
+    advance(EXPIRY + Duration::from_millis(1)).await;
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Avro(_)));
+
+    // The store no longer has a schema, so only the cache can return the Avro one.
+    object_store.delete(&Path::from("pqr.avsc")).await?;
+    advance(EXPIRY).await;
+
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Avro(_)));
+    Ok(())
 }
 
 #[tokio::test]
@@ -94,7 +161,7 @@ async fn lookup_never_returns_an_older_schema_after_a_newer_one() -> Result<()> 
 
     // The schema changes to Avro while the first lookup is held, and a second lookup starts.
     // It has a second, on the paused clock, to finish while the first lookup is still held.
-    replace_with_avro(&object_store, "pqr").await?;
+    replace_with_avro(object_store.as_ref(), "pqr").await?;
     let mut second = pin!(registry.schema("pqr"));
     let second_before_release = timeout(Duration::from_secs(1), &mut second).await;
 
