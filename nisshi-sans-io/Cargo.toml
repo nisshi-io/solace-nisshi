@@ -76,5 +76,9 @@ diagnostics = []
 
 
 [[bench]]
+name = "assignor_bench"
+harness = false
+
+[[bench]]
 name = "decode_bench"
 harness = false

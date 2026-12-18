@@ -18,6 +18,7 @@ mod common;
 // `pub` keeps each file's `pub` helpers reachable, as when every file was its own crate.
 pub mod add_partitions_to_txn;
 pub mod api;
+pub mod assignor;
 pub mod batch;
 pub mod codec;
 pub mod consumer;

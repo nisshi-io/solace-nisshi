@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
     str::FromStr,
@@ -23,7 +23,7 @@ use std::{
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, instrument};
+use tracing::{debug, info, instrument};
 
 use crate::{
     Body, Decoder, Encoder, Error, ErrorCode, HeartbeatRequest, HeartbeatResponse,
@@ -35,7 +35,9 @@ use crate::{
 mod assignor;
 mod codec;
 
-pub use assignor::{CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, UniformAssignor};
+pub use assignor::{
+    CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, StickyAssignor, UniformAssignor,
+};
 
 pub const CONSUMER: &str = "consumer";
 
@@ -47,10 +49,13 @@ pub trait ConsumerAssignor {
     ) -> Result<Vec<SyncGroupRequestAssignment>, Error>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
 pub enum Assignor {
     Uniform,
     Range,
     RoundRobin,
+    Sticky,
     CooperativeSticky,
 }
 
@@ -58,7 +63,17 @@ impl Assignor {
     pub const COOPERATIVE_STICKY: &str = "cooperative-sticky";
     pub const RANGE: &str = "range";
     pub const ROUND_ROBIN: &str = "roundrobin";
+    pub const STICKY: &str = "sticky";
     pub const UNIFORM: &str = "uniform";
+
+    /// Returns whether a group that chose this assignor rebalances cooperatively: a member gives
+    /// up only the partitions that move, and rejoins after it has, as Kafka's
+    /// [`CooperativeStickyAssignor`] declares in `supportedProtocols`.
+    ///
+    /// [`CooperativeStickyAssignor`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java#L66-L69
+    pub fn is_cooperative(self) -> bool {
+        matches!(self, Self::CooperativeSticky)
+    }
 }
 
 impl AsRef<str> for Assignor {
@@ -67,6 +82,7 @@ impl AsRef<str> for Assignor {
             Self::CooperativeSticky => Self::COOPERATIVE_STICKY,
             Self::Range => Self::RANGE,
             Self::RoundRobin => Self::ROUND_ROBIN,
+            Self::Sticky => Self::STICKY,
             Self::Uniform => Self::UNIFORM,
         }
     }
@@ -80,6 +96,7 @@ impl FromStr for Assignor {
             Self::COOPERATIVE_STICKY => Ok(Self::CooperativeSticky),
             Self::RANGE => Ok(Self::Range),
             Self::ROUND_ROBIN => Ok(Self::RoundRobin),
+            Self::STICKY => Ok(Self::Sticky),
             Self::UNIFORM => Ok(Self::Uniform),
             otherwise => Err(Error::UnknownAssignor(otherwise.into())),
         }
@@ -96,14 +113,14 @@ impl ConsumerAssignor for Assignor {
             Self::CooperativeSticky => CooperativeStickyAssignor.assign(members, metadata),
             Self::Range => RangeAssignor.assign(members, metadata),
             Self::RoundRobin => RoundRobinAssignor.assign(members, metadata),
+            Self::Sticky => StickyAssignor.assign(members, metadata),
             Self::Uniform => UniformAssignor.assign(members, metadata),
         }
     }
 }
 
-#[derive(Clone, Default, Deserialize, Eq, Hash, Debug, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, Hash, Debug, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "codec::MemberMetadata")]
-#[serde(into = "codec::MemberMetadata")]
 pub struct MemberMetadata {
     pub version: i16,
     pub subscription: ConsumerProtocolSubscription,
@@ -125,6 +142,17 @@ impl MemberMetadata {
             subscription,
             ..self
         }
+    }
+}
+
+impl Serialize for MemberMetadata {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        codec::MemberMetadata::try_from(self.clone())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 
@@ -463,12 +491,24 @@ enum MemberState {
         generation_id: i32,
         member_id: String,
         member_assignment: Option<MemberAssignment>,
+        joined: Joined,
     },
     Leader {
         generation_id: i32,
         member_id: String,
         member_assignment: Option<MemberAssignment>,
+        joined: Joined,
     },
+}
+
+/// What a member knew when its join succeeded: the assignor that the group chose, if this
+/// consumer knows it, and the assignment that the member owned when it joined. The SyncGroup
+/// response tells from them which partitions a cooperative rebalance took from the member, and a
+/// failed SyncGroup rejoins with the partitions that the member still owns.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Joined {
+    assignor: Option<Assignor>,
+    owned: Option<MemberAssignment>,
 }
 
 impl MemberState {
@@ -513,6 +553,32 @@ impl MemberState {
             } => member_assignment.as_ref(),
         }
     }
+}
+
+/// Returns each partition of `assignment`, as its topic and its index.
+fn partitions_of(assignment: &MemberAssignment) -> impl Iterator<Item = (&str, i32)> {
+    assignment
+        .assignment
+        .assigned_partitions
+        .iter()
+        .flat_map(|topic| {
+            topic
+                .partitions
+                .iter()
+                .map(|partition| (topic.topic.as_str(), *partition))
+        })
+}
+
+/// Returns the partitions of `owned` that `assigned` does not hold, each once, with their topic
+/// names borrowed from `owned`.
+fn revoked<'a>(
+    owned: &'a MemberAssignment,
+    assigned: &MemberAssignment,
+) -> BTreeSet<(&'a str, i32)> {
+    let assigned = partitions_of(assigned).collect::<BTreeSet<_>>();
+    partitions_of(owned)
+        .filter(|partition| !assigned.contains(partition))
+        .collect()
 }
 
 pub struct GroupConsumer {
@@ -587,15 +653,14 @@ impl GroupConsumer {
         generation_id: Option<i32>,
         member_assignment: Option<&MemberAssignment>,
     ) -> Result<JoinGroupRequestProtocol, Error> {
+        // The member always sends a version 3 subscription, as Kafka's [`ConsumerProtocol`]
+        // does. An older version drops the owned partitions (0), the generation (1) or the
+        // rack (2), so the next leader would not leave the member its partitions.
+        //
+        // [`ConsumerProtocol`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerProtocol.java#L68-L74
         Bytes::try_from(
             &MemberMetadata::default()
-                .version(
-                    member_assignment
-                        .as_ref()
-                        .map_or(ConsumerProtocolSubscription::V3, |member_assignment| {
-                            member_assignment.version
-                        }),
-                )
+                .version(ConsumerProtocolSubscription::V3)
                 .subscription(
                     ConsumerProtocolSubscription::default()
                         .topics(self.topics.clone())
@@ -782,7 +847,10 @@ impl GroupConsumer {
             ),
 
             (
-                MemberState::Outsider { .. },
+                MemberState::Outsider {
+                    member_assignment: owned,
+                    ..
+                },
                 Some(Body::JoinGroupResponse(JoinGroupResponse {
                     error_code,
                     generation_id,
@@ -798,17 +866,23 @@ impl GroupConsumer {
                     .lock()
                     .map(|mut errors| *errors.entry(ErrorCode::None).or_default() += 1)?;
 
+                let assignor = protocol_name
+                    .as_deref()
+                    .and_then(|name| name.parse::<Assignor>().ok());
+
                 self.member_state = MemberState::Leader {
                     generation_id,
                     member_id,
                     member_assignment: None,
+                    joined: Joined {
+                        assignor,
+                        owned: owned.take(),
+                    },
                 };
 
                 debug!(?self.member_state);
 
-                protocol_name
-                    .as_deref()
-                    .and_then(|name| name.parse::<Assignor>().ok())
+                assignor
                     .map_or_else(
                         || Box::new(RangeAssignor) as Box<dyn ConsumerAssignor>,
                         |assignor| Box::new(assignor) as Box<dyn ConsumerAssignor>,
@@ -837,7 +911,10 @@ impl GroupConsumer {
             }
 
             (
-                MemberState::Outsider { .. },
+                MemberState::Outsider {
+                    member_assignment: owned,
+                    ..
+                },
                 Some(Body::JoinGroupResponse(JoinGroupResponse {
                     error_code,
                     generation_id,
@@ -855,6 +932,12 @@ impl GroupConsumer {
                     generation_id,
                     member_id: member_id.clone(),
                     member_assignment: None,
+                    joined: Joined {
+                        assignor: protocol_name
+                            .as_deref()
+                            .and_then(|name| name.parse::<Assignor>().ok()),
+                        owned: owned.take(),
+                    },
                 };
 
                 debug!(?self.member_state);
@@ -876,11 +959,13 @@ impl GroupConsumer {
                     member_assignment,
                     generation_id,
                     member_id,
+                    joined,
                 }
                 | MemberState::Follower {
                     member_assignment,
                     generation_id,
                     member_id,
+                    joined,
                 },
                 Some(Body::SyncGroupResponse(SyncGroupResponse {
                     error_code,
@@ -898,7 +983,64 @@ impl GroupConsumer {
                 _ = member_assignment.replace(ma.clone());
 
                 if let Some(on_assignment) = self.on_assignment.as_ref() {
-                    on_assignment(self.group_id.clone(), ma)
+                    on_assignment(self.group_id.clone(), ma.clone())
+                }
+
+                // A cooperative rebalance assigns a partition that moves only once its owner has
+                // given it up, so a member that this assignment revoked partitions from rejoins at
+                // once, as Kafka's consumer does after it revokes them ([`onJoinComplete`]), and
+                // the next rebalance assigns them to their new owner.
+                //
+                // [`onJoinComplete`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L382-L408
+                //
+                // A member that another member's claims take all its partitions from rejoins at
+                // once too, as in Kafka, so a hostile member can keep a cooperative group
+                // rebalancing. Any member can already do that by rejoining, and Kafka's consumer
+                // has the same trade-off.
+                //
+                // An eager member gives up its partitions before it joins, so only a cooperative
+                // member that owned partitions has any to compare.
+                let revoked = match (joined.assignor, joined.owned.as_ref()) {
+                    (Some(assignor), Some(owned)) if assignor.is_cooperative() => {
+                        revoked(owned, &ma)
+                    }
+                    _ => BTreeSet::new(),
+                };
+                if !revoked.is_empty() {
+                    // The info line logs only the number of revoked partitions, because a group
+                    // with many partitions makes one info line too long to read or to ship. The
+                    // debug line lists them.
+                    info!(
+                        group_id = self.group_id,
+                        member_id,
+                        generation_id,
+                        revoked_count = revoked.len(),
+                        "need to revoke partitions as indicated by the current assignment and \
+                         re-join"
+                    );
+                    debug!(
+                        group_id = self.group_id,
+                        member_id,
+                        generation_id,
+                        ?revoked,
+                        "need to revoke partitions as indicated by the current assignment and \
+                         re-join"
+                    );
+                    let generation_id = Some(*generation_id);
+                    let member_id = Some(member_id.clone());
+                    self.member_state = MemberState::Outsider {
+                        generation_id,
+                        member_id: member_id.clone(),
+                        member_assignment: Some(ma.clone()),
+                    };
+                    return self
+                        .join_request(
+                            generation_id,
+                            member_id,
+                            Some(ma),
+                            "need to revoke partitions and re-join",
+                        )
+                        .map(Into::into);
                 }
 
                 Ok(HeartbeatRequest::default()
@@ -912,13 +1054,13 @@ impl GroupConsumer {
                 MemberState::Leader {
                     generation_id,
                     member_id,
-                    member_assignment,
+                    joined,
                     ..
                 }
                 | MemberState::Follower {
                     generation_id,
                     member_id,
-                    member_assignment,
+                    joined,
                     ..
                 },
                 Some(Body::SyncGroupResponse(SyncGroupResponse {
@@ -933,9 +1075,16 @@ impl GroupConsumer {
 
                 assert!(assignment.is_empty());
 
-                let generation_id = None;
+                // The member received no assignment, so it still owns what it owned when it
+                // joined, and rejoins with those partitions and the generation that it joined, as
+                // Kafka's consumer does ([`SyncGroupResponseHandler`]). Rejoining with none would
+                // let a cooperative leader give them to another member while this one still
+                // consumes them.
+                //
+                // [`SyncGroupResponseHandler`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L866-L869
+                let generation_id = Some(*generation_id);
                 let member_id = Some(member_id.to_owned());
-                let member_assignment = member_assignment.to_owned();
+                let member_assignment = joined.owned.clone();
 
                 self.member_state = MemberState::Outsider {
                     generation_id,
@@ -990,11 +1139,13 @@ impl GroupConsumer {
                     generation_id,
                     member_id,
                     member_assignment,
+                    ..
                 }
                 | MemberState::Follower {
                     generation_id,
                     member_id,
                     member_assignment,
+                    ..
                 },
                 Some(Body::HeartbeatResponse(HeartbeatResponse { error_code, .. })),
             ) if error_code == i16::from(ErrorCode::RebalanceInProgress) => {
@@ -1049,5 +1200,45 @@ impl GroupConsumer {
             //
             (state, input) => todo!("state: {state:?}, input: {input:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assignment(partitions: impl IntoIterator<Item = (&'static str, i32)>) -> MemberAssignment {
+        MemberAssignment::default().assignment(
+            ConsumerProtocolAssignment::default().assigned_partitions(
+                partitions
+                    .into_iter()
+                    .map(|(topic, partition)| TopicPartition {
+                        topic: topic.into(),
+                        partitions: vec![partition],
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        )
+    }
+
+    /// The owned assignment holds partitions 0-999 of one topic, and the new one holds partition
+    /// 7. Each of the 999 revoked entries borrows the owned assignment's topic name, so no entry
+    /// copies it. `revoked`'s signature already requires the borrow; the test keeps it from
+    /// changing to an owned name unnoticed.
+    #[test]
+    fn revoked_partitions_borrow_the_owned_topic_names() {
+        let owned = MemberAssignment::default().assignment(
+            ConsumerProtocolAssignment::default().assigned_partitions([TopicPartition {
+                topic: "a-long-topic-name".into(),
+                partitions: (0..1_000).collect(),
+            }]),
+        );
+        let name = owned.assignment.assigned_partitions[0].topic.as_ptr();
+
+        let revoked = revoked(&owned, &assignment([("a-long-topic-name", 7)]));
+
+        assert_eq!(999, revoked.len());
+        assert!(!revoked.contains(&("a-long-topic-name", 7)));
+        assert!(revoked.iter().all(|(topic, _)| topic.as_ptr() == name));
     }
 }

@@ -25,11 +25,11 @@
 //!
 //! The test runs [`GroupConsumer`] members through the coordinator, as the consumer group cases
 //! of the storage integration suite do, with every storage call delayed by a fixed latency. The
-//! client sends one request at a time and waits a third of its session after each heartbeat
-//! reply. The next heartbeat has about two thirds of a session to win a write. The number of
-//! retries varies with contention. These measurements apply to one coordinator on the in-memory
-//! object store, whose conditional write is an e-tag put. A SQL engine or several coordinators
-//! sharing a group can hold a different number of members.
+//! client sends one request at a time and waits a third of its session only after a successful
+//! heartbeat reply. The next heartbeat has about two thirds of a session to win a write. The
+//! number of retries varies with contention. These measurements apply to one coordinator on
+//! the in-memory object store, whose conditional write is an e-tag put. A SQL engine or several
+//! coordinators sharing a group can hold a different number of members.
 //!
 //! `cg_latency.rs` checks one member's join, sync and heartbeat with network latency between the
 //! client and the coordinator. This file delays storage instead, because the removal comes from
@@ -85,8 +85,8 @@ use crate::common::memory_storage;
 
 const MEMBERS_VAR: &str = "NISSHI_GROUP_EVICTION_MEMBERS";
 
-/// The test client's session timeout. `ConsumerGroupLayer` does not pass its own session timeout
-/// to the client, so the client always uses its default, and each run checks that it still does.
+/// The test client's session timeout. The test leaves the timeout unset on
+/// [`ConsumerGroupLayer`], so each run checks for the client's default of 10 s.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a group may take to form, or to form again after a member leaves. A join phase can
@@ -792,8 +792,9 @@ async fn member_loop(
     }
 }
 
-/// Reports each reply before the client pauses for a third of the session. Otherwise the
-/// observer misses replies when the pause ends after the watch.
+/// Reports each reply as soon as it arrives. The client pauses for a third of the session
+/// only after a successful heartbeat. If the watch ends during that pause, waiting for the
+/// client would make the observer miss the reply.
 struct ReportAnswers<S> {
     member: usize,
     answers: UnboundedSender<Answer>,
@@ -979,20 +980,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn observer_gets_a_heartbeat_error_before_the_client_pause() -> Result<()> {
+    async fn observer_records_a_successful_heartbeat_before_the_client_returns() -> Result<()> {
         let (sender, mut answers) = unbounded_channel();
         let service = ConsumerGroupLayer::new("g", ["t"], MetadataResponse::default()).into_layer(
             ReportAnswers {
                 member: 0,
                 answers: sender,
-                // Return a heartbeat error on the first request to isolate the pause.
+                // Skip group setup by answering the first request with a successful heartbeat.
                 inner: service_fn(|_: FrameInput| async {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     Ok::<_, Error>(Frame {
                         size: 0,
                         header: Header::Response { correlation_id: 0 },
                         body: HeartbeatResponse::default()
-                            .error_code(ErrorCode::UnknownMemberId.into())
+                            .error_code(ErrorCode::None.into())
                             .into(),
                     })
                 }),
@@ -1005,16 +1006,14 @@ mod tests {
         let watched = tokio::select! {
             reply = service.serve(None) => panic!("client returned first: {reply:?}"),
             watched = watch(
-                &mut answers, &mut group, |code| code == ErrorCode::None, deadline, |_| false,
+                &mut answers,
+                &mut group,
+                |code| code == ErrorCode::None,
+                deadline,
+                |group| group.slowest_heartbeat.is_some(),
             ) => watched?,
         };
-        assert_matches!(
-            watched,
-            Watched::Unexpected(Signal {
-                error_code: Some(ErrorCode::UnknownMemberId),
-                ..
-            })
-        );
+        assert_matches!(watched, Watched::Done);
         assert_eq!(Some(Duration::from_secs(1)), group.slowest_heartbeat);
         Ok(())
     }
