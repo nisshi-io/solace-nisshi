@@ -84,6 +84,8 @@ pub(crate) enum Lookup {
     /// Answers as the `Listing` does, whatever topics the lookup names, so that a test can
     /// check the service against a lookup that answers for other topics.
     Listed,
+    /// Never answers, as a lookup on a store that hangs.
+    Pending,
 }
 
 /// A `Storage` call that answers from this broker's own registration.
@@ -494,7 +496,7 @@ impl CountingStorage {
         match self.lookup {
             Lookup::Named => {}
             Lookup::Error => return Err(Error::Message("lookup failed".into())),
-            Lookup::Listed => return self.list(),
+            Lookup::Listed | Lookup::Pending => return self.list(),
         }
 
         let topics = self.topics.lock()?;
@@ -732,6 +734,10 @@ impl Storage for CountingStorage {
         let topics = match topics {
             Some(topics) => {
                 *self.lookups.lock()? += 1;
+
+                if matches!(self.lookup, Lookup::Pending) {
+                    std::future::pending::<()>().await;
+                }
 
                 if let Some(error) = self.lookup_failure.lock()?.clone() {
                     return Err(error);

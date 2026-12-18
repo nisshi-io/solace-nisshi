@@ -25,7 +25,7 @@ use std::{
     collections::BTreeMap,
     env::{self},
     fmt::{self, Display, Formatter},
-    io,
+    io, mem,
     num::TryFromIntError,
     result,
     str::FromStr,
@@ -67,7 +67,8 @@ use parquet::errors::ParquetError;
 use nisshi_sans_io::{ErrorCode, record::inflated::Batch};
 use rhai::EvalAltResult;
 use serde_json::Value;
-use tracing::{debug, instrument};
+use tokio::time::Instant;
+use tracing::{debug, instrument, warn};
 use tracing_subscriber::filter::ParseError;
 use url::Url;
 
@@ -153,6 +154,10 @@ pub enum Error {
     NoCommonType(Vec<DataType>),
 
     ObjectStore(#[from] object_store::Error),
+
+    /// The registry could not read a topic's schema file. The lookups that waited for the read
+    /// return the same error.
+    SchemaRead(#[source] Arc<object_store::Error>),
 
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
     Parquet(#[from] ParquetError),
@@ -299,7 +304,9 @@ pub enum Schema {
 
 #[derive(Clone, Debug)]
 struct CachedSchema {
-    loaded_at: SystemTime,
+    /// When the registry read the schema, on Tokio's monotonic clock, so that a change to the
+    /// wall clock does not change the schema's age.
+    loaded_at: Instant,
     schema: Schema,
 }
 
@@ -307,7 +314,7 @@ impl CachedSchema {
     fn new(schema: Schema) -> Self {
         Self {
             schema,
-            loaded_at: SystemTime::now(),
+            loaded_at: Instant::now(),
         }
     }
 }
@@ -376,6 +383,56 @@ impl Generator for Schema {
 
 type SchemaCache = Arc<Mutex<BTreeMap<String, CachedSchema>>>;
 
+/// A topic's load lock, held by the lookup that reads the topic's schema from the store. It
+/// guards the result of the last read made under it.
+type SchemaLoad = Arc<tokio::sync::Mutex<Option<LastRead>>>;
+
+/// The load lock of each topic that a lookup is reading or waiting to read.
+type SchemaLoads = Arc<Mutex<BTreeMap<String, SchemaLoad>>>;
+
+/// What a read of a topic's schema found, and when it finished, so that a lookup that waited for
+/// the read can use what it found: a schema, no schema, or a failed read.
+#[derive(Clone, Debug)]
+struct LastRead {
+    finished: Instant,
+    found: result::Result<Option<Schema>, Arc<object_store::Error>>,
+}
+
+/// A lookup's hold on its topic's entry in [`SchemaLoads`]. When the last lookup that holds an
+/// entry drops it, cancellation included, the entry is removed, so the map keeps only the topics
+/// that lookups are using.
+struct LoadEntry<'a> {
+    loads: &'a Mutex<BTreeMap<String, SchemaLoad>>,
+    topic: &'a str,
+    load: SchemaLoad,
+}
+
+impl<'a> LoadEntry<'a> {
+    /// Takes a hold on the entry of `topic`, adding the entry if no lookup holds it.
+    fn hold(loads: &'a Mutex<BTreeMap<String, SchemaLoad>>, topic: &'a str) -> Result<Self> {
+        let load = Arc::clone(loads.lock()?.entry(topic.to_owned()).or_default());
+        Ok(Self { loads, topic, load })
+    }
+}
+
+impl Drop for LoadEntry<'_> {
+    fn drop(&mut self) {
+        // Every hold is taken and released under the map's lock, so once this hold is released
+        // there, a count of one, the map's own reference, means that no other lookup holds the
+        // entry.
+        if let Ok(mut loads) = self.loads.lock() {
+            drop(mem::take(&mut self.load));
+
+            if loads
+                .get(self.topic)
+                .is_some_and(|load| Arc::strong_count(load) == 1)
+            {
+                _ = loads.remove(self.topic);
+            }
+        }
+    }
+}
+
 /// Returns a copy of `url` with any password component removed.
 ///
 /// Intended for logging or displaying a connection URL (storage,
@@ -406,6 +463,7 @@ pub fn redact_url(url: &Url) -> Url {
 pub struct Registry {
     object_store: Arc<DynObjectStore>,
     schemas: SchemaCache,
+    loads: SchemaLoads,
     cache_expiry_after: Option<Duration>,
 }
 
@@ -476,6 +534,7 @@ impl From<Builder> for Registry {
         Self {
             object_store: builder.object_store,
             schemas: Arc::new(Mutex::new(BTreeMap::new())),
+            loads: Arc::new(Mutex::new(BTreeMap::new())),
             cache_expiry_after: builder.cache_expiry_after,
         }
     }
@@ -489,6 +548,8 @@ impl Builder {
         }
     }
 
+    /// Sets how long the registry uses a schema it has read before it reads the schema again.
+    /// With `None`, the default, it reads each topic's schema once.
     pub fn with_cache_expiry_after(self, cache_expiry_after: Option<Duration>) -> Self {
         Self {
             cache_expiry_after,
@@ -540,90 +601,130 @@ impl Registry {
 
     #[instrument(skip(self))]
     pub async fn schema(&self, topic: &str) -> Result<Option<Schema>> {
-        let proto = Path::from(format!("{topic}.proto"));
-        let json = Path::from(format!("{topic}.json"));
-        let avro = Path::from(format!("{topic}.avsc"));
-
-        if let Some(cached) = self.schemas.lock().map(|guard| guard.get(topic).cloned())? {
-            if self.cache_expiry_after.is_some_and(|cache_expiry_after| {
-                SystemTime::now()
-                    .duration_since(cached.loaded_at)
-                    .unwrap_or_default()
-                    > cache_expiry_after
-            }) {
-                return Ok(Some(cached.schema));
-            } else {
-                debug!(cache_expiry = topic);
-            }
+        if let Some(schema) = self.cached(topic)? {
+            return Ok(Some(schema));
         }
 
-        if let Ok(get_result) = self
-            .object_store
-            .get(&proto)
-            .await
-            .inspect(|get_result| debug!(?get_result))
-            .inspect_err(|err| debug!(?err))
+        self.load(topic).await
+    }
+
+    /// Reads the schema of `topic` under the topic's load lock, so that only one lookup of a
+    /// topic reads the store at a time. A lookup that waited uses what the read it waited for
+    /// found, so an older read can't replace a newer schema in the cache, and lookups that wait
+    /// for a read that finds no schema, or that fails, don't each repeat it.
+    async fn load(&self, topic: &str) -> Result<Option<Schema>> {
+        let started = Instant::now();
+        let entry = LoadEntry::hold(&self.loads, topic)?;
+        let mut last_read = entry.load.lock().await;
+
+        if let Some(last_read) = last_read
+            .as_ref()
+            .filter(|last_read| last_read.finished >= started)
         {
-            get_result
-                .bytes()
-                .await
-                .map_err(Into::into)
-                .and_then(proto::Schema::try_from)
-                .map(Box::new)
-                .map(Schema::Proto)
-                .and_then(|schema| {
-                    self.schemas
-                        .lock()
-                        .map_err(Into::into)
-                        .map(|mut guard| {
-                            guard.insert(topic.to_owned(), CachedSchema::new(schema.clone()))
-                        })
-                        .and(Ok(Some(schema)))
-                })
-        } else if let Ok(get_result) = self.object_store.get(&json).await {
-            get_result
-                .bytes()
-                .await
-                .map_err(Into::into)
-                .and_then(json::Schema::try_from)
-                .map(Arc::new)
-                .map(Schema::Json)
-                .and_then(|schema| {
-                    self.schemas
-                        .lock()
-                        .map_err(Into::into)
-                        .map(|mut guard| {
-                            guard.insert(topic.to_owned(), CachedSchema::new(schema.clone()))
-                        })
-                        .and(Ok(Some(schema)))
-                })
-        } else if let Ok(get_result) = self.object_store.get(&avro).await {
-            get_result
-                .bytes()
-                .await
-                .map_err(Into::into)
-                .and_then(avro::Schema::try_from)
-                .map(Box::new)
-                .map(Schema::Avro)
-                .and_then(|schema| {
-                    self.schemas
-                        .lock()
-                        .map_err(Into::into)
-                        .map(|mut guard| {
-                            guard.insert(topic.to_owned(), CachedSchema::new(schema.clone()))
-                        })
-                        .and(Ok(Some(schema)))
-                })
+            return last_read.found.clone().map_err(Error::SchemaRead);
+        }
+
+        // Another lookup may have cached the schema after this one missed the cache, and then
+        // released the topic's last hold, so that this lookup holds a new lock with no last read.
+        if let Some(schema) = self.cached(topic)? {
+            return Ok(Some(schema));
+        }
+
+        let found = match self.read(topic).await {
+            Ok(schema) => Ok(schema),
+            Err(Error::SchemaRead(read_error)) => Err(read_error),
+            Err(error) => return Err(error),
+        };
+
+        if let Ok(Some(schema)) = &found {
+            _ = self
+                .schemas
+                .lock()?
+                .insert(topic.to_owned(), CachedSchema::new(schema.clone()));
+        }
+
+        *last_read = Some(LastRead {
+            finished: Instant::now(),
+            found: found.clone(),
+        });
+        found.map_err(Error::SchemaRead)
+    }
+
+    /// Returns the cached schema of `topic`, unless it is older than the cache's expiry.
+    fn cached(&self, topic: &str) -> Result<Option<Schema>> {
+        let Some(cached) = self.schemas.lock()?.get(topic).cloned() else {
+            return Ok(None);
+        };
+
+        if self
+            .cache_expiry_after
+            .is_none_or(|cache_expiry_after| cached.loaded_at.elapsed() <= cache_expiry_after)
+        {
+            Ok(Some(cached.schema))
         } else {
+            debug!(cache_expiry = topic);
             Ok(None)
         }
     }
 
+    /// Reads the schema of `topic` from the store, trying Protobuf, then JSON, then Avro. It
+    /// moves to the next format only when the store has no file for this one, and returns any
+    /// other read error as [`Error::SchemaRead`], so that a failed read never looks like a topic
+    /// without a schema.
+    async fn read(&self, topic: &str) -> Result<Option<Schema>> {
+        if let Some(bytes) = self.read_file(&format!("{topic}.proto")).await? {
+            return proto::Schema::try_from(bytes)
+                .map(Box::new)
+                .map(Schema::Proto)
+                .map(Some);
+        }
+
+        if let Some(bytes) = self.read_file(&format!("{topic}.json")).await? {
+            return json::Schema::try_from(bytes)
+                .map(Arc::new)
+                .map(Schema::Json)
+                .map(Some);
+        }
+
+        if let Some(bytes) = self.read_file(&format!("{topic}.avsc")).await? {
+            return avro::Schema::try_from(bytes)
+                .map(Box::new)
+                .map(Schema::Avro)
+                .map(Some);
+        }
+
+        Ok(None)
+    }
+
+    /// Returns the contents of the file at `location`, or `None` when the store has no such file.
+    async fn read_file(&self, location: &str) -> Result<Option<Bytes>> {
+        match self.object_store.get(&Path::from(location)).await {
+            Ok(get_result) => get_result
+                .bytes()
+                .await
+                .map(Some)
+                .map_err(|error| Error::SchemaRead(Arc::new(error))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(Error::SchemaRead(Arc::new(error))),
+        }
+    }
+
+    /// Validates the records of `batch` against the schema of `topic`. A topic without a schema
+    /// passes. When the registry can't read the schema, this returns
+    /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, a retriable error.
     #[instrument(skip(self, batch))]
     pub async fn validate(&self, topic: &str, batch: &Batch) -> Result<()> {
         let validation_start = SystemTime::now();
 
-        let Some(schema) = self.schema(topic).await? else {
+        let schema = self.schema(topic).await.map_err(|error| match error {
+            Error::SchemaRead(read_error) => {
+                warn!(topic, ?read_error, "schema read failed");
+                Error::Api(ErrorCode::KafkaStorageError)
+            }
+            error => error,
+        })?;
+
+        let Some(schema) = schema else {
             debug!(no_schema_for_topic = %topic);
             return Ok(());
         };
@@ -683,236 +784,4 @@ impl AsArrow for Registry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Result;
-    use bytes::Bytes;
-    use nisshi_sans_io::record::Record;
-    use object_store::PutPayload;
-    use serde_json::json;
-    use std::{fs::File, sync::Arc, thread};
-    use tracing::subscriber::DefaultGuard;
-    use tracing_subscriber::EnvFilter;
-
-    fn init_tracing() -> Result<DefaultGuard> {
-        Ok(tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_level(true)
-                .with_line_number(true)
-                .with_thread_names(false)
-                .with_env_filter(
-                    EnvFilter::from_default_env()
-                        .add_directive(format!("{}=debug", env!("CARGO_CRATE_NAME")).parse()?),
-                )
-                .with_writer(
-                    thread::current()
-                        .name()
-                        .ok_or(Error::Message(String::from("unnamed thread")))
-                        .and_then(|name| {
-                            File::create(format!("../logs/{}/{name}.log", env!("CARGO_PKG_NAME"),))
-                                .map_err(Into::into)
-                        })
-                        .map(Arc::new)?,
-                )
-                .finish(),
-        ))
-    }
-
-    const DEF_PROTO: &[u8] = br#"
-      syntax = 'proto3';
-
-      message Key {
-        int32 id = 1;
-      }
-
-      message Value {
-        string name = 1;
-        string email = 2;
-      }
-    "#;
-
-    const PQR_AVRO: &[u8] = br#"
-        {
-            "type": "record",
-            "name": "test",
-            "fields": [
-                {"name": "a", "type": "long", "default": 42},
-                {"name": "b", "type": "string"},
-                {"name": "c", "type": "long", "default": 43}
-            ]
-        }
-    "#;
-
-    async fn populate() -> Result<Registry> {
-        let _guard = init_tracing()?;
-
-        let object_store = InMemory::new();
-
-        let location = Path::from("abc.json");
-        let payload = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number",
-                    "multipleOf": 10
-                }
-            }
-        }))
-        .map(Bytes::from)
-        .map(PutPayload::from)?;
-
-        _ = object_store.put(&location, payload).await?;
-
-        let location = Path::from("def.proto");
-        let payload = PutPayload::from(Bytes::from_static(DEF_PROTO));
-        _ = object_store.put(&location, payload).await?;
-
-        let location = Path::from("pqr.avsc");
-        let payload = PutPayload::from(Bytes::from_static(PQR_AVRO));
-        _ = object_store.put(&location, payload).await?;
-
-        Ok(Registry::new(object_store))
-    }
-
-    #[tokio::test]
-    async fn abc_valid() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let registry = populate().await?;
-
-        let key = Bytes::from_static(b"5450");
-
-        let batch = Batch::builder()
-            .record(Record::builder().key(key.clone().into()))
-            .build()?;
-
-        registry.validate("abc", &batch).await?;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn abc_invalid() -> Result<()> {
-        let _guard = init_tracing()?;
-        let registry = populate().await?;
-
-        let key = Bytes::from_static(b"545");
-
-        let batch = Batch::builder()
-            .record(Record::builder().key(key.clone().into()))
-            .build()?;
-
-        assert!(matches!(
-            registry
-                .validate("abc", &batch)
-                .await
-                .inspect_err(|err| debug!(?err)),
-            Err(Error::Api(ErrorCode::InvalidRecord))
-        ));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn pqr_valid() -> Result<()> {
-        let _guard = init_tracing()?;
-        let registry = populate().await?;
-
-        let key = Bytes::from_static(b"5450");
-
-        let batch = Batch::builder()
-            .record(Record::builder().key(key.clone().into()))
-            .build()?;
-
-        registry.validate("pqr", &batch).await?;
-
-        Ok(())
-    }
-
-    #[test]
-    fn error_size_of() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        debug!(error = size_of::<Error>());
-        debug!(anyhow = size_of::<anyhow::Error>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(arrow = size_of::<ArrowError>());
-        debug!(avro_to_json = size_of::<apache_avro::types::Value>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(data_file_builder = size_of::<DataFileBuilderError>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(data_fusion = size_of::<Box<DataFusionError>>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(delta_table = size_of::<Box<DeltaTableError>>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(iceberg = size_of::<Box<::iceberg::Error>>());
-        debug!(sans_io = size_of::<nisshi_sans_io::Error>());
-        debug!(object_store = size_of::<object_store::Error>());
-
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(parquet = size_of::<ParquetError>());
-
-        debug!(parse_filter = size_of::<ParseError>());
-        debug!(protobuf_json_mapping = size_of::<protobuf_json_mapping::ParseError>());
-        debug!(protobuf_json_mapping_print = size_of::<protobuf_json_mapping::PrintError>());
-        debug!(protobuf = size_of::<protobuf::Error>());
-        debug!(serde_json = size_of::<serde_json::Error>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(sql_parser = size_of::<datafusion::logical_expr::sqlparser::parser::ParserError>());
-        debug!(try_from_int = size_of::<TryFromIntError>());
-        debug!(url = size_of::<Url>());
-        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-        debug!(unsupported_schema_runtime_value = size_of::<(DataType, serde_json::Value)>());
-        debug!(uuid = size_of::<uuid::Error>());
-        Ok(())
-    }
-
-    #[test]
-    fn redact_url_strips_password_only() -> Result<()> {
-        let url = Url::parse("postgres://user:secret@host/db")?;
-        let redacted = redact_url(&url);
-
-        assert_eq!(None, redacted.password());
-        assert_eq!("user", redacted.username());
-        assert_eq!(Some("host"), redacted.host_str());
-        assert!(!redacted.as_str().contains("secret"));
-
-        // the original is untouched: it's the value still used to connect
-        assert_eq!(Some("secret"), url.password());
-
-        Ok(())
-    }
-
-    #[test]
-    fn redact_url_leaves_passwordless_url_unchanged() -> Result<()> {
-        let url = Url::parse("memory://nisshi/")?;
-        assert_eq!(url, redact_url(&url));
-        Ok(())
-    }
-
-    #[test]
-    fn unsupported_schema_registry_url_does_not_leak_password() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let url = Url::parse("bogus://user:secret@host/db")?;
-        let err = Builder::try_from(&url).unwrap_err();
-
-        // `Error` has no `#[error(...)]` attributes, so `Display` falls back
-        // to `Debug`, e.g. `UnsupportedSchemaRegistryUrl(Url { username:
-        // "user", password: None, host: Some(Domain("host")), .. })`.
-        let message = err.to_string();
-        assert!(!message.contains("secret"));
-        assert!(message.contains("\"user\""));
-        assert!(message.contains("\"host\""));
-
-        let log = std::fs::read_to_string(format!(
-            "../logs/{}/{}.log",
-            env!("CARGO_PKG_NAME"),
-            thread::current().name().unwrap()
-        ))?;
-        assert!(!log.contains("secret"));
-        assert!(log.contains("user@host"));
-
-        Ok(())
-    }
-}
+mod tests;

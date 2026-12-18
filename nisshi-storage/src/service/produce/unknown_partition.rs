@@ -51,6 +51,14 @@ where
     }
 }
 
+/// Returns whether `error_code` may answer a batch for a partition that does not exist, so that
+/// the service looks the partition up: a rejection, or `KAFKA_STORAGE_ERROR`, which schema
+/// validation answers, before storage, when it can't read the topic's schema. A storage error
+/// for a partition that exists stands, because the lookup finds the partition.
+fn may_be_a_missing_partition(error_code: ErrorCode) -> bool {
+    is_rejection(error_code) || error_code == ErrorCode::KafkaStorageError
+}
+
 /// A [`Service`] using its [`Storage`] taking a [`PartitionProduce`] of the batches that the
 /// client sent, returning the partition's [`PartitionProduceResponse`] from `inner`, except that a
 /// batch that `inner` rejects for a partition that does not exist gets
@@ -60,9 +68,10 @@ where
 /// does not exist gets `UNKNOWN_TOPIC_OR_PARTITION`, whatever is wrong with the batch
 /// ([`ReplicaManager.appendToLocalLog`] reads the partition, and only [`UnifiedLog.append`]
 /// validates the batch). The steps of a partition validate the batch before they call storage, so
-/// this service looks up the topic's metadata only when `inner` answers a rejection. A batch that
-/// is stored costs no extra call. A lookup that fails, or that does not say whether the partition
-/// exists, leaves the rejection as it was.
+/// this service looks up the topic's metadata only when `inner` answers a rejection or a storage
+/// error. A batch that is stored costs no extra call. A lookup that fails, that does not say
+/// whether the partition exists, or that is still running at the request's deadline, leaves the
+/// answer as it was.
 ///
 /// The lookup is the one that Fetch makes: every engine numbers a topic's partitions from 0, so
 /// the count of partitions bounds the valid indexes.
@@ -95,7 +104,7 @@ where
                 debug!(
                     ?error,
                     topic = topition.topic(),
-                    "the metadata lookup for a rejected batch failed"
+                    "the metadata lookup for a rejected or failed batch failed"
                 )
             })
         else {
@@ -111,7 +120,7 @@ where
         else {
             debug!(
                 topic = topition.topic(),
-                "the metadata lookup for a rejected batch did not answer for the topic"
+                "the metadata lookup for a rejected or failed batch did not answer for the topic"
             );
 
             return false;
@@ -128,7 +137,7 @@ where
                 debug!(
                     ?error_code,
                     topic = topition.topic(),
-                    "the metadata lookup for a rejected batch answered an error code that does not say whether the partition exists"
+                    "the metadata lookup for a rejected or failed batch answered an error code that does not say whether the partition exists"
                 );
 
                 false
@@ -155,11 +164,15 @@ where
         request: PartitionProduce<Vec<deflated::Batch>>,
     ) -> Result<Self::Output, Self::Error> {
         let topition = Topition::new(request.topic.as_str(), request.index);
+        let deadline = request.deadline;
 
         let Ok(response) = self.inner.serve(request).await;
 
-        if !ErrorCode::try_from(response.error_code).is_ok_and(is_rejection)
-            || !self.partition_is_missing(&topition).await
+        if !ErrorCode::try_from(response.error_code).is_ok_and(may_be_a_missing_partition)
+            || !deadline
+                .bound(self.partition_is_missing(&topition))
+                .await
+                .unwrap_or_default()
         {
             return Ok(response);
         }
@@ -185,12 +198,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nisshi_sans_io::Ack;
 
     use super::*;
     use crate::service::{
         counting_storage::{CountingStorage, Listing, Lookup},
-        produce::tests::support::{INDEX, error_code, partition_produce},
+        produce::{
+            deadline::Deadline,
+            tests::support::{INDEX, error_code, partition_produce},
+        },
     };
 
     /// A partition service that answers every partition with `error_code`, and counts the
@@ -289,6 +310,60 @@ mod tests {
         let response = serve(&storage, Answering::new(ErrorCode::InvalidRecord)).await;
 
         assert_eq!(ErrorCode::InvalidRecord, error_code(&response));
+    }
+
+    /// Validation answers a failed read of the topic's schema with `KAFKA_STORAGE_ERROR`, before
+    /// storage, so a batch to a partition that does not exist gets the code that Kafka gives it.
+    #[tokio::test]
+    async fn a_storage_error_for_a_missing_partition_answers_unknown_topic_or_partition() {
+        let storage = CountingStorage::new(Listing::Topics, &[]);
+
+        let response = serve(&storage, Answering::new(ErrorCode::KafkaStorageError)).await;
+
+        assert_eq!(ErrorCode::UnknownTopicOrPartition, error_code(&response));
+    }
+
+    #[tokio::test]
+    async fn a_storage_error_for_an_existing_partition_stands() {
+        // The storage lists one partition, 0, for each topic it holds.
+        let storage = CountingStorage::new(Listing::Topics, &["person"]);
+        let mut request = partition_produce(Vec::new(), &[]);
+        request.index = 0;
+
+        let Ok(response) = UnknownPartitionLayer::new(storage.clone())
+            .layer(Answering::new(ErrorCode::KafkaStorageError))
+            .serve(request)
+            .await;
+
+        assert_eq!(ErrorCode::KafkaStorageError, error_code(&response));
+        assert_eq!(1, storage.lookups());
+    }
+
+    #[tokio::test]
+    async fn a_failed_metadata_lookup_keeps_a_storage_error() {
+        let storage = CountingStorage::new(Listing::Topics, &[]).with_lookup(Lookup::Error);
+
+        let response = serve(&storage, Answering::new(ErrorCode::KafkaStorageError)).await;
+
+        assert_eq!(ErrorCode::KafkaStorageError, error_code(&response));
+    }
+
+    /// A lookup on a backend that hangs can't hold the answer past the request's deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_still_running_at_the_deadline_keeps_the_answer() {
+        let storage = CountingStorage::new(Listing::Topics, &[]).with_lookup(Lookup::Pending);
+        let mut request = partition_produce(Vec::new(), &[]);
+        request.deadline = Deadline::new(Ack::Leader, 1_000);
+
+        let service = UnknownPartitionLayer::new(storage.clone())
+            .layer(Answering::new(ErrorCode::KafkaStorageError));
+        let answer = service.serve(request);
+        let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(60), answer).await else {
+            panic!("the partition is answered by the request's deadline");
+        };
+
+        assert_eq!(ErrorCode::KafkaStorageError, error_code(&response));
+        assert_eq!(1, storage.lookups());
     }
 
     #[tokio::test]
