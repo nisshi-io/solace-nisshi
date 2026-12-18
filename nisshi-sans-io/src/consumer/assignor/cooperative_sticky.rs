@@ -128,11 +128,13 @@ fn may_take_at_once(claimants: Option<&BTreeSet<&str>>, member_id: &str) -> bool
 ///
 /// franz-go ([`AdjustCooperative`]) ignores a claim in an earlier generation, as this assignor
 /// does, but lets a claimant of a tie keep a partition that the plan gives it. This assignor
-/// withholds a tie from every claimant in both assignments: the claimants' positions may
-/// disagree, and once both have given the partition up, its next owner starts from the
-/// committed offset rather than from one claimant's position.
+/// withholds a tie from every claimant in both assignments, because the claimants' positions
+/// may disagree. Once both have given the partition up, its next owner resumes from the
+/// group's committed offset if there is one. Otherwise, as in Kafka's [`SubscriptionState`],
+/// it starts where `auto.offset.reset` puts it, or fails when that is `none`.
 ///
 /// [`computePartitionsTransferringOwnership`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java#L131-L155
+/// [`SubscriptionState`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/SubscriptionState.java#L787-L800
 /// [`AdjustCooperative`]: https://github.com/twmb/franz-go/blob/v1.22.2/pkg/kgo/group_balancer.go#L1195-L1242
 fn latest_claimants(group: &StickyGroup) -> BTreeMap<&Topition, BTreeSet<&str>> {
     let mut claimants = BTreeMap::<&Topition, (i32, BTreeSet<&str>)>::new();

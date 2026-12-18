@@ -747,10 +747,9 @@ fn stalled_cooperative_handoff_is_not_like_kafka() {
         .map(|(member_id, (partitions, _))| (member_id, partitions))
         .collect::<BTreeMap<_, _>>();
 
-    assert_matches!(
-        compare_like_kafka(case, &stalled),
-        Err(difference) if difference.starts_with("java ")
-    );
+    assert!(case.ordered);
+    assert_matches!(case.sticky_properties(&stalled), Ok(_));
+    assert_matches!(compare_like_kafka(case, &stalled), Err(_));
     assert_eq!(
         Ok(()),
         compare_like_kafka(case, &case.without_early_transfers(&case.assignment))
