@@ -249,8 +249,9 @@ pub enum Unstorable {
 
     /// The record writes a number that the JSON parser's 64-bit float changes, positive or
     /// negative: an integer that the float rounds, or a fraction that the float rounds to an
-    /// integer. An integer written with an exponent whose magnitude is at least 2^63 is read as
-    /// the nearest float instead. The error's column is the side that holds the number.
+    /// integer. An integer written with an exponent is read as the nearest float instead if its
+    /// written magnitude is at least 2^63 and the float is outside the range of an `i64`. The
+    /// error's column is the side that holds the number.
     InexactNumber,
 
     /// The value is a `date-time` or a `date` outside the range that its column holds, or a

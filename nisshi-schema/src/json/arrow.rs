@@ -420,9 +420,11 @@ fn string_end(json: &[u8], mut position: usize) -> usize {
 /// exact decimal digits, which `{:.0}` formats. It can't compare a fraction exactly, so it only
 /// checks that the float kept a fraction, as it does for `0.1`.
 ///
-/// An integer written with an exponent, such as `6.02e23`, whose magnitude is at least 2^63 passes
-/// as the nearest float, as `0.1` does: an `integer` column refuses it as out of range, so only a
-/// column that holds a float, or JSON text, stores it.
+/// An integer written with an exponent, such as `6.02e23`, passes as the nearest float, as `0.1`
+/// does, if its written magnitude is at least 2^63 and the float is outside the range of an `i64`.
+/// An `integer` column refuses that float as out of range, so only a column that holds a float, or
+/// JSON text, stores it. The function decides from the written digits, not the float, because a
+/// float of -2^63 or 2^63 also comes from an integer that is in range, such as 2^63 - 1.
 fn is_exact(text: &[u8]) -> bool {
     let Ok(number) = serde_json::from_slice::<serde_json::Number>(text) else {
         return false;
@@ -436,10 +438,20 @@ fn is_exact(text: &[u8]) -> bool {
         Some(digits) => {
             format!("{:.0}", float.abs()) == digits
                 || (text.iter().any(|byte| matches!(byte, b'e' | b'E'))
-                    && float.abs() >= TWO_TO_THE_63)
+                    && is_at_least_two_to_the_63(&digits)
+                    && !(-TWO_TO_THE_63..TWO_TO_THE_63).contains(&float))
         }
         None => float.fract() != 0.0,
     }
+}
+
+/// Returns whether the decimal digits `digits`, without leading zeros, write a number of at least
+/// 2^63.
+fn is_at_least_two_to_the_63(digits: &str) -> bool {
+    const DIGITS_OF_TWO_TO_THE_63: &str = "9223372036854775808";
+
+    digits.len() > DIGITS_OF_TWO_TO_THE_63.len()
+        || (digits.len() == DIGITS_OF_TWO_TO_THE_63.len() && digits >= DIGITS_OF_TWO_TO_THE_63)
 }
 
 /// Returns the decimal digits of the magnitude of the JSON number `text` when it writes an

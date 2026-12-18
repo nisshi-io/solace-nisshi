@@ -87,7 +87,8 @@ A produce to the topic fails, although the batch is valid for the schema, when t
   unless the number is an integer written without a fraction or an exponent in the range of a
   64-bit integer. It checks every number of the record, also one in a property that no column
   stores. An integer written with an exponent whose magnitude is at least 2^63, such as `1e23`
-  or `6.02e23`, is not refused: the broker reads it as the nearest float, as it reads `0.1`.
+  or `6.02e23`, is not refused if its float is outside the range of a signed 64-bit integer:
+  the broker reads it as the nearest float, as it reads `0.1`.
 - an integer outside the range of a signed 64-bit integer, -2^63 through 2^63 - 1, in an
   `integer` column. Neither lake has an unsigned 64-bit type.
 - an integer written without a fraction or an exponent that a 64-bit float would round, in a

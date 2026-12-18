@@ -196,3 +196,42 @@ async fn integer_written_with_an_exponent_beyond_an_i64_is_stored_as_the_nearest
 
     Ok(())
 }
+
+#[tokio::test]
+async fn integer_next_to_an_i64_bound_written_with_an_exponent_is_refused() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    // The float of each number is -2^63 or 2^63, which differs from the number written.
+    for encoded in [
+        "-9223372036854775807e0",
+        "-9223372036854775809e0",
+        "9223372036854775807e0",
+    ] {
+        assert_eq!(
+            Some((String::from("value"), Unstorable::InexactNumber)),
+            unstorable(integer_column(), &[encoded]).await,
+            "{encoded}"
+        );
+    }
+
+    assert_eq!(
+        Some((String::from("value"), Unstorable::InexactNumber)),
+        unstorable(number_column(), &["9223372036854775807e0"]).await
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn i64_min_written_with_an_exponent_is_stored_in_an_integer_column() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let values = value_array(integer_column(), &["-9223372036854775808e0"]).await?;
+
+    assert_eq!(
+        values.as_any().downcast_ref::<arrow::array::Int64Array>(),
+        Some(&arrow::array::Int64Array::from(vec![i64::MIN]))
+    );
+
+    Ok(())
+}
