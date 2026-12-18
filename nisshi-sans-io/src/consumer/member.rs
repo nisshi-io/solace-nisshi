@@ -1298,6 +1298,14 @@ impl ClassicGroupMember {
             .is_some_and(|pending| pending.then != AfterRevocation::Join)
     }
 
+    /// Returns when the member stops waiting for the revocation and leaves, while
+    /// [`ClassicGroupMember::is_leaving`] holds.
+    pub fn leave_deadline(&self) -> Option<Instant> {
+        self.pending_revocation
+            .filter(|pending| pending.then != AfterRevocation::Join)
+            .map(|pending| pending.deadline)
+    }
+
     /// Returns how long the member waits for the revocation before it leaves: Kafka's close
     /// timeout, the shorter of the consumer's close timeout and the request timeout.
     fn close_timeout(&self) -> Duration {

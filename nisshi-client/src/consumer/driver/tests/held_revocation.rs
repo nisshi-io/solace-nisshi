@@ -31,7 +31,7 @@ use nisshi_sans_io::{
         OffsetFetchResponseGroup, OffsetFetchResponsePartitions, OffsetFetchResponseTopics,
     },
 };
-use tokio::{net::TcpListener, time::sleep};
+use tokio::time::sleep;
 
 use super::*;
 use crate::{Consumer, consumer::NoRebalanceListener};
@@ -56,31 +56,20 @@ impl RebalanceListener for Revocations {
     }
 }
 
-/// Returns a port that accepts connections and never answers, so that every request of the
-/// driver to it waits for its timeout.
-async fn silent_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    _ = tokio::spawn(async move {
-        let mut accepted = Vec::new();
-        while let Ok((stream, _)) = listener.accept().await {
-            accepted.push(stream);
-        }
-    });
-    port
-}
-
-/// Returns a consumer with auto-commit that owns partition 0 of [`TOPIC`] at offset 0, with
-/// its coordinator on `coordinator_port`, and that has started a rebalance whose auto-commit
-/// holds back the revocation, with the OffsetCommit request of that commit.
+/// Returns a consumer with auto-commit and the settings of `member`, which owns partition 0 of
+/// [`TOPIC`] at offset 0, with its coordinator on `coordinator_port`, and which has started a
+/// rebalance whose auto-commit holds back the revocation, with the OffsetCommit request of that
+/// commit.
 fn holding_a_revocation(
     coordinator_port: u16,
+    member: MemberConfig,
     now: std::time::Instant,
 ) -> (ClassicConsumer, OutboundRequest) {
     let mut config = ConsumerConfig::new(Some(GROUP_ID.into()));
     config.member = MemberConfig {
+        group_id: GROUP_ID.into(),
         assignors: vec![Assignor::Range],
-        ..config.member
+        ..member
     };
     config.enable_auto_commit = true;
     let mut consumer = ClassicConsumer::new(config).unwrap();
@@ -195,16 +184,24 @@ fn committed() -> Body {
         .into()
 }
 
+/// Returns the member settings of a consumer in [`GROUP_ID`] with Kafka's defaults.
+fn default_member() -> MemberConfig {
+    ConsumerConfig::new(Some(GROUP_ID.into())).member
+}
+
 /// Returns a consumer whose driver runs, with the consumer of [`holding_a_revocation`] and
 /// `listener` as the listener of its subscription, and the held commit's request.
-async fn consumer_holding_a_revocation(listener: Revocations) -> (Consumer, OutboundRequest) {
+async fn consumer_holding_a_revocation(
+    listener: Revocations,
+    member: MemberConfig,
+) -> (Consumer, OutboundRequest) {
     let port = silent_port().await;
     let consumer = Consumer::new([
         ("bootstrap.servers", format!("127.0.0.1:{port}")),
         ("group.id", GROUP_ID.into()),
     ])
     .unwrap();
-    let (held, commit) = holding_a_revocation(port, std::time::Instant::now());
+    let (held, commit) = holding_a_revocation(port, member, std::time::Instant::now());
     consumer
         .shared
         .update(|state| {
@@ -234,7 +231,8 @@ fn answer(consumer: &Consumer, commit: &OutboundRequest) {
 #[tokio::test]
 async fn empty_subscription_keeps_the_listener_for_a_held_revocation() {
     let listener = Revocations::default();
-    let (consumer, commit) = consumer_holding_a_revocation(listener.clone()).await;
+    let (consumer, commit) =
+        consumer_holding_a_revocation(listener.clone(), default_member()).await;
 
     consumer
         .subscribe(Vec::<String>::new(), NoRebalanceListener)
@@ -262,7 +260,8 @@ async fn empty_subscription_keeps_the_listener_for_a_held_revocation() {
 #[tokio::test]
 async fn unsubscribe_delivers_a_held_revocation_before_it_returns() {
     let listener = Revocations::default();
-    let (consumer, commit) = consumer_holding_a_revocation(listener.clone()).await;
+    let (consumer, commit) =
+        consumer_holding_a_revocation(listener.clone(), default_member()).await;
     let consumer = Arc::new(consumer);
 
     let unsubscribing = tokio::spawn({
@@ -277,6 +276,61 @@ async fn unsubscribe_delivers_a_held_revocation_before_it_returns() {
     tokio::time::timeout(Duration::from_secs(5), unsubscribing)
         .await
         .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        vec![BTreeSet::from([Partition::new(TOPIC, 0)])],
+        listener.heard()
+    );
+}
+
+/// An unsubscribe whose member stops waiting for the revocation at the close timeout runs the
+/// listener before it returns, also while the auto-commit that holds the revocation back has
+/// not ended. The commit's request times out only after the close timeout, and the member's
+/// heartbeat does not fail it first.
+#[tokio::test]
+async fn unsubscribe_runs_a_held_revocation_when_the_leave_times_out() {
+    let listener = Revocations::default();
+    let member = MemberConfig {
+        request_timeout: Duration::from_secs(60),
+        heartbeat_interval: Duration::from_secs(40),
+        close_timeout: Duration::from_millis(200),
+        ..default_member()
+    };
+    let (consumer, _commit) = consumer_holding_a_revocation(listener.clone(), member).await;
+
+    tokio::time::timeout(Duration::from_secs(5), consumer.unsubscribe())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        vec![BTreeSet::from([Partition::new(TOPIC, 0)])],
+        listener.heard()
+    );
+}
+
+/// A close that the application retries with a shorter timeout, after it dropped the first
+/// close, runs the listener for the revocation that an auto-commit holds back before it
+/// returns.
+#[tokio::test]
+async fn retried_close_with_a_shorter_timeout_runs_the_listener() {
+    let listener = Revocations::default();
+    let (consumer, _commit) =
+        consumer_holding_a_revocation(listener.clone(), default_member()).await;
+
+    let first = tokio::time::timeout(
+        Duration::from_millis(25),
+        consumer.close(Duration::from_secs(5)),
+    )
+    .await;
+    assert!(
+        first.is_err(),
+        "the first close ended before it was dropped"
+    );
+    assert!(listener.heard().is_empty());
+
+    tokio::time::timeout(Duration::from_secs(5), consumer.close(Duration::ZERO))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(

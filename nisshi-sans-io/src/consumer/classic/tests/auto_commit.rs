@@ -341,6 +341,42 @@ fn failed_close_commit_still_leaves() -> Result<(), Error> {
     Ok(())
 }
 
+/// A second close with a timeout that ends sooner brings the close forward, so the commit of
+/// the first close expires at the second close's deadline and releases the revocation.
+#[test]
+fn second_close_with_a_shorter_timeout_ends_the_close_sooner() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = consuming(auto_committing(), &[0], now)?;
+    consumer.seek(&tp(0), 5)?;
+    consumer.close_within(Duration::from_secs(5), now);
+    _ = commit_request(&mut consumer, now)?;
+
+    let retried = now + Duration::from_millis(25);
+    consumer.close_within(Duration::ZERO, retried);
+    assert_eq!(Some(retried), consumer.next_deadline());
+    consumer.expire(retried);
+
+    assert_matches!(
+        events(&mut consumer).as_slice(),
+        [ConsumerEvent::PartitionsRevoked(revoked)] if *revoked == BTreeSet::from([tp(0)])
+    );
+    Ok(())
+}
+
+/// A second close with a timeout that ends later keeps the first close's deadline.
+#[test]
+fn second_close_with_a_longer_timeout_keeps_the_close_deadline() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = consuming(auto_committing(), &[0], now)?;
+    consumer.seek(&tp(0), 5)?;
+    consumer.close_within(Duration::from_secs(5), now);
+    _ = commit_request(&mut consumer, now)?;
+
+    consumer.close_within(Duration::from_secs(20), now + Duration::from_secs(1));
+    assert_eq!(Some(now + Duration::from_secs(5)), consumer.next_deadline());
+    Ok(())
+}
+
 /// Kafka's `poll` reaches the auto-commit only while the member knows its coordinator, so an
 /// auto-commit that is due waits for the next poll after the member found the coordinator.
 #[test]

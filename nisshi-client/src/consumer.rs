@@ -441,7 +441,8 @@ impl Consumer {
     /// gives up, before the call returns. The consumer does not commit offsets first.
     ///
     /// When an auto-commit of a rebalance holds back a revocation, the call waits for the
-    /// commit to end, at most `max.poll.interval.ms`, and then runs the listener for it.
+    /// commit to end, at most the close timeout, for which the member waits for the revocation
+    /// before it leaves, and then runs the listener for it.
     ///
     /// [`unsubscribe`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L543-L556
     pub async fn unsubscribe(&self) -> Result<(), Error> {
@@ -454,10 +455,16 @@ impl Consumer {
                 .map(|()| state.end_listener())
         })??;
 
+        // The member can stop waiting for the revocation, which ends `is_revoking`, in the same
+        // step that releases the held revocation event, so the call also waits for that event.
         loop {
             self.run_rebalances().await?;
             let seen = self.shared.changes.seen();
-            if !self.shared.update(|state| state.consumer.is_revoking())? {
+            let waits = self.shared.update(|state| {
+                state.consumer.is_revoking()
+                    || state.rebalance.front().and_then(Rebalance::of).is_some()
+            })?;
+            if !waits {
                 return Ok(());
             }
             self.wait(seen, later(Instant::now(), Duration::MAX))

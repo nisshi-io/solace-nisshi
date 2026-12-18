@@ -32,6 +32,20 @@ use crate::{
 
 mod held_revocation;
 
+/// Returns a port that accepts connections and never answers, so that every request of the
+/// driver to it waits for its timeout.
+async fn silent_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    _ = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.push(stream);
+        }
+    });
+    port
+}
+
 fn settings() -> ConnectionSettings {
     ConnectionSettings {
         bootstrap: Vec::new(),
@@ -733,4 +747,27 @@ fn unsupported_coordinator_lookup_ends_after_the_refusal_lifetime() {
         })
         .unwrap();
     assert_matches!(group, None);
+}
+
+/// A poll against a silent broker waits for its timeout without waking the driver at each
+/// wake of its own: the driver wakes the waiting calls only when its step changes what they
+/// check.
+#[tokio::test]
+async fn idle_poll_does_not_wake_itself() {
+    let port = silent_port().await;
+    let consumer = Consumer::new([("bootstrap.servers", format!("127.0.0.1:{port}"))]).unwrap();
+    consumer.assign([Partition::new("topic", 0)]).unwrap();
+    // The driver sends the Metadata request that the broker never answers.
+    sleep(Duration::from_millis(100)).await;
+
+    let before = consumer.shared.changes.seen();
+    assert!(
+        consumer
+            .poll(Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let wakes = consumer.shared.changes.seen().wrapping_sub(before);
+    assert!(wakes < 10, "the poll woke {wakes} times");
 }
