@@ -25,7 +25,11 @@ use nisshi_schema::Registry;
 use rama::{Layer, Service};
 use tracing::{debug, instrument};
 
-use super::{partition::PartitionProduce, response};
+use super::{
+    deadline::{Deadline, Stage},
+    partition::PartitionProduce,
+    response,
+};
 
 /// A [`Layer`] that validates the records of a batch against the schema of the topic in
 /// `schemas`, and gives its inner [`Service`] the batch with its decoded records.
@@ -101,22 +105,33 @@ where
         // converts the records through the schema, after storage has reserved the batch's
         // offsets, and a record that breaks the schema fails that conversion and leaves the
         // reserved offsets empty.
+        //
+        // Validation can wait for the registry to read the topic's schema, so it stops at the
+        // request's deadline. A request without acks has no deadline, and waits.
         if let Some(schemas) = &self.schemas
             && request.configuration.validates_schema()
-            && let Err(error) = schemas
-                .validate(&request.topic, &inflated)
+        {
+            let Ok(validation) = request
+                .deadline
+                .bound(schemas.validate(&request.topic, &inflated))
                 .await
+            else {
+                return Ok(Deadline::timed_out(Stage::NotStarted, request.index));
+            };
+
+            if let Err(error) = validation
                 .inspect(|validation| debug!(?validation))
                 .inspect_err(|err| debug!(?err))
-        {
-            return Ok(response::produce_failure(
-                &request.topic,
-                request.index,
-                batch.producer_id,
-                batch.producer_epoch,
-                batch.base_sequence,
-                error.into(),
-            ));
+            {
+                return Ok(response::produce_failure(
+                    &request.topic,
+                    request.index,
+                    batch.producer_id,
+                    batch.producer_epoch,
+                    batch.base_sequence,
+                    error.into(),
+                ));
+            }
         }
 
         self.inner
@@ -129,7 +144,7 @@ where
 mod tests {
     use bytes::Bytes;
     use nisshi_sans_io::{
-        ErrorCode,
+        Ack, ErrorCode,
         record::{Record, inflated},
         topic_config,
     };
@@ -245,6 +260,59 @@ mod tests {
         let Ok(response) = SchemaValidationLayer::new(None)
             .layer(inner.clone())
             .serve(partition_produce(person(-1)?, &[]))
+            .await;
+
+        assert_eq!(ErrorCode::None, error_code(&response));
+        assert_eq!(1, inner.served().len());
+
+        Ok(())
+    }
+
+    /// A read of the registry that takes an hour, longer than any produce deadline.
+    #[cfg(feature = "dynostore")]
+    fn hour_long_schema_reads() -> Registry {
+        use object_store::{
+            memory::InMemory,
+            throttle::{ThrottleConfig, ThrottledStore},
+        };
+
+        Registry::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_get_per_call: std::time::Duration::from_secs(3_600),
+                ..ThrottleConfig::default()
+            },
+        ))
+    }
+
+    #[cfg(feature = "dynostore")]
+    #[tokio::test(start_paused = true)]
+    async fn a_schema_read_that_outlasts_the_deadline_times_out_without_a_write() -> Result<()> {
+        let inner = RecordingPartitions::<(deflated::Batch, inflated::Batch)>::default();
+        let mut request = partition_produce(person(21)?, &[]);
+        request.deadline = Deadline::new(Ack::Leader, 1_000);
+
+        let Ok(response) = SchemaValidationLayer::new(Some(hour_long_schema_reads()))
+            .layer(inner.clone())
+            .serve(request)
+            .await;
+
+        assert_eq!(ErrorCode::RequestTimedOut, error_code(&response));
+        assert!(inner.served().is_empty());
+
+        Ok(())
+    }
+
+    #[cfg(feature = "dynostore")]
+    #[tokio::test(start_paused = true)]
+    async fn without_acks_a_schema_read_has_no_deadline() -> Result<()> {
+        let inner = RecordingPartitions::<(deflated::Batch, inflated::Batch)>::default();
+        let mut request = partition_produce(person(21)?, &[]);
+        request.deadline = Deadline::new(Ack::None, 1_000);
+
+        let Ok(response) = SchemaValidationLayer::new(Some(hour_long_schema_reads()))
+            .layer(inner.clone())
+            .serve(request)
             .await;
 
         assert_eq!(ErrorCode::None, error_code(&response));
