@@ -158,10 +158,17 @@ impl Drivers {
         })?;
         for (name, driver) in &drivers.drivers {
             // The comparison of a run with the Java run starts each key with the run's key
-            // prefix.
-            if name != JAVA_DRIVER && driver.key_prefix.is_none() {
+            // prefix, and the Java driver's runs are the ones that the others are compared with.
+            let has_prefix = driver.key_prefix.is_some();
+            if name != JAVA_DRIVER && !has_prefix {
                 return Err(Error::Format(format!(
                     "{}: the driver {name} has no key_prefix",
+                    path.display()
+                )));
+            }
+            if name == JAVA_DRIVER && has_prefix {
+                return Err(Error::Format(format!(
+                    "{}: the driver {name} has a key_prefix, which only the drivers compared with it have",
                     path.display()
                 )));
             }
@@ -301,6 +308,15 @@ mod tests {
         assert_matches!(
             read_drivers(&format!("{JAVA}, {without_prefix}"), ""),
             Err(Error::Format(message)) if message.ends_with("the driver rust has no key_prefix")
+        );
+    }
+
+    #[test]
+    fn a_java_driver_with_a_key_prefix_is_a_format_error() {
+        let with_prefix = JAVA.replace(r#""key_prefix": null"#, r#""key_prefix": "java:""#);
+        assert_matches!(
+            read_drivers(&format!("{with_prefix}, {RUST}"), ""),
+            Err(Error::Format(message)) if message.contains("the driver java has a key_prefix")
         );
     }
 

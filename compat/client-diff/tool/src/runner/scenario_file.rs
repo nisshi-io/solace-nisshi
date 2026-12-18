@@ -80,12 +80,7 @@ impl ScenarioFile {
             other: Vec::new(),
         };
         for (index, consumer) in self.consumers.iter().enumerate() {
-            let is_java = java_run
-                || match mix {
-                    Some(Mix::JavaLeads) => index % 2 == 0,
-                    Some(Mix::OtherLeads) => index % 2 == 1,
-                    None => false,
-                };
+            let is_java = java_run || mix.is_some_and(|mix| mix.is_java(index));
             if is_java {
                 actors.java.push(consumer.clone());
             } else {
