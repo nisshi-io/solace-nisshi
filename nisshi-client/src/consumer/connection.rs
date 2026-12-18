@@ -170,7 +170,7 @@ pub(super) struct NodeConnection<I> {
 
 impl<I> NodeConnection<I>
 where
-    I: fmt::Display + Send + 'static,
+    I: fmt::Display + Send + Sync + 'static,
 {
     pub(super) fn spawn(
         key: ConnectionKey,
@@ -278,6 +278,10 @@ enum ExchangeError {
     /// The connection to `broker` failed, and the worker drops it.
     #[error("{broker}: {error}")]
     Connection { broker: Box<Url>, error: Error },
+    /// The request's deadline passed, or the consumer stopped waiting for the request, before
+    /// the worker sent it. The connection stays open, because nothing was sent on it.
+    #[error("the request was dropped before it was sent")]
+    Unwanted,
     /// The broker, the client and the request's `max_version` allow no common version of the
     /// request's API.
     #[error("no version of API {api_key} that both sides support, at most {max_version:?}")]
@@ -342,11 +346,21 @@ impl Worker {
                 continue;
             }
 
+            let is_abandoned = Arc::clone(&queue.is_abandoned);
+            let current = &queue.current;
+            let still_wanted = || {
+                Instant::now() < deadline && current.as_ref().is_some_and(|id| !is_abandoned(id))
+            };
+
             // Kafka's client closes a connection whose request timed out, because a late
             // response would otherwise be read as the answer to the next request.
             let (response, failure) =
-                match timeout_at(deadline, self.exchange(body, max_version)).await {
+                match timeout_at(deadline, self.exchange(body, max_version, still_wanted)).await {
                     Ok(Ok(body)) => (Ok(body), None),
+                    Ok(Err(ExchangeError::Unwanted)) => {
+                        debug!(?queue.key, "request dropped after the connection was set up");
+                        (Err(RequestFailure::TimedOut), None)
+                    }
                     Ok(Err(ExchangeError::UnsupportedVersion {
                         api_key,
                         max_version,
@@ -393,10 +407,14 @@ impl Worker {
         }
     }
 
+    /// Sends `body` on the open connection, after it opens one when it has none, and returns
+    /// the response. Fails with [`ExchangeError::Unwanted`], without sending anything, when
+    /// `still_wanted` no longer holds once the connection is open.
     async fn exchange(
         &mut self,
         body: Body,
         max_version: Option<i16>,
+        still_wanted: impl Fn() -> bool,
     ) -> Result<Body, ExchangeError> {
         // A broker closes a connection whose SASL session expired before it reads the next
         // request, so the worker opens a new connection, which logs in, as the pool does.
@@ -416,6 +434,13 @@ impl Worker {
                 self.session.insert(session)
             }
         };
+
+        // The setup of a connection can outlast the request's deadline or the consumer's wait for
+        // it, so the worker checks both again before the write, and a commit that the
+        // application has seen fail never reaches the broker.
+        if !still_wanted() {
+            return Err(ExchangeError::Unwanted);
+        }
 
         let api_key = body.api_key();
         let api_version = request_version(api_key, session.versions.get(&api_key), max_version)

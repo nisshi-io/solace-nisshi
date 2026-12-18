@@ -17,7 +17,7 @@ use std::{
     assert_matches,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -57,7 +57,12 @@ enum Behaviour {
     NotTls,
     /// Answers ApiVersions with `UNSUPPORTED_VERSION`.
     ApiVersionsError,
+    /// Answers ApiVersions after [`SLOW_API_VERSIONS`], and then answers as [`Behaviour::Answer`].
+    SlowApiVersions,
 }
+
+/// How long a broker with [`Behaviour::SlowApiVersions`] waits before it answers ApiVersions.
+const SLOW_API_VERSIONS: Duration = Duration::from_millis(200);
 
 /// A broker on a local port that answers ApiVersions, and then behaves as its [`Behaviour`].
 struct FakeBroker {
@@ -135,6 +140,9 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
                 .api_keys(Some(Vec::new()))
                 .into()
         } else if api_key == ApiVersionsRequest::KEY {
+            if matches!(behaviour, Behaviour::SlowApiVersions) {
+                tokio::time::sleep(SLOW_API_VERSIONS).await;
+            }
             ApiVersionsResponse::default()
                 .error_code(0)
                 .api_keys(Some(vec![
@@ -151,7 +159,8 @@ async fn serve(mut stream: TcpStream, behaviour: Behaviour, versions: mpsc::Unbo
                 | Behaviour::CloseFirst
                 | Behaviour::Hang
                 | Behaviour::NotTls
-                | Behaviour::ApiVersionsError => MetadataResponse::default()
+                | Behaviour::ApiVersionsError
+                | Behaviour::SlowApiVersions => MetadataResponse::default()
                     .throttle_time_ms(Some(0))
                     .brokers(Some(Vec::new()))
                     .cluster_id(Some("cluster".into()))
@@ -412,6 +421,45 @@ async fn abandoned_request_is_not_sent() {
     );
     assert!(outcomes[2].response.is_ok(), "{outcomes:?}");
     assert!(broker.versions.recv().await.is_some());
+    assert!(broker.versions.recv().await.is_some());
+    assert!(broker.versions.try_recv().is_err());
+    assert_eq!(1, broker.connections.load(Ordering::SeqCst));
+}
+
+/// A request that the consumer stops waiting for while the connection is set up, such as a
+/// commit that times out meanwhile, fails without being sent once the setup ends, and the
+/// connection stays open.
+#[tokio::test]
+async fn request_abandoned_during_setup_is_not_sent() {
+    let mut broker = fake_broker(Behaviour::SlowApiVersions).await;
+    let abandoned = Arc::new(AtomicBool::new(false));
+
+    // The consumer stops waiting for the first request while the broker holds back its answer
+    // to ApiVersions.
+    _ = tokio::spawn({
+        let abandoned = Arc::clone(&abandoned);
+        async move {
+            tokio::time::sleep(SLOW_API_VERSIONS / 4).await;
+            abandoned.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let outcomes = outcomes_unless_abandoned(
+        broker_key(broker.port),
+        &settings(1024 * 1024),
+        vec![
+            job(1, None, Duration::from_secs(5)),
+            job(2, None, Duration::from_secs(5)),
+        ],
+        Arc::new(move |id| *id == 1 && abandoned.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    assert_eq!(
+        Err(RequestFailure::TimedOut),
+        outcomes[0].response.clone().map(|_| ())
+    );
+    assert!(outcomes[1].response.is_ok(), "{outcomes:?}");
     assert!(broker.versions.recv().await.is_some());
     assert!(broker.versions.try_recv().is_err());
     assert_eq!(1, broker.connections.load(Ordering::SeqCst));
@@ -840,7 +888,7 @@ async fn expiring_session_reconnects() {
 
     assert!(
         worker
-            .exchange(job(1, None, Duration::from_secs(5)).body, None)
+            .exchange(job(1, None, Duration::from_secs(5)).body, None, || true)
             .await
             .is_ok()
     );
@@ -852,7 +900,7 @@ async fn expiring_session_reconnects() {
     }
     assert!(
         worker
-            .exchange(job(2, None, Duration::from_secs(5)).body, None)
+            .exchange(job(2, None, Duration::from_secs(5)).body, None, || true)
             .await
             .is_ok()
     );

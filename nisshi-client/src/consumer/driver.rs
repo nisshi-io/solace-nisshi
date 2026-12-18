@@ -18,6 +18,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    mem,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
@@ -215,13 +216,16 @@ impl State {
     }
 
     /// Passes each event of the consumer on: the outcome of a commit or a lookup to whoever
-    /// waits for it, and a rebalance event to the queue of the application.
-    pub(super) fn route_events(&mut self) {
+    /// waits for it, and a rebalance event to the queue of the application. Returns whether
+    /// the consumer raised an event.
+    pub(super) fn route_events(&mut self) -> bool {
         while let Some(id) = self.consumer.next_abandoned() {
             _ = self.abandoned.insert(id);
         }
 
+        let mut routed = false;
         while let Some(event) = self.consumer.next_event() {
+            routed = true;
             match event {
                 ConsumerEvent::CommitCompleted { handle, result, .. } => {
                     let result = result.map_err(Error::from);
@@ -246,6 +250,7 @@ impl State {
                 event => self.queue_rebalance(event),
             }
         }
+        routed
     }
 
     /// Queues the rebalance event `event` for the application, with the listener installed
@@ -269,7 +274,7 @@ impl State {
     /// Ends the listener of a subscription that the application gave up: at once, or, while an
     /// auto-commit holds back the revocation event, when the event takes the listener.
     pub(super) fn end_listener(&mut self) {
-        self.route_events();
+        _ = self.route_events();
         let revocation_queued = self.rebalance.iter().any(|queued| {
             matches!(
                 queued.event,
@@ -425,7 +430,7 @@ impl Shared {
     pub(super) fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<R, Error> {
         let mut state = self.state.lock().map_err(|_| Error::Poison)?;
         let result = f(&mut state);
-        state.route_events();
+        _ = state.route_events();
         Ok(result)
     }
 
@@ -625,6 +630,9 @@ pub(super) async fn run(
         open: BTreeMap::new(),
     };
 
+    // The first step can raise events, such as those of the calls before the driver started,
+    // so the calls that wait look after it.
+    let mut deadline_passed = true;
     let stopped = loop {
         let now = Instant::now();
         connections.reap();
@@ -635,15 +643,20 @@ pub(super) async fn run(
         let step = shared.update(|state| {
             let requests = take_requests(&mut state.consumer, now.into_std());
             state.in_flight += requests.len();
-            (requests, state.consumer.next_deadline())
+            let routed = state.route_events();
+            (requests, state.consumer.next_deadline(), routed)
         });
-        let (requests, deadline) = match step {
+        let (requests, deadline, routed) = match step {
             Ok(step) => step,
             Err(error) => break Err(error),
         };
-        // The step can raise events, such as a revocation that an expired commit released,
-        // so the calls that wait for the consumer look again.
-        shared.changes.notify();
+        // The calls that wait for the consumer look again only after a step that raised an
+        // event, such as a revocation that an expired commit released, or that ran at a
+        // deadline, which can fail a request. A notification after every step would wake an
+        // idle poll, whose next step wakes the driver again, and both would spin.
+        if routed || mem::take(&mut deadline_passed) {
+            shared.changes.notify();
+        }
         let full_batch = requests.len() == MAX_BATCH;
 
         let mut refused = BTreeSet::new();
@@ -673,6 +686,9 @@ pub(super) async fn run(
             }
         }) {
             break Err(error);
+        }
+        if !dropped.is_empty() {
+            shared.changes.notify();
         }
 
         // More requests wait: the driver takes the next batch at once, after it serves
@@ -724,7 +740,7 @@ pub(super) async fn run(
 
             () = shared.driver_wake.notified() => {}
 
-            () = sleep_or_wait(wake_at) => shared.changes.notify(),
+            () = sleep_or_wait(wake_at) => deadline_passed = true,
         }
     };
 

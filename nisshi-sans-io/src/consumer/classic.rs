@@ -18,8 +18,11 @@
 //!
 //! [`ClassicConsumer`] does no I/O and reads no clock, as the member does. A driver sends each
 //! request that [`ClassicConsumer::next_request`] returns, reports each outcome to
-//! [`ClassicConsumer::on_response`], and passes the time into each call. The application calls
-//! [`ClassicConsumer::poll`] for records, and reads each [`ConsumerEvent`] in order.
+//! [`ClassicConsumer::on_response`], and passes the time into each call. A driver that holds a
+//! request before it sends it drops each request that [`ClassicConsumer::next_abandoned`]
+//! returns after a call, so that the broker does not receive a commit that the application has
+//! seen fail. The application calls [`ClassicConsumer::poll`] for records, and reads each
+//! [`ConsumerEvent`] in order.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -92,9 +95,11 @@ pub struct ClassicConsumer {
     buffer: FetchBuffer,
     in_flight: BTreeMap<RequestId, InFlight>,
     /// The requests that the consumer stopped waiting for before their outcome came, such as a
-    /// commit that expired. [`ClassicConsumer::next_abandoned`] returns them, so that a driver
-    /// does not send one that it still holds.
-    abandoned: VecDeque<RequestId>,
+    /// commit that expired, each with the time at which the request itself expires.
+    /// [`ClassicConsumer::next_abandoned`] returns them, so that a driver does not send one that
+    /// it still holds. The consumer forgets each one after the request expires, because a driver
+    /// then drops the request anyway.
+    abandoned: VecDeque<(RequestId, Instant)>,
     /// The request ids of a consumer without a group. A consumer in a group takes its ids from
     /// the member, so that the ids of both never collide.
     request_ids: RequestIds,
@@ -443,6 +448,22 @@ impl ClassicConsumer {
         self.drain_member_events(now);
         self.leaving = false;
 
+        // An auto-commit that holds back a revocation ends when the member stops waiting for
+        // the revocation, instead of at its own later deadline, so that the application hears
+        // of the revocation before the member leaves without it. The consumer expires commits
+        // before the member steps, so the commit fails first at that time.
+        if let Some(leave_deadline) = self
+            .member
+            .as_ref()
+            .and_then(|member| member.leave_deadline())
+        {
+            for commit in &mut self.commits {
+                if matches!(commit.kind, CommitKind::Revocation(_)) && commit.outcome.is_none() {
+                    commit.deadline = commit.deadline.min(leave_deadline);
+                }
+            }
+        }
+
         if self.revoking.is_empty() {
             self.subscriptions.unsubscribe();
         } else {
@@ -785,9 +806,20 @@ impl ClassicConsumer {
     /// timeout of the application. The member's wait for the revocation keeps its own close
     /// timeout.
     ///
+    /// A second call ends the close at its own deadline when that comes first, and otherwise
+    /// changes nothing, so an application that retries a cancelled close with a shorter
+    /// timeout still hears of the revocation before that timeout passes.
+    ///
     /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1101-L1110
     pub fn close_within(&mut self, timeout: Duration, now: Instant) {
         if self.closed {
+            let first = (self.close_timeout, self.closed_at);
+            let first_deadline = self.close_deadline();
+            self.close_timeout = timeout;
+            self.closed_at = Some(now);
+            if self.close_deadline() >= first_deadline {
+                (self.close_timeout, self.closed_at) = first;
+            }
             return;
         }
 
@@ -867,6 +899,7 @@ impl ClassicConsumer {
     /// a deadline calls it too, so that it reads the events of that deadline, such as the
     /// revocation of a close whose last commit expired, without waiting for the driver.
     pub fn expire(&mut self, now: Instant) {
+        self.abandoned.retain(|(_, expires_at)| now < *expires_at);
         self.expire_requests(now);
         self.fail_requests_to_a_lost_coordinator(now);
         self.clear_elapsed_backoffs(now);
@@ -879,9 +912,10 @@ impl ClassicConsumer {
     /// the member no longer knows. A driver that has not sent the request yet drops it, so that
     /// the broker never receives a commit that the application has seen fail.
     ///
-    /// The consumer reports only its own requests, not those of its member.
+    /// The consumer reports only its own requests, not those of its member. It forgets a
+    /// request once the request has expired, because a driver drops an expired request anyway.
     pub fn next_abandoned(&mut self) -> Option<RequestId> {
-        self.abandoned.pop_front()
+        self.abandoned.pop_front().map(|(id, _)| id)
     }
 
     /// Reports the outcome of the request `id`. The consumer ignores an outcome for a request
@@ -1614,9 +1648,9 @@ impl ClassicConsumer {
         };
 
         if let Some(id) = commit.in_flight.take()
-            && self.in_flight.remove(&id).is_some()
+            && let Some(in_flight) = self.in_flight.remove(&id)
         {
-            self.abandoned.push_back(id);
+            self.abandoned.push_back((id, in_flight.expires_at));
         }
 
         if let Err(error) = &result {
@@ -1785,9 +1819,9 @@ impl ClassicConsumer {
             .lookups
             .remove(index)
             .and_then(|lookup| lookup.in_flight)
-            && self.in_flight.remove(&id).is_some()
+            && let Some(in_flight) = self.in_flight.remove(&id)
         {
-            self.abandoned.push_back(id);
+            self.abandoned.push_back((id, in_flight.expires_at));
         }
 
         self.events
@@ -2219,7 +2253,7 @@ impl ClassicConsumer {
 
         for id in expired {
             if let Some(in_flight) = self.in_flight.remove(&id) {
-                self.abandoned.push_back(id);
+                self.abandoned.push_back((id, in_flight.expires_at));
                 self.on_failure(in_flight.purpose, RequestFailure::TimedOut, now);
             }
         }
@@ -2247,7 +2281,7 @@ impl ClassicConsumer {
 
         for id in lost {
             if let Some(in_flight) = self.in_flight.remove(&id) {
-                self.abandoned.push_back(id);
+                self.abandoned.push_back((id, in_flight.expires_at));
                 self.on_failure(in_flight.purpose, RequestFailure::Disconnected, now);
             }
         }
