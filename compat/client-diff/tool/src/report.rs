@@ -78,6 +78,7 @@ impl Report {
         let mut unbased_runs = 0;
         let mut unchecked_members = 0;
         let mut compared_runs = BTreeSet::new();
+        let mut compared_scenarios = 0;
         let mut scenarios = BTreeSet::new();
         let mut runs_compared_with_kafka: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         if target == "nisshi" && baseline.is_none() {
@@ -115,6 +116,7 @@ impl Report {
                     continue;
                 }
             };
+            compared_scenarios += 1;
             lines.push(format!(
                 "== {scenario}: {} differences",
                 comparison.differences.len()
@@ -122,7 +124,7 @@ impl Report {
             for run in comparison.runs.values() {
                 lines.push(format!("   run {}: {}", run.name, run.folder.display()));
             }
-            compared_runs.extend(comparison.runs.into_keys());
+            compared_runs.extend(comparison.compared_with_java);
             // `client-diff run` writes RUN.skipped for a run that a `#! skip-run RUN | SECTION: ROW` skips.
             for name in files::sorted_names(&folder)? {
                 let Some(run) = name.strip_suffix(".skipped") else {
@@ -187,10 +189,11 @@ impl Report {
             if entry.used || !crate::glob::matches(&target, &entry.target) {
                 continue;
             }
-            // A `broker:` line can match a difference only if its run was compared with its
-            // Kafka run in a scenario that the line's glob matches, so it is stale only then,
-            // or if its glob matches no scenario of the results. Any other line can match one
-            // only if its run was compared in some scenario.
+            // A `broker:` line can match a difference only if a run that its run's glob
+            // matches was compared with its Kafka run in a scenario that the line's glob
+            // matches, so it is stale only then, or if its glob matches no scenario of the
+            // results. Any other line can match one only if its run was compared with the Java
+            // run in some scenario.
             let run = drivers.run_of_key(&entry.key);
             let could_match = if entry.key.starts_with("broker:") {
                 let mut named = scenarios
@@ -199,9 +202,10 @@ impl Report {
                     .peekable();
                 named.peek().is_none()
                     || named.any(|scenario| {
-                        runs_compared_with_kafka
-                            .get(scenario)
-                            .is_some_and(|runs| runs.contains(run))
+                        runs_compared_with_kafka.get(scenario).is_some_and(|runs| {
+                            runs.iter()
+                                .any(|compared| crate::glob::matches(compared, run))
+                        })
                     })
             } else {
                 compared_runs.contains(run)
@@ -218,6 +222,14 @@ impl Report {
             } else {
                 lines.push(format!("note: {note}"));
             }
+        }
+
+        // A selection of runs without `java`, or with `java` alone, compares nothing in the
+        // scenarios that ran, and would pass whatever the clients did.
+        if compared_scenarios > 0 && compared_runs.is_empty() {
+            problems.push(
+                "no run was compared with the Java run: select `java` and another run".to_owned(),
+            );
         }
 
         let passed = unexpected == 0 && problems.is_empty();

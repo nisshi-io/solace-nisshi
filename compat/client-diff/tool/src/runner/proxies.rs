@@ -118,11 +118,13 @@ impl Proxies {
         Ok(address.port())
     }
 
-    /// Stops the proxies, which write each queued line of their recordings first. Fails when
-    /// a proxy stopped with an error before, because the drivers of its run then waited for
-    /// it until their time ran out.
-    pub(crate) async fn stop(self) -> Result<(), Error> {
+    /// Stops the proxies, which write each queued line of their recordings first, and waits at
+    /// most `limit` for them to end. Fails when a proxy stopped with an error before, because
+    /// the drivers of its run then waited for it until their time ran out, or when one is
+    /// still running at `limit`, which it then aborts, because its recording may lack lines.
+    pub(crate) async fn stop(self, limit: Duration) -> Result<(), Error> {
         self.cancellation.cancel();
+        let deadline = tokio::time::Instant::now() + limit;
         let mut failures = Vec::new();
         let mut taken = Taken {
             registry: &self.registry,
@@ -130,17 +132,25 @@ impl Proxies {
         };
         while let Some((side, task)) = taken.tasks.first_mut() {
             let side = *side;
-            let ended = task.await;
-            _ = taken.tasks.remove(0);
+            let ended = tokio::time::timeout_at(deadline, task).await;
+            let (_, task) = taken.tasks.remove(0);
             match ended {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => {
                     tracing::error!(side, %error, "the proxy failed");
                     failures.push(format!("the {side} proxy failed: {error}"));
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::error!(side, %error, "the proxy's task failed");
                     failures.push(format!("the {side} proxy's task failed: {error}"));
+                }
+                Err(_) => {
+                    task.abort();
+                    tracing::error!(side, "the proxy did not end");
+                    failures.push(format!(
+                        "the {side} proxy did not end in {}s",
+                        limit.as_secs()
+                    ));
                 }
             }
         }
@@ -310,12 +320,51 @@ mod tests {
         )
         .await
         .unwrap();
+        let ports = [proxies.java_port, proxies.host_port];
+        assert_eq!(registry.tasks.lock().unwrap().len(), 2);
 
         drop(proxies);
 
         assert_matches!(registry.drain(Duration::from_secs(5)).await, Ok(()));
         assert!(registry.tasks.lock().unwrap().is_empty());
+        for port in ports {
+            assert_matches!(
+                tokio::net::TcpStream::connect(("127.0.0.1", port)).await,
+                Err(_),
+                "the proxy on {port} still accepts connections"
+            );
+        }
         silent_broker.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stop_aborts_a_proxy_that_does_not_end_in_time() {
+        let registry = ProxyRegistry::default();
+        // A proxy that ignores its cancellation.
+        let task = tokio::spawn(std::future::pending::<Result<(), nisshi_proxy::Error>>());
+        let proxies = Proxies {
+            java_port: 0,
+            host_port: 0,
+            cancellation: registry.cancellation.child_token(),
+            tasks: vec![task.id()],
+            registry: registry.clone(),
+            log: RunLog::default(),
+            out: PathBuf::new(),
+        };
+        registry.add("java", task);
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxies.stop(Duration::from_millis(10)),
+        )
+        .await
+        .expect("the stop did not end");
+
+        assert_matches!(
+            stopped,
+            Err(Error::Run(message)) if message.starts_with("the java proxy did not end in 0s")
+        );
+        assert!(registry.tasks.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -336,7 +385,11 @@ mod tests {
 
         // A signal drops the stop while it waits for the proxy.
         assert_matches!(
-            tokio::time::timeout(Duration::from_millis(10), proxies.stop()).await,
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                proxies.stop(Duration::from_secs(60))
+            )
+            .await,
             Err(_)
         );
 

@@ -135,6 +135,17 @@ impl RunDefinition {
     pub(crate) fn is_mixed(&self) -> bool {
         self.mixed.is_some()
     }
+
+    /// Returns the drivers that every run of this definition runs: its driver, and Java's in
+    /// a mixed run. A run that is not mixed may run Java's driver too, for a scenario's
+    /// consumers that only Java's driver plays.
+    pub(crate) fn drivers(&self) -> Vec<&str> {
+        let mut drivers = vec![self.driver.as_str()];
+        if self.is_mixed() && self.driver != "java" {
+            drivers.push("java");
+        }
+        drivers
+    }
 }
 
 impl Drivers {

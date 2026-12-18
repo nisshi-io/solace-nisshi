@@ -68,14 +68,17 @@ of which an empty one means its default:
 The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
 `report.txt`. `client-diff run` and `client-diff diff` exit with 1 when the report fails: a
 difference is not in `expected-diffs.txt`, or the report lists a problem, such as a line there
-that cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing. A
+that is malformed or cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing. A
 citation `SECTION: ROW` names a row when ROW starts the first cell of a row under the heading
 `## SECTION`, in a table that has a `Classification` column. A `broker:` line fails the check for
-a line that matched nothing only if its run was compared with its Kafka run in a scenario that it
-names, or if it names no scenario, so a Kafka run that failed or is missing makes no line stale. Any other line fails it only if the
-run that its key names was compared. They exit with 2 when no report is produced: an input such
-as `drivers.json`, `FINDINGS.md` or `expected-diffs.txt` can't be read or is malformed,
-`report.txt` can't be written, or, for `client-diff run`, a step that is not a client's fails: a
+a line that matched nothing only if a run that its run's glob matches was compared with its Kafka
+run in a scenario that it names, or if it names no scenario, so a Kafka run that failed, is
+missing or lacks a driver's exit status makes no line stale. Any other line fails it only if the
+run that its key names was compared with the Java run. A report whose scenarios compare no run
+with the Java run, such as one of `RUNS=rust`, fails. A run whose `status` lacks the exit status
+of its driver, or of Java's driver in a mixed run, did not finish, and is a problem. They exit with 2 when no report is produced: a file such
+as `drivers.json`, `FINDINGS.md` or `expected-diffs.txt` can't be read, `drivers.json` is
+malformed, `report.txt` can't be written, or, for `client-diff run`, a step that is not a client's fails: a
 broker that does not start, a driver that does not build, a container that can't reach the proxy.
 When the cleanup after the report fails, such as a container that Docker can't remove,
 `client-diff run` prints the report and the error, and exits with 2 if the report passed.

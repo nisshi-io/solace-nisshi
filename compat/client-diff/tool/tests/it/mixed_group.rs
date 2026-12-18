@@ -73,6 +73,25 @@ fn a_mixed_member_whose_final_commit_fails_differs() {
 }
 
 #[test]
+fn a_mixed_member_whose_asynchronous_commit_reports_an_error_differs() {
+    let golden = GoldenCopy::new();
+    let before = golden.keys("kafka", false);
+    let mut events = golden.events("kafka", "mixed");
+    let last_commit = events
+        .iter()
+        .rposition(|event| event["member"] == "m1" && event["event"] == "commit")
+        .unwrap();
+    // A failed commit callback prints a `commit` event whose `error` is set.
+    events[last_commit]["mode"] = json!("async");
+    events[last_commit]["error"] = json!("TimeoutException");
+    golden.write_events("kafka", "mixed", &events);
+    assert_eq!(
+        added_keys(&before, &golden.keys("kafka", false)),
+        ["mixed:mixed:failures:m1"]
+    );
+}
+
+#[test]
 fn a_mixed_member_may_fail_as_its_driver_does_alone() {
     let golden = GoldenCopy::new();
     // In `mixed-librdkafka-swapped`, m1 is a librdkafka member, and it fails

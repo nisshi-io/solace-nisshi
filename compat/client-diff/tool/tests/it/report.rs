@@ -655,3 +655,83 @@ fn group_records_differ_across_brokers() {
         .collect();
     assert_eq!(keys, ["broker:java:outcome:group:records:t-0"]);
 }
+
+#[test]
+fn a_complete_run_matches_the_run_glob_of_a_broker_line_with_the_compared_runs() {
+    let fixture = Fixture::new();
+    fixture.write_run("java", true, 0);
+    fixture.write_run_of("nisshi", "java", true, 0);
+    fs::write(
+        fixture.path("expected-diffs.txt"),
+        concat!(
+            "nisshi fetch-* broker:*:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
+            "nisshi fetch-* broker:lib*:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
+        ),
+    )
+    .unwrap();
+
+    // `*` matches the java run, which was compared with Kafka, so the first line is stale;
+    // `lib*` matches no compared run, so the second is not.
+    let report = fixture.nisshi_report(true, true);
+    let problems: Vec<&String> = report
+        .lines
+        .iter()
+        .filter(|line| line.starts_with("expected-diffs.txt:"))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            "expected-diffs.txt:1 matched no difference (fetch-* broker:*:trace:*:group:OffsetFetch.require_stable)"
+        ],
+        "{:#?}",
+        report.lines
+    );
+}
+
+#[test]
+fn runs_without_a_java_run_to_compare_with_fail_and_make_no_line_stale() {
+    let fixture = Fixture::new();
+    fixture.write_run("rust", true, 0);
+    fs::write(
+        fixture.path("expected-diffs.txt"),
+        "kafka * trace:*:apis:only-java:Fetch | Consumer: The consumer does not ask for stable offsets\n",
+    )
+    .unwrap();
+
+    let report = fixture.report(true);
+    assert!(!report.passed);
+    assert!(
+        report.lines.contains(
+            &"no run was compared with the Java run: select `java` and another run".to_owned()
+        ),
+        "{:#?}",
+        report.lines
+    );
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|line| line.starts_with("expected-diffs.txt:")),
+        "{:#?}",
+        report.lines
+    );
+}
+
+#[test]
+fn a_run_without_the_exit_status_of_its_driver_is_a_problem() {
+    let fixture = Fixture::new();
+    fixture.write_run("java", true, 0);
+    fixture.write_run("rust", true, 0);
+    fs::remove_file(fixture.path("kafka/fetch-offsets/rust/status")).unwrap();
+
+    let report = fixture.report(false);
+    assert!(!report.passed);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("/status lacks the exit status of rust")),
+        "{:#?}",
+        report.lines
+    );
+}

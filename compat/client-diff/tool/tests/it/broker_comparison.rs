@@ -122,3 +122,23 @@ fn a_baseline_run_with_an_unmet_poll_is_named() {
         "{lines:#?}"
     );
 }
+
+#[test]
+fn a_baseline_run_without_the_exit_status_of_its_driver_is_named() {
+    let golden = GoldenCopy::new();
+    let folder = golden.run_folder("kafka", "java");
+    fs::remove_file(folder.join("status")).unwrap();
+    let lines = report_lines(&golden);
+    assert!(
+        lines.contains(&format!(
+            "  no Kafka baseline for java: the Kafka run lacks the exit status of java, see {}",
+            folder.display()
+        )),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .contains(&"   broker comparison of runs: librdkafka, nisshi-rdkafka, rust".to_owned()),
+        "{lines:#?}"
+    );
+}
