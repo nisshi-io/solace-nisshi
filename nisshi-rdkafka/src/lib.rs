@@ -23,6 +23,12 @@
 //! follows. The crate does not offer rust-rdkafka's producer, admin client or mock
 //! cluster, and it is not a binary drop-in for librdkafka.
 //!
+//! The client-diff driver `compat/client-diff/driver-rdkafka/src/scenario.rs` builds against
+//! both crates: against this one as its `rdkafka_scenario` example, and against rust-rdkafka
+//! 0.38 in the driver's own workspace, which CI builds. So its use of `BaseConsumer`,
+//! `ConsumerContext` and the `Consumer` methods compiles against both. No code that uses
+//! `StreamConsumer` does.
+//!
 //! ```no_run
 //! use nisshi_rdkafka::{
 //!     ClientConfig, Message,
