@@ -684,8 +684,9 @@ jobs:
           cache-shared-key: dev
           cache-save-if: false
       # RUST_* on the step, not the job, for the cache key (see `test`). Each step's limit must
-      # exceed RUN_SECONDS times its target's runs, with the warm-up, and its builds: the kafka
-      # step also builds nisshi and the Rust driver. Raise it when scenarios are added.
+      # exceed the sum of client-diff's own limits for its target: RUN_SECONDS and up to 30 s to
+      # remove the run's containers for each run, with the warm-up, and the recipe's builds.
+      # Raise it when scenarios or runs are added.
       - id: kafka
         timeout-minutes: 40
         run: just compat-client-diff kafka
@@ -794,8 +795,9 @@ jobs:
         timeout-minutes: 40
         run: cargo run -p nisshi-client-diff -- build-librdkafka
       # RUST_* on the step, not the job, for the cache key (see `test`). Each step's limit must
-      # exceed RUN_SECONDS times its target's runs, with the warm-up, and its builds. Raise it
-      # when scenarios or runs are added.
+      # exceed the sum of client-diff's own limits for its target: RUN_SECONDS and up to 30 s to
+      # remove the run's containers for each run, with the warm-up, and the recipe's builds.
+      # Raise it when scenarios or runs are added.
       - id: kafka
         timeout-minutes: 35
         run: just compat-client-diff kafka

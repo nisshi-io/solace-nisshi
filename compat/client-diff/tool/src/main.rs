@@ -51,7 +51,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct DiffArguments {
-    /// Fail when a line of EXPECTED for this target matches no difference; pass it after a run of every scenario
+    /// Fail when a line of EXPECTED for this target matches no difference; pass it after a run of every scenario. A `broker:` line fails only if its run was compared with its Kafka run in a scenario that it names, or if it names no scenario
     #[arg(long)]
     complete: bool,
 
@@ -68,7 +68,7 @@ struct DiffArguments {
     /// FINDINGS.md
     findings: PathBuf,
 
-    /// The results of a run against Kafka, to compare each run against Nisshi with
+    /// The results of a run against Kafka, to compare each run against Nisshi with, except the mixed runs. Without it, a report on the nisshi target has one "no Kafka baseline" line
     baseline: Option<PathBuf>,
 }
 
