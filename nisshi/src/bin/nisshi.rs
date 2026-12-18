@@ -478,7 +478,7 @@ fn report_error(err: &nisshi_cli::Error) {
         | nisshi_cli::Error::TlsKeyLegacyEncrypted { .. }
         | nisshi_cli::Error::TlsKeyPassphraseFile { .. }
         | nisshi_cli::Error::TlsRequiresCertAndKey
-        | nisshi_cli::Error::ReversedGroupSessionTimeoutBounds
+        | nisshi_cli::Error::InvalidGroupSessionTimeoutBounds
         | nisshi_cli::Error::SaslPasswordAmbiguous
         | nisshi_cli::Error::SaslPasswordFile { .. }
         | nisshi_cli::Error::SaslPasswordMissing

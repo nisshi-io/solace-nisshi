@@ -15,22 +15,20 @@
 //! The rebalance protocol of Kafka's classic group coordinator, driven through the group's state
 //! transitions at an explicit time, so that each test is deterministic and never sleeps.
 
-use std::{assert_matches, sync::Arc};
+use std::assert_matches;
 
 use nisshi_sans_io::{
     heartbeat_response::HeartbeatResponse, join_group_response::JoinGroupResponse,
     sync_group_response::SyncGroupResponse,
 };
-use nisshi_storage::{ArcDynStorage, GroupMember, StorageContainer};
+use nisshi_storage::GroupMember;
 use pretty_assertions::assert_eq;
-use url::Url;
 
-use super::*;
+use super::{
+    tests::join_group::{self, CLIENT_HOST, CLIENT_ID, GROUP, PROTOCOL_TYPE},
+    *,
+};
 
-pub(super) const GROUP: &str = "group";
-const PROTOCOL_TYPE: &str = "consumer";
-pub(super) const CLIENT_ID: &str = "client";
-pub(super) const CLIENT_HOST: &str = "/192.0.2.7";
 const SESSION_TIMEOUT_MS: i32 = 45_000;
 const REBALANCE_TIMEOUT_MS: i32 = 20_000;
 const INITIAL_REBALANCE_DELAY: Duration = Duration::from_secs(3);
@@ -39,73 +37,6 @@ const LATEST_JOIN_GROUP_VERSION: i16 = 9;
 /// Returns the time `millis` after the start of a test.
 fn at(millis: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis)
-}
-
-fn protocols(metadata: &'static [u8]) -> Vec<JoinGroupRequestProtocol> {
-    vec![
-        JoinGroupRequestProtocol::default()
-            .name("range".into())
-            .metadata(Bytes::from_static(metadata)),
-    ]
-}
-
-pub(super) async fn null_storage() -> Result<ArcDynStorage> {
-    let mut builder = StorageContainer::builder();
-    builder.with_factory(Arc::new(nisshi_storage_null::EngineFactory));
-
-    builder
-        .cluster_id("cluster")
-        .node_id(111)
-        .advertised_listener(Url::parse("tcp://127.0.0.1:9092/")?)
-        .schema_registry(None)
-        .storage(Url::parse("null://")?)
-        .build()
-        .await
-        .map_err(Into::into)
-}
-
-pub(super) async fn controller_without_delay() -> Result<Controller<ArcDynStorage>> {
-    Ok(Controller::new(
-        null_storage().await?,
-        GroupCoordinatorConfig {
-            initial_rebalance_delay: Duration::ZERO,
-            ..GroupCoordinatorConfig::default()
-        },
-    ))
-}
-
-pub(super) async fn join(
-    controller: &Controller<ArcDynStorage>,
-    session_timeout_ms: i32,
-    member_id: &str,
-) -> Result<JoinGroupResponse> {
-    join_member(controller, 3, session_timeout_ms, member_id, None).await
-}
-
-pub(super) async fn join_member(
-    controller: &Controller<ArcDynStorage>,
-    api_version: i16,
-    session_timeout_ms: i32,
-    member_id: &str,
-    group_instance_id: Option<&str>,
-) -> Result<JoinGroupResponse> {
-    let body = controller
-        .join(
-            api_version,
-            Some(CLIENT_ID),
-            Some(CLIENT_HOST),
-            GROUP,
-            session_timeout_ms,
-            Some(300_000),
-            member_id,
-            group_instance_id,
-            PROTOCOL_TYPE,
-            Some(&protocols(b"")),
-            None,
-        )
-        .await?;
-
-    Ok(JoinGroupResponse::try_from(body)?)
 }
 
 #[track_caller]
@@ -170,7 +101,7 @@ impl Harness {
         group_instance_id: Option<&str>,
         metadata: &'static [u8],
     ) -> Reply {
-        let protocols = protocols(metadata);
+        let protocols = join_group::protocols(metadata);
         let request = JoinRequest {
             api_version,
             client_id: Some(CLIENT_ID),
@@ -1182,7 +1113,7 @@ fn dynamic_member_of_version_3_joins_without_member_id_required() -> Result<()> 
 
 #[tokio::test]
 async fn version_0_join_uses_the_session_timeout_as_the_rebalance_timeout() -> Result<()> {
-    let storage = null_storage().await?;
+    let storage = join_group::null_storage().await?;
     let controller = Controller::new(
         storage.clone(),
         GroupCoordinatorConfig {
@@ -1192,7 +1123,7 @@ async fn version_0_join_uses_the_session_timeout_as_the_rebalance_timeout() -> R
         },
     );
 
-    let protocols = protocols(b"m");
+    let protocols = join_group::protocols(b"m");
     let body = controller
         .join(
             0,
@@ -1225,7 +1156,7 @@ async fn version_0_join_uses_the_session_timeout_as_the_rebalance_timeout() -> R
 /// coordinator must store them when the member joins.
 #[tokio::test]
 async fn join_stores_the_member_client_id_and_host() -> Result<()> {
-    let storage = null_storage().await?;
+    let storage = join_group::null_storage().await?;
     let controller = Controller::new(
         storage.clone(),
         GroupCoordinatorConfig {
@@ -1235,7 +1166,7 @@ async fn join_stores_the_member_client_id_and_host() -> Result<()> {
         },
     );
 
-    let protocols = protocols(b"m");
+    let protocols = join_group::protocols(b"m");
     let body = controller
         .join(
             LATEST_JOIN_GROUP_VERSION,

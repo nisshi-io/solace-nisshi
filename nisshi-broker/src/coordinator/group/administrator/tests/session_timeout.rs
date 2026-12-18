@@ -28,9 +28,9 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, layer::SubscriberExt as _};
 
-use super::*;
-use crate::coordinator::group::administrator::rebalance_tests::{
-    CLIENT_HOST, CLIENT_ID, GROUP, controller_without_delay, join, join_member, null_storage,
+use super::{
+    join_group::{CLIENT_HOST, CLIENT_ID, GROUP},
+    *,
 };
 
 const INSTANCE_ID: &str = "instance";
@@ -63,8 +63,8 @@ async fn join_accepts_the_configured_bounds_and_refuses_values_outside_them() ->
         (1_000, ErrorCode::None),
         (1_001, ErrorCode::InvalidSessionTimeout),
     ] {
-        let controller = Controller::new(null_storage().await?, config);
-        let response = join(&controller, session_timeout_ms, "").await?;
+        let controller = Controller::new(join_group::null_storage().await?, config);
+        let response = join_group::join(&controller, session_timeout_ms, "").await?;
         assert_eq!(
             i16::from(expected),
             response.error_code,
@@ -154,10 +154,10 @@ async fn a_join_outside_the_bounds_is_refused_and_keeps_no_group() -> Result<()>
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
 
-    let controller = controller_without_delay().await?;
+    let controller = join_group::controller_without_delay().await?;
 
     for session_timeout_ms in [1, 5_999, 1_800_001] {
-        let response = join(&controller, session_timeout_ms, "member-1").await?;
+        let response = join_group::join(&controller, session_timeout_ms, "member-1").await?;
 
         assert_eq!(
             i16::from(ErrorCode::InvalidSessionTimeout),
@@ -179,12 +179,14 @@ async fn the_join_that_forms_a_group_logs_the_session_timeout_and_its_member() -
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
 
-    let controller = controller_without_delay().await?;
+    let controller = join_group::controller_without_delay().await?;
 
-    let first = join_member(&controller, 5, 6_000, "", Some(INSTANCE_ID)).await?;
+    let first = join_group::join_member(&controller, 5, 6_000, "", Some(INSTANCE_ID)).await?;
     assert_eq!(i16::from(ErrorCode::None), first.error_code);
 
-    let again = join_member(&controller, 5, 45_000, &first.member_id, Some(INSTANCE_ID)).await?;
+    let again =
+        join_group::join_member(&controller, 5, 45_000, &first.member_id, Some(INSTANCE_ID))
+            .await?;
     assert_eq!(i16::from(ErrorCode::None), again.error_code);
 
     events.assert_only_event(&first.member_id, 6_000);
@@ -199,13 +201,13 @@ async fn the_join_that_forms_a_group_logs_the_session_timeout_and_its_member() -
 async fn version_four_logs_the_timeout_only_when_the_pending_member_joins() -> Result<()> {
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
-    let controller = controller_without_delay().await?;
+    let controller = join_group::controller_without_delay().await?;
 
-    let pending = join_member(&controller, 4, 6_000, "", None).await?;
+    let pending = join_group::join_member(&controller, 4, 6_000, "", None).await?;
     assert_eq!(i16::from(ErrorCode::MemberIdRequired), pending.error_code);
     assert!(events.recorded().is_empty());
 
-    let joined = join_member(&controller, 4, 45_000, &pending.member_id, None).await?;
+    let joined = join_group::join_member(&controller, 4, 45_000, &pending.member_id, None).await?;
     assert_eq!(i16::from(ErrorCode::None), joined.error_code);
     events.assert_only_event(&pending.member_id, 45_000);
     Ok(())
@@ -215,8 +217,8 @@ async fn version_four_logs_the_timeout_only_when_the_pending_member_joins() -> R
 async fn a_held_join_logs_the_timeout_before_the_group_finishes_forming() -> Result<()> {
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
-    let controller = Controller::with_storage(null_storage().await?)?;
-    let held = join(&controller, 6_000, "");
+    let controller = Controller::with_storage(join_group::null_storage().await?)?;
+    let held = join_group::join(&controller, 6_000, "");
     tokio::pin!(held);
     assert!(futures::poll!(&mut held).is_pending());
 
@@ -235,8 +237,8 @@ async fn a_held_join_logs_the_timeout_before_the_group_finishes_forming() -> Res
 
 #[tokio::test]
 async fn a_join_that_expires_the_last_member_logs_the_new_timeout() -> Result<()> {
-    let controller = controller_without_delay().await?;
-    let first = join(&controller, 6_000, "").await?;
+    let controller = join_group::controller_without_delay().await?;
+    let first = join_group::join(&controller, 6_000, "").await?;
     assert_eq!(i16::from(ErrorCode::None), first.error_code);
 
     // The group still has a protocol in storage. The next join removes the expired member.
@@ -258,7 +260,7 @@ async fn a_join_that_expires_the_last_member_logs_the_new_timeout() -> Result<()
 
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
-    let joined = join(&controller, 45_000, "").await?;
+    let joined = join_group::join(&controller, 45_000, "").await?;
     assert_eq!(i16::from(ErrorCode::None), joined.error_code);
     events.assert_only_event(&joined.member_id, 45_000);
     Ok(())
@@ -268,7 +270,7 @@ async fn a_join_that_expires_the_last_member_logs_the_new_timeout() -> Result<()
 async fn only_the_broker_that_wins_the_first_store_logs_the_session_timeout() -> Result<()> {
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
-    let winner = controller_without_delay().await?;
+    let winner = join_group::controller_without_delay().await?;
     let storage = RequestStorageService::new(winner.storage.clone());
     let (sender, mut requests) = nisshi_storage::bounded_channel(1);
     let channel: ArcDynStorage = Arc::new(RequestChannelService::new(sender));
@@ -276,14 +278,16 @@ async fn only_the_broker_that_wins_the_first_store_logs_the_session_timeout() ->
 
     // Both brokers see the same static member. On retry it can replace its earlier
     // instance without waiting for another member to rejoin.
-    let losing_join = async move { join_member(&loser, 5, 45_000, "", Some(INSTANCE_ID)).await };
+    let losing_join =
+        async move { join_group::join_member(&loser, 5, 45_000, "", Some(INSTANCE_ID)).await };
     let serve_requests = async {
         let mut winning_member = None;
         while let Some(request) = requests.recv().await {
             _ = request.started.send(());
             if winning_member.is_none() && matches!(request.request, Request::UpdateGroup { .. }) {
                 // The other broker forms the group after the first read and before the write.
-                let joined = join_member(&winner, 5, 6_000, "", Some(INSTANCE_ID)).await?;
+                let joined =
+                    join_group::join_member(&winner, 5, 6_000, "", Some(INSTANCE_ID)).await?;
                 assert_eq!(i16::from(ErrorCode::None), joined.error_code);
                 winning_member = Some(joined.member_id);
 

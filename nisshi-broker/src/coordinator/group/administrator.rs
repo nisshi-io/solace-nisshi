@@ -3989,6 +3989,7 @@ fn offset_fetch_error_response(
 mod tests {
     use super::*;
 
+    pub(super) mod join_group;
     mod session_timeout;
 
     #[test]
