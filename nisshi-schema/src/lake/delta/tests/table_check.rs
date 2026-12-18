@@ -99,6 +99,11 @@ async fn rows(location: &FilePath) -> Result<usize> {
         .sum())
 }
 
+/// Returns a topic configuration that generates `day` as the date of the record's timestamp.
+fn day_from_timestamp() -> DescribeConfigsResult {
+    generating(&[("day", "cast(meta.timestamp as date)")])
+}
+
 fn score(score_type: &str) -> serde_json::Value {
     json!({ "type": "object", "properties": { "score": { "type": score_type } } })
 }
@@ -110,13 +115,7 @@ async fn changed_type_of_a_generated_column_is_a_mismatch() -> Result<()> {
     let location = tempdir()?;
 
     let lake = lake_with(location.path(), score("integer")).await?;
-    store(
-        &lake,
-        0,
-        json!({ "score": 40 }),
-        generating(&[("day", "cast(meta.timestamp as date)")]),
-    )
-    .await?;
+    store(&lake, 0, json!({ "score": 40 }), day_from_timestamp()).await?;
 
     let stored = store(
         &lake,
@@ -170,10 +169,9 @@ async fn table_replaced_under_a_cached_table_is_a_mismatch_with_generated_column
     let _guard = init_tracing()?;
 
     let location = tempdir()?;
-    let day = || generating(&[("day", "cast(meta.timestamp as date)")]);
 
     let lake = lake_with(location.path(), score("integer")).await?;
-    store(&lake, 0, json!({ "score": 40 }), day()).await?;
+    store(&lake, 0, json!({ "score": 40 }), day_from_timestamp()).await?;
 
     // An operator replaces the table with one whose `score` is a double, while `lake` still
     // holds the table that it created.
@@ -182,12 +180,12 @@ async fn table_replaced_under_a_cached_table_is_a_mismatch_with_generated_column
         &lake_with(location.path(), score("number")).await?,
         0,
         json!({ "score": 40.5 }),
-        day(),
+        day_from_timestamp(),
     )
     .await?;
 
     assert_matches!(
-        store(&lake, 1, json!({ "score": 41 }), day()).await,
+        store(&lake, 1, json!({ "score": 41 }), day_from_timestamp()).await,
         Err(Error::ColumnTypeMismatch { column, table, batch })
             if column == "value.score" && table == "double" && batch == "long"
     );
