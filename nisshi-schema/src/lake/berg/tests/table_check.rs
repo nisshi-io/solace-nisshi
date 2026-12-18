@@ -259,6 +259,83 @@ async fn table_replaced_after_a_mismatch_takes_the_next_batch() -> Result<()> {
     store_value(&lake, &topic, 2, serde_json::json!({ "country": "Canada" })).await
 }
 
+#[tokio::test]
+async fn table_replaced_under_a_cached_table_is_a_mismatch() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
+    let namespace = alphanumeric_string(5);
+    let topic = alphanumeric_string(5);
+
+    let lake = lake_with(catalog.clone(), &namespace, &topic, strings(&["city"])).await?;
+    store_value(&lake, &topic, 0, serde_json::json!({ "city": "Ottawa" })).await?;
+
+    // An operator replaces the table with one whose `city` is an integer, while `lake` still
+    // holds the table that it created.
+    catalog
+        .drop_table(&TableIdent::new(
+            NamespaceIdent::new(namespace.clone()),
+            topic.clone(),
+        ))
+        .await?;
+    store_value(
+        &lake_with(
+            catalog.clone(),
+            &namespace,
+            &topic,
+            serde_json::json!({
+                "type": "object",
+                "properties": { "city": { "type": "integer" } }
+            }),
+        )
+        .await?,
+        &topic,
+        0,
+        serde_json::json!({ "city": 1 }),
+    )
+    .await?;
+    let snapshot = current_snapshot(catalog.as_ref(), &namespace, &topic).await?;
+
+    assert_matches!(
+        store_value(&lake, &topic, 1, serde_json::json!({ "city": "Toronto" })).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.city" && table == "long" && batch == "string"
+    );
+    assert_eq!(
+        snapshot,
+        current_snapshot(catalog.as_ref(), &namespace, &topic).await?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_dropped_under_a_cached_table_is_created_again() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    let catalog: Arc<dyn Catalog> = Arc::new(memory_catalog().await?);
+    let namespace = alphanumeric_string(5);
+    let topic = alphanumeric_string(5);
+
+    let lake = lake_with(catalog.clone(), &namespace, &topic, strings(&["city"])).await?;
+    store_value(&lake, &topic, 0, serde_json::json!({ "city": "Ottawa" })).await?;
+
+    catalog
+        .drop_table(&TableIdent::new(
+            NamespaceIdent::new(namespace.clone()),
+            topic.clone(),
+        ))
+        .await?;
+    store_value(&lake, &topic, 1, serde_json::json!({ "city": "Perth" })).await?;
+
+    assert_eq!(
+        vec![String::from("Perth")],
+        cities(catalog.as_ref(), &namespace, &topic).await?
+    );
+
+    Ok(())
+}
+
 /// Returns the schema of a topic's table, with `meta.timestamp` of type `timestamp` and the
 /// `value` fields of `value`, in that order. The catalog assigns the field ids when it creates
 /// the table.

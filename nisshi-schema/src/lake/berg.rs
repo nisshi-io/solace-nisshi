@@ -54,7 +54,7 @@ use iceberg_catalog_rest::{
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use nisshi_sans_io::{describe_configs_response::DescribeConfigsResult, record::inflated::Batch};
 use parquet::file::properties::WriterProperties;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 use url::Url;
 use uuid::Uuid;
 
@@ -272,8 +272,24 @@ impl Iceberg {
     }
 
     async fn load_or_create_table(&self, name: &str, schema: Schema) -> Result<Table> {
-        if let Some(table) = self.tables.lock().map(|guard| guard.get(name).cloned())? {
-            return Ok(table);
+        // The function loads a cached table from the catalog again, instead of using the cached
+        // copy, because an operator can replace or alter the table, and a commit then adds the
+        // files written with the cached copy's schema to the new table without an error. The
+        // cache saves only the checks that the namespace and the table exist.
+        let cached = self.tables.lock().map(|guard| guard.get(name).cloned())?;
+        if let Some(cached) = cached {
+            match self.catalog.load_table(cached.identifier()).await {
+                Ok(table) => {
+                    _ = self
+                        .tables
+                        .lock()
+                        .map(|mut guard| guard.insert(name.to_owned(), table.clone()))?;
+                    return Ok(table);
+                }
+                // A failed load takes the path of an uncached table, which creates a dropped
+                // table again.
+                Err(err) => debug!(?err),
+            }
         }
 
         let namespace_ident = self.create_namespace().await?;
@@ -469,18 +485,10 @@ impl LakeHouse for Iceberg {
             })
             .inspect_err(|err| debug!(?err))?;
 
-        // A mismatch drops the cached table, so that a table that an operator replaces after the
-        // mismatch takes the next batch.
-        if let Err(err) = check_column_types(
+        check_column_types(
             table.metadata().current_schema().as_struct(),
             schema.as_struct(),
-        ) {
-            // The mismatch explains the failure, so a failure to drop the table is only logged.
-            if let Err(forget) = self.tables.lock().map(|mut guard| _ = guard.remove(topic)) {
-                warn!(?forget, topic);
-            }
-            return Err(err);
-        }
+        )?;
 
         // The check has matched each of the batch's fields with the table's field of the same
         // name, so the writer matches them by name. Matching by field id, the writer's default,
