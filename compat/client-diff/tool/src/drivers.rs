@@ -21,6 +21,9 @@ use serde::{
 
 use crate::{Error, files};
 
+/// The name of the Java driver, whose runs are the baseline of every other driver's runs.
+pub(crate) const JAVA_DRIVER: &str = "java";
+
 /// The drivers and the runs of `drivers.json`. README.md describes each trait of a driver.
 #[derive(Debug, Deserialize)]
 pub struct Drivers {
@@ -107,6 +110,17 @@ pub(crate) enum Mix {
     JavaLeads,
     /// The scenario's second consumer, and every other one after it, are Java consumers.
     OtherLeads,
+}
+
+impl Mix {
+    /// Returns whether the scenario's consumer at `index`, counted from 0 in the order of the
+    /// scenario, is a Java consumer in a run with this mix.
+    pub(crate) fn is_java(self, index: usize) -> bool {
+        match self {
+            Self::JavaLeads => index.is_multiple_of(2),
+            Self::OtherLeads => !index.is_multiple_of(2),
+        }
+    }
 }
 
 impl RunDefinition {

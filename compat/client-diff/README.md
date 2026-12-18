@@ -248,8 +248,12 @@ A difference is expected only when `FINDINGS.md` records it. Add the row to `Con
 difference) or `Broker` (a Nisshi broker difference) first, then a line to `expected-diffs.txt`
 that names the target, the scenarios and the key that the report printed, as narrow as the row:
 a key ends with the entry that differs, such as
-`trace:*:apis:only-java:OffsetForLeaderEpoch`. A failed run (`run:`) or a mixed group that
-consumed a record twice (`mixed:`) is never expected.
+`trace:*:apis:only-java:OffsetForLeaderEpoch`. The key of an `error` event names its step and
+its exception, such as `librdkafka:outcome:m1:events:only-librdkafka:error:seek:IllegalStateException`,
+and the key of each repeat of the same error ends with its number, `:2` and so on, so that a
+line without a trailing `*` accepts one error. A failed run (`run:`), a group that did not
+consume each record once or did not print the Java run's assignments (`group:`), and a mixed
+group that differs in any of the ways below (`mixed:`) are never expected.
 
 ## Output
 
@@ -294,14 +298,19 @@ For each consumer, between the Java run and each run of one other driver (`rust`
 - **The APIs and API versions** that each client used.
 
 In every run, each group of more than one consumer must consume each record that the producers
-committed to its topics exactly once, and at each labelled `assignment` step its members must
-own disjoint partitions that cover what the Java run's members owned, or, for a driver with
-`own_assignors`, as many partitions. These keys start with `mixed:` for a mixed run and `group:`
-for another, and no line of `expected-diffs.txt` can accept them. For a driver without
+committed to its topics exactly once. At each label of an `assignment` step that the run or the
+Java run printed, the same members must print an assignment in both runs, and they must own
+disjoint partitions that cover what the Java run's members owned, or, for a driver with
+`own_assignors`, as many partitions. In a mixed run, each member must fail the same steps, and
+print the same failed commits, as in the unmixed run of its own driver: the Java run for a Java
+member (`mixed:RUN:failures:MEMBER`). That unmixed run is itself compared with the Java run. These
+keys start with `mixed:` for a mixed run and `group:` for another, and no line of
+`expected-diffs.txt` can accept them. For a driver without
 `ordered_events`, each callback must run inside its member's session and during a step that
 polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, `client-diff diff` also compares each run with the
 same run against Kafka, under keys that start with `broker:` and the run's name: the outcomes of
-every run, and the requests of the runs of a `broker_traced` driver. `client-diff run` passes the
+every run, with `#! group-records` the group's records, and the requests of the runs of a
+`broker_traced` driver. `client-diff run` passes the
 Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that
 are not mixed are compared with Kafka: the report lists under "no Kafka baseline" each of them
 whose Kafka run is missing or has a driver that failed, and its last line counts them. Without

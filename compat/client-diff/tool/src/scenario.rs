@@ -20,10 +20,12 @@ use std::{
     path::Path,
 };
 
+use serde_json::Value;
+
 use crate::{
     Drivers, Error,
     difference::Difference,
-    drivers::Driver,
+    drivers::{self, Driver, Mix},
     files,
     group::Group,
     json, outcome, python,
@@ -83,6 +85,16 @@ pub(crate) fn compare(
         let (definition, driver) = drivers.run(&run.name)?;
         for group in &groups {
             group.check(&mut differences, run, java, definition, driver)?;
+        }
+        if let Some(mix) = definition.mixed {
+            check_failures(
+                &mut differences,
+                run,
+                &definition.driver,
+                mix,
+                &runs,
+                drivers,
+            )?;
         }
     }
     if let Some(java) = java {
@@ -155,6 +167,56 @@ pub(crate) fn compare(
     })
 }
 
+/// Checks that each member of the mixed run `run` fails the same steps, and prints the same
+/// failed commits, as in the unmixed run of its own driver: `driver` for a member that `mix`
+/// gives to it, and Java for any other. It skips a member whose driver has no unmixed run.
+///
+/// A member is compared with its own driver's run, not with the Java run, because a driver
+/// may fail a step that Java does not, and a `mixed:` key can't be expected. The comparison of
+/// that driver's unmixed run with the Java run reports such a failure under expected rules.
+fn check_failures(
+    differences: &mut Vec<Difference>,
+    run: &Run,
+    driver: &str,
+    mix: Mix,
+    runs: &BTreeMap<String, Run>,
+    drivers: &Drivers,
+) -> Result<(), Error> {
+    for (index, member) in run.members.iter().enumerate() {
+        let member_driver = if mix.is_java(index) {
+            drivers::JAVA_DRIVER
+        } else {
+            driver
+        };
+        let mut alone = None;
+        for (name, other) in runs {
+            let (definition, _) = drivers.run(name)?;
+            if definition.driver == member_driver && !definition.is_mixed() {
+                alone = Some(other);
+                break;
+            }
+        }
+        let Some(alone) = alone else {
+            continue;
+        };
+        let mixed_failures = run.failures(member);
+        let alone_failures = alone.failures(member);
+        if mixed_failures != alone_failures {
+            differences.push(Difference {
+                key: format!("mixed:{}:failures:{member}", run.name),
+                detail: format!(
+                    "{} {}\n    {} {}",
+                    run.name,
+                    json::brief(&Value::Array(mixed_failures)),
+                    alone.name,
+                    json::brief(&Value::Array(alone_failures))
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Compares each member of the run `other` with the same member of the Java run.
 fn compare_with_java(
     differences: &mut Vec<Difference>,
@@ -220,6 +282,17 @@ fn compare_with_kafka(
         if driver.broker_traced {
             trace::compare(differences, &prefix, member, runs, driver.ordered_requests)?;
         }
+    }
+    if records_by_group {
+        // A group of a driver with `own_assignors` can divide its partitions differently on
+        // each broker, so its records are compared by offset.
+        outcome::compare_records(
+            differences,
+            &format!("{prefix}outcome:group"),
+            ("kafka", &kafka.events),
+            ("nisshi", &nisshi.events),
+            !driver.own_assignors,
+        )?;
     }
     Ok(())
 }

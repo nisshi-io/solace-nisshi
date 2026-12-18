@@ -89,9 +89,13 @@ impl Group {
     }
 
     /// Checks that the members of the group in `run` consume each committed record of the
-    /// group's topics exactly once, and at each labelled `assignment` step own disjoint
-    /// partitions that cover the partitions of the Java run's members, or as many partitions
-    /// for a driver with `own_assignors`.
+    /// group's topics exactly once, and that at each labelled `assignment` step they own
+    /// disjoint partitions.
+    ///
+    /// Given the Java run, and when `run` is another run, it also checks each label that either
+    /// run printed: the same members print an assignment at the label in both runs, and their
+    /// partitions cover the partitions of the Java run's members, or are as many for a driver
+    /// with `own_assignors`.
     pub(crate) fn check(
         &self,
         differences: &mut Vec<Difference>,
@@ -137,11 +141,32 @@ impl Group {
             });
         }
 
+        let labelled = self.labelled_assignments(run)?;
+        let java = java.filter(|_| run.name != "java");
         let java_labelled = match java {
             Some(java) => self.labelled_assignments(java)?,
             None => BTreeMap::new(),
         };
-        for (label, assignments) in self.labelled_assignments(run)? {
+        let labels: BTreeSet<&String> = labelled.keys().chain(java_labelled.keys()).collect();
+        let empty = Assignments::new();
+        for label in labels {
+            let assignments = labelled.get(label).unwrap_or(&empty);
+            if java.is_some() {
+                let java_assignments = java_labelled.get(label).unwrap_or(&empty);
+                let members = assignment_members(assignments);
+                let java_members = assignment_members(java_assignments);
+                if members != java_members {
+                    differences.push(Difference {
+                        key: format!("{key}:assignment:{label}"),
+                        detail: format!(
+                            "printed by {}, in the Java run by {}",
+                            repr_strings(members),
+                            repr_strings(java_members)
+                        ),
+                    });
+                    continue;
+                }
+            }
             let owned: Vec<&String> = assignments
                 .iter()
                 .flat_map(|(_, partitions)| partitions)
@@ -150,13 +175,10 @@ impl Group {
             if owned.len() != distinct.len() {
                 differences.push(Difference {
                     key: format!("{key}:assignment:{label}"),
-                    detail: format!("not disjoint: {}", repr_assignments(&assignments)),
+                    detail: format!("not disjoint: {}", repr_assignments(assignments)),
                 });
             }
-            if run.name == "java" {
-                continue;
-            }
-            let Some(java_assignments) = java_labelled.get(&label) else {
+            let Some(java_assignments) = java_labelled.get(label) else {
                 continue;
             };
             let java_owned: BTreeSet<&String> = java_assignments
@@ -248,6 +270,11 @@ impl Group {
             .as_str()
             .is_some_and(|member| self.members.iter().any(|known| known == member))
     }
+}
+
+/// Returns the members that printed `assignments`, in order.
+fn assignment_members(assignments: &Assignments) -> BTreeSet<&String> {
+    assignments.iter().map(|(member, _)| member).collect()
 }
 
 /// Returns `strings` as Python's `repr` writes a list of strings.

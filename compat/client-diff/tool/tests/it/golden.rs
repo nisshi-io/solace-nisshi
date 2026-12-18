@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Compares the report on `golden/` with the report that `diff.py`, the comparison's first
-//! implementation, wrote on the same results.
+//! implementation, wrote on the same results. The golden reports differ from `diff.py`'s only
+//! in the key of each `error` difference, which names the error's step and exception.
 //!
 //! `golden/` holds the `eager-takeover` scenario's eight runs against Kafka and against Nisshi,
 //! with the lines of the producer and the response fields that the comparison does not read

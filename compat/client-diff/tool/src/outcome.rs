@@ -86,8 +86,8 @@ pub(crate) fn compare(
     records_by_group: bool,
     driver: &Driver,
 ) -> Result<(), Error> {
-    let mut left = runs.left.member_events(member);
-    let mut right = runs.right.member_events(member);
+    let mut left = numbered_errors(runs.left.member_events(member))?;
+    let mut right = numbered_errors(runs.right.member_events(member))?;
     if driver.own_assignors {
         left = left
             .into_iter()
@@ -120,7 +120,7 @@ pub(crate) fn compare(
                 entries: &other,
                 locations: None,
             },
-            |event| json::field(event, "event").cloned(),
+            event_label,
         )?;
     }
     if !records_by_group && !driver.own_assignors {
@@ -133,6 +133,55 @@ pub(crate) fn compare(
         )?;
     }
     Ok(())
+}
+
+/// Returns the label of `event` in the key of a difference: `error:STEP:EXCEPTION` for an
+/// `error` event, with `:N` after it for the `occurrence` N, and the event's name for any other
+/// event.
+///
+/// The step and the exception are in the key so that a line of `expected-diffs.txt` accepts
+/// one error, and an error at another step or of another exception is unexpected.
+fn event_label(event: &Value) -> Result<Value, Error> {
+    let name = json::field(event, "event")?;
+    if *name != "error" {
+        return Ok(name.clone());
+    }
+    let mut label = format!(
+        "error:{}:{}",
+        python::text(json::field(event, "step")?),
+        python::text(json::field(event, "error")?)
+    );
+    if let Some(occurrence) = event.get("occurrence") {
+        label.push_str(&format!(":{}", python::text(occurrence)));
+    }
+    Ok(Value::String(label))
+}
+
+/// Returns `events` with an `occurrence` field on each `error` event that repeats an earlier
+/// error of the same step and exception: 2 on the first repeat, 3 on the next, and so on.
+///
+/// The number puts each repeat of an error under a key of its own, so that a line of
+/// `expected-diffs.txt` that accepts one error does not accept a second.
+fn numbered_errors(events: Vec<Value>) -> Result<Vec<Value>, Error> {
+    let mut seen: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut numbered = Vec::with_capacity(events.len());
+    for mut event in events {
+        if *json::get(&event, "event") == "error" {
+            let error = (
+                python::text(json::field(&event, "step")?),
+                python::text(json::field(&event, "error")?),
+            );
+            let count = seen.entry(error).or_default();
+            *count += 1;
+            if *count > 1
+                && let Value::Object(fields) = &mut event
+            {
+                _ = fields.insert("occurrence".to_owned(), Value::from(*count));
+            }
+        }
+        numbered.push(event);
+    }
+    Ok(numbered)
 }
 
 fn in_sequence(
@@ -229,3 +278,6 @@ fn records_by_partition(
     }
     Ok(partitions)
 }
+
+#[cfg(test)]
+mod tests;

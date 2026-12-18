@@ -20,7 +20,9 @@ use std::{collections::HashMap, path::Path};
 use crate::{Error, files, glob};
 
 /// The starts of the keys of the differences that no line of `expected-diffs.txt` may accept:
-/// a run that failed, and a group that did not consume each record once.
+/// a run that failed, a group that did not consume each record once or did not print the Java
+/// run's assignments, and a mixed run whose member failed otherwise than in the run of its own
+/// driver.
 pub(crate) const NEVER_EXPECTED: [&str; 3] = ["run:", "mixed:", "group:"];
 
 /// The text of each `## ` section of `FINDINGS.md`, by its heading.
