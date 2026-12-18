@@ -599,6 +599,46 @@ fn a_few_hundred_disjoint_object_alternatives_declare_a_struct() -> Result<()> {
     Ok(())
 }
 
+/// Returns a schema of an object of `count` properties, `a0` to `a{count - 1}`, and `count` untyped
+/// `allOf` branches, each of which adds one more property.
+fn object_with_untyped_all_of_branches(count: usize) -> Value {
+    json!({
+        "type": "object",
+        "properties": (0..count)
+            .map(|index| (format!("a{index}"), json!({ "type": "integer" })))
+            .collect::<serde_json::Map<_, _>>(),
+        "allOf": (0..count)
+            .map(|index| json!({ "properties": { format!("b{index}"): { "type": "integer" } } }))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// Each untyped branch merges into the object at the cost of its own size, not the object's, so
+/// the merges take time in proportion to the number of branches.
+#[test]
+fn many_untyped_all_of_branches_merge_into_one_struct() -> Result<()> {
+    const COUNT: usize = 30_000;
+    let schema = object_with_untyped_all_of_branches(COUNT);
+
+    // The resolver visits 3 * COUNT + 1 subschemas, under the work limit, so only the time of
+    // the merges can stop it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    _ = std::thread::spawn(move || sender.send(Shapes::of(None, Some(&schema))));
+
+    // A merge that walks the whole object for each branch takes many minutes, and one that walks
+    // only the branch takes well under a second, so the timeout leaves a wide margin either way.
+    let shapes = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("declaring the columns takes more than 10 seconds")?;
+
+    let columns = Columns::declared(&shapes, UTC);
+    let Some(ColumnKind::Struct(fields)) = columns.value.as_ref().map(|value| &value.kind) else {
+        panic!("the value is not a struct");
+    };
+    assert_eq!(fields.len(), 2 * COUNT);
+    Ok(())
+}
+
 /// An `allOf` branch without a `type` applies its object keywords to an object only. When they
 /// need JSON text, the object is JSON text, as it is with `"type": "object"` in the branch.
 #[test]

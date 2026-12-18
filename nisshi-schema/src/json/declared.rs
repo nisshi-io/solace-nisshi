@@ -475,18 +475,28 @@ fn union_properties(
 }
 
 /// Returns the properties of an object valid for both of two structs.
+///
+/// The function walks the smaller of the two maps and merges it into the larger one, so a merge
+/// costs the size of the smaller struct. The order of the two does not change the result,
+/// because [`Shape::intersection`] is symmetric.
 fn intersect_properties(
-    mut left: BTreeMap<String, Shape>,
+    left: BTreeMap<String, Shape>,
     right: BTreeMap<String, Shape>,
 ) -> BTreeMap<String, Shape> {
-    for (name, shape) in right {
-        let merged = match left.remove(&name) {
+    let (mut larger, smaller) = if left.len() < right.len() {
+        (right, left)
+    } else {
+        (left, right)
+    };
+
+    for (name, shape) in smaller {
+        let merged = match larger.remove(&name) {
             Some(existing) => existing.intersection(shape),
             None => shape,
         };
-        _ = left.insert(name, merged);
+        _ = larger.insert(name, merged);
     }
-    left
+    larger
 }
 
 /// A draft of JSON Schema, in the order of their publication.
@@ -667,7 +677,8 @@ impl<'a> Resolver<'a> {
 
     /// Counts `work` more toward [`MAX_WORK`], for the shapes that a conditional, a dependent
     /// schema or an `anyOf` or `oneOf` alternative copies and merges. The intersection of `allOf`
-    /// needs no charge, because it walks only the shape that it adds.
+    /// needs no charge, because it walks only the smaller of the two shapes, and the resolver has
+    /// already counted each subschema of that shape.
     fn charge(&mut self, work: usize) {
         self.work = self.work.saturating_add(work);
         if self.work > MAX_WORK {
