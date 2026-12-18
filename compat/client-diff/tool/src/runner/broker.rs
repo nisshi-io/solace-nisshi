@@ -96,6 +96,9 @@ impl Broker {
                         format!("--storage-engine={storage_engine}"),
                         format!("--listener-url=tcp://127.0.0.1:{port}"),
                         format!("--advertised-listener-url=tcp://127.0.0.1:{port}"),
+                        // As KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 sets it for Kafka, so that
+                        // a group's first rebalance takes as long on both brokers.
+                        "--group-initial-rebalance-delay=0s".to_owned(),
                     ],
                 );
                 _ = command.stdout(stdout).stderr(stderr);

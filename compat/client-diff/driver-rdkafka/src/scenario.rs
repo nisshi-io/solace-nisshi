@@ -385,9 +385,11 @@ fn java_exception_name(error: &KafkaError) -> Option<&'static str> {
     Some(match error.rdkafka_error_code()? {
         RDKafkaErrorCode::AutoOffsetReset => "NoOffsetForPartitionException",
         RDKafkaErrorCode::OffsetOutOfRange => "OffsetOutOfRangeException",
-        RDKafkaErrorCode::IllegalGeneration | RDKafkaErrorCode::UnknownMemberId => {
-            "CommitFailedException"
-        }
+        // librdkafka refuses to commit the partitions of a member that lost them, where Kafka
+        // refuses a commit of a member without a generation.
+        RDKafkaErrorCode::IllegalGeneration
+        | RDKafkaErrorCode::UnknownMemberId
+        | RDKafkaErrorCode::AssignmentLost => "CommitFailedException",
         RDKafkaErrorCode::RebalanceInProgress => "RebalanceInProgressException",
         RDKafkaErrorCode::FencedInstanceId => "FencedInstanceIdException",
         RDKafkaErrorCode::OperationTimedOut => "TimeoutException",
@@ -396,6 +398,7 @@ fn java_exception_name(error: &KafkaError) -> Option<&'static str> {
         RDKafkaErrorCode::State => "IllegalStateException",
         RDKafkaErrorCode::InvalidArgument => "IllegalArgumentException",
         RDKafkaErrorCode::UnknownGroup => "InvalidGroupIdException",
+        RDKafkaErrorCode::OffsetMetadataTooLarge => "OffsetMetadataTooLarge",
         _ => return None,
     })
 }
@@ -428,7 +431,34 @@ fn is_seek_in_wrong_state(error: &KafkaError) -> bool {
 /// errors from a poll that it recovers from by itself, such as a broker connection that
 /// dropped, and documents them as informational; the driver prints those as `poll-error`.
 fn raised_by_java_poll(error: &KafkaError) -> bool {
-    matches!(error, KafkaError::MessageConsumptionFatal(_)) || java_exception_name(error).is_some()
+    // Only a commit returns these, and a Java poll never throws their exceptions.
+    let commit_error = matches!(
+        error.rdkafka_error_code(),
+        Some(RDKafkaErrorCode::AssignmentLost | RDKafkaErrorCode::OffsetMetadataTooLarge)
+    );
+    matches!(error, KafkaError::MessageConsumptionFatal(_))
+        || (java_exception_name(error).is_some() && !commit_error)
+}
+
+/// Returns the metadata of `commit-sync P=OFFSET[,...] [metadata=TEXT|metadata-bytes=N]`: TEXT,
+/// N bytes of `m`, or none, which Kafka's consumer sends as an empty string and this driver
+/// leaves unset, as an application that sets no metadata does.
+fn commit_metadata(step: &[String]) -> StepResult<Option<String>> {
+    let Some(option) = step.get(2) else {
+        return Ok(None);
+    };
+    if let Some(text) = option.strip_prefix("metadata=") {
+        return Ok(Some(text.to_owned()));
+    }
+    if let Some(bytes) = option.strip_prefix("metadata-bytes=") {
+        let bytes = bytes
+            .parse()
+            .map_err(|_| scenario_error(format!("not a number of bytes: {option}")))?;
+        return Ok(Some("m".repeat(bytes)));
+    }
+    Err(scenario_error(format!(
+        "unknown commit-sync option {option}"
+    )))
 }
 
 /// Returns the offset that rdkafka reports, as a number, or its name for an offset without one,
@@ -629,6 +659,7 @@ impl ConsumerActor {
             "commit-sync" => {
                 match step.get(1) {
                     Some(offsets) => {
+                        let metadata = commit_metadata(step)?;
                         let mut list = TopicPartitionList::new();
                         for entry in offsets.split(',') {
                             let (partition, offset) = entry.split_once('=').ok_or_else(|| {
@@ -638,7 +669,11 @@ impl ConsumerActor {
                             let offset = offset
                                 .parse()
                                 .map_err(|_| scenario_error(format!("not an offset: {entry}")))?;
-                            list.add_partition_offset(&topic, index, Offset::Offset(offset))?;
+                            let mut element = list.add_partition(&topic, index);
+                            element.set_offset(Offset::Offset(offset))?;
+                            if let Some(metadata) = &metadata {
+                                element.set_metadata(metadata);
+                            }
                         }
                         self.consumer()?.commit(&list, CommitMode::Sync)?;
                     }
@@ -663,22 +698,26 @@ impl ConsumerActor {
                 let committed = self
                     .consumer()?
                     .committed_offsets(partitions.clone(), DEFAULT_TIMEOUT)?;
-                let offsets = partitions
-                    .elements()
-                    .iter()
-                    .map(|element| {
-                        let offset = committed
-                            .find_partition(element.topic(), element.partition())
-                            .and_then(|element| element.offset().to_raw())
-                            .filter(|offset| *offset >= 0);
-                        (
-                            self.run
-                                .partition_name(element.topic(), element.partition()),
-                            offset,
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                self.emit("committed", json!({ "offsets": offsets }));
+                let mut offsets = BTreeMap::new();
+                let mut metadata = BTreeMap::new();
+                for element in partitions.elements() {
+                    let name = self
+                        .run
+                        .partition_name(element.topic(), element.partition());
+                    // A partition without a committed offset has no metadata either.
+                    let committed = committed
+                        .find_partition(element.topic(), element.partition())
+                        .and_then(|element| {
+                            let offset = element.offset().to_raw().filter(|offset| *offset >= 0)?;
+                            Some((offset, element.metadata().to_owned()))
+                        });
+                    _ = offsets.insert(name.clone(), committed.as_ref().map(|(offset, _)| *offset));
+                    _ = metadata.insert(name, committed.map(|(_, metadata)| metadata));
+                }
+                self.emit(
+                    "committed",
+                    json!({ "offsets": offsets, "metadata": metadata }),
+                );
             }
             "seek" => {
                 let Partition { topic, index } = self.run.partition(argument(step, 1)?)?;

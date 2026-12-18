@@ -36,7 +36,7 @@ use nisshi_client::{
     Consumer, Error,
     consumer::{ConsumerRecord, OffsetAndMetadata, Partition, RebalanceListener},
 };
-use nisshi_sans_io::consumer::classic::ConsumerError;
+use nisshi_sans_io::{ErrorCode, consumer::classic::ConsumerError};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
@@ -279,12 +279,31 @@ fn java_exception(error: &Error) -> String {
                 "IllegalArgumentException"
             }
             ConsumerError::NoGroupId => "InvalidGroupIdException",
+            ConsumerError::Response {
+                error: ErrorCode::OffsetMetadataTooLarge,
+                ..
+            } => "OffsetMetadataTooLarge",
             error => return format!("ConsumerError::{error:?}"),
         }
         .to_owned(),
         Error::ConcurrentPoll => "ConcurrentModificationException".to_owned(),
         error => format!("Error::{error:?}"),
     }
+}
+
+/// Returns the metadata of `commit-sync P=OFFSET[,...] [metadata=TEXT|metadata-bytes=N]`: TEXT,
+/// N bytes of `m`, or none, which Kafka's consumer sends as an empty string.
+fn commit_metadata(step: &[String]) -> Result<String> {
+    let Some(option) = step.get(2) else {
+        return Ok(String::new());
+    };
+    if let Some(text) = option.strip_prefix("metadata=") {
+        return Ok(text.to_owned());
+    }
+    if let Some(bytes) = option.strip_prefix("metadata-bytes=") {
+        return Ok("m".repeat(bytes.parse()?));
+    }
+    bail!("unknown commit-sync option {option}")
 }
 
 /// Prints each rebalance callback of a member.
@@ -409,6 +428,7 @@ impl ConsumerActor {
             "poll" => self.poll(step).await?,
             "received" => self.received(argument(1)?.parse()?)?,
             "commit-sync" => {
+                let metadata = commit_metadata(step)?;
                 let offsets = match step.get(1) {
                     Some(offsets) => Some(
                         offsets
@@ -419,7 +439,10 @@ impl ConsumerActor {
                                     .ok_or_else(|| anyhow!("not partition=offset: {entry}"))?;
                                 Ok((
                                     self.run.partition(partition)?,
-                                    OffsetAndMetadata::new(offset.parse()?),
+                                    OffsetAndMetadata {
+                                        metadata: metadata.clone(),
+                                        ..OffsetAndMetadata::new(offset.parse()?)
+                                    },
                                 ))
                             })
                             .collect::<Result<BTreeMap<_, _>>>()?,
@@ -453,19 +476,18 @@ impl ConsumerActor {
                     .consumer()?
                     .committed(partitions.iter().cloned(), None)
                     .await?;
-                let offsets = partitions
-                    .iter()
-                    .map(|partition| {
-                        (
-                            self.run.partition_name(partition),
-                            committed
-                                .get(partition)
-                                .and_then(Option::as_ref)
-                                .map(|offset| offset.offset),
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                self.emit("committed", json!({ "offsets": offsets }));
+                let mut offsets = BTreeMap::new();
+                let mut metadata = BTreeMap::new();
+                for partition in &partitions {
+                    let name = self.run.partition_name(partition);
+                    let offset = committed.get(partition).and_then(Option::as_ref);
+                    _ = offsets.insert(name.clone(), offset.map(|offset| offset.offset));
+                    _ = metadata.insert(name, offset.map(|offset| offset.metadata.clone()));
+                }
+                self.emit(
+                    "committed",
+                    json!({ "offsets": offsets, "metadata": metadata }),
+                );
             }
             "seek" => self
                 .consumer()?

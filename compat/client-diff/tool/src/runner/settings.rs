@@ -34,6 +34,11 @@ pub(crate) const RUST_IMAGE: &str =
 /// The toolchain that [`RUST_IMAGE`] holds. Without it, rustup reads the workspace's
 /// `rust-toolchain.toml` and downloads another toolchain into the container on every build.
 pub(crate) const RUST_IMAGE_TOOLCHAIN: &str = "1.98.1";
+/// Installs confluent-kafka-python and runs the confluent driver's script. Its Python version
+/// must be that of the wheels whose SHA-256s `driver-confluent/requirements.txt` pins, or pip
+/// finds no wheel to install.
+pub(crate) const PYTHON_IMAGE: &str =
+    "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7";
 
 /// The time allowed for `id` to print this user's ids.
 const ID_TIME: Duration = Duration::from_secs(10);
@@ -166,8 +171,9 @@ impl Settings {
         )
     }
 
-    /// Returns the target folder of the librdkafka driver's build.
-    pub(crate) fn librdkafka_target(&self) -> PathBuf {
-        self.work.join("driver-rdkafka")
+    /// Returns the folder of the driver `driver` in the work folder, which holds what its
+    /// preparation makes.
+    pub(crate) fn driver_work(&self, driver: &str) -> PathBuf {
+        self.work.join(driver)
     }
 }

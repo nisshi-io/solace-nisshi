@@ -18,6 +18,9 @@
 //!
 //! This decoder does not use the consumer's own codec in `nisshi-sans-io`, so that a bug in
 //! that codec shows as a difference, instead of decoding back to what the codec wrote.
+//!
+//! The user data of the sticky assignors is decoded to text, so that the run's suffix comes
+//! off its topic names as it does off every other string of a request.
 
 use serde_json::{Map, Value};
 
@@ -44,7 +47,7 @@ fn decode_subscription(bytes: &[u8]) -> Option<Value> {
     let mut decoded = Map::new();
     _ = decoded.insert("version".to_owned(), version.into());
     _ = decoded.insert("topics".to_owned(), reader.array(Reader::string)?);
-    _ = decoded.insert("user_data".to_owned(), reader.bytes()?);
+    _ = decoded.insert("user_data".to_owned(), reader.user_data()?);
     if version >= 1 {
         _ = decoded.insert(
             "owned_partitions".to_owned(),
@@ -68,8 +71,50 @@ fn decode_assignment(bytes: &[u8]) -> Option<Value> {
         "assigned_partitions".to_owned(),
         reader.array(Reader::partitions)?,
     );
-    _ = decoded.insert("user_data".to_owned(), reader.bytes()?);
+    _ = decoded.insert("user_data".to_owned(), reader.user_data()?);
     Some(Value::Object(decoded))
+}
+
+/// Returns the user data of an assignor as text: `generation N` for the four bytes of Kafka's
+/// `cooperative-sticky` ([`CooperativeStickyAssignor`]); `assignment TOPIC:P,P ..., generation
+/// N` for the `StickyAssignorUserData` of Kafka's `sticky` and of librdkafka's sticky assignors
+/// ([`StickyAssignor`]), version 1, or without the generation for version 0; or the bytes as
+/// hex.
+///
+/// [`CooperativeStickyAssignor`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/CooperativeStickyAssignor.java#L69-L73
+/// [`StickyAssignor`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/StickyAssignor.java#L250-L265
+fn user_data(bytes: &[u8]) -> String {
+    if let Ok(generation) = <[u8; 4]>::try_from(bytes) {
+        return format!("generation {}", i32::from_be_bytes(generation));
+    }
+    sticky_user_data(bytes).unwrap_or_else(|| hex(bytes))
+}
+
+/// Returns the text of a `StickyAssignorUserData`, or none when the bytes are not one.
+fn sticky_user_data(bytes: &[u8]) -> Option<String> {
+    let mut reader = Reader { bytes, at: 0 };
+    let assignment = reader.array(Reader::partitions)?;
+    let partitions = assignment
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let topic = entry.get("topic")?.as_str()?;
+            let indexes = entry
+                .get("partitions")?
+                .as_array()?
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>();
+            Some(format!("{topic}:{}", indexes.join(",")))
+        })
+        .collect::<Option<Vec<_>>>()?
+        .join(" ");
+    let text = match bytes.len() - reader.at {
+        0 => format!("assignment {partitions}"),
+        4 => format!("assignment {partitions}, generation {}", reader.int32()?),
+        _ => return None,
+    };
+    Some(text)
 }
 
 fn undecodable(bytes: &[u8]) -> Value {
@@ -149,12 +194,12 @@ impl Reader<'_> {
         Some(Value::String(text))
     }
 
-    /// Reads bytes as hex, or null for a negative length.
-    fn bytes(&mut self) -> Option<Value> {
+    /// Reads bytes as the text of [`user_data`], or null for a negative length.
+    fn user_data(&mut self) -> Option<Value> {
         let Ok(length) = usize::try_from(self.int32()?) else {
             return Some(Value::Null);
         };
-        Some(Value::String(hex(self.take_slice(length)?)))
+        Some(Value::String(user_data(self.take_slice(length)?)))
     }
 
     /// Reads an array of `item`, or null for a negative length.
@@ -208,7 +253,7 @@ mod tests {
             json!({
                 "version": 3,
                 "topics": ["t-r1285320367"],
-                "user_data": "ffffffff",
+                "user_data": "generation -1",
                 "owned_partitions": [],
                 "generation_id": -1,
                 "rack_id": null,
@@ -271,6 +316,29 @@ mod tests {
                 "user_data": "",
             })
         );
+    }
+
+    #[test]
+    fn sticky_user_data_decodes_to_text() {
+        // librdkafka's cooperative-sticky user data: t-0 and t-1 at generation 1.
+        let bytes = concat!(
+            "00000001", "0003", "742d72", "00000002", "00000000", "00000001", "00000001"
+        );
+        let hex_bytes =
+            |hex: &str| recorded_bytes(&recorded(hex)).expect("the test's hex is valid");
+        assert_eq!(
+            "assignment t-r:0,1, generation 1",
+            user_data(&hex_bytes(bytes))
+        );
+        // Version 0 has no generation.
+        assert_eq!(
+            "assignment t-r:0,1",
+            user_data(&hex_bytes(&bytes[..bytes.len() - 8]))
+        );
+        assert_eq!("generation -1", user_data(&hex_bytes("ffffffff")));
+        assert_eq!("", user_data(&[]));
+        // Bytes that are neither stay hex.
+        assert_eq!("0102", user_data(&hex_bytes("0102")));
     }
 
     #[test]

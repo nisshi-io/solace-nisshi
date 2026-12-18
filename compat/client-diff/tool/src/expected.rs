@@ -280,4 +280,33 @@ mod tests {
             "librdkafka:trace:m2:fetch:sessions"
         ));
     }
+
+    #[test]
+    fn the_confluent_takeover_rule_accepts_only_the_first_unsupported_rebalance_of_m1() {
+        // The crate's folder is `compat/client-diff/tool`, beside the files it reads.
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let findings = Findings::read(&folder.join("FINDINGS.md")).unwrap();
+        let (expected, problems) =
+            ExpectedDifference::read_all(&folder.join("expected-diffs.txt"), &findings).unwrap();
+        assert_eq!(problems, Vec::<String>::new());
+        let accepted = |key: &str| {
+            expected
+                .iter()
+                .any(|line| line.matches("nisshi", "eager-takeover", key))
+        };
+
+        assert!(accepted(
+            "confluent:outcome:m1:events:only-confluent:error:enforce-rebalance:Unsupported"
+        ));
+        // A poll of m2 that times out while m2 waits at a barrier.
+        assert!(!accepted(
+            "confluent:outcome:m2:events:only-confluent:error:barrier:TimeoutException"
+        ));
+        assert!(!accepted(
+            "confluent:outcome:m1:events:only-confluent:error:enforce-rebalance:Unsupported:2"
+        ));
+        assert!(!accepted(
+            "confluent:outcome:m1:events:only-confluent:error:barrier:Unsupported"
+        ));
+    }
 }

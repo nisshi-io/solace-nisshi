@@ -46,6 +46,7 @@ expect "compat report sql" true .github/workflows/scripts/pivot-integration-repo
 expect "ci scripts" true .github/scripts/ci-changes.sh
 expect "local actions" true .github/actions/test-reports/action.yml
 expect "rust source" true nisshi-broker/src/lib.rs
+expect "client diff python driver" true compat/client-diff/driver-confluent/scenario.py
 expect "nested markdown in a crate" true nisshi-broker/README.md
 expect "cargo files" true Cargo.toml
 expect "deny config" true deny.toml
@@ -67,6 +68,8 @@ expect_client_diff() {
 }
 
 expect_client_diff "client diff harness" true compat/client-diff/tool/src/report.rs
+expect_client_diff "confluent-kafka-python driver" true compat/client-diff/driver-confluent/scenario.py
+expect_client_diff "confluent-kafka-python pin" true compat/client-diff/driver-confluent/requirements.txt
 expect_client_diff "consumer client" true nisshi-client/src/lib.rs
 expect_client_diff "rdkafka facade" true nisshi-rdkafka/src/lib.rs
 expect_client_diff "consumer protocol" true nisshi-sans-io/src/consumer/classic.rs
