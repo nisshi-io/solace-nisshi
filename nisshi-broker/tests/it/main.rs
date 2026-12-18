@@ -54,6 +54,8 @@ pub mod fetch_metadata_storage_error;
 pub mod fetch_storage_error;
 pub mod fetch_unknown_partition;
 pub mod fetch_wire;
+// Its members join through `ConsumerGroupLayer`, which is deprecated.
+#[allow(deprecated)]
 pub mod group_eviction_latency;
 pub mod group_storage_unavailable;
 pub mod incremental_alter_configs;
