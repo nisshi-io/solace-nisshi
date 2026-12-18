@@ -151,20 +151,24 @@ consumers first.
 
 ## Timeouts and broker settings
 
-A consumer's `session.timeout.ms` must be greater than 0 and at most 1,800,000 ms (30 minutes),
-or JoinGroup answers INVALID_SESSION_TIMEOUT. Kafka 3.9.1 also rejects a session timeout below
-6,000 ms, its default `group.min.session.timeout.ms`. Nisshi has no such minimum, and has no
-setting for either bound.
+A consumer's `session.timeout.ms` must be from 6,000 ms (6 seconds) to 1,800,000 ms (30 minutes),
+both included, or JoinGroup answers INVALID_SESSION_TIMEOUT, as on Kafka 3.9.1 with its defaults.
+`--group-min-session-timeout` and `--group-max-session-timeout` change the bounds. Nisshi refuses
+a session timeout of 0 or less also when the minimum is 0. The first member of an empty group sets
+the session timeout of the whole group, and the broker logs the value, the member and its client
+at INFO when that member's join is stored.
 
 Static membership (`group.instance.id`, KIP-345) works as in Kafka: a consumer that restarts with
 the same instance ID takes its place back in a stable group without a rebalance.
 
-Two broker options affect groups:
+Four broker options affect groups:
 
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `--group-initial-rebalance-delay` | `GROUP_INITIAL_REBALANCE_DELAY` | `3s` | How long the first rebalance of an empty group waits for more members to join, as Kafka's `group.initial.rebalance.delay.ms`. |
 | `--group-poll-interval` | `GROUP_POLL_INTERVAL` | `500ms` | How often a JoinGroup or SyncGroup that waits for a rebalance reads the group from the storage engine, to see changes made through other brokers. |
+| `--group-min-session-timeout` | `GROUP_MIN_SESSION_TIMEOUT` | `6s` | The shortest session timeout that a JoinGroup may ask for, as Kafka's `group.min.session.timeout.ms`. |
+| `--group-max-session-timeout` | `GROUP_MAX_SESSION_TIMEOUT` | `30m` | The longest session timeout that a JoinGroup may ask for, as Kafka's `group.max.session.timeout.ms`. |
 
 ## Limits
 
