@@ -36,6 +36,11 @@ pub enum Error {
     DotEnv(#[from] dotenv::Error),
     #[error(transparent)]
     Generate(#[from] nisshi_generator::Error),
+    #[error(
+        "the range from --group-min-session-timeout to --group-max-session-timeout must include \
+         at least one whole number of milliseconds between 1 and 2147483647 inclusive"
+    )]
+    InvalidGroupSessionTimeoutBounds,
     #[error(transparent)]
     InvalidLength(#[from] sha2::digest::InvalidLength),
     /// A data lake subcommand (`iceberg`, `delta`, `parquet`) was given
@@ -51,10 +56,6 @@ pub enum Error {
     Proxy(#[from] nisshi_proxy::Error),
     #[error(transparent)]
     Regex(#[from] regex::Error),
-    #[error(
-        "--group-min-session-timeout must be less than or equal to --group-max-session-timeout"
-    )]
-    ReversedGroupSessionTimeoutBounds,
     #[error(transparent)]
     SansIo(#[from] nisshi_sans_io::Error),
     /// `--sasl-password-file` and the `SASL_PASSWORD` environment variable are both set.

@@ -478,19 +478,24 @@ impl Arg {
     }
 
     fn group_coordinator_config(&self) -> Result<GroupCoordinatorConfig> {
-        // Kafka 3.9.1's [`GroupCoordinatorConfig`] checks the bounds for the new consumer protocol.
-        // Nisshi checks classic groups too, because the broker would refuse every join.
-        // [`GroupCoordinatorConfig`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L342-L343
-        if self.group_min_session_timeout > self.group_max_session_timeout {
-            return Err(Error::ReversedGroupSessionTimeoutBounds);
-        }
-
-        Ok(GroupCoordinatorConfig {
+        let config = GroupCoordinatorConfig {
             initial_rebalance_delay: self.group_initial_rebalance_delay,
             poll_interval: self.group_poll_interval,
             min_session_timeout: self.group_min_session_timeout,
             max_session_timeout: self.group_max_session_timeout,
-        })
+        };
+
+        // Kafka 3.9.1's [`GroupCoordinatorConfig`] checks the bounds for the new consumer protocol.
+        // Nisshi checks classic groups too. If the largest [`JoinGroup`] timeout at or below the
+        // maximum fails, no client can join.
+        // [`GroupCoordinatorConfig`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L342-L343
+        // [`JoinGroup`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/resources/common/message/JoinGroupRequest.json#L43-L44
+        let largest_timeout_ms =
+            i32::try_from(config.max_session_timeout.as_millis()).unwrap_or(i32::MAX);
+        if !config.accepts_session_timeout(largest_timeout_ms) {
+            return Err(Error::InvalidGroupSessionTimeoutBounds);
+        }
+        Ok(config)
     }
 
     async fn build(self) -> Result<Broker> {
@@ -775,17 +780,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_refuses_reversed_session_timeout_bounds_at_startup() {
-        let arg = parse(&[
-            "--group-min-session-timeout=1m",
-            "--group-max-session-timeout=30s",
-        ])
-        .expect("both durations parse");
+    async fn broker_refuses_session_timeout_bounds_that_exclude_every_join_at_startup() {
+        for (min, max) in [
+            ("1m", "30s"),
+            ("0s", "500us"),
+            ("1001us", "1999us"),
+            ("25d", "30d"),
+            ("2147483647ms 1ns", "30d"),
+        ] {
+            let arg = parse(&[
+                &format!("--group-min-session-timeout={min}"),
+                &format!("--group-max-session-timeout={max}"),
+            ])
+            .expect("both durations parse");
 
-        assert_matches!(
-            arg.build().await.err(),
-            Some(Error::ReversedGroupSessionTimeoutBounds)
-        );
+            assert_matches!(
+                arg.build().await.err(),
+                Some(Error::InvalidGroupSessionTimeoutBounds),
+                "{min} to {max}"
+            );
+        }
     }
 
     #[test]
@@ -795,14 +809,25 @@ mod tests {
     }
 
     #[test]
-    fn equal_session_timeout_bounds_are_valid() {
-        let arg = parse(&[
-            "--group-min-session-timeout=1s",
-            "--group-max-session-timeout=1s",
-        ])
-        .expect("both durations parse");
+    fn session_timeout_bounds_can_allow_a_single_whole_millisecond_value() {
+        for (min, max, timeout_ms) in [
+            ("0s", "1ms", 1),
+            ("1s", "1s", 1_000),
+            ("1500us", "2500us", 2),
+            ("2147483647ms", "2147483647ms", i32::MAX),
+            ("2147483647ms", "30d", i32::MAX),
+        ] {
+            let arg = parse(&[
+                &format!("--group-min-session-timeout={min}"),
+                &format!("--group-max-session-timeout={max}"),
+            ])
+            .expect("both durations parse");
 
-        assert!(arg.group_coordinator_config().is_ok());
+            let config = arg.group_coordinator_config().expect("valid bounds");
+            assert!(config.accepts_session_timeout(timeout_ms), "{min} to {max}");
+            assert_eq!(arg.group_min_session_timeout, config.min_session_timeout);
+            assert_eq!(arg.group_max_session_timeout, config.max_session_timeout);
+        }
     }
 
     #[test]
