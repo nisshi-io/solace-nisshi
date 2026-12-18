@@ -26,8 +26,8 @@
 //! The client-diff driver `compat/client-diff/driver-rdkafka/src/scenario.rs` builds against
 //! both crates: against this one as its `rdkafka_scenario` example, and against rust-rdkafka
 //! 0.38 in the driver's own workspace, which CI builds. So its use of `BaseConsumer`,
-//! `ConsumerContext` and the `Consumer` methods compiles against both. No code that uses
-//! `StreamConsumer` does.
+//! `ConsumerContext` and the `Consumer` methods compiles against both. The driver uses
+//! `BaseConsumer`, so this CI check does not cover `StreamConsumer`.
 //!
 //! ```no_run
 //! use nisshi_rdkafka::{

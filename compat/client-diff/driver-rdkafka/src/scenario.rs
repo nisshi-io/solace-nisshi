@@ -53,9 +53,10 @@ const BARRIER_TIMEOUT: Duration = Duration::from_secs(120);
 const ASYNC_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The configuration keys that the driver sets and a scenario may not: another
-/// `bootstrap.servers` would bypass the recording proxy, and another `client.id` would hide the
-/// consumer's requests from the comparison.
-const RESERVED_CONFIGS: [&str; 2] = ["bootstrap.servers", "client.id"];
+/// `bootstrap.servers`, or `metadata.broker.list`, which librdkafka takes as its alias, would
+/// bypass the recording proxy, and another `client.id` would hide the consumer's requests from
+/// the comparison.
+const RESERVED_CONFIGS: [&str; 3] = ["bootstrap.servers", "metadata.broker.list", "client.id"];
 
 /// The configuration keys whose values get the run's suffix, so that each run has its own group.
 const SUFFIXED_CONFIGS: [&str; 3] = ["group.id", "group.instance.id", "transactional.id"];
@@ -1022,10 +1023,13 @@ mod tests {
 
     #[test]
     fn a_scenario_that_sets_the_bootstrap_servers_is_refused() {
-        assert_matches!(
-            parse("consumer m1 bootstrap.servers=localhost:9093\n"),
-            Err(StepError::Scenario(_))
-        );
+        for key in ["bootstrap.servers", "metadata.broker.list"] {
+            assert_matches!(
+                parse(&format!("consumer m1 {key}=localhost:9093\n")),
+                Err(StepError::Scenario(_)),
+                "{key}"
+            );
+        }
     }
 
     #[test]
