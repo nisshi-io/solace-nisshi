@@ -167,7 +167,7 @@ kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitio
 * eager-takeover confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].partition_index | librdkafka: librdkafka commits stored offsets
 * eager-takeover confluent:outcome:*:callbacks:only-java:revoked | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover confluent:outcome:*:callbacks:only-java:assigned | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
-* eager-takeover confluent:outcome:*:events:only-confluent:error | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
+* eager-takeover confluent:outcome:m1:events:only-confluent:error:enforce-rebalance:Unsupported | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover confluent:trace:*:fields:SyncGroup.generation_id | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * cooperative-join confluent:trace:*:fetch:partitions:* | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
 * cooperative-join confluent:trace:*:fields:JoinGroup.protocols[[]].metadata.owned_partitions[[]].partitions[[]] | librdkafka: librdkafka's `cooperative-sticky` leader moves other partitions
@@ -190,7 +190,7 @@ kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitio
 * eager-takeover confluent:trace:*:counts:JoinGroup:java=5:confluent=4 | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover confluent:trace:*:counts:SyncGroup:java=4:confluent=3 | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover confluent:trace:*:counts:OffsetFetch:java=5:confluent=4 | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
-* seek-after-assign confluent:outcome:*:events:only-confluent:error | librdkafka: A seek right after `assign` fails
+* seek-after-assign confluent:outcome:m1:events:only-confluent:error:seek:IllegalStateException | librdkafka: A seek right after `assign` fails
 * seek-after-assign confluent:outcome:group:records:t-0 | librdkafka: A seek right after `assign` fails
 * seek-after-assign confluent:trace:*:fetch:partitions:only-java:* | librdkafka: A seek right after `assign` fails
 * seek-after-assign confluent:trace:*:fetch:partitions:only-confluent:* | librdkafka: A seek right after `assign` fails
@@ -212,5 +212,5 @@ kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitio
 * commit-metadata confluent:outcome:*:events:only-java:committed | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
 * commit-metadata confluent:outcome:*:events:committed.metadata.t-1 | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
 * commit-metadata confluent:outcome:*:events:committed.offsets.t-1 | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
-* commit-metadata confluent:outcome:*:events:only-confluent:error | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
+* commit-metadata confluent:outcome:m1:events:only-confluent:error:commit-sync:OffsetMetadataTooLarge:2 | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
 * commit-metadata confluent:outcome:*:events:only-confluent:committed | confluent-kafka-python: `commit` sends the metadata of each `TopicPartition` with the NUL byte
