@@ -663,12 +663,17 @@ impl<C: ConsumerContext> BaseConsumer<C> {
     ) -> KafkaResult<()> {
         match mode {
             CommitMode::Sync => {
+                // The client queues the commit here, before any callback runs, so a commit that
+                // a callback makes meanwhile is sent after it, as its callback runs after it. A
+                // commit that the client refuses still reports, in its place.
+                let commit = self.inner.consumer.queue_commit_sync(offsets, None);
                 let consumer = Arc::clone(&self.inner.consumer);
                 let outcome = self.inner.client.spawn(async move {
-                    consumer
-                        .commit_sync(offsets, None)
-                        .await
-                        .map_err(|error| KafkaError::commit(&error))
+                    match commit {
+                        Ok(commit) => consumer.sync_commit_outcome(commit).await,
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|error| KafkaError::commit(&error))
                 });
                 // The commit takes its place behind the commits before it, whose callbacks
                 // run before its own, as in Kafka's `commitSync`. A commit that a callback

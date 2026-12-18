@@ -1013,3 +1013,94 @@ async fn drop_on_a_current_thread_runtime_returns_promptly() -> Result<()> {
     .await??;
     Ok(())
 }
+
+/// A context whose `commit_callback` records the offset of each commit that it reports, and
+/// commits `then` asynchronously, on the same partition, when it reports `after`.
+#[derive(Debug)]
+struct Recommitter {
+    consumer: std::sync::OnceLock<std::sync::Weak<BaseConsumer<Recommitter>>>,
+    partition: Partition,
+    after: i64,
+    then: i64,
+    reported: Mutex<Vec<i64>>,
+}
+
+impl ClientContext for Recommitter {}
+
+impl ConsumerContext for Recommitter {
+    fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
+        assert!(result.is_ok(), "{result:?}");
+        for element in offsets.elements() {
+            let Offset::Offset(offset) = element.offset() else {
+                continue;
+            };
+            self.reported.lock().unwrap().push(offset);
+            if offset == self.after
+                && let Some(consumer) = self.consumer.get().and_then(std::sync::Weak::upgrade)
+            {
+                consumer
+                    .commit(
+                        &assignment_of(&self.partition, Offset::Offset(self.then)).unwrap(),
+                        CommitMode::Async,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// A synchronous commit is sent before a commit that the callback of an earlier commit makes
+/// while it waits, as its callback runs before that commit's: the callback of 10 commits 30
+/// asynchronously while the synchronous commit of 20 waits, and the group keeps 30.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_commit_is_sent_before_a_commit_that_an_earlier_callback_makes() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = Topic::new().await?;
+    let partition = topic.all.first().cloned().unwrap();
+    let config = client_config(&topic.broker, Some(&topic.group));
+
+    let (reported, committed) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let consumer: BaseConsumer<Recommitter> = config.create_with_context(Recommitter {
+            consumer: std::sync::OnceLock::new(),
+            partition: partition.clone(),
+            after: 10,
+            then: 30,
+            reported: Mutex::new(Vec::new()),
+        })?;
+        let consumer = Arc::new(consumer);
+        consumer
+            .context()
+            .consumer
+            .set(Arc::downgrade(&consumer))
+            .unwrap();
+        consumer.assign(&assignment_of(&partition, Offset::Offset(0))?)?;
+
+        consumer.commit(
+            &assignment_of(&partition, Offset::Offset(10))?,
+            CommitMode::Async,
+        )?;
+        consumer.commit(
+            &assignment_of(&partition, Offset::Offset(20))?,
+            CommitMode::Sync,
+        )?;
+        let context = Arc::clone(consumer.context());
+        // The drop closes the consumer, which runs the callback of the commit of 30.
+        drop(Arc::into_inner(consumer).unwrap());
+        let reported = context.reported.lock().unwrap().clone();
+
+        let reader: BaseConsumer = config.create()?;
+        let committed =
+            reader.committed_offsets(assignment_of(&partition, Offset::Invalid)?, TEST_TIMEOUT)?;
+        Ok((
+            reported,
+            committed
+                .find_partition(&partition.topic, partition.index)
+                .map(|entry| entry.offset()),
+        ))
+    })
+    .await??;
+
+    assert_eq!(vec![10, 20, 30], reported);
+    assert_eq!(Some(Offset::Offset(30)), committed);
+    Ok(())
+}
