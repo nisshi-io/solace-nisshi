@@ -2980,21 +2980,14 @@ impl Postgres {
                     .await
                     .inspect(|resources| debug!(?resources))
                     .map(|resources| {
-                        resources
-                            .configs
-                            .as_ref()
-                            .and_then(|configs| {
-                                topic_config::lookup(
-                                    configs.iter().inspect(|config| debug!(?config)).filter_map(
-                                        |config| {
-                                            Some((config.name.as_str(), config.value.as_deref()?))
-                                        },
-                                    ),
-                                    topic_config::LAKE_SINK,
-                                )
-                                .and_then(|value| bool::from_str(value).ok())
-                            })
-                            .unwrap_or_default()
+                        topic_config::is_lake_sink(resources.configs.as_ref().and_then(|configs| {
+                            topic_config::lookup(
+                                configs.iter().inspect(|config| debug!(?config)).filter_map(
+                                    |config| Some((config.name.as_str(), config.value.as_deref()?)),
+                                ),
+                                topic_config::LAKE_SINK,
+                            )
+                        }))
                     })
                     .inspect(|nisshi_lake_sink| debug!(nisshi_lake_sink))?)
         {
