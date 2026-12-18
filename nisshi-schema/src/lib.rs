@@ -155,6 +155,10 @@ pub enum Error {
 
     ObjectStore(#[from] object_store::Error),
 
+    /// The registry could not read a topic's schema file. The lookups that waited for the read
+    /// return the same error.
+    SchemaRead(#[source] Arc<object_store::Error>),
+
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
     Parquet(#[from] ParquetError),
 
@@ -387,11 +391,11 @@ type SchemaLoad = Arc<tokio::sync::Mutex<Option<LastRead>>>;
 type SchemaLoads = Arc<Mutex<BTreeMap<String, SchemaLoad>>>;
 
 /// What a read of a topic's schema found, and when it finished, so that a lookup that waited for
-/// the read can use what it found, including that the topic has no schema.
+/// the read can use what it found: a schema, no schema, or a failed read.
 #[derive(Clone, Debug)]
 struct LastRead {
     finished: Instant,
-    schema: Option<Schema>,
+    found: result::Result<Option<Schema>, Arc<object_store::Error>>,
 }
 
 /// A lookup's hold on its topic's entry in [`SchemaLoads`]. When the last lookup that holds an
@@ -601,9 +605,14 @@ impl Registry {
             return Ok(Some(schema));
         }
 
-        // Only one lookup of a topic reads the store at a time. A lookup that waited uses what
-        // the read it waited for found, so an older read can't replace a newer schema in the
-        // cache, and lookups of a topic without a schema don't each repeat the reads.
+        self.load(topic).await
+    }
+
+    /// Reads the schema of `topic` under the topic's load lock, so that only one lookup of a
+    /// topic reads the store at a time. A lookup that waited uses what the read it waited for
+    /// found, so an older read can't replace a newer schema in the cache, and lookups that wait
+    /// for a read that finds no schema, or that fails, don't each repeat it.
+    async fn load(&self, topic: &str) -> Result<Option<Schema>> {
         let started = Instant::now();
         let entry = LoadEntry::hold(&self.loads, topic)?;
         let mut last_read = entry.load.lock().await;
@@ -612,12 +621,22 @@ impl Registry {
             .as_ref()
             .filter(|last_read| last_read.finished >= started)
         {
-            return Ok(last_read.schema.clone());
+            return last_read.found.clone().map_err(Error::SchemaRead);
         }
 
-        let schema = self.read(topic).await?;
+        // Another lookup may have cached the schema after this one missed the cache, and then
+        // released the topic's last hold, so that this lookup holds a new lock with no last read.
+        if let Some(schema) = self.cached(topic)? {
+            return Ok(Some(schema));
+        }
 
-        if let Some(schema) = &schema {
+        let found = match self.read(topic).await {
+            Ok(schema) => Ok(schema),
+            Err(Error::SchemaRead(read_error)) => Err(read_error),
+            Err(error) => return Err(error),
+        };
+
+        if let Ok(Some(schema)) = &found {
             _ = self
                 .schemas
                 .lock()?
@@ -626,9 +645,9 @@ impl Registry {
 
         *last_read = Some(LastRead {
             finished: Instant::now(),
-            schema: schema.clone(),
+            found: found.clone(),
         });
-        Ok(schema)
+        found.map_err(Error::SchemaRead)
     }
 
     /// Returns the cached schema of `topic`, unless it is older than the cache's expiry.
@@ -650,7 +669,8 @@ impl Registry {
 
     /// Reads the schema of `topic` from the store, trying Protobuf, then JSON, then Avro. It
     /// moves to the next format only when the store has no file for this one, and returns any
-    /// other read error, so that a failed read never looks like a topic without a schema.
+    /// other read error as [`Error::SchemaRead`], so that a failed read never looks like a topic
+    /// without a schema.
     async fn read(&self, topic: &str) -> Result<Option<Schema>> {
         if let Some(bytes) = self.read_file(&format!("{topic}.proto")).await? {
             return proto::Schema::try_from(bytes)
@@ -679,9 +699,13 @@ impl Registry {
     /// Returns the contents of the file at `location`, or `None` when the store has no such file.
     async fn read_file(&self, location: &str) -> Result<Option<Bytes>> {
         match self.object_store.get(&Path::from(location)).await {
-            Ok(get_result) => get_result.bytes().await.map(Some).map_err(Into::into),
+            Ok(get_result) => get_result
+                .bytes()
+                .await
+                .map(Some)
+                .map_err(|error| Error::SchemaRead(Arc::new(error))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(Error::SchemaRead(Arc::new(error))),
         }
     }
 
@@ -693,7 +717,7 @@ impl Registry {
         let validation_start = SystemTime::now();
 
         let schema = self.schema(topic).await.map_err(|error| match error {
-            Error::ObjectStore(read_error) => {
+            Error::SchemaRead(read_error) => {
                 warn!(topic, ?read_error, "schema read failed");
                 Error::Api(ErrorCode::KafkaStorageError)
             }

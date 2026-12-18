@@ -128,7 +128,7 @@ async fn failed_read_of_a_schema_is_an_error_not_a_missing_schema() -> Result<()
     let (object_store, registry) = registry_over_scripted_store("pqr").await?;
     object_store.fail_next_read_of("pqr.json");
 
-    assert_matches!(registry.schema("pqr").await, Err(Error::ObjectStore(_)));
+    assert_matches!(registry.schema("pqr").await, Err(Error::SchemaRead(_)));
     Ok(())
 }
 
@@ -249,6 +249,76 @@ async fn lookup_cancelled_while_it_waits_leaves_no_load_lock() -> Result<()> {
 
     object_store.release();
     assert_matches!(first.await.expect("first lookup")?, Some(Schema::Json(_)));
+    assert!(registry.loads.lock()?.is_empty());
+    Ok(())
+}
+
+/// A lookup that missed the cache can take the topic's lock only after another lookup has cached
+/// the schema and released the topic's last hold. Calling `load` directly puts the lookup at that
+/// point: the schema is cached, and no lookup holds the topic's lock.
+#[tokio::test(start_paused = true)]
+async fn lookup_that_takes_a_new_lock_after_another_cached_the_schema_uses_the_cache() -> Result<()>
+{
+    let (object_store, registry) = registry_with_cached_json_schema("pqr", None).await?;
+    object_store.delete(&Path::from("pqr.json")).await?;
+
+    assert_matches!(registry.load("pqr").await?, Some(Schema::Json(_)));
+    Ok(())
+}
+
+/// As above, with the file replaced rather than removed: the read under the new lock doesn't
+/// replace the cached schema.
+#[tokio::test(start_paused = true)]
+async fn lookup_that_takes_a_new_lock_after_another_cached_the_schema_keeps_the_cache() -> Result<()>
+{
+    let (object_store, registry) = registry_with_cached_json_schema("pqr", None).await?;
+    replace_with_avro(object_store.as_ref(), "pqr").await?;
+
+    assert_matches!(registry.load("pqr").await?, Some(Schema::Json(_)));
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookups_that_wait_share_a_failed_read() -> Result<()> {
+    let (object_store, registry) = registry_over_scripted_store("pqr").await?;
+
+    // The first lookup's read of the JSON schema is held, and then fails.
+    object_store.hold_then_fail_next_read_of("pqr.json");
+    let first = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.schema("pqr").await }
+    });
+    object_store.read_is_held().await;
+
+    let mut waiters = (0..3)
+        .map(|_| {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.schema("pqr").await })
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        timeout(Duration::from_secs(1), &mut waiters[0])
+            .await
+            .is_err()
+    );
+
+    object_store.release();
+    assert_matches!(
+        first.await.expect("first lookup"),
+        Err(Error::SchemaRead(_))
+    );
+    for waiter in waiters {
+        assert_matches!(
+            waiter.await.expect("waiting lookup"),
+            Err(Error::SchemaRead(_))
+        );
+    }
+    assert_eq!(1, object_store.reads_of("pqr.json"));
+
+    // A lookup that starts after the failed read reads the store again.
+    assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+    assert_eq!(2, object_store.reads_of("pqr.json"));
     assert!(registry.loads.lock()?.is_empty());
     Ok(())
 }

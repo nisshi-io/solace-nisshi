@@ -37,11 +37,14 @@ enum NextRead {
     /// The read fetches the object, then waits until the test calls
     /// [`ScriptedStore::release`].
     IsHeld(&'static str),
+    /// The read waits until the test calls [`ScriptedStore::release`], then fails as
+    /// [`Fails`](Self::Fails) does.
+    IsHeldThenFails(&'static str),
 }
 
 /// Passes every call through to an [`InMemory`] store, except the one read that
-/// [`fail_next_read_of`](Self::fail_next_read_of) or [`hold_next_read_of`](Self::hold_next_read_of)
-/// picks.
+/// [`fail_next_read_of`](Self::fail_next_read_of), [`hold_next_read_of`](Self::hold_next_read_of)
+/// or [`hold_then_fail_next_read_of`](Self::hold_then_fail_next_read_of) picks.
 #[derive(Debug)]
 pub(super) struct ScriptedStore {
     inner: Arc<InMemory>,
@@ -81,7 +84,17 @@ impl ScriptedStore {
             .replace(NextRead::IsHeld(suffix));
     }
 
-    /// Returns once the held read has fetched its object and is waiting.
+    /// Makes the next read of an object whose path ends with `suffix` wait until
+    /// [`release`](Self::release), then fail.
+    pub(super) fn hold_then_fail_next_read_of(&self, suffix: &'static str) {
+        _ = self
+            .next_read
+            .lock()
+            .expect("next read")
+            .replace(NextRead::IsHeldThenFails(suffix));
+    }
+
+    /// Returns once the held read is waiting.
     pub(super) async fn read_is_held(&self) {
         self.reached.notified().await;
     }
@@ -107,9 +120,19 @@ impl ScriptedStore {
             .lock()
             .expect("next read")
             .take_if(|next_read| {
-                let (NextRead::Fails(suffix) | NextRead::IsHeld(suffix)) = *next_read;
+                let (NextRead::Fails(suffix)
+                | NextRead::IsHeld(suffix)
+                | NextRead::IsHeldThenFails(suffix)) = *next_read;
                 location.as_ref().ends_with(suffix)
             })
+    }
+}
+
+/// The error of a read that fails, as a timeout would.
+fn timed_out() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "ScriptedStore",
+        source: "the read timed out".into(),
     }
 }
 
@@ -146,10 +169,13 @@ impl ObjectStore for ScriptedStore {
         self.reads.lock().expect("reads").push(location.clone());
 
         match self.take_next_read(location) {
-            Some(NextRead::Fails(_)) => Err(object_store::Error::Generic {
-                store: "ScriptedStore",
-                source: "the read timed out".into(),
-            }),
+            Some(NextRead::Fails(_)) => Err(timed_out()),
+
+            Some(NextRead::IsHeldThenFails(_)) => {
+                self.reached.notify_one();
+                self.released.notified().await;
+                Err(timed_out())
+            }
 
             Some(NextRead::IsHeld(_)) => {
                 let result = self.inner.get_opts(location, options).await;
