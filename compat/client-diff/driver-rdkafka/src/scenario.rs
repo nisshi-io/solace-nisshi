@@ -406,8 +406,18 @@ fn java_exception(error: &KafkaError) -> String {
     match (java_exception_name(error), error.rdkafka_error_code()) {
         (Some(name), _) => name.to_owned(),
         (None, Some(code)) => format!("RDKafkaErrorCode::{code:?}"),
+        (None, None) if is_seek_in_wrong_state(error) => "IllegalStateException".to_owned(),
         (None, None) => format!("KafkaError: {error}"),
     }
+}
+
+/// Returns whether `error` is a seek of a partition that librdkafka has not started to fetch,
+/// which Kafka's consumer refuses with `IllegalStateException`. rust-rdkafka's `seek` gives
+/// only librdkafka's text for the error code, not the code itself.
+fn is_seek_in_wrong_state(error: &KafkaError) -> bool {
+    // The code's `Display` is its name and, in brackets, librdkafka's text for it.
+    matches!(error, KafkaError::Seek(message)
+        if RDKafkaErrorCode::State.to_string() == format!("{:?} ({message})", RDKafkaErrorCode::State))
 }
 
 /// Returns whether a Java consumer would raise `error` from its poll. librdkafka also returns
@@ -1011,6 +1021,25 @@ mod tests {
             String::from("suffix"),
             PathBuf::from("barriers"),
         )
+    }
+
+    #[test]
+    fn a_seek_in_the_wrong_state_is_an_illegal_state_exception() {
+        let display = RDKafkaErrorCode::State.to_string();
+        let text = display
+            .strip_prefix("State (")
+            .and_then(|text| text.strip_suffix(')'))
+            .unwrap();
+        assert_eq!(
+            java_exception(&KafkaError::Seek(text.to_owned())),
+            "IllegalStateException"
+        );
+        assert_eq!(
+            java_exception(&KafkaError::Seek(
+                "Local: Unrepresentable offset".to_owned()
+            )),
+            "KafkaError: Seek error: Local: Unrepresentable offset"
+        );
     }
 
     #[test]
