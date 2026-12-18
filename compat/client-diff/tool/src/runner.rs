@@ -40,7 +40,7 @@ pub use settings::Target;
 
 use crate::{
     Drivers, Report, ReportOptions,
-    drivers::Place,
+    drivers::{JAVA_DRIVER, Place},
     files,
     runner::{
         broker::Broker,
@@ -51,9 +51,6 @@ use crate::{
         worktree_lock::WorktreeLock,
     },
 };
-
-/// The driver whose runs are the baseline of every comparison.
-const JAVA_DRIVER: &str = "java";
 
 /// The driver that `client-diff run` builds in the Rust image and runs in a container.
 const LIBRDKAFKA_DRIVER: &str = "librdkafka";
@@ -846,12 +843,7 @@ mod tests {
     fn drivers_of(drivers: &[&str], runs: &str) -> (tempfile::TempDir, Drivers) {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("drivers.json");
-        let driver = r#"{"place": "host", "binary": "x", "key_prefix": "", "ordered_requests": true,
-            "ordered_events": true, "own_assignors": false, "broker_traced": false}"#;
-        let drivers: Vec<String> = drivers
-            .iter()
-            .map(|name| format!("{name:?}: {driver}"))
-            .collect();
+        let drivers: Vec<String> = drivers.iter().map(|name| driver_entry(name)).collect();
         fs::write(
             &path,
             format!(
@@ -862,6 +854,17 @@ mod tests {
         .unwrap();
         let drivers = Drivers::read(&path).unwrap();
         (folder, drivers)
+    }
+
+    /// Returns the JSON member of the driver `name`: the Java driver has no key prefix, and
+    /// every other driver the empty one.
+    fn driver_entry(name: &str) -> String {
+        let key_prefix = if name == JAVA_DRIVER { "null" } else { "\"\"" };
+        format!(
+            r#"{name:?}: {{"place": "host", "binary": "x", "key_prefix": {key_prefix},
+            "ordered_requests": true, "ordered_events": true, "own_assignors": false,
+            "broker_traced": false}}"#
+        )
     }
 
     fn drivers() -> (tempfile::TempDir, Drivers) {
