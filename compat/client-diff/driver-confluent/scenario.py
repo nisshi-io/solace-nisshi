@@ -549,21 +549,25 @@ class ConsumerActor:
             remaining = deadline - time.monotonic()
             if met or remaining <= 0:
                 break
-            self.poll_once(min(remaining, 0.1))
+            # A poll for records asks for no more than it still needs, as the librdkafka
+            # driver's poll returns one record at a time, so that both stop at the same record.
+            limit = target - self.received if condition == "records" else MAX_POLL_RECORDS
+            self.poll_once(min(remaining, 0.1), limit)
 
         self.emit("poll", until=until, met=condition == "ms" or met)
         if condition != "ms" and not met:
             raise ScenarioError(f"{self.actor.name}: poll {until} did not hold")
 
-    def poll_once(self, timeout):
-        """Polls once, for at most `timeout` seconds, and prints each record that it returns.
+    def poll_once(self, timeout, limit=MAX_POLL_RECORDS):
+        """Polls once, for at most `timeout` seconds and `limit` records, and prints each record
+        that it returns.
 
         `consume` returns a list of messages, and a message may hold an error instead of a
         record. The application receives every record of the list, so the driver prints each
         one, then raises the first error that a Java poll would.
         """
         messages = self.require_consumer().consume(
-            num_messages=MAX_POLL_RECORDS, timeout=timeout
+            num_messages=limit, timeout=timeout
         )
         raised = None
         for message in messages:
