@@ -362,6 +362,8 @@ class ConsumerActor:
             self.require_consumer().unsubscribe()
         elif name == "poll":
             self.poll(step)
+        elif name == "received":
+            self.check_received(int(argument(1)))
         elif name == "commit-sync":
             if len(step) > 1:
                 metadata = commit_metadata(step)
@@ -492,6 +494,13 @@ class ConsumerActor:
                 self.poll_once(0.1)
             else:
                 time.sleep(0.02)
+
+    def check_received(self, expected):
+        """Fails unless the consumer received exactly `expected` records since start."""
+        if self.received != expected:
+            raise ScenarioError(
+                f"{self.actor.name}: received {self.received} records, not {expected}"
+            )
 
     def poll(self, step):
         """Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,...
