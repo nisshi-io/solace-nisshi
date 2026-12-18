@@ -426,11 +426,16 @@ impl Shared {
         Ok(result)
     }
 
-    /// Runs `f` on the state, and passes on the events that it raised.
+    /// Runs `f` on the state, and passes on the events that it raised. When `f` raised one,
+    /// the calls that wait for the consumer look again, also those on other threads.
     pub(super) fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<R, Error> {
         let mut state = self.state.lock().map_err(|_| Error::Poison)?;
         let result = f(&mut state);
-        _ = state.route_events();
+        let routed = state.route_events();
+        drop(state);
+        if routed {
+            self.changes.notify();
+        }
         Ok(result)
     }
 
@@ -630,9 +635,7 @@ pub(super) async fn run(
         open: BTreeMap::new(),
     };
 
-    // The first step can raise events, such as those of the calls before the driver started,
-    // so the calls that wait look after it.
-    let mut deadline_passed = true;
+    let mut deadline_passed = false;
     let stopped = loop {
         let now = Instant::now();
         connections.reap();
@@ -643,18 +646,18 @@ pub(super) async fn run(
         let step = shared.update(|state| {
             let requests = take_requests(&mut state.consumer, now.into_std());
             state.in_flight += requests.len();
-            let routed = state.route_events();
-            (requests, state.consumer.next_deadline(), routed)
+            (requests, state.consumer.next_deadline())
         });
-        let (requests, deadline, routed) = match step {
+        let (requests, deadline) = match step {
             Ok(step) => step,
             Err(error) => break Err(error),
         };
-        // The calls that wait for the consumer look again only after a step that raised an
-        // event, such as a revocation that an expired commit released, or that ran at a
-        // deadline, which can fail a request. A notification after every step would wake an
-        // idle poll, whose next step wakes the driver again, and both would spin.
-        if routed || mem::take(&mut deadline_passed) {
+        // The update wakes the calls that wait for the consumer when the step raised an event,
+        // such as a revocation that an expired commit released. A step at a deadline can also
+        // fail a request without an event, so the calls look again after it too. The driver
+        // does not wake them after every step, because an idle poll would then wake the driver
+        // again at once, and both would spin.
+        if mem::take(&mut deadline_passed) {
             shared.changes.notify();
         }
         let full_batch = requests.len() == MAX_BATCH;
