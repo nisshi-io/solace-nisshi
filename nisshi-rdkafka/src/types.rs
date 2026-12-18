@@ -342,9 +342,10 @@ impl RDKafkaErrorCode {
 impl fmt::Display for RDKafkaErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let number = *self as i32;
-        let broker = i16::try_from(number)
-            .ok()
-            .filter(|number| *number > 0)
+        let broker = Self::BROKER
+            .contains(self)
+            .then(|| i16::try_from(number).ok())
+            .flatten()
             .and_then(|number| ErrorCode::try_from(number).ok());
 
         match broker {
@@ -355,3 +356,20 @@ impl fmt::Display for RDKafkaErrorCode {
 }
 
 impl std::error::Error for RDKafkaErrorCode {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_names_a_kafka_code_as_a_broker_error() {
+        for code in [
+            RDKafkaErrorCode::Unknown,
+            RDKafkaErrorCode::OffsetOutOfRange,
+        ] {
+            let shown = code.to_string();
+            assert!(shown.contains("(Broker: "), "{shown}");
+        }
+        assert_eq!("Fail (Local: -196)", RDKafkaErrorCode::Fail.to_string());
+    }
+}

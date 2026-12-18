@@ -239,9 +239,20 @@ where
 }
 
 /// The headers of a message that a consumer returned.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Their `Debug` shows only how many there are, because a header value may hold a secret,
+/// such as a token, and a message's `Debug` may reach a log.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct BorrowedHeaders {
     headers: Vec<(String, Option<Bytes>)>,
+}
+
+impl fmt::Debug for BorrowedHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BorrowedHeaders")
+            .field("count", &self.headers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BorrowedHeaders {
@@ -264,9 +275,18 @@ impl Headers for BorrowedHeaders {
     }
 }
 
-/// Headers that own their keys and values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Headers that own their keys and values. Their `Debug` shows only how many there are, as
+/// that of [`BorrowedHeaders`] does.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct OwnedHeaders(BorrowedHeaders);
+
+impl fmt::Debug for OwnedHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedHeaders")
+            .field("count", &self.0.headers.len())
+            .finish_non_exhaustive()
+    }
+}
 
 impl OwnedHeaders {
     /// Returns empty headers.

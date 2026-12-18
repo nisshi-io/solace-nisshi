@@ -392,7 +392,8 @@ impl TopicPartitionList {
         })
     }
 
-    /// Sets the offset and metadata of each element of `partition`.
+    /// Sets the offset and metadata of each element of `partition`, and clears its error, as
+    /// librdkafka's successful lookup does.
     pub(crate) fn set_offset_and_metadata(
         &mut self,
         partition: &Partition,
@@ -402,13 +403,17 @@ impl TopicPartitionList {
         for element in self.matching(partition) {
             element.offset = offset;
             metadata.clone_into(&mut element.metadata);
+            element.error = None;
         }
     }
 
-    /// Sets the error of each element of `partition`.
-    pub(crate) fn set_error(&mut self, partition: &Partition, error: RDKafkaErrorCode) {
-        for element in self.matching(partition) {
-            element.error = Some(error);
+    /// Sets the error of the element at `index`, the position of its partition in
+    /// [`TopicPartitionList::entries`]; `None` clears it. Each element reports its own call,
+    /// as librdkafka's `rd_kafka_seek_partitions` does, so a partition that the list holds
+    /// twice can have two outcomes.
+    pub(crate) fn set_error_at(&mut self, index: usize, error: Option<RDKafkaErrorCode>) {
+        if let Some(element) = self.elements.get_mut(index) {
+            element.error = error;
         }
     }
 
@@ -422,14 +427,28 @@ impl TopicPartitionList {
     }
 }
 
+/// Two lists are equal when each element of one equals a different element of the other,
+/// whatever their order. rust-rdkafka 0.38 compares each element with the first element of the
+/// other list that has its topic and partition, so with a duplicate partition its `eq` can hold
+/// one way and fail the other. This `eq` matches each element at most once, so it is symmetric.
 impl PartialEq for TopicPartitionList {
     fn eq(&self, other: &Self) -> bool {
-        self.count() == other.count()
-            && self.elements().iter().all(|element| {
-                other
-                    .find_partition(element.topic(), element.partition())
-                    .is_some_and(|found| *element == found)
+        if self.count() != other.count() {
+            return false;
+        }
+
+        let theirs = other.elements();
+        let mut matched = vec![false; theirs.len()];
+        self.elements().iter().all(|element| {
+            let found = theirs
+                .iter()
+                .zip(&matched)
+                .position(|(candidate, used)| !used && candidate == element);
+            found.is_some_and(|index| {
+                matched[index] = true;
+                true
             })
+        })
     }
 }
 

@@ -18,9 +18,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -32,12 +31,14 @@ use nisshi_client::consumer::{
     ConsumerRecord, OffsetAndMetadata, Partition, PollStep, Rebalance as ClientRebalance,
     RebalanceEvent, Wait,
 };
-use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
 use super::{
     CommitMode, Consumer, ConsumerContext, DefaultConsumerContext, Rebalance, RebalanceProtocol,
-    listener::ContextListener, settings::ConsumerSettings,
+    commits::{Commits, Serve},
+    gate::{Entry, Gate},
+    listener::ContextListener,
+    settings::ConsumerSettings,
 };
 use crate::{
     client::{Client, blocking, on_current_thread_runtime},
@@ -61,15 +62,22 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an unsubscribe waits while another call polls the consumer.
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The reason that a consumer without a group refuses a call of the group, as Kafka's
+/// `InvalidGroupIdException` gives it.
+const NO_GROUP_ID: &str = "To use the group management or offset commit APIs, you must \
+                           provide a valid group.id in the consumer configuration.";
+
 /// A consumer that the application polls with [`BaseConsumer::poll`].
 ///
 /// Each poll returns at most one message. A rebalance runs inside a poll, on the polling
-/// thread, with the context's callbacks, and a poll that ran one returns `None`, as
-/// rust-rdkafka's does. The consumer sends heartbeats from a thread of its own, so the
-/// application only needs to poll within `max.poll.interval.ms`.
+/// thread, with the context's callbacks, and a poll with a finite timeout that ran one returns
+/// `None`, as rust-rdkafka's does. The consumer sends heartbeats from a thread of its own, so
+/// the application only needs to poll within `max.poll.interval.ms`.
 ///
 /// Dropping the consumer closes it, as Kafka's `close` does: it commits when auto-commit is
-/// on, runs the context's callbacks for the partitions that it gives up, and leaves the group.
+/// on, runs the context's callbacks for the partitions that it gives up, leaves the group, and
+/// runs the `commit_callback` of each asynchronous commit. On a current-thread Tokio runtime
+/// the drop returns at once, and the close runs on a thread of its own.
 pub struct BaseConsumer<C = DefaultConsumerContext>
 where
     C: ConsumerContext,
@@ -85,9 +93,9 @@ pub(super) struct Inner<C: ConsumerContext> {
     consumer: Arc<nisshi_client::Consumer>,
     client: Client<C>,
     settings: ConsumerSettings,
-    /// Held while a call runs one step of a poll, so that only one call at a time handles a
-    /// rebalance.
-    step: Mutex<()>,
+    /// Held while a call runs one step of a poll, or an unsubscribe, so that only one call at
+    /// a time handles a rebalance.
+    step: Gate,
     /// The records of a step beyond the first, which the next steps return first. The
     /// consumer sets `max.poll.records` to 1, so a step returns one record, and this stays
     /// empty unless `nisshi_client` returns more.
@@ -100,10 +108,12 @@ pub(super) struct Inner<C: ConsumerContext> {
     caller: Mutex<Option<mpsc::SyncSender<CallerEvent>>>,
     /// Held while a call waits for an unsubscribe or a close, so that one call at a time owns
     /// [`Inner::caller`].
-    caller_gate: Mutex<()>,
-    /// The tasks that call `commit_callback` for an asynchronous commit. The close waits for
-    /// them, so that each callback runs before the drop returns.
-    commit_callbacks: Mutex<Vec<JoinHandle<()>>>,
+    caller_gate: Gate,
+    /// The asynchronous commits whose `commit_callback` has not run yet.
+    commits: Commits,
+    /// The thread whose callback asked to leave while the thread held [`Inner::step`] or ran
+    /// commit callbacks, so that the leave runs on that thread once that call ends.
+    leave_deferred: Mutex<Option<thread::ThreadId>>,
 }
 
 /// A rebalance that the listener hears of.
@@ -168,13 +178,14 @@ impl<C: ConsumerContext> FromClientConfigAndContext<C> for BaseConsumer<C> {
                 consumer: Arc::new(consumer),
                 client,
                 settings,
-                step: Mutex::new(()),
+                step: Gate::default(),
                 buffered: Mutex::new(VecDeque::new()),
                 revoked: Mutex::new(Vec::new()),
                 assignment_lost: AtomicBool::new(false),
                 caller: Mutex::new(None),
-                caller_gate: Mutex::new(()),
-                commit_callbacks: Mutex::new(Vec::new()),
+                caller_gate: Gate::default(),
+                commits: Commits::default(),
+                leave_deferred: Mutex::new(None),
             }),
             owner: true,
         })
@@ -218,8 +229,11 @@ impl<C: ConsumerContext> BaseConsumer<C> {
         Arc::downgrade(&self.inner)
     }
 
-    /// Returns the next message, waiting at most `timeout` for one, or `None` after the
-    /// timeout or after a rebalance.
+    /// Returns the next message, waiting at most `timeout` for one. With a finite timeout, it
+    /// returns `None` when the timeout passes or after it runs a rebalance. With
+    /// [`Timeout::Never`], a rebalance does not end the call, so on an idle topic it waits
+    /// until a message arrives, as rust-rdkafka 0.38's does. The call also runs the
+    /// `commit_callback` of each asynchronous commit that ended.
     ///
     /// The call blocks the thread. Inside a task of a multi-thread Tokio runtime, it blocks
     /// with [`tokio::task::block_in_place`], so that the runtime's other tasks run on.
@@ -228,6 +242,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
         let deadline = timeout.deadline(Instant::now());
 
         loop {
+            self.serve_commits(Serve::Ended);
             let wait = match self.step() {
                 Ok(Step::Message(message)) => return Some(Ok(message)),
                 Ok(Step::Rebalanced) if timeout != Timeout::Never => return None,
@@ -258,11 +273,13 @@ impl<C: ConsumerContext> BaseConsumer<C> {
     }
 
     /// Returns the next message, and waits in a task for one. A rebalance runs inside the
-    /// call, with the context's callbacks.
+    /// call, with the context's callbacks, and so does the `commit_callback` of each
+    /// asynchronous commit that ended.
     ///
     /// The call is cancel safe: each step and each rebalance runs without an await inside it.
     pub(super) async fn next_message(&self) -> KafkaResult<BorrowedMessage<'_>> {
         loop {
+            self.serve_commits(Serve::Ended);
             match self.step()? {
                 Step::Message(message) => return Ok(message),
                 Step::Rebalanced => {}
@@ -279,10 +296,11 @@ impl<C: ConsumerContext> BaseConsumer<C> {
 
     /// Runs one step of a poll: returns a message, or runs a rebalance, or finds nothing.
     fn step(&self) -> KafkaResult<Step<'_>> {
-        let _stepping = match self.inner.step.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Ok(Step::Wait(None)),
+        // A callback of a rebalance of this thread that polls finds the gate held here: its
+        // step would run the same rebalance again, so it waits as for another thread.
+        let stepping = match self.inner.step.try_enter() {
+            Some(entry @ Entry::Took(_)) => entry,
+            Some(Entry::Again) | None => return Ok(Step::Wait(None)),
         };
 
         if let Some(record) = lock(&self.inner.buffered).pop_front() {
@@ -299,7 +317,17 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                 }))
             }
             Ok(PollStep::Rebalance(step)) => {
+                let forget = ForgetLeaveOnPanic(&self.inner);
                 self.rebalance(&step);
+                drop(forget);
+                // The leave runs before another call can step, so that no rebalance runs
+                // between the callback that asked for it and the leave.
+                if self.take_deferred_leave()
+                    && let Err(error) = self.leave_holding_step()
+                {
+                    self.context().error(error, "unsubscribe failed");
+                }
+                drop(stepping);
                 Ok(Step::Rebalanced)
             }
             Ok(PollStep::WouldBlock(wait)) => Ok(Step::Wait(Some(wait))),
@@ -450,9 +478,18 @@ impl<C: ConsumerContext> BaseConsumer<C> {
         &self,
         call: impl Future<Output = Result<(), nisshi_client::Error>> + Send + 'static,
     ) -> KafkaResult<Result<(), nisshi_client::Error>> {
-        let _caller = lock(&self.inner.caller_gate);
+        // A callback that this call runs on this thread, and that unsubscribes, finds the gate
+        // held here. The consumer leaves already, so that call returns at once, where waiting
+        // for this call would wait for itself.
+        let _caller = match self.inner.caller_gate.enter() {
+            entry @ Entry::Took(_) => entry,
+            Entry::Again => return Ok(Ok(())),
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
         *lock(&self.inner.caller) = Some(sender.clone());
+        // Clears the caller also when a callback panics, so that the listener does not send
+        // to a receiver that is gone.
+        let _reset = CallerReset(&self.inner);
 
         let task = self.inner.client.spawn(call);
         drop(self.inner.client.spawn(async move {
@@ -482,22 +519,136 @@ impl<C: ConsumerContext> BaseConsumer<C> {
             }
         };
 
-        *lock(&self.inner.caller) = None;
+        drop(_reset);
         self.finish_revocations();
         outcome
     }
 
-    /// Closes the consumer, waits for the callbacks of its asynchronous commits, and returns
-    /// the error of the close.
-    async fn close_and_wait(
-        consumer: Arc<nisshi_client::Consumer>,
-        commit_callbacks: Vec<JoinHandle<()>>,
-    ) -> Result<(), nisshi_client::Error> {
-        let closed = consumer.close(CLOSE_TIMEOUT).await;
-        for callback in commit_callbacks {
-            _ = callback.await;
+    /// Runs the `commit_callback` of the asynchronous commits, in their order, as `serve`
+    /// says, and then the leave that one of them asked for.
+    fn serve_commits(&self, serve: Serve) {
+        self.run_commit_callbacks(serve);
+        self.leave_if_deferred();
+    }
+
+    /// Runs the `commit_callback` of the asynchronous commits, in their order, as `serve`
+    /// says.
+    fn run_commit_callbacks(&self, serve: Serve) {
+        let context = self.context();
+        let forget = ForgetLeaveOnPanic(&self.inner);
+        self.inner
+            .commits
+            .serve(&self.inner.client, serve, |outcome, offsets| {
+                context.commit_callback(outcome, offsets);
+            });
+        drop(forget);
+    }
+
+    /// Runs the leave that a callback of this thread asked for, once the call that ran the
+    /// callback ended.
+    fn leave_if_deferred(&self) {
+        if self.take_deferred_leave()
+            && let Err(error) = self.leave()
+        {
+            self.context().error(error, "unsubscribe failed");
         }
-        closed
+    }
+
+    /// Returns whether a callback of this thread asked for a leave, and forgets the request.
+    fn take_deferred_leave(&self) -> bool {
+        let mut deferred = lock(&self.inner.leave_deferred);
+        if *deferred == Some(thread::current().id()) {
+            *deferred = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Gives up the subscription or the assignment, and leaves the group, with the context's
+    /// callbacks on this thread.
+    ///
+    /// It holds [`Inner::step`] throughout, so that it waits for a poll that runs a rebalance
+    /// on another thread: the event of that rebalance stays first until the poll completes
+    /// it, and the leave would otherwise run its callbacks a second time.
+    ///
+    /// Inside a callback of a leave or a close of this thread, it returns at once, because
+    /// the consumer leaves already. Inside a callback of a rebalance that a poll of this
+    /// thread runs, the rebalance's event is still first, and inside a commit callback,
+    /// another thread may hold [`Inner::step`] and wait for this thread's commit callbacks:
+    /// in both, it returns at once, and the leave runs when that poll or commit ends.
+    /// The locks are taken in the order [`Inner::step`], [`Inner::caller_gate`], then the
+    /// commit callbacks' gate.
+    fn leave(&self) -> KafkaResult<()> {
+        if self.inner.caller_gate.held_here() {
+            return Ok(());
+        }
+        if self.inner.step.held_here() || self.inner.commits.serving_here() {
+            *lock(&self.inner.leave_deferred) = Some(thread::current().id());
+            return Ok(());
+        }
+        let _stepping = self.inner.step.enter();
+        self.leave_holding_step()
+    }
+
+    /// Leaves, as [`BaseConsumer::leave`] does, while this thread holds [`Inner::step`].
+    fn leave_holding_step(&self) -> KafkaResult<()> {
+        let consumer = Arc::clone(&self.inner.consumer);
+        let outcome = self.run_with_callbacks_here(async move {
+            let deadline = tokio::time::Instant::now() + UNSUBSCRIBE_TIMEOUT;
+            loop {
+                match consumer.unsubscribe().await {
+                    Err(nisshi_client::Error::ConcurrentPoll)
+                        if tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(BUSY_RETRY).await;
+                    }
+                    outcome => break outcome,
+                }
+            }
+        });
+        self.inner.assignment_lost.store(false, Ordering::Release);
+
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(KafkaError::Subscription(error.to_string())),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Closes the consumer, as Kafka's `close` does, with the context's callbacks on this
+    /// thread, and then runs the `commit_callback` of each asynchronous commit.
+    ///
+    /// The callbacks of the commits that the close's `pre_rebalance` makes run too, before
+    /// this returns. Kafka 3.9.1 waits only for the commits made before the close
+    /// ([`ConsumerCoordinator::close`]), but librdkafka waits for every commit before it ends
+    /// a close, and rust-rdkafka's drop serves their callbacks.
+    ///
+    /// [`ConsumerCoordinator::close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L976-L990
+    fn close(&self) {
+        let consumer = Arc::clone(&self.inner.consumer);
+        let outcome = self
+            .run_with_callbacks_here(async move { consumer.close(CLOSE_TIMEOUT).await })
+            .and_then(|outcome| outcome.map_err(|error| KafkaError::consumption(&error)));
+        // A commit that a callback makes during the close also reports before the close
+        // returns: the consumer closed, so each such commit ends at once.
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        loop {
+            self.run_commit_callbacks(Serve::All);
+            if self.inner.commits.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                warn!("the close ends with commits whose callbacks did not run");
+                break;
+            }
+        }
+        // The consumer left its group, so a leave that a callback asked for has nothing to do.
+        *lock(&self.inner.leave_deferred) = None;
+        match outcome {
+            Ok(()) => debug!("the consumer closed"),
+            Err(error) => self.context().error(error, "close failed"),
+        }
     }
 
     /// Commits `offsets`, or the positions for `None`, and calls the context's
@@ -514,6 +665,9 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                 let outcome = self
                     .block_on(async move { consumer.commit_sync(offsets, None).await })?
                     .map_err(|error| KafkaError::commit(&error));
+                // The asynchronous commits before this one ended before it, and their
+                // callbacks run before its own, as in Kafka's `commitSync`.
+                self.serve_commits(Serve::All);
                 self.context().commit_callback(outcome.clone(), &committed);
                 outcome
             }
@@ -523,23 +677,12 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                     .consumer
                     .commit_async(offsets)
                     .map_err(|error| KafkaError::commit(&error))?;
-                let context = Arc::clone(self.context());
-                let callback = self.inner.client.spawn(async move {
-                    let outcome = commit.await.map_err(|error| KafkaError::commit(&error));
-                    // The callback runs on a thread of the clients' runtime, so its panic
-                    // would only end this task, without a trace.
-                    if catch_unwind(AssertUnwindSafe(|| {
-                        context.commit_callback(outcome, &committed);
-                    }))
-                    .is_err()
-                    {
-                        error!("commit_callback panicked");
-                    }
-                });
-
-                let mut callbacks = lock(&self.inner.commit_callbacks);
-                callbacks.retain(|callback| !callback.is_finished());
-                callbacks.push(callback);
+                let outcome = self
+                    .inner
+                    .client
+                    .spawn(async move { commit.await.map_err(|error| KafkaError::commit(&error)) });
+                self.inner.commits.push(outcome, committed);
+                self.serve_commits(Serve::Ended);
                 Ok(())
             }
         }
@@ -594,11 +737,11 @@ impl<C: ConsumerContext> BaseConsumer<C> {
         // An empty assignment unsubscribes, and runs the rebalance callbacks of a subscription
         // that it ends before it returns, as for an empty subscription.
         if partitions.is_empty() {
-            self.unsubscribe();
-            self.inner.assignment_lost.store(false, Ordering::Release);
-            return Ok(());
+            return self.leave();
         }
 
+        // A later call of the callback wins over a leave that it asked for earlier.
+        _ = self.take_deferred_leave();
         self.inner
             .consumer
             .assign(partitions)
@@ -627,10 +770,16 @@ impl<C: ConsumerContext> Consumer<C> for BaseConsumer<C> {
     fn subscribe(&self, topics: &[&str]) -> KafkaResult<()> {
         // An empty subscription unsubscribes, and runs the rebalance callbacks before it
         // returns, as librdkafka's does, where `nisshi_client`'s synchronous `subscribe`
-        // would leave them to the next poll.
+        // would leave them to the next poll. Kafka checks the group first
+        // ([`ClassicKafkaConsumer::subscribeInternal`]), so a consumer without one keeps its
+        // assignment.
+        //
+        // [`ClassicKafkaConsumer::subscribeInternal`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L454-L462
         if topics.is_empty() {
-            self.unsubscribe();
-            return Ok(());
+            if self.inner.settings.group_id.is_none() {
+                return Err(KafkaError::Subscription(NO_GROUP_ID.to_owned()));
+            }
+            return self.leave();
         }
 
         if let Some(pattern) = topics.iter().find(|topic| topic.starts_with('^')) {
@@ -639,6 +788,7 @@ impl<C: ConsumerContext> Consumer<C> for BaseConsumer<C> {
             )));
         }
 
+        _ = self.take_deferred_leave();
         self.inner
             .consumer
             .subscribe(
@@ -649,27 +799,9 @@ impl<C: ConsumerContext> Consumer<C> for BaseConsumer<C> {
     }
 
     fn unsubscribe(&self) {
-        let consumer = Arc::clone(&self.inner.consumer);
-        let outcome = self.run_with_callbacks_here(async move {
-            let deadline = tokio::time::Instant::now() + UNSUBSCRIBE_TIMEOUT;
-            loop {
-                match consumer.unsubscribe().await {
-                    Err(nisshi_client::Error::ConcurrentPoll)
-                        if tokio::time::Instant::now() < deadline =>
-                    {
-                        tokio::time::sleep(BUSY_RETRY).await;
-                    }
-                    outcome => break outcome,
-                }
-            }
-        });
-
-        let error = match outcome {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => KafkaError::Subscription(error.to_string()),
-            Err(error) => error,
-        };
-        self.context().error(error, "unsubscribe failed");
+        if let Err(error) = self.leave() {
+            self.context().error(error, "unsubscribe failed");
+        }
     }
 
     fn assign(&self, assignment: &TopicPartitionList) -> KafkaResult<()> {
@@ -718,10 +850,12 @@ impl<C: ConsumerContext> Consumer<C> for BaseConsumer<C> {
             .map(|(partition, offset, _)| (partition, offset))
             .collect::<Vec<_>>();
 
-        for (partition, offset) in entries {
-            if let Err((code, _)) = self.seek_or_refuse(&partition, offset, false) {
-                topic_partition_list.set_error(&partition, code);
-            }
+        for (index, (partition, offset)) in entries.into_iter().enumerate() {
+            let error = self
+                .seek_or_refuse(&partition, offset, false)
+                .err()
+                .map(|(code, _)| code);
+            topic_partition_list.set_error_at(index, error);
         }
         Ok(topic_partition_list)
     }
@@ -898,36 +1032,50 @@ impl<C: ConsumerContext> Drop for BaseConsumer<C> {
             return;
         }
 
-        let consumer = Arc::clone(&self.inner.consumer);
-        let commit_callbacks = std::mem::take(&mut *lock(&self.inner.commit_callbacks));
-
         // A blocking close stops a current-thread runtime for up to `CLOSE_TIMEOUT`, and with
-        // it every task that the close may wait for. The close runs on the clients' runtime
-        // instead, and the drop returns at once. The callbacks of its rebalance then run on a
-        // thread of that runtime.
-        if on_current_thread_runtime() {
+        // it every task that the close may wait for. A drop inside a callback of an
+        // unsubscribe of this thread would wait for that unsubscribe, which waits for the
+        // callback. In both cases the close runs on a thread of its own, which runs its
+        // callbacks, and the drop returns at once.
+        if on_current_thread_runtime() || self.inner.caller_gate.held_here() {
             let view = Self::view(Arc::clone(&self.inner));
-            drop(self.inner.client.spawn(async move {
-                let outcome = Self::close_and_wait(consumer, commit_callbacks).await;
-                view.finish_revocations();
-                view.report_close(outcome.map_err(|error| KafkaError::consumption(&error)));
-            }));
+            if let Err(error) = thread::Builder::new()
+                .name("nisshi-rdkafka-close".to_owned())
+                .spawn(move || view.close())
+            {
+                self.context().error(
+                    KafkaError::ClientCreation(error.to_string()),
+                    "close failed: no thread to run it",
+                );
+            }
             return;
         }
 
-        let outcome = self
-            .run_with_callbacks_here(Self::close_and_wait(consumer, commit_callbacks))
-            .and_then(|outcome| outcome.map_err(|error| KafkaError::consumption(&error)));
-        self.report_close(outcome);
+        self.close();
     }
 }
 
-impl<C: ConsumerContext> BaseConsumer<C> {
-    fn report_close(&self, outcome: KafkaResult<()>) {
-        match outcome {
-            Ok(()) => debug!("the consumer closed"),
-            Err(error) => self.context().error(error, "close failed"),
+/// Forgets a leave that a callback asked for when the callback panics, so that the leave
+/// does not run at an unrelated later call.
+struct ForgetLeaveOnPanic<'a, C: ConsumerContext>(&'a Inner<C>);
+
+impl<C: ConsumerContext> Drop for ForgetLeaveOnPanic<'_, C> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let mut deferred = lock(&self.0.leave_deferred);
+            if *deferred == Some(thread::current().id()) {
+                *deferred = None;
+            }
         }
+    }
+}
+
+/// Clears [`Inner::caller`] when it drops.
+struct CallerReset<'a, C: ConsumerContext>(&'a Inner<C>);
+
+impl<C: ConsumerContext> Drop for CallerReset<'_, C> {
+    fn drop(&mut self) {
+        *lock(&self.0.caller) = None;
     }
 }
 

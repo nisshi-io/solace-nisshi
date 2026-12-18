@@ -161,15 +161,20 @@ pub trait FromClientConfigAndContext<C: ClientContext>: Sized {
 }
 
 /// Returns whether the value of `key` may hold a secret, such as a password or a private key,
-/// which no log line or error shows.
+/// which no log line or error shows. The secrets include each key that Kafka's [`SslConfigs`]
+/// declares as a password, also the PEM certificates.
+///
+/// [`SslConfigs`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/config/SslConfigs.java#L145-L152
 pub(crate) fn is_secret(key: &str) -> bool {
-    const SECRET_PARTS: [&str; 8] = [
+    const SECRET_PARTS: [&str; 10] = [
         "password",
         "secret",
         "jaas",
         "oauthbearer",
         "pem",
         "keystore.key",
+        "keystore.certificate.chain",
+        "truststore.certificates",
         "ssl.key",
         "ssl_key",
     ];

@@ -160,3 +160,29 @@ fn owned_message_setters_replace_the_content() {
     );
     assert_eq!(Timestamp::NotAvailable, message.timestamp());
 }
+
+#[test]
+fn debug_of_headers_shows_their_count_but_not_their_values() {
+    let headers = OwnedHeaders::new()
+        .insert(Header {
+            key: "token",
+            value: Some("HEADER-SENTINEL"),
+        })
+        .insert(Header {
+            key: "trace",
+            value: None::<&str>,
+        });
+    let message = OwnedMessage::new(
+        None,
+        None,
+        "orders".into(),
+        Timestamp::NotAvailable,
+        0,
+        0,
+        Some(headers),
+    );
+
+    let debug = format!("{message:?}");
+    assert!(!debug.contains("HEADER-SENTINEL"), "{debug}");
+    assert!(debug.contains("count: 2"), "{debug}");
+}

@@ -954,10 +954,13 @@ impl Consumer {
     /// Waits until the driver changes the consumer after the change `seen`, or until
     /// `wake_at`.
     async fn wait_for_change(&self, seen: u64, wake_at: Instant) -> Result<(), Error> {
+        // The stop goes first, because the driver counts a change as it stops, and a wait that
+        // took that change would return `Ok` from a stopped consumer.
         tokio::select! {
+            biased;
+            () = self.shared.stopped.cancelled() => self.ensure_running().await,
             () = self.shared.changes.changed_after(seen) => Ok(()),
             () = sleep_until(wake_at) => Ok(()),
-            () = self.shared.stopped.cancelled() => self.ensure_running().await,
         }
     }
 
@@ -1088,3 +1091,6 @@ impl Future for CommitFuture {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

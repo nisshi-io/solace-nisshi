@@ -15,11 +15,12 @@
 //! The consumer API of [rust-rdkafka] 0.38, over [`nisshi_client::Consumer`], with the
 //! semantics of Kafka 3.9.1's Java consumer.
 //!
-//! The crate offers rust-rdkafka's names, module paths and signatures, so that a consumer
-//! that uses rust-rdkafka builds against this crate when its imports name `nisshi_rdkafka`
-//! in place of `rdkafka`. Under the names, the consumer is Kafka's Java consumer, not
-//! librdkafka: the [Facade](#facade) section lists where the two differ, and which side this
-//! crate follows. The crate does not offer rust-rdkafka's producer, admin client or mock
+//! The crate offers a subset of rust-rdkafka's consumer API, with its names, module paths and
+//! signatures, so that a consumer that uses only that subset builds against this crate when
+//! its imports name `nisshi_rdkafka` in place of `rdkafka`. Under the names, the consumer is
+//! Kafka's Java consumer, not librdkafka: the [Facade](#facade) section lists the consumer
+//! items that the crate leaves out, where the two consumers differ, and which side the crate
+//! follows. The crate does not offer rust-rdkafka's producer, admin client or mock
 //! cluster, and it is not a binary drop-in for librdkafka.
 //!
 //! ```no_run
@@ -55,14 +56,17 @@
 //! | --- | --- | --- |
 //! | `fetch_metadata`, `fetch_watermarks`, `offsets_for_timestamp`, `offsets_for_times`, `fetch_group_list`, `group_metadata`, `split_partition_queue`, `close_queue`, `closed`, `set_nonempty_callback`. | Left out: these are the first methods that an import swap fails to find. | `nisshi_client::Consumer` offers no metadata, watermark, timestamp or group lookups, transactions or partition queues; `offsetsForTimes` and `listTopics` are outside its scope. |
 //! | A poll serves librdkafka's queue of messages and events. | Each poll is a step of Kafka's `poll` with `max.poll.records` 1, so it returns at most one message, and positions, `commit_consumer_state` and auto-commits cover exactly the messages that the application received. Setting `max.poll.records` is refused. | Java semantics, one message per call. |
-//! | Rebalances run in librdkafka's rebalance callback. | Rebalances run inside a poll, `unsubscribe` or the drop, on the calling thread, as Kafka's `ConsumerRebalanceListener` runs. A drop on a current-thread Tokio runtime returns at once, and its close runs the callbacks on a thread of the consumer's runtime. `pre_rebalance(Revoke)` runs before the consumer gives up the partitions, so a synchronous commit in it succeeds. `pre_rebalance(Assign)` runs after the consumer owns the new partitions, because Kafka assigns them before `onPartitionsAssigned`. Lost partitions arrive as `Revoke`, with [`Consumer::assignment_lost`][`consumer::Consumer::assignment_lost`] set. | Java semantics. |
+//! | Rebalances run in librdkafka's rebalance callback. | Rebalances run inside a poll, `unsubscribe` or the drop, on the calling thread, as Kafka's `ConsumerRebalanceListener` runs. A drop on a current-thread Tokio runtime returns at once, and its close runs the callbacks on a thread of its own. `pre_rebalance(Revoke)` runs before the consumer gives up the partitions, so a synchronous commit in it succeeds unless the partitions are lost. `pre_rebalance(Assign)` runs after the consumer owns the new partitions, because Kafka assigns them before `onPartitionsAssigned`. Lost partitions arrive as `Revoke`, with [`Consumer::assignment_lost`][`consumer::Consumer::assignment_lost`] set. | Java semantics. |
 //! | `ConsumerContext::rebalance` can be overridden, with `RDKafkaRespErr` and `incremental_assign`. | Left out. | It exposes librdkafka's assign calls. |
+//! | `ConsumerContext::main_queue_min_poll_interval`; `Client::new`, `native_client`, `native_ptr`, `fetch_metadata`, `fetch_watermarks`, `fetch_cluster_id`, `fetch_group_list`, `fatal_error`, `mock_cluster` and `poll`; `ClientConfig::create_native_config`. | Left out. | They reach librdkafka's queues, native handles or lookups, which `nisshi_client::Consumer` does not have. |
 //! | `Rebalance::Error` reports a failed rebalance. | Never passed: a poll returns the error. | Java raises rebalance errors from `poll`. |
 //! | `enable.auto.offset.store`, `store_offset`, `store_offset_from_message`, `store_offsets`. | Left out; `enable.auto.offset.store=false` is refused. | Kafka's Java consumer has no offset store: it commits positions or explicit offsets. |
 //! | `Consumer::position` returns librdkafka's last stored position. | Returns Kafka's position, or [`Offset::Invalid`] when the consumer does not know it yet: the call does not wait for a lookup. | rust-rdkafka's method has no timeout. |
-//! | `Consumer::seek` with `Offset::Stored`, `Offset::Invalid` or `Offset::OffsetTail`. | Refused with [`KafkaError::Seek`][`error::KafkaError::Seek`]. An assignment with `Stored` or `Invalid` starts at the committed offset, and an assignment with `OffsetTail` is refused. | Kafka's Java consumer can't seek to them. |
+//! | `Consumer::seek` with `Offset::Stored`, `Offset::Invalid` or `Offset::OffsetTail`. | Refused with [`KafkaError::Seek`][`error::KafkaError::Seek`]. An assignment that adds a partition with `Stored` or `Invalid` starts it at the committed offset, and an assignment with `OffsetTail` is refused. | Kafka's Java consumer can't seek to them. |
+//! | `assign` restarts a partition that stays assigned, with `Offset::Stored` or `Offset::Invalid`, at its committed offset. | The partition keeps its position. To read it again from offset `n`, assign it with `Offset::Offset(n)`. | Kafka's `assign` keeps the position of each partition that stays assigned. |
 //! | `Consumer::seek` waits up to its timeout. | The seek does not wait, and ignores the timeout. | Kafka's `seek` only moves the position. |
-//! | `Timeout::Never` on a commit or a lookup waits forever. | Waits `default.api.timeout.ms`. | Kafka's operations without a timeout wait that long. |
+//! | A synchronous commit takes no timeout, and librdkafka waits for it without a bound. | Waits at most `default.api.timeout.ms`. | Kafka's `commitSync` without a timeout waits that long. |
+//! | `committed` and `committed_offsets` with `Timeout::Never` wait without a bound. | Only `Timeout::Never` selects `default.api.timeout.ms`; a finite timeout waits that long, also when it is longer. | Kafka's `committed` without a timeout waits `default.api.timeout.ms`. |
 //! | `commit_callback` runs for every commit, auto-commits included. | Runs for the commits of `commit`, `commit_consumer_state` and `commit_message`; `commit_consumer_state` passes the assignment, without offsets. | Kafka reports no auto-commit to the application. |
 //! | `subscribe` reads a topic that starts with `^` as a pattern. | Refused. | `nisshi_client::Consumer` subscribes only by name. |
 //! | `unassign` while subscribed only clears librdkafka's assignment. | Gives up the subscription too, as Kafka's `assign` with an empty set does. | Java semantics. |
@@ -81,14 +85,17 @@
 //! (`BaseConsumer::poll`, a synchronous commit, a lookup, `unsubscribe`, the drop) blocks the
 //! calling thread, as rust-rdkafka's does. Inside a task of a multi-thread Tokio runtime it
 //! blocks with `block_in_place`. Inside a current-thread runtime it blocks that runtime's only
-//! thread, up to `default.api.timeout.ms` for a synchronous commit or a lookup, and for as long
-//! as a rebalance callback runs; only the drop avoids it, by closing in the background.
+//! thread, up to `default.api.timeout.ms` for a synchronous commit, up to its timeout for a
+//! lookup, and for as long as a callback runs; only the drop avoids it, by closing on a thread
+//! of its own.
 //!
 //! # Configuration
 //!
 //! [`ClientConfig::create`] passes each key of Kafka's Java consumer to
-//! `nisshi_client::Consumer`, which checks it as Kafka's `ConsumerConfig` does. Values follow
-//! Java too: `auto.offset.reset` is `earliest`, `latest` or `none`, without librdkafka's
+//! `nisshi_client::Consumer`. For each key that it supports, the consumer checks the value as
+//! Kafka's `ConsumerConfig` does. A Java key that it does not support, such as
+//! `receive.buffer.bytes`, is logged as a warning and ignored, without a check of its value,
+//! so a value that Kafka refuses passes. Values follow Java too: `auto.offset.reset` is `earliest`, `latest` or `none`, without librdkafka's
 //! `smallest`, `largest`, `beginning`, `end` or `error`. librdkafka's keys translate as
 //! follows:
 //!
@@ -99,7 +106,7 @@
 //! | `fetch.message.max.bytes` | `max.partition.fetch.bytes` |
 //! | `sasl.mechanisms` | `sasl.mechanism` |
 //! | `auto.commit.enable` | `enable.auto.commit` |
-//! | `sasl.username` and `sasl.password` | `sasl.jaas.config` with the `PlainLoginModule` or `ScramLoginModule` of `sasl.mechanism`. A user name with white space or a double quote, and a password with a double quote, are refused. |
+//! | `sasl.username` and `sasl.password` | `sasl.jaas.config` with the `PlainLoginModule` or `ScramLoginModule` of `sasl.mechanism`. Each value is quoted, with its backslashes and double quotes escaped, so it reaches the consumer as set. |
 //! | `ssl.ca.location` (a file) | `ssl.truststore.location` with `ssl.truststore.type=PEM`. A directory and `probe` are refused: without the key the consumer trusts the system's certificates. |
 //! | `ssl.ca.pem` | `ssl.truststore.certificates` with `ssl.truststore.type=PEM` |
 //! | `ssl.certificate.location` and `ssl.key.location` | The files' content as `ssl.keystore.certificate.chain` and `ssl.keystore.key`, with `ssl.keystore.type=PEM` |
@@ -127,6 +134,7 @@
 //! | --- | --- |
 //! | A Kafka error code in a response | The code of the same number, or `Unknown` for a number that librdkafka does not name |
 //! | `TopicAuthorization` | `TopicAuthorizationFailed` |
+//! | `InvalidTopics` | `InvalidTopic` |
 //! | `NoOffsetForPartition` (Kafka's `NoOffsetForPartitionException`) | `AutoOffsetReset` |
 //! | `OffsetOutOfRange` | `OffsetOutOfRange` |
 //! | `UnknownTopicOrPartition` | `UnknownTopicOrPartition` |
