@@ -22,10 +22,6 @@ use nisshi_sans_io::{ErrorCode, join_group_request::JoinGroupRequestProtocol};
 use nisshi_storage::Storage;
 use tokio::time::{Duration, timeout};
 
-// Kafka's `group.max.session.timeout.ms` default. Nisshi has no equivalent config,
-// so this is the boundary the fix hardcodes (see administrator.rs).
-const MAX_SESSION_TIMEOUT_MS: i32 = 1_800_000;
-
 fn protocols() -> Vec<JoinGroupRequestProtocol> {
     vec![
         JoinGroupRequestProtocol::default()
@@ -43,9 +39,10 @@ fn protocols() -> Vec<JoinGroupRequestProtocol> {
 /// ~2^128, so a fixed 5s `tokio::time::timeout` turns the pre-fix infinite loop into a
 /// clean assertion failure instead of a hung test process.
 ///
-/// Each invalid value is tried against a fresh group id, and each is followed by a
-/// well-formed join to that *same* group id, proving the rejected attempt left no group
-/// state behind for a later, legitimate member to inherit.
+/// The coordinator's default bounds are Kafka's: 6 s to 30 min, both included. Each value
+/// outside them is tried against a fresh group id, and each is followed by a well-formed
+/// join to that *same* group id, proving the rejected attempt left no group state behind for
+/// a later, legitimate member to inherit.
 pub async fn reject_invalid_session_timeout_on_join<G>(
     cluster_id: impl Into<String> + Clone,
     broker_id: i32,
@@ -56,7 +53,7 @@ where
 {
     broker::register_broker(cluster_id.clone(), broker_id, &sc).await?;
 
-    for invalid_session_timeout_ms in [-1, 0, MAX_SESSION_TIMEOUT_MS + 1] {
+    for invalid_session_timeout_ms in [-1, 0, 1, 5_999, 1_800_001] {
         let mut controller = Controller::with_storage(sc.clone())?;
 
         let group_id: String = random::alphanumeric_string(15);
@@ -130,9 +127,8 @@ where
     Ok(())
 }
 
-/// librdkafka's own compat suite uses `session.timeout.ms` as low as 5000 (below Kafka's
-/// broker-side `group.min.session.timeout.ms` default of 6000, which nisshi does not
-/// enforce). 5000 must continue to be accepted, not rejected as "invalid".
+/// A join at either end of the coordinator's default bounds, 6 s and 30 min, is accepted, as
+/// Kafka's bounds include both ends.
 pub async fn accept_boundary_session_timeout_on_join<G>(
     cluster_id: impl Into<String> + Clone,
     broker_id: i32,
@@ -143,34 +139,43 @@ where
 {
     broker::register_broker(cluster_id.clone(), broker_id, &sc).await?;
 
-    let mut controller = Controller::with_storage(sc.clone())?;
+    for session_timeout_ms in [6_000, 1_800_000] {
+        let mut controller = Controller::with_storage(sc.clone())?;
 
-    let group_id: String = random::alphanumeric_string(15);
-    let group_instance_id = format!("static-{}", random::alphanumeric_string(8));
+        let group_id: String = random::alphanumeric_string(15);
+        let group_instance_id = format!("static-{}", random::alphanumeric_string(8));
 
-    let accepted = timeout(
-        Duration::from_secs(10),
-        group::join_group(
-            &mut controller,
-            Some(CLIENT_ID),
-            group_id.as_str(),
-            5_000,
-            Some(300_000),
-            "",
-            Some(group_instance_id.as_str()),
-            PROTOCOL_TYPE,
-            Some(&protocols()[..]),
-            None,
-        ),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        panic!("well-formed join with session_timeout_ms=5000 did not return within 10s")
-    })?;
+        let accepted = timeout(
+            Duration::from_secs(10),
+            group::join_group(
+                &mut controller,
+                Some(CLIENT_ID),
+                group_id.as_str(),
+                session_timeout_ms,
+                Some(300_000),
+                "",
+                Some(group_instance_id.as_str()),
+                PROTOCOL_TYPE,
+                Some(&protocols()[..]),
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "well-formed join with session_timeout_ms={session_timeout_ms} did not return \
+                 within 10s"
+            )
+        })?;
 
-    assert_eq!(ErrorCode::None, ErrorCode::try_from(accepted.error_code)?);
-    assert!(!accepted.member_id.is_empty());
-    assert_eq!(accepted.member_id, accepted.leader);
+        assert_eq!(
+            ErrorCode::None,
+            ErrorCode::try_from(accepted.error_code)?,
+            "session_timeout_ms={session_timeout_ms}"
+        );
+        assert!(!accepted.member_id.is_empty());
+        assert_eq!(accepted.member_id, accepted.leader);
+    }
 
     Ok(())
 }

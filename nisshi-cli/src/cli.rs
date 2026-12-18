@@ -661,7 +661,12 @@ mod tests {
     #[test]
     fn a_bad_broker_environment_variable_fails_the_broker() {
         for args in [&["broker"][..], &[], &["--cluster-id", "x"]] {
-            for name in ["STORAGE_ENGINE", "NUM_PARTITIONS", "GROUP_POLL_INTERVAL"] {
+            for name in [
+                "STORAGE_ENGINE",
+                "NUM_PARTITIONS",
+                "GROUP_POLL_INTERVAL",
+                "GROUP_MIN_SESSION_TIMEOUT",
+            ] {
                 let error = try_parse(&[(name, Some(BAD_VALUE))], args)
                     .expect_err(&format!("{args:?} with {name}"));
                 assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);

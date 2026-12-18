@@ -85,8 +85,10 @@ trap stop_broker EXIT
 
 echo "class,tests,failures,skipped,seconds" >"$results"
 for test_class in "${classes[@]}"; do
+    # Kafka's consumer test brokers lower group.min.session.timeout.ms to 100 ms, and some of
+    # their tests join with a session timeout below the 6 s default.
+    broker_args=(--group-min-session-timeout=100ms)
     # The Kafka test broker for this class turns off topic auto-creation.
-    broker_args=()
     [[ "$test_class" == ProducerFailureHandlingTest ]] && broker_args+=(--auto-create-topics-enable=false)
     stop_broker
     "$root/target/debug/nisshi" broker --storage-engine="$storage_engine" --listener-url=tcp://0.0.0.0:9092 \
