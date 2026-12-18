@@ -159,7 +159,8 @@ kafka * confluent:trace:*:apis:only-java:OffsetForLeaderEpoch | librdkafka: libr
 * commit-restart confluent:outcome:m1:events:position.offset | librdkafka: `position` returns the offset after the last message
 * offset-reset confluent:outcome:m2:events:position.offset | librdkafka: `position` returns the offset after the last message
 * static-restart confluent:outcome:m1:events:position.offset | librdkafka: librdkafka's `range` leader orders members
-* seek-after-assign confluent:outcome:m1:events:position.offset | librdkafka: A seek right after `assign` fails
+* seek-after-assign confluent:outcome:m1:events:only-confluent:position | librdkafka: A seek right after `assign` fails
+* seek-after-assign confluent:outcome:m1:events:only-java:position | librdkafka: A seek right after `assign` fails
 * auto-commit confluent:trace:*:fields:OffsetCommit.generation_id_or_member_epoch | librdkafka: librdkafka commits stored offsets
 * cooperative-join confluent:trace:*:fields:OffsetCommit.generation_id_or_member_epoch | librdkafka: librdkafka commits stored offsets
 kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | librdkafka: librdkafka commits stored offsets
