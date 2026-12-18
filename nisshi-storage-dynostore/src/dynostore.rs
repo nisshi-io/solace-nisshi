@@ -6385,7 +6385,10 @@ static POST_WRITE_ADVANCE_FAILED: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// bounded.
 fn post_write_failure_reason(error: &Error) -> Cow<'static, str> {
     match error {
-        Error::Api(code) => Cow::Owned(format!("{code:?}")),
+        Error::Api(code)
+        | Error::Rejected {
+            error_code: code, ..
+        } => Cow::Owned(format!("{code:?}")),
         Error::ObjectStore(error) => Cow::Borrowed(object_store_error_name(error)),
         _ => Cow::Borrowed("other"),
     }

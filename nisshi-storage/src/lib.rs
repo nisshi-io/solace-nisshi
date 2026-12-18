@@ -325,6 +325,13 @@ pub enum Error {
 
     Api(ErrorCode),
 
+    /// A request fails with `error_code`, and its response carries `message`, which tells the
+    /// client how to change the request so that the broker accepts it.
+    Rejected {
+        error_code: ErrorCode,
+        message: String,
+    },
+
     /// The broker was asked for `--authentication` on the `engine` storage engine, which can't
     /// store SCRAM credentials. `supported` names the storage engines of this build that can,
     /// and is empty when there are none. See [`authentication_unsupported_message`].
@@ -660,6 +667,7 @@ impl Error {
             Self::Slate(_) => true,
 
             Self::Api(_)
+            | Self::Rejected { .. }
             | Self::AuthenticationUnsupported { .. }
             | Self::UserCredentialsUnsupported { .. }
             | Self::AcksZeroProduceFailed { .. }
@@ -742,7 +750,7 @@ impl Error {
     /// [`handleOperationException`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorService.java#L1139-L1170
     pub fn error_code(&self, retriable: ErrorCode) -> ErrorCode {
         match self {
-            Self::Api(error_code) => *error_code,
+            Self::Api(error_code) | Self::Rejected { error_code, .. } => *error_code,
             error if error.is_transient() => retriable,
             _ => ErrorCode::UnknownServerError,
         }
@@ -926,8 +934,14 @@ impl From<Arc<tokio_postgres::error::Error>> for Error {
 impl From<nisshi_schema::Error> for Error {
     fn from(value: nisshi_schema::Error) -> Self {
         match value {
-            nisshi_schema::Error::Api(error_code)
-            | nisshi_schema::Error::Rejected { error_code, .. } => Self::Api(error_code),
+            nisshi_schema::Error::Api(error_code) => Self::Api(error_code),
+            nisshi_schema::Error::Rejected {
+                error_code,
+                message,
+            } => Self::Rejected {
+                error_code,
+                message,
+            },
             value => Self::Schema(Arc::new(value)),
         }
     }

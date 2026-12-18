@@ -2984,6 +2984,7 @@ impl Delegate {
                 // A rejection the client caused: ProduceService logs it once,
                 // at warn, with the topic and partition.
                 Error::Api(_)
+                | Error::Rejected { .. }
                 | Error::MessageTooLarge { .. }
                 | Error::SansIo(nisshi_sans_io::Error::MessageMaxSizeExceeded(_)) => {
                     debug!(?err)

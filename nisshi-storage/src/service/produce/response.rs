@@ -59,7 +59,8 @@ pub(super) fn produce_response(responses: Vec<TopicProduceResponse>) -> ProduceR
 
 /// Returns the response for a batch that `storage.produce_inflated()` or the schema validation failed with
 /// `error`, and logs the failure once, with the partition: a rejection that the client caused is
-/// a warning, and an internal failure is an error.
+/// a warning, and an internal failure is an error. The response carries the message of an
+/// [`Error::Rejected`], which the producer's exception shows.
 pub(super) fn produce_failure(
     name: &str,
     index: i32,
@@ -107,14 +108,35 @@ pub(super) fn produce_failure(
 
     let response = partition_error(index, error_code);
 
-    // Kafka sends the same message, so that the producer's `RecordTooLargeException` names both
-    // sizes.
-    if let Error::MessageTooLarge { size, limit, .. } = error {
-        response.error_message(Some(format!(
+    match error {
+        // Kafka sends the same message, so that the producer's `RecordTooLargeException` names
+        // both sizes.
+        Error::MessageTooLarge { size, limit, .. } => response.error_message(Some(format!(
             "The record batch size in the append to {name}-{index} is {size} bytes which exceeds \
              the maximum configured value of {limit}."
-        )))
-    } else {
-        response
+        ))),
+        Error::Rejected { message, .. } => response.error_message(Some(message)),
+        _ => response,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_from_a_schema_rejection_answers_its_error_code_and_carries_its_message() {
+        let error = Error::from(nisshi_schema::Error::Rejected {
+            error_code: ErrorCode::InvalidRecord,
+            message: String::from("Send fewer records in each batch."),
+        });
+
+        let response = produce_failure("abc", 3, -1, -1, -1, error);
+
+        assert_eq!(i16::from(ErrorCode::InvalidRecord), response.error_code);
+        assert_eq!(
+            Some("Send fewer records in each batch."),
+            response.error_message.as_deref()
+        );
     }
 }
