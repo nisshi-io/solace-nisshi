@@ -20,7 +20,10 @@ use crate::{
 };
 use nisshi_broker::{
     Error,
-    coordinator::group::{Coordinator, administrator::Controller},
+    coordinator::group::{
+        Coordinator,
+        administrator::{Controller, GroupCoordinatorConfig},
+    },
 };
 use nisshi_sans_io::{
     DeleteGroupsRequest, DeleteGroupsResponse, ErrorCode, RequestInput,
@@ -198,11 +201,7 @@ pub async fn delete_evicts_coordinator_cache(storage: impl Storage + Clone) -> R
     let mut coordinator = Controller::with_storage(storage)?;
     let group = delete_empty_group(&mut coordinator).await?;
 
-    // A short timeout: the coordinator's own join-rebalance wait sleeps
-    // until half the session timeout has elapsed before closing a solo
-    // dynamic join (see `administrator.rs`'s `join` loop), and this test
-    // doesn't need to exercise that wait.
-    let session_timeout_ms = 1_000;
+    let session_timeout_ms = 6_000;
 
     let rejoined = group::join(
         &mut coordinator,
@@ -244,10 +243,19 @@ pub async fn delete_evicts_coordinator_cache(storage: impl Storage + Clone) -> R
 /// consumer that died without `LeaveGroup` would make its group
 /// permanently undeletable.
 pub async fn delete_after_session_expiry(storage: impl Storage + Clone) -> Result<(), Error> {
-    let mut coordinator = Controller::with_storage(storage.clone())?;
+    let session_timeout_ms = 500;
+
+    // The coordinator's default minimum is 6 s. A lower minimum, as Kafka's own test
+    // brokers set, lets the session expire within a second.
+    let mut coordinator = Controller::new(
+        storage.clone(),
+        GroupCoordinatorConfig {
+            min_session_timeout: Duration::from_millis(100),
+            ..GroupCoordinatorConfig::default()
+        },
+    );
 
     let group_id = random::alphanumeric_string(15);
-    let session_timeout_ms = 500;
 
     let joined = group::join(
         &mut coordinator,

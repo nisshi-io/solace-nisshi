@@ -18,7 +18,7 @@
 use nisshi_storage::ArcDynStorage;
 use pretty_assertions::assert_eq;
 
-use super::{rebalance_tests::null_storage, *};
+use super::{tests::join_group, *};
 
 const FRESH_GROUPS: usize = 8;
 const LATEST_JOIN_GROUP_VERSION: i16 = 9;
@@ -28,7 +28,7 @@ fn fresh_group(index: usize) -> String {
 }
 
 async fn controller() -> Result<Controller<ArcDynStorage>> {
-    Controller::with_storage(null_storage().await?)
+    Controller::with_storage(join_group::null_storage().await?)
 }
 
 #[track_caller]
@@ -109,33 +109,9 @@ async fn rejected_join_keeps_nothing() -> Result<()> {
 /// Returns a controller that ends the first join phase at once, and the response of the join that
 /// creates the group "group".
 async fn controller_with_joined_member() -> Result<(Controller<ArcDynStorage>, JoinGroupResponse)> {
-    let controller = Controller::new(
-        null_storage().await?,
-        GroupCoordinatorConfig {
-            initial_rebalance_delay: Duration::ZERO,
-            ..GroupCoordinatorConfig::default()
-        },
-    );
-
-    let body = controller
-        .join(
-            3,
-            Some("client"),
-            None,
-            "group",
-            45_000,
-            Some(300_000),
-            "",
-            None,
-            "consumer",
-            Some(&[JoinGroupRequestProtocol::default()
-                .name("range".into())
-                .metadata(Bytes::new())]),
-            None,
-        )
-        .await?;
-
-    Ok((controller, JoinGroupResponse::try_from(body)?))
+    let controller = join_group::controller_without_delay().await?;
+    let response = join_group::join(&controller, 45_000, "").await?;
+    Ok((controller, response))
 }
 
 #[tokio::test]
@@ -212,25 +188,7 @@ async fn cancelled_held_join_removes_its_notifier() -> Result<()> {
 
     let held = tokio::spawn({
         let controller = controller.clone();
-        async move {
-            controller
-                .join(
-                    3,
-                    Some("client"),
-                    None,
-                    "group",
-                    45_000,
-                    Some(300_000),
-                    "",
-                    None,
-                    "consumer",
-                    Some(&[JoinGroupRequestProtocol::default()
-                        .name("range".into())
-                        .metadata(Bytes::new())]),
-                    None,
-                )
-                .await
-        }
+        async move { join_group::join(&controller, 45_000, "").await }
     });
 
     while controller.changes.lock().expect("a lock").is_empty() {

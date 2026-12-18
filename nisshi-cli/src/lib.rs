@@ -36,6 +36,11 @@ pub enum Error {
     DotEnv(#[from] dotenv::Error),
     #[error(transparent)]
     Generate(#[from] nisshi_generator::Error),
+    #[error(
+        "the range from --group-min-session-timeout to --group-max-session-timeout must include \
+         at least one whole number of milliseconds between 1 and 2147483647 inclusive"
+    )]
+    InvalidGroupSessionTimeoutBounds,
     #[error(transparent)]
     InvalidLength(#[from] sha2::digest::InvalidLength),
     /// A data lake subcommand (`iceberg`, `delta`, `parquet`) was given

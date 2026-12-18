@@ -34,7 +34,9 @@ Classes that pass without using Nisshi, because they start their own cluster: `K
 ## Harness artifacts
 
 Fixed in `harness.patch` or `run.sh`: `recreateBrokers` is a no-op, `createTopicWithAssignment` and
-`createTopicExternal` use at least one partition, and `run.sh` starts the broker with
+`createTopicExternal` use at least one partition, `run.sh` starts every broker with
+`--group-min-session-timeout=100ms`, as the Kafka consumer test brokers lower
+`group.min.session.timeout.ms` to 100 ms, and `run.sh` starts the broker with
 `--auto-create-topics-enable=false` for `ProducerFailureHandlingTest`. Still open:
 
 - `ProducerCompressionTest` (5): the test builds its own embedded broker (`Seq(broker)`), so it

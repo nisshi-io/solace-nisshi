@@ -61,6 +61,7 @@ const REBALANCE_TIMEOUT_MS: i32 = 300_000;
 const GROUP_COORDINATOR: GroupCoordinatorConfig = GroupCoordinatorConfig {
     initial_rebalance_delay: Duration::from_millis(100),
     poll_interval: Duration::from_millis(500),
+    ..GroupCoordinatorConfig::DEFAULT
 };
 
 /// The offset that each test commits.

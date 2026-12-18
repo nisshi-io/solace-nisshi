@@ -130,6 +130,14 @@ pub(super) struct Arg {
     #[arg(long, env = "GROUP_POLL_INTERVAL", default_value = "500ms", value_parser = positive_duration)]
     group_poll_interval: Duration,
 
+    /// The shortest session timeout that a consumer may ask for when it joins a group, as Kafka's group.min.session.timeout.ms
+    #[arg(long, env = "GROUP_MIN_SESSION_TIMEOUT", default_value = "6s", value_parser = humantime::parse_duration)]
+    group_min_session_timeout: Duration,
+
+    /// The longest session timeout that a consumer may ask for when it joins a group, as Kafka's group.max.session.timeout.ms
+    #[arg(long, env = "GROUP_MAX_SESSION_TIMEOUT", default_value = "30m", value_parser = positive_duration)]
+    group_max_session_timeout: Duration,
+
     /// Whether Metadata creates a topic that it does not know, as Kafka's auto.create.topics.enable
     #[arg(long, env = "AUTO_CREATE_TOPICS_ENABLE", default_value_t = true, action = ArgAction::Set)]
     auto_create_topics_enable: bool,
@@ -469,6 +477,27 @@ impl Arg {
             .map_err(Into::into)
     }
 
+    fn group_coordinator_config(&self) -> Result<GroupCoordinatorConfig> {
+        let config = GroupCoordinatorConfig {
+            initial_rebalance_delay: self.group_initial_rebalance_delay,
+            poll_interval: self.group_poll_interval,
+            min_session_timeout: self.group_min_session_timeout,
+            max_session_timeout: self.group_max_session_timeout,
+        };
+
+        // Kafka 3.9.1's [`GroupCoordinatorConfig`] checks the bounds for the new consumer protocol.
+        // Nisshi checks classic groups too. If the largest [`JoinGroup`] timeout at or below the
+        // maximum fails, no client can join.
+        // [`GroupCoordinatorConfig`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L342-L343
+        // [`JoinGroup`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/resources/common/message/JoinGroupRequest.json#L43-L44
+        let largest_timeout_ms =
+            i32::try_from(config.max_session_timeout.as_millis()).unwrap_or(i32::MAX);
+        if !config.accepts_session_timeout(largest_timeout_ms) {
+            return Err(Error::InvalidGroupSessionTimeoutBounds);
+        }
+        Ok(config)
+    }
+
     async fn build(self) -> Result<Broker> {
         // A bad TLS configuration must fail startup loudly rather than silently
         // falling back to a plaintext listener. It is checked first: it is a
@@ -496,6 +525,7 @@ impl Arg {
             );
         }
 
+        let group_coordinator_config = self.group_coordinator_config()?;
         let cluster_id = self.cluster_id;
         let incarnation_id = Uuid::now_v7();
         let otlp_endpoint_url = self
@@ -599,10 +629,7 @@ impl Arg {
             .authentication(self.authentication)
             .tls_server_config(tls_server_config)
             .silent(self.silent)
-            .group_coordinator(GroupCoordinatorConfig {
-                initial_rebalance_delay: self.group_initial_rebalance_delay,
-                poll_interval: self.group_poll_interval,
-            })
+            .group_coordinator(group_coordinator_config)
             .topic_creation(TopicCreationConfig {
                 auto_create_topics_enable: self.auto_create_topics_enable,
                 num_partitions: self.num_partitions,
@@ -716,7 +743,7 @@ impl Default for Sheet {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{assert_matches, fs, path::PathBuf};
 
     use tempfile::TempDir;
 
@@ -750,6 +777,107 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Arg, clap::Error> {
         Arg::try_parse_from(std::iter::once("nisshi").chain(args.iter().copied()))
+    }
+
+    #[tokio::test]
+    async fn broker_refuses_session_timeout_bounds_that_exclude_every_join_at_startup() {
+        for (min, max) in [
+            ("1m", "30s"),
+            ("0s", "500us"),
+            ("1001us", "1999us"),
+            ("25d", "30d"),
+            ("2147483647ms 1ns", "30d"),
+        ] {
+            let arg = parse(&[
+                &format!("--group-min-session-timeout={min}"),
+                &format!("--group-max-session-timeout={max}"),
+            ])
+            .expect("both durations parse");
+
+            assert_matches!(
+                arg.build().await.err(),
+                Some(Error::InvalidGroupSessionTimeoutBounds),
+                "{min} to {max}"
+            );
+        }
+    }
+
+    #[test]
+    fn maximum_session_timeout_must_be_positive() {
+        let error = parse(&["--group-max-session-timeout=0s"]).expect_err("zero maximum");
+        assert_eq!(clap::error::ErrorKind::ValueValidation, error.kind());
+    }
+
+    #[test]
+    fn session_timeout_bounds_can_allow_a_single_whole_millisecond_value() {
+        for (min, max, timeout_ms) in [
+            ("0s", "1ms", 1),
+            ("1s", "1s", 1_000),
+            ("1500us", "2500us", 2),
+            ("2147483647ms", "2147483647ms", i32::MAX),
+            ("2147483647ms", "30d", i32::MAX),
+        ] {
+            let arg = parse(&[
+                &format!("--group-min-session-timeout={min}"),
+                &format!("--group-max-session-timeout={max}"),
+            ])
+            .expect("both durations parse");
+
+            let config = arg.group_coordinator_config().expect("valid bounds");
+            assert!(config.accepts_session_timeout(timeout_ms), "{min} to {max}");
+            assert_eq!(arg.group_min_session_timeout, config.min_session_timeout);
+            assert_eq!(arg.group_max_session_timeout, config.max_session_timeout);
+        }
+    }
+
+    #[test]
+    fn group_options_set_the_group_coordinator() {
+        temp_env::with_vars_unset(
+            [
+                "GROUP_INITIAL_REBALANCE_DELAY",
+                "GROUP_POLL_INTERVAL",
+                "GROUP_MIN_SESSION_TIMEOUT",
+                "GROUP_MAX_SESSION_TIMEOUT",
+            ],
+            || {
+                let arg = parse(&[
+                    "--group-initial-rebalance-delay=4s",
+                    "--group-poll-interval=250ms",
+                    "--group-min-session-timeout=100ms",
+                    "--group-max-session-timeout=60s",
+                ])
+                .expect("group options parse");
+
+                assert_eq!(
+                    GroupCoordinatorConfig {
+                        initial_rebalance_delay: Duration::from_secs(4),
+                        poll_interval: Duration::from_millis(250),
+                        min_session_timeout: Duration::from_millis(100),
+                        max_session_timeout: Duration::from_secs(60),
+                    },
+                    arg.group_coordinator_config().expect("valid bounds")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn group_coordinator_defaults_are_the_coordinators_defaults() {
+        temp_env::with_vars_unset(
+            [
+                "GROUP_INITIAL_REBALANCE_DELAY",
+                "GROUP_POLL_INTERVAL",
+                "GROUP_MIN_SESSION_TIMEOUT",
+                "GROUP_MAX_SESSION_TIMEOUT",
+            ],
+            || {
+                let arg = parse(&[]).expect("defaults parse");
+                assert_eq!(
+                    GroupCoordinatorConfig::DEFAULT,
+                    arg.group_coordinator_config().expect("valid defaults")
+                );
+            },
+        );
     }
 
     /// With neither flag nor environment variable overriding them, the listener binds
