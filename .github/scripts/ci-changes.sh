@@ -33,7 +33,7 @@ skippable() {
 
 client_diff_path() {
   case "$1" in
-    compat/client-diff/* | nisshi-client/* | nisshi-rdkafka/* | nisshi-sans-io/src/consumer/*) return 0 ;;
+    compat/client-diff/* | nisshi-client/* | nisshi-rdkafka/* | nisshi-sans-io/src/consumer.rs | nisshi-sans-io/src/consumer/*) return 0 ;;
     *) return 1 ;;
   esac
 }

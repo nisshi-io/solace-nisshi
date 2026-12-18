@@ -701,7 +701,8 @@ jobs:
           RUST_LOG: warn
       # The last line of a target's report.txt counts its unexpected differences. The summary
       # adds each unexpected difference and each run without a Kafka baseline under its scenario,
-      # and each other problem. The nisshi run has no Kafka baseline when the kafka step failed.
+      # and each other problem. The kafka step can fail after it wrote a usable baseline, so the
+      # nisshi heading takes the missing baselines from the nisshi report.
       - name: Summary
         if: always()
         env:
@@ -714,8 +715,8 @@ jobs:
             report="target/compat/client-diff/$target/report.txt"
             verdict=FAIL
             [ "$outcome" = success ] && verdict=PASS
-            if [ "$target" = nisshi ] && [ "$KAFKA_OUTCOME" != success ]; then
-              verdict="$verdict, no Kafka comparison"
+            if [ "$target" = nisshi ] && [ -f "$report" ] && grep -qE '^ *no Kafka baseline' "$report"; then
+              verdict="$verdict, runs without a Kafka baseline"
             fi
             {
               echo "## Client diff against $target: $verdict"
@@ -809,7 +810,8 @@ jobs:
           RUST_LOG: warn
       # The last line of a target's report.txt counts its unexpected differences. The summary
       # adds each unexpected difference and each run without a Kafka baseline under its scenario,
-      # and each other problem. The nisshi run has no Kafka baseline when the kafka step failed.
+      # and each other problem. The kafka step can fail after it wrote a usable baseline, so the
+      # nisshi heading takes the missing baselines from the nisshi report.
       - name: Summary
         if: always()
         env:
@@ -822,8 +824,8 @@ jobs:
             report="target/compat/client-diff/$target/report.txt"
             verdict=FAIL
             [ "$outcome" = success ] && verdict=PASS
-            if [ "$target" = nisshi ] && [ "$KAFKA_OUTCOME" != success ]; then
-              verdict="$verdict, no Kafka comparison"
+            if [ "$target" = nisshi ] && [ -f "$report" ] && grep -qE '^ *no Kafka baseline' "$report"; then
+              verdict="$verdict, runs without a Kafka baseline"
             fi
             {
               echo "## Client diff against $target: $verdict"
@@ -846,7 +848,7 @@ jobs:
             {
               head -n 300 "$summary"
               if [ "$(wc -l <"$summary")" -gt 300 ]; then
-                echo "truncated, see the compat-client-diff-results artifact"
+                echo "truncated, see the compat-client-diff-librdkafka-results artifact"
               fi
               echo '```'
               echo

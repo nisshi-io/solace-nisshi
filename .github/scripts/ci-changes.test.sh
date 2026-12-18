@@ -70,6 +70,7 @@ expect_client_diff "client diff harness" true compat/client-diff/diff.py
 expect_client_diff "consumer client" true nisshi-client/src/lib.rs
 expect_client_diff "rdkafka facade" true nisshi-rdkafka/src/lib.rs
 expect_client_diff "consumer protocol" true nisshi-sans-io/src/consumer/classic.rs
+expect_client_diff "consumer module root" true nisshi-sans-io/src/consumer.rs
 expect_client_diff "after a Rust path" true nisshi-broker/src/lib.rs compat/client-diff/run.sh
 expect_client_diff "other sans-io code" false nisshi-sans-io/src/lib.rs
 expect_client_diff "broker only" false nisshi-broker/src/lib.rs

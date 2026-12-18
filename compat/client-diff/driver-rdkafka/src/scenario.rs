@@ -52,8 +52,20 @@ const BARRIER_TIMEOUT: Duration = Duration::from_secs(120);
 /// wait would only make that run slower.
 const ASYNC_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The configuration keys that the driver sets and a scenario may not: another
+/// `bootstrap.servers` would bypass the recording proxy, and another `client.id` would hide the
+/// consumer's requests from the comparison.
+const RESERVED_CONFIGS: [&str; 2] = ["bootstrap.servers", "client.id"];
+
 /// The configuration keys whose values get the run's suffix, so that each run has its own group.
 const SUFFIXED_CONFIGS: [&str; 3] = ["group.id", "group.instance.id", "transactional.id"];
+
+/// A partition of a scenario's topic, with the run's suffix on the topic's name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Partition {
+    topic: String,
+    index: i32,
+}
 
 /// The library under the `rdkafka` name of this build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +101,31 @@ impl fmt::Display for StepError {
 }
 
 type StepResult<T = ()> = Result<T, StepError>;
+
+/// Fails unless `name`, the name of an actor or a barrier, holds only lowercase ASCII letters,
+/// digits, `-` and `_`. A barrier file is named `BARRIER.ACTOR`, so such a name keeps the file
+/// in the barrier folder and names one pair, also on a volume that ignores case, where `M1`
+/// and `m1` would name one file.
+fn check_name(kind: &str, name: &str, line: &str) -> StepResult {
+    if name.is_empty()
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+    {
+        return Err(scenario_error(format!(
+            "the {kind} name {name:?} may hold only lowercase ASCII letters, digits, - and _: \
+             {line}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the argument at `index` of `step`, or an error that names the step.
+fn argument(step: &[String], index: usize) -> StepResult<&str> {
+    step.get(index)
+        .map(String::as_str)
+        .ok_or_else(|| scenario_error(format!("{step:?} needs argument {index}")))
+}
 
 fn scenario_error(reason: impl Into<String>) -> StepError {
     StepError::Scenario(reason.into())
@@ -150,13 +187,17 @@ impl Run {
             };
 
             if first == "consumer" || first == "producer" {
+                check_name("actor", second, line)?;
                 let config = rest
                     .iter()
                     .map(|setting| {
-                        setting
+                        let (key, value) = setting
                             .split_once('=')
-                            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                            .ok_or_else(|| scenario_error(format!("not key=value: {setting}")))
+                            .ok_or_else(|| scenario_error(format!("not key=value: {setting}")))?;
+                        if RESERVED_CONFIGS.contains(&key) {
+                            return Err(scenario_error(format!("the driver sets {key}: {line}")));
+                        }
+                        Ok((key.to_owned(), value.to_owned()))
                     })
                     .collect::<StepResult<Vec<_>>>()?;
                 _ = actors.insert(
@@ -175,8 +216,10 @@ impl Run {
                 .get_mut(first)
                 .ok_or_else(|| scenario_error(format!("step for an undeclared actor: {line}")))?;
             if second == "barrier" {
+                let name = rest.first().map(String::as_str).unwrap_or_default();
+                check_name("barrier", name, line)?;
                 barrier_parties
-                    .entry(rest.first().cloned().unwrap_or_default())
+                    .entry(name.to_owned())
                     .or_default()
                     .push(first.clone());
             }
@@ -218,23 +261,26 @@ impl Run {
     }
 
     /// Returns the topic and index of the partition `name`, written `topic:index`.
-    fn partition(&self, name: &str) -> StepResult<(String, i32)> {
+    fn partition(&self, name: &str) -> StepResult<Partition> {
         let (topic, index) = name
             .rsplit_once(':')
             .ok_or_else(|| scenario_error(format!("not topic:partition: {name}")))?;
         let index = index
             .parse()
             .map_err(|_| scenario_error(format!("not a partition index: {name}")))?;
-        Ok((self.topic(topic), index))
+        Ok(Partition {
+            topic: self.topic(topic),
+            index,
+        })
     }
 
-    fn partitions(&self, names: &str) -> StepResult<Vec<(String, i32)>> {
+    fn partitions(&self, names: &str) -> StepResult<Vec<Partition>> {
         names.split(',').map(|name| self.partition(name)).collect()
     }
 
     fn partition_list(&self, names: &str) -> StepResult<TopicPartitionList> {
         let mut list = TopicPartitionList::new();
-        for (topic, index) in self.partitions(names)? {
+        for Partition { topic, index } in self.partitions(names)? {
             _ = list.add_partition(&topic, index);
         }
         Ok(list)
@@ -534,13 +580,7 @@ impl ConsumerActor {
         if let (Some(consumer), Some(name)) = (&self.consumer, step.first()) {
             consumer.context().set_step(name);
         }
-        let argument = |index: usize| {
-            step.get(index)
-                .map(String::as_str)
-                .ok_or_else(|| scenario_error(format!("{step:?} needs argument {index}")))
-        };
-
-        match argument(0)? {
+        match argument(step, 0)? {
             "start" => {
                 let context = ScenarioContext {
                     run: Arc::clone(&self.run),
@@ -558,7 +598,7 @@ impl ConsumerActor {
                 self.emit("started", json!({}));
             }
             "subscribe" => {
-                let topics = argument(1)?
+                let topics = argument(step, 1)?
                     .split(',')
                     .map(|topic| self.run.topic(topic))
                     .collect::<Vec<_>>();
@@ -567,9 +607,10 @@ impl ConsumerActor {
             }
             "assign" => self
                 .consumer()?
-                .assign(&self.run.partition_list(argument(1)?)?)?,
+                .assign(&self.run.partition_list(argument(step, 1)?)?)?,
             "unsubscribe" => self.consumer()?.unsubscribe(),
             "poll" => self.poll(step)?,
+            "received" => self.received(argument(step, 1)?)?,
             "commit-sync" => {
                 match step.get(1) {
                     Some(offsets) => {
@@ -578,7 +619,7 @@ impl ConsumerActor {
                             let (partition, offset) = entry.split_once('=').ok_or_else(|| {
                                 scenario_error(format!("not partition=offset: {entry}"))
                             })?;
-                            let (topic, index) = self.run.partition(partition)?;
+                            let Partition { topic, index } = self.run.partition(partition)?;
                             let offset = offset
                                 .parse()
                                 .map_err(|_| scenario_error(format!("not an offset: {entry}")))?;
@@ -592,7 +633,7 @@ impl ConsumerActor {
             }
             "commit-async" => self.commit_async()?,
             "position" => {
-                let (topic, index) = self.run.partition(argument(1)?)?;
+                let Partition { topic, index } = self.run.partition(argument(step, 1)?)?;
                 let positions = self.consumer()?.position()?;
                 let offset = positions
                     .find_partition(&topic, index)
@@ -603,7 +644,7 @@ impl ConsumerActor {
                 );
             }
             "committed" => {
-                let partitions = self.run.partition_list(argument(1)?)?;
+                let partitions = self.run.partition_list(argument(step, 1)?)?;
                 let committed = self
                     .consumer()?
                     .committed_offsets(partitions.clone(), DEFAULT_TIMEOUT)?;
@@ -625,21 +666,21 @@ impl ConsumerActor {
                 self.emit("committed", json!({ "offsets": offsets }));
             }
             "seek" => {
-                let (topic, index) = self.run.partition(argument(1)?)?;
-                let offset = argument(2)?
+                let Partition { topic, index } = self.run.partition(argument(step, 1)?)?;
+                let offset = argument(step, 2)?
                     .parse()
                     .map_err(|_| scenario_error(format!("not an offset: {step:?}")))?;
                 self.consumer()?
                     .seek(&topic, index, Offset::Offset(offset), DEFAULT_TIMEOUT)?;
             }
-            "seek-beginning" => self.seek_all(argument(1)?, Offset::Beginning)?,
-            "seek-end" => self.seek_all(argument(1)?, Offset::End)?,
+            "seek-beginning" => self.seek_all(argument(step, 1)?, Offset::Beginning)?,
+            "seek-end" => self.seek_all(argument(step, 1)?, Offset::End)?,
             "pause" => self
                 .consumer()?
-                .pause(&self.run.partition_list(argument(1)?)?)?,
+                .pause(&self.run.partition_list(argument(step, 1)?)?)?,
             "resume" => self
                 .consumer()?
-                .resume(&self.run.partition_list(argument(1)?)?)?,
+                .resume(&self.run.partition_list(argument(step, 1)?)?)?,
             // rust-rdkafka and librdkafka have no call that asks for a rebalance.
             "enforce-rebalance" => {
                 _ = self.consumer()?;
@@ -663,11 +704,12 @@ impl ConsumerActor {
                 drop(self.consumer.take());
                 self.emit("closed", json!({}));
             }
-            "barrier" => {
-                self.barrier(argument(1)?, step.get(2).is_some_and(|word| word == "poll"))?
-            }
+            "barrier" => self.barrier(
+                argument(step, 1)?,
+                step.get(2).is_some_and(|word| word == "poll"),
+            )?,
             "sleep" => thread::sleep(Duration::from_millis(
-                argument(1)?
+                argument(step, 1)?
                     .parse()
                     .map_err(|_| scenario_error(format!("not milliseconds: {step:?}")))?,
             )),
@@ -680,8 +722,22 @@ impl ConsumerActor {
         Ok(())
     }
 
+    /// Fails unless the consumer received exactly `expected` records since `start`.
+    fn received(&self, expected: &str) -> StepResult {
+        let expected = expected
+            .parse::<u64>()
+            .map_err(|_| scenario_error(format!("not a number: {expected}")))?;
+        if self.received != expected {
+            return Err(scenario_error(format!(
+                "{}: received {} records, not {expected}",
+                self.actor.name, self.received
+            )));
+        }
+        Ok(())
+    }
+
     fn seek_all(&self, names: &str, offset: Offset) -> StepResult {
-        for (topic, index) in self.run.partitions(names)? {
+        for Partition { topic, index } in self.run.partitions(names)? {
             self.consumer()?
                 .seek(&topic, index, offset, DEFAULT_TIMEOUT)?;
         }
@@ -747,11 +803,10 @@ impl ConsumerActor {
 
     /// Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,... [timeout=MS]`
     /// holds: N records received since start, N partitions assigned, N milliseconds passed, or the
-    /// position of each partition P known.
+    /// position of each partition P known. Over librdkafka, which knows a position only after it
+    /// returned a message of the partition, `positioned` holds once each P is assigned.
     fn poll(&mut self, step: &[String]) -> StepResult {
-        let until = step
-            .get(1)
-            .ok_or_else(|| scenario_error("poll needs a condition"))?;
+        let until = argument(step, 1)?;
         let (condition, target) = until
             .split_once('=')
             .ok_or_else(|| scenario_error(format!("not condition=N: {until}")))?;
@@ -809,26 +864,28 @@ impl ConsumerActor {
         Ok(())
     }
 
-    /// Polls once, for at most `timeout`. An rdkafka poll returns at most one message.
     /// Returns whether the consumer knows the position of each of `partitions`. librdkafka knows
     /// a position only after it returned a message of the partition, so over librdkafka the
     /// condition holds once the partitions are assigned.
-    fn positioned(&self, partitions: &[(String, i32)]) -> StepResult<bool> {
+    fn positioned(&self, partitions: &[Partition]) -> StepResult<bool> {
         let consumer = self.consumer()?;
         if self.run.library == Library::Librdkafka {
             let assignment = consumer.assignment()?;
-            return Ok(partitions
-                .iter()
-                .all(|(topic, index)| assignment.find_partition(topic, *index).is_some()));
+            return Ok(partitions.iter().all(|partition| {
+                assignment
+                    .find_partition(&partition.topic, partition.index)
+                    .is_some()
+            }));
         }
         let positions = consumer.position()?;
-        Ok(partitions.iter().all(|(topic, index)| {
+        Ok(partitions.iter().all(|partition| {
             positions
-                .find_partition(topic, *index)
+                .find_partition(&partition.topic, partition.index)
                 .is_some_and(|element| matches!(element.offset(), Offset::Offset(_)))
         }))
     }
 
+    /// Polls once, for at most `timeout`. An rdkafka poll returns at most one message.
     fn poll_once(&mut self, timeout: Duration) -> StepResult {
         let record = match self.consumer()?.poll(timeout) {
             None => return Ok(()),
@@ -936,5 +993,59 @@ pub(crate) fn main(library: Library) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    fn parse(scenario: &str) -> StepResult<Run> {
+        Run::parse(
+            Library::NisshiRdkafka,
+            scenario,
+            String::from("localhost:9092"),
+            String::from("suffix"),
+            PathBuf::from("barriers"),
+        )
+    }
+
+    #[test]
+    fn lowercase_names_and_other_settings_are_accepted() {
+        assert_matches!(
+            parse("consumer m-1_a group.id=g\nm-1_a barrier ready-2_b\n"),
+            Ok(_)
+        );
+    }
+
+    #[test]
+    fn a_scenario_that_sets_the_bootstrap_servers_is_refused() {
+        assert_matches!(
+            parse("consumer m1 bootstrap.servers=localhost:9093\n"),
+            Err(StepError::Scenario(_))
+        );
+    }
+
+    #[test]
+    fn a_scenario_that_sets_the_client_id_is_refused() {
+        assert_matches!(
+            parse("consumer m1 client.id=m2\n"),
+            Err(StepError::Scenario(_))
+        );
+    }
+
+    #[test]
+    fn an_uppercase_actor_name_is_refused() {
+        assert_matches!(parse("consumer M1\n"), Err(StepError::Scenario(_)));
+    }
+
+    #[test]
+    fn an_uppercase_barrier_name_is_refused() {
+        assert_matches!(
+            parse("consumer m1\nm1 barrier Ready\n"),
+            Err(StepError::Scenario(_))
+        );
     }
 }

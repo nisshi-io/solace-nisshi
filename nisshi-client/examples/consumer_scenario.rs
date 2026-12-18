@@ -407,6 +407,7 @@ impl ConsumerActor {
                 .assign(self.run.partitions(argument(1)?)?)?,
             "unsubscribe" => self.consumer()?.unsubscribe().await?,
             "poll" => self.poll(step).await?,
+            "received" => self.received(argument(1)?.parse()?)?,
             "commit-sync" => {
                 let offsets = match step.get(1) {
                     Some(offsets) => Some(
@@ -578,16 +579,31 @@ impl ConsumerActor {
         Ok(())
     }
 
-    /// Returns whether the consumer knows the position of each partition of `names`.
+    /// Fails unless the consumer received exactly `expected` records since `start`.
+    fn received(&self, expected: u64) -> Result<()> {
+        if self.received != expected {
+            bail!(
+                "{}: received {} records, not {expected}",
+                self.actor.name,
+                self.received
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns whether the consumer knows the position of each partition of `names`. Only a
+    /// timeout means that it does not know one yet, as in the Java driver: any other error of
+    /// the lookup fails the step, and the actor prints it.
     async fn positioned(&self, names: &str) -> Result<bool> {
         for partition in self.run.partitions(names)? {
-            if self
+            match self
                 .consumer()?
                 .position(&partition, Some(Duration::ZERO))
                 .await
-                .is_err()
             {
-                return Ok(false);
+                Ok(_) => {}
+                Err(error) if java_exception(&error) == "TimeoutException" => return Ok(false),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(true)
