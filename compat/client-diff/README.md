@@ -69,14 +69,16 @@ The results go to `target/compat/client-diff/<target>/`, a folder per scenario a
 `report.txt`. `client-diff run` and `client-diff diff` exit with 1 when the report fails: a
 difference is not in `expected-diffs.txt`, or the report lists a problem, such as a line there
 that cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing. A
-citation `SECTION: ROW` names a row when ROW starts the first cell of a table row under the
-heading `## SECTION`. A `broker:` line fails the check for a line that matched nothing only if
-its run was compared with its Kafka run in a scenario that it names, or if it names no scenario,
-so a Kafka run that failed or is missing makes no line stale. Any other line fails it only if the
+citation `SECTION: ROW` names a row when ROW starts the first cell of a row under the heading
+`## SECTION`, in a table that has a `Classification` column. A `broker:` line fails the check for
+a line that matched nothing only if its run was compared with its Kafka run in a scenario that it
+names, or if it names no scenario, so a Kafka run that failed or is missing makes no line stale. Any other line fails it only if the
 run that its key names was compared. They exit with 2 when no report is produced: an input such
 as `drivers.json`, `FINDINGS.md` or `expected-diffs.txt` can't be read or is malformed,
 `report.txt` can't be written, or, for `client-diff run`, a step that is not a client's fails: a
 broker that does not start, a driver that does not build, a container that can't reach the proxy.
+When the cleanup after the report fails, such as a container that Docker can't remove,
+`client-diff run` prints the report and the error, and exits with 2 if the report passed.
 
 ## CI
 
@@ -307,7 +309,9 @@ Java run printed, the same members must print an assignment in both runs, and th
 disjoint partitions that cover what the Java run's members owned, or, for a driver with
 `own_assignors`, as many partitions. In a mixed run, each member must fail the same steps, and
 print the same failed commits, as in the unmixed run of its own driver: the Java run for a Java
-member (`mixed:RUN:failures:MEMBER`). That unmixed run is itself compared with the Java run. These
+member (`mixed:RUN:failures:MEMBER`). That unmixed run is itself compared with the Java run. When
+the scenario has no unmixed run of a member's driver, as with `RUNS=mixed-librdkafka`, the report
+names the member under "failures not checked", and its last line counts them. These
 keys start with `mixed:` for a mixed run and `group:` for another, and no line of
 `expected-diffs.txt` can accept them. For a driver without `ordered_events`, each callback must run
 inside its member's session and during a step that polls (`run:RUN:MEMBER:callback-*`). Against
@@ -318,8 +322,8 @@ the Kafka results only when the `kafka` run finished and wrote its `report.txt`.
 are not mixed are compared with Kafka. For each scenario, the report lists the runs that it
 compared on a line "broker comparison of runs", and under "no Kafka baseline" each other run that
 is not mixed, with the reason: the Kafka results lack the scenario, skipped it or ran another
-version of its `scenario.txt`, or the Kafka run is missing, has a driver that failed or has a poll
-whose condition did not hold. The report's last line counts the runs without a baseline. Without
+version of its `scenario.txt` (any change to the file, comments and directives included), or the
+Kafka run is missing, has a driver that failed or has a poll whose condition did not hold. The report's last line counts the runs without a baseline. Without
 the Kafka results, the report instead has one line, "no Kafka baseline: no run is compared with a
 run against Kafka".
 

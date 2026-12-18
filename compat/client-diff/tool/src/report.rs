@@ -76,6 +76,7 @@ impl Report {
         let mut lines = Vec::new();
         let mut unexpected = 0;
         let mut unbased_runs = 0;
+        let mut unchecked_members = 0;
         let mut compared_runs = BTreeSet::new();
         let mut scenarios = BTreeSet::new();
         let mut runs_compared_with_kafka: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -153,6 +154,10 @@ impl Report {
             for reason in &comparison.unbased {
                 lines.push(format!("  no Kafka baseline for {reason}"));
             }
+            unchecked_members += comparison.unchecked_failures.len();
+            for reason in &comparison.unchecked_failures {
+                lines.push(format!("  failures not checked for {reason}"));
+            }
             for difference in &comparison.differences {
                 let key = &difference.key;
                 let matched = if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
@@ -220,6 +225,11 @@ impl Report {
             "{target}: {unexpected} unexpected differences, {} other problems",
             problems.len()
         );
+        if unchecked_members > 0 {
+            last.push_str(&format!(
+                ", {unchecked_members} mixed members whose failures were not checked"
+            ));
+        }
         if target == "nisshi" {
             match baseline {
                 Some(_) => {

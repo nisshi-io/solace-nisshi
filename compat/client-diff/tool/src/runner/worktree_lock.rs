@@ -83,14 +83,16 @@ impl Drop for WorktreeLock {
     }
 }
 
-/// Returns whether a process with id `pid` runs, as `kill -0` tells.
+/// Returns whether a process with id `pid` runs, as `kill -0` tells. Without a `kill` to run,
+/// it returns that the process runs, so that the lock stays held, and the error that names the
+/// lock's folder says how to take it.
 fn process_is_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .map_or(true, |status| status.success())
 }
 
 fn io_error(path: &Path, source: io::Error) -> Error {

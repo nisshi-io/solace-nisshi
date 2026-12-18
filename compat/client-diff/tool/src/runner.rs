@@ -132,10 +132,19 @@ async fn regenerate_assignments(settings: &Settings) -> Result<String, Error> {
 /// report to `report.txt` in the results folder, `target/compat/client-diff/TARGET/`, which
 /// the run empties first.
 ///
-/// Returns the report, and an error when a step that is not a client's fails, such as a
-/// broker that does not start or a driver that does not build. The proxies log to `log`,
-/// which the caller gives to its `tracing` subscriber as its writer.
-pub async fn run(options: &RunOptions, log: &RunLog) -> Result<Report, Error> {
+/// The report of a run, and the outcome of the cleanup after it: the proxies that the run
+/// started and its containers.
+#[derive(Debug)]
+pub struct Finished {
+    pub report: Report,
+    pub cleanup: Result<(), Error>,
+}
+
+/// Returns the report and the outcome of the cleanup after it, or an error when a step that is
+/// not a client's fails before the report, such as a broker that does not start or a driver
+/// that does not build. The proxies log to `log`, which the caller gives to its `tracing`
+/// subscriber as its writer.
+pub async fn run(options: &RunOptions, log: &RunLog) -> Result<Finished, Error> {
     check_tools(&["docker", "curl"])?;
     let settings = Settings::new(options.broker_host.clone(), options.proxy_bind.clone()).await?;
     let results = settings.work.join(options.target.name());
@@ -154,8 +163,14 @@ pub async fn run(options: &RunOptions, log: &RunLog) -> Result<Report, Error> {
             Err(Error::Run(format!("stopped by {signal}")))
         }
     };
-    let outcome = first_error(outcome, proxies.drain(PROXY_DRAIN_TIME).await);
-    first_error(outcome, remove_containers(&settings, Some(&results)).await)
+    let cleanup = first_error(
+        proxies.drain(PROXY_DRAIN_TIME).await,
+        remove_containers(&settings, Some(&results)).await,
+    );
+    match outcome {
+        Ok(report) => Ok(Finished { report, cleanup }),
+        Err(error) => first_error(Err(error), cleanup),
+    }
 }
 
 /// Returns `outcome`, unless only `cleanup` failed: then the error of `cleanup`. An error of

@@ -124,8 +124,15 @@ impl Proxies {
     pub(crate) async fn stop(self) -> Result<(), Error> {
         self.cancellation.cancel();
         let mut failures = Vec::new();
-        for (side, task) in self.registry.take(&self.tasks) {
-            match task.await {
+        let mut taken = Taken {
+            registry: &self.registry,
+            tasks: self.registry.take(&self.tasks),
+        };
+        while let Some((side, task)) = taken.tasks.first_mut() {
+            let side = *side;
+            let ended = task.await;
+            _ = taken.tasks.remove(0);
+            match ended {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::error!(side, %error, "the proxy failed");
@@ -161,6 +168,22 @@ pub(crate) struct ProxyRegistry {
 }
 
 type ProxyTask = (&'static str, JoinHandle<Result<(), nisshi_proxy::Error>>);
+
+/// The tasks that [`Proxies::stop`] took from `registry` and has not yet seen end. Dropping it
+/// puts them back, so that [`ProxyRegistry::drain`] waits for them when a signal drops the
+/// stop.
+struct Taken<'a> {
+    registry: &'a ProxyRegistry,
+    tasks: Vec<ProxyTask>,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        for (side, task) in self.tasks.drain(..) {
+            self.registry.add(side, task);
+        }
+    }
+}
 
 impl ProxyRegistry {
     fn add(&self, side: &'static str, task: JoinHandle<Result<(), nisshi_proxy::Error>>) {
@@ -293,5 +316,35 @@ mod tests {
         assert_matches!(registry.drain(Duration::from_secs(5)).await, Ok(()));
         assert!(registry.tasks.lock().unwrap().is_empty());
         silent_broker.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_is_dropped_leaves_its_proxies_to_drain() {
+        let registry = ProxyRegistry::default();
+        // A proxy that has yet to write its recording when the stop waits for it.
+        let task = tokio::spawn(std::future::pending::<Result<(), nisshi_proxy::Error>>());
+        let proxies = Proxies {
+            java_port: 0,
+            host_port: 0,
+            cancellation: registry.cancellation.child_token(),
+            tasks: vec![task.id()],
+            registry: registry.clone(),
+            log: RunLog::default(),
+            out: PathBuf::new(),
+        };
+        registry.add("java", task);
+
+        // A signal drops the stop while it waits for the proxy.
+        assert_matches!(
+            tokio::time::timeout(Duration::from_millis(10), proxies.stop()).await,
+            Err(_)
+        );
+
+        let tasks = registry.tasks.lock().unwrap().len();
+        assert_eq!(tasks, 1);
+        assert_matches!(
+            registry.drain(Duration::from_millis(10)).await,
+            Err(Error::Run(message)) if message == "the proxies java did not end in 0s"
+        );
     }
 }

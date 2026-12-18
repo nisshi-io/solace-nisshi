@@ -91,3 +91,33 @@ fn a_mixed_member_may_fail_as_its_driver_does_alone() {
         );
     }
 }
+
+#[test]
+fn a_mixed_member_without_an_unmixed_run_of_its_driver_is_reported_unchecked() {
+    let golden = GoldenCopy::new();
+    std::fs::remove_dir_all(golden.run_folder("kafka", "librdkafka")).unwrap();
+    let report = golden.report("kafka", false);
+    let unchecked: Vec<&String> = report
+        .lines
+        .iter()
+        .filter(|line| line.starts_with("  failures not checked for "))
+        .collect();
+    // In each of the two librdkafka mixes, one of the two members is librdkafka's.
+    assert_eq!(
+        unchecked,
+        [
+            "  failures not checked for mixed-librdkafka member m2: no unmixed run of librdkafka",
+            "  failures not checked for mixed-librdkafka-swapped member m1: no unmixed run of \
+             librdkafka",
+        ]
+    );
+    assert!(
+        report
+            .lines
+            .last()
+            .unwrap()
+            .ends_with(", 2 mixed members whose failures were not checked"),
+        "{:?}",
+        report.lines.last()
+    );
+}

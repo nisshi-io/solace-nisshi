@@ -36,14 +36,16 @@ use crate::{
 /// The steps during which a client polls, the only ones in which a rebalance callback may run.
 const POLLING_STEPS: [&str; 5] = ["poll", "barrier", "close", "commit-async", "unsubscribe"];
 
-/// The runs of a scenario, their differences, the runs compared with a Kafka run, and why
-/// each run that has no Kafka run to compare with has none.
+/// The runs of a scenario, their differences, the runs compared with a Kafka run, why each
+/// run that has no Kafka run to compare with has none, and each member of a mixed run whose
+/// failures were not checked, with the reason.
 #[derive(Debug)]
 pub(crate) struct ScenarioComparison {
     pub(crate) runs: BTreeMap<String, Run>,
     pub(crate) differences: Vec<Difference>,
     pub(crate) kafka_compared: BTreeSet<String>,
     pub(crate) unbased: Vec<String>,
+    pub(crate) unchecked_failures: Vec<String>,
 }
 
 /// Compares the runs that `client-diff run` wrote into `scenario_folder` with each other and,
@@ -74,6 +76,7 @@ pub(crate) fn compare(
     let groups = Group::read_all(scenario_folder)?;
 
     let mut differences = Vec::new();
+    let mut unchecked_failures = Vec::new();
     for run in runs.values() {
         check_run(&mut differences, run);
         if !drivers.run(&run.name)?.1.ordered_events {
@@ -90,6 +93,7 @@ pub(crate) fn compare(
         if let Some(mix) = definition.mixed {
             check_failures(
                 &mut differences,
+                &mut unchecked_failures,
                 run,
                 &definition.driver,
                 mix,
@@ -169,6 +173,7 @@ pub(crate) fn compare(
         differences,
         kafka_compared,
         unbased,
+        unchecked_failures,
     })
 }
 
@@ -212,13 +217,15 @@ fn baseline_problem(
 
 /// Checks that each member of the mixed run `run` fails the same steps, and prints the same
 /// failed commits, as in the unmixed run of its own driver: `driver` for a member that `mix`
-/// gives to it, and Java for any other. It skips a member whose driver has no unmixed run.
+/// gives to it, and Java for any other. A member whose driver has no unmixed run goes into
+/// `unchecked`, with the reason.
 ///
 /// A member is compared with its own driver's run, not with the Java run, because a driver
 /// may fail a step that Java does not, and a `mixed:` key can't be expected. The comparison of
 /// that driver's unmixed run with the Java run reports such a failure under expected rules.
 fn check_failures(
     differences: &mut Vec<Difference>,
+    unchecked: &mut Vec<String>,
     run: &Run,
     driver: &str,
     mix: Mix,
@@ -240,6 +247,10 @@ fn check_failures(
             }
         }
         let Some(alone) = alone else {
+            unchecked.push(format!(
+                "{} member {member}: no unmixed run of {member_driver}",
+                run.name
+            ));
             continue;
         };
         let mixed_failures = run.failures(member);

@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::{
     Error,
     difference::Difference,
-    drivers::{Driver, RunDefinition},
+    drivers::{self, Driver, RunDefinition},
     files, json, python,
     record_id::RecordId,
     run::Run,
@@ -142,7 +142,7 @@ impl Group {
         }
 
         let labelled = self.labelled_assignments(run)?;
-        let java = java.filter(|_| run.name != "java");
+        let java = java.filter(|_| run.name != drivers::JAVA_DRIVER);
         let java_labelled = match java {
             Some(java) => self.labelled_assignments(java)?,
             None => BTreeMap::new(),
