@@ -823,15 +823,11 @@ impl Registry {
     /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, a retriable error.
     #[instrument(skip(self, batch))]
     pub async fn validate(&self, topic: &str, batch: &Batch) -> Result<()> {
-        let schema = self.schema(topic).await.map_err(|error| match error {
-            Error::SchemaRead(read_error) => {
-                warn!(topic, ?read_error, "schema read failed");
-                Error::Api(ErrorCode::KafkaStorageError)
-            }
-            error => error,
-        })?;
-
-        let Some(schema) = schema else {
+        let Some(schema) = self
+            .schema(topic)
+            .await
+            .map_err(|error| Self::produce_lookup_error(topic, error))?
+        else {
             debug!(no_schema_for_topic = %topic);
             return Ok(());
         };
@@ -856,18 +852,29 @@ impl Registry {
     ///   `batch.size`, so a batch within it would come back whole until the producer's delivery
     ///   timeout, and Kafka's producers do not retry `INVALID_RECORD`.
     ///
-    /// A sink topic without a schema, on a broker with a lake, is `INVALID_RECORD` too. A broker
+    /// A sink topic without a schema, on a broker with a lake, is `INVALID_RECORD` too, as
+    /// [`Error::Rejected`] with a message that names the topic. A broker
     /// without a lake, and a topic of another schema type, only validate.
     #[instrument(skip(self, batch))]
     pub async fn validate_for_lake(&self, topic: &str, batch: &Batch, sink: bool) -> Result<()> {
-        let Some(schema) = self.schema(topic).await? else {
+        let Some(schema) = self
+            .schema(topic)
+            .await
+            .map_err(|error| Self::produce_lookup_error(topic, error))?
+        else {
             debug!(no_schema_for_topic = %topic);
 
             // The lake converts a sink topic's batch through its schema, so the registry
             // refuses the batch here instead of after storage has reserved its offsets.
             return if sink && self.lake != lake::LakeHouseType::None {
-                debug!(%topic, "a lake sink topic has no schema");
-                Err(Error::Api(ErrorCode::InvalidRecord))
+                warn!(%topic, "a lake sink topic has no schema");
+                Err(Error::Rejected {
+                    error_code: ErrorCode::InvalidRecord,
+                    message: format!(
+                        "The topic {topic} keeps its records only in the lake, which converts \
+                         them through the topic's schema, and the registry has no schema for it."
+                    ),
+                })
             } else {
                 Ok(())
             };
@@ -900,6 +907,20 @@ impl Registry {
         let _ = (sink, self.lake);
 
         Ok(())
+    }
+
+    /// Returns the error that the validation of a produced batch for `topic` answers when the
+    /// lookup of the topic's schema fails with `error`. A failed read is
+    /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, which a producer retries, instead of
+    /// [`Error::SchemaRead`], which it would not.
+    fn produce_lookup_error(topic: &str, error: Error) -> Error {
+        match error {
+            Error::SchemaRead(read_error) => {
+                warn!(topic, ?read_error, "schema read failed");
+                Error::Api(ErrorCode::KafkaStorageError)
+            }
+            error => error,
+        }
     }
 
     fn validate_with(topic: &str, schema: &Schema, batch: &Batch) -> Result<()> {

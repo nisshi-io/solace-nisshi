@@ -113,9 +113,13 @@ async fn validate_without_a_schema(lake: LakeHouseType, sink: bool) -> Result<()
 async fn sink_without_a_schema_is_an_invalid_record() -> Result<()> {
     let _guard = init_tracing()?;
 
+    // The producer's exception shows the message, which names the topic.
     assert_matches!(
         validate_without_a_schema(LakeHouseType::Parquet, true).await,
-        Err(Error::Api(ErrorCode::InvalidRecord))
+        Err(Error::Rejected {
+            error_code: ErrorCode::InvalidRecord,
+            message,
+        }) if message.contains(TOPIC)
     );
 
     Ok(())
