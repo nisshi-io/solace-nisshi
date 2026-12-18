@@ -370,6 +370,8 @@ pub enum Error {
         field: String,
         api_version: i16,
     },
+    /// A member of a classic consumer group refused its configuration, or stopped on a response.
+    Member(#[from] consumer::member::MemberError),
     /// An array or string came off the wire as null at a version where its field is not nullable.
     ///
     /// Kafka's reader refuses it too, and the broker closes the connection. `field` is the field's
@@ -433,6 +435,8 @@ impl Display for Error {
                     "field {field} was null on the wire at version {api_version}, which does not allow null"
                 )
             }
+            Error::Member(error) => write!(f, "{error}"),
+            Error::ApiError(code) => write!(f, "{code:?} ({}): {code}", i16::from(*code)),
             Error::OffsetDeltaOverflow(sum) => {
                 write!(f, "{sum} overflows i32 when a batch is appended")
             }

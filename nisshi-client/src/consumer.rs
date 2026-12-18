@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+#[allow(deprecated)]
 use nisshi_sans_io::{
     Frame, FrameInput, Header, MetadataResponse,
     consumer::{GroupConsumer, MemberAssignment},
@@ -26,12 +27,16 @@ use rama::{Layer, Service, extensions::Extensions};
 use tracing::debug;
 
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[deprecated(
+    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
+)]
 pub struct ConsumerGroupLayer {
     group_id: String,
     topics: Vec<String>,
     metadata: MetadataResponse,
 }
 
+#[allow(deprecated)]
 impl ConsumerGroupLayer {
     pub fn new(
         group_id: impl Into<String>,
@@ -46,6 +51,7 @@ impl ConsumerGroupLayer {
     }
 }
 
+#[allow(deprecated)]
 impl<S> Layer<S> for ConsumerGroupLayer {
     type Service = ConsumerGroupService<S>;
 
@@ -69,18 +75,24 @@ impl<S> Layer<S> for ConsumerGroupLayer {
 }
 
 #[derive(Clone)]
+#[deprecated(
+    note = "use `nisshi_sans_io::consumer::member::ClassicGroupMember`, which behaves as Kafka's consumer"
+)]
+#[allow(deprecated)]
 pub struct ConsumerGroupService<S> {
     inner: S,
     consumer: Arc<Mutex<GroupConsumer>>,
     extensions: Extensions,
 }
 
+#[allow(deprecated)]
 impl<S> fmt::Debug for ConsumerGroupService<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(stringify!(ConsumerGroupService)).finish()
     }
 }
 
+#[allow(deprecated)]
 impl<S> Service<()> for ConsumerGroupService<S>
 where
     S: Service<FrameInput, Output = Frame>,

@@ -154,6 +154,7 @@ use url::Url;
 mod consumer;
 mod security;
 
+#[allow(deprecated)]
 pub use consumer::{ConsumerGroupLayer, ConsumerGroupService};
 pub use security::{Sasl, SaslMechanism, Security, Tls, TlsOptions, TlsRejection};
 use security::{Session, Stream};

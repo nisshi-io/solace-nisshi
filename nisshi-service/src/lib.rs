@@ -280,6 +280,7 @@ pub use channel::{
     bounded_channel,
 };
 
+#[allow(deprecated)]
 pub use consumer::{ConsumerGroupLayer, ConsumerGroupService};
 
 pub use peer_address::PeerAddressExtension;

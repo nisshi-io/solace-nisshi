@@ -16,9 +16,10 @@ use std::{result, time::Duration};
 
 use clap::Parser;
 use dotenv::dotenv;
+#[allow(deprecated)]
+use nisshi_client::ConsumerGroupLayer;
 use nisshi_client::{
-    BytesConnectionService, Client, ConnectionManager, ConsumerGroupLayer, FrameConnectionLayer,
-    FramePoolLayer,
+    BytesConnectionService, Client, ConnectionManager, FrameConnectionLayer, FramePoolLayer,
 };
 use nisshi_sans_io::{
     CoordinatorType, FindCoordinatorRequest, MetadataRequest, NULL_TOPIC_ID,
@@ -61,6 +62,7 @@ struct Arg {
 }
 
 #[tokio::main]
+#[allow(deprecated)]
 async fn main() -> Result<()> {
     _ = dotenv().ok();
 
