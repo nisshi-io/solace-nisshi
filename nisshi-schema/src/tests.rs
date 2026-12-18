@@ -193,7 +193,7 @@ fn error_size_of() -> Result<()> {
     debug!(try_from_int = size_of::<TryFromIntError>());
     debug!(url = size_of::<Url>());
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    debug!(unsupported_schema_runtime_value = size_of::<(DataType, serde_json::Value)>());
+    debug!(unstorable_value = size_of::<(String, Unstorable)>());
     debug!(uuid = size_of::<uuid::Error>());
     Ok(())
 }

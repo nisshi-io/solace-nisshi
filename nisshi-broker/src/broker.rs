@@ -1440,7 +1440,16 @@ where
             advertised_listener: self.advertised_listener,
             storage,
             groups,
-            schemas: self.settings.schema_registry,
+            // The produce path checks each batch against the lake's columns before storage
+            // reserves its offsets.
+            schemas: self.settings.schema_registry.map(|registry| {
+                registry.with_lake(
+                    self.settings
+                        .lake_house
+                        .as_ref()
+                        .map_or(LakeHouseType::None, LakeHouseType::from),
+                )
+            }),
             topic_creation: self.settings.topic_creation,
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),

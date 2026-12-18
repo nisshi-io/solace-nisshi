@@ -147,6 +147,23 @@ async fn validation_answers_a_failed_schema_read_with_a_storage_error() -> Resul
     Ok(())
 }
 
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+#[tokio::test]
+async fn lake_validation_answers_a_failed_schema_read_with_a_storage_error() -> Result<()> {
+    let (object_store, registry) = registry_over_scripted_store("pqr").await?;
+    let registry = registry.with_lake(crate::lake::LakeHouseType::Parquet);
+    object_store.fail_next_read_of("pqr.json");
+    let batch = Batch::builder()
+        .record(Record::builder().value(Some(serde_json::to_vec(&json!({}))?.into())))
+        .build()?;
+
+    assert_matches!(
+        registry.validate_for_lake("pqr", &batch, true).await,
+        Err(Error::Api(ErrorCode::KafkaStorageError))
+    );
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn lookup_that_waits_for_another_lookup_uses_the_schema_it_read() -> Result<()> {
     let (object_store, registry) = registry_over_scripted_store("pqr").await?;

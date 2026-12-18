@@ -101,10 +101,10 @@ where
         // Because no offsets are reserved yet, a producer can safely send the batch again after
         // the registry fails to read the schema, which validation answers with a retriable error.
         //
-        // A topic with a lake sink validates whatever its `schema.validation` is. The lake sink
-        // converts the records through the schema, after storage has reserved the batch's
-        // offsets, and a record that breaks the schema fails that conversion and leaves the
-        // reserved offsets empty.
+        // A topic with a lake sink validates whatever its `schema.validation` is. The lake
+        // converts the records through the schema after storage has reserved the batch's
+        // offsets, so the registry also checks here that the lake can store the batch, before
+        // the batcher merges it with other producers' batches.
         //
         // Validation can wait for the registry to read the topic's schema, so it stops at the
         // request's deadline. A request without acks has no deadline, and waits.
@@ -113,7 +113,11 @@ where
         {
             let Ok(validation) = request
                 .deadline
-                .bound(schemas.validate(&request.topic, &inflated))
+                .bound(schemas.validate_for_lake(
+                    &request.topic,
+                    &inflated,
+                    request.configuration.lake_sink(),
+                ))
                 .await
             else {
                 return Ok(Deadline::timed_out(Stage::NotStarted, request.index));

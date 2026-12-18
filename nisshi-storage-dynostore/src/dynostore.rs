@@ -3673,23 +3673,17 @@ impl DynoStore {
         let config = metadata.describe_configs_result(topition.topic(), None);
 
         if self.lake.is_some()
-            && config
-                .configs
-                .as_ref()
-                .map(|configs| {
-                    topic_config::lookup(
-                        configs
-                            .iter()
-                            .inspect(|config| debug!(?config))
-                            .filter_map(|config| {
-                                Some((config.name.as_str(), config.value.as_deref()?))
-                            }),
-                        topic_config::LAKE_SINK,
-                    )
-                    .and_then(|value| bool::from_str(value).ok())
-                    .unwrap_or(false)
-                })
-                .unwrap_or(false)
+            && topic_config::is_lake_sink(config.configs.as_ref().and_then(|configs| {
+                topic_config::lookup(
+                    configs
+                        .iter()
+                        .inspect(|config| debug!(?config))
+                        .filter_map(|config| {
+                            Some((config.name.as_str(), config.value.as_deref()?))
+                        }),
+                    topic_config::LAKE_SINK,
+                )
+            }))
         {
             // Keep in step with the check on the non-lake path below.
             self.ensure_partition_in_transaction(transaction_id, topition, &deflated)
@@ -6391,7 +6385,10 @@ static POST_WRITE_ADVANCE_FAILED: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// bounded.
 fn post_write_failure_reason(error: &Error) -> Cow<'static, str> {
     match error {
-        Error::Api(code) => Cow::Owned(format!("{code:?}")),
+        Error::Api(code)
+        | Error::Rejected {
+            error_code: code, ..
+        } => Cow::Owned(format!("{code:?}")),
         Error::ObjectStore(error) => Cow::Borrowed(object_store_error_name(error)),
         _ => Cow::Borrowed("other"),
     }
