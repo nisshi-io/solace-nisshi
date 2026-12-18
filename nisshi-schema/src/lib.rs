@@ -687,7 +687,7 @@ impl Registry {
 
     /// Validates the records of `batch` against the schema of `topic`. A topic without a schema
     /// passes. When the registry can't read the schema, this returns
-    /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, an error that a producer retries.
+    /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, a retriable error.
     #[instrument(skip(self, batch))]
     pub async fn validate(&self, topic: &str, batch: &Batch) -> Result<()> {
         let validation_start = SystemTime::now();
