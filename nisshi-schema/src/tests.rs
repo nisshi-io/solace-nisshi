@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cache;
+mod scripted_store;
+
 use super::*;
 use crate::Result;
 use bytes::Bytes;

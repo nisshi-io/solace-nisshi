@@ -94,6 +94,8 @@ where
         // The batch is validated here, on the records that the timestamp step decoded, and before
         // storage moves the high watermark, so that a batch rejected here leaves no state behind.
         // Storage does not validate the schema, because it would decode the batch a second time.
+        // Because no offsets are reserved yet, a producer can safely send the batch again after
+        // the registry fails to read the schema, which validation answers with a retriable error.
         //
         // A topic with a lake sink validates whatever its `schema.validation` is. The lake sink
         // converts the records through the schema, after storage has reserved the batch's
