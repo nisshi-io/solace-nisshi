@@ -340,8 +340,12 @@ mod tests {
     #[tokio::test]
     async fn a_stop_aborts_a_proxy_that_does_not_end_in_time() {
         let registry = ProxyRegistry::default();
-        // A proxy that ignores its cancellation.
-        let task = tokio::spawn(std::future::pending::<Result<(), nisshi_proxy::Error>>());
+        // A proxy that ignores its cancellation, and holds `alive` until it ends.
+        let (alive, ended) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<Result<(), nisshi_proxy::Error>>().await
+        });
         let proxies = Proxies {
             java_port: 0,
             host_port: 0,
@@ -365,6 +369,11 @@ mod tests {
             Err(Error::Run(message)) if message.starts_with("the java proxy did not end in 0s")
         );
         assert!(registry.tasks.lock().unwrap().is_empty());
+        // The stop aborted the proxy, which dropped its sender.
+        let ended = tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .expect("the proxy still runs after the stop");
+        assert!(ended.is_err(), "the proxy sent instead of ending");
     }
 
     #[tokio::test]

@@ -126,10 +126,12 @@ mod tests {
         .unwrap();
 
         let lock = WorktreeLock::acquire(work.path(), "client-diff run nisshi").unwrap();
+        // Windows refuses a read of a locked file through another handle, so the test reads
+        // it once the hold ends.
+        drop(lock);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!("process {}, client-diff run nisshi\n", process::id())
         );
-        drop(lock);
     }
 }
