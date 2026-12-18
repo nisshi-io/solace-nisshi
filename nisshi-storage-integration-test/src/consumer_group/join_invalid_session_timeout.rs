@@ -92,14 +92,8 @@ where
         assert!(rejected.member_id.is_empty());
         assert_eq!(0, rejected.members.unwrap().len());
 
-        // The rejected attempt must not have created or poisoned any group state: a
-        // well-formed join to the same group id succeeds normally afterwards. A small
-        // (but valid) session_timeout_ms keeps this fast: a lone-leader join waits up to
-        // session_timeout_ms/2 before returning, regardless of validity. This is also
-        // wrapped in a timeout: if a regression let the earlier, invalid attempt persist
-        // its bad session_timeout_ms before being rejected, this call would be the one
-        // that hangs, and it should fail cleanly rather than run until nextest's CI
-        // profile kills it.
+        // The default bounds accept 6,000 ms as the shortest session timeout. If the
+        // coordinator stored the rejected timeout, the next join could hang.
         let joined = timeout(
             Duration::from_secs(10),
             group::join(

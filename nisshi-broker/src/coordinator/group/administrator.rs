@@ -969,6 +969,8 @@ where
             ?client_id,
             ?client_host,
             ?session_timeout_ms,
+            min_session_timeout = ?self.config.min_session_timeout,
+            max_session_timeout = ?self.config.max_session_timeout,
             ?rebalance_timeout_ms,
             ?group_instance_id,
             ?protocol_type,
@@ -1062,9 +1064,9 @@ where
                         group_id,
                         session_timeout_ms = updated.session_timeout_ms(),
                         member_id = updated.leader(),
-                        ?client_id,
-                        ?client_host,
-                        ?group_instance_id,
+                        client_id = client_id.unwrap_or_default(),
+                        client_host = client_host.unwrap_or_default(),
+                        group_instance_id = group_instance_id.unwrap_or_default(),
                         "{GROUP_SESSION_TIMEOUT_SET}"
                     );
                 }

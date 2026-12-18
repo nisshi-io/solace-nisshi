@@ -144,6 +144,7 @@ impl ExitStatus {
                 | nisshi_topic::Error::SerdeJson(_) => Self::Failure,
             },
             Error::LakeRequiresSchemaRegistry { .. }
+            | Error::ReversedGroupSessionTimeoutBounds
             | Error::SaslPasswordAmbiguous
             | Error::SaslPasswordFile { .. }
             | Error::SaslPasswordMissing

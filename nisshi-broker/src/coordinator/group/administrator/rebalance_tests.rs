@@ -27,10 +27,10 @@ use url::Url;
 
 use super::*;
 
-const GROUP: &str = "group";
+pub(super) const GROUP: &str = "group";
 const PROTOCOL_TYPE: &str = "consumer";
-const CLIENT_ID: &str = "client";
-const CLIENT_HOST: &str = "/192.0.2.7";
+pub(super) const CLIENT_ID: &str = "client";
+pub(super) const CLIENT_HOST: &str = "/192.0.2.7";
 const SESSION_TIMEOUT_MS: i32 = 45_000;
 const REBALANCE_TIMEOUT_MS: i32 = 20_000;
 const INITIAL_REBALANCE_DELAY: Duration = Duration::from_secs(3);
@@ -62,6 +62,50 @@ pub(super) async fn null_storage() -> Result<ArcDynStorage> {
         .build()
         .await
         .map_err(Into::into)
+}
+
+pub(super) async fn controller_without_delay() -> Result<Controller<ArcDynStorage>> {
+    Ok(Controller::new(
+        null_storage().await?,
+        GroupCoordinatorConfig {
+            initial_rebalance_delay: Duration::ZERO,
+            ..GroupCoordinatorConfig::default()
+        },
+    ))
+}
+
+pub(super) async fn join(
+    controller: &Controller<ArcDynStorage>,
+    session_timeout_ms: i32,
+    member_id: &str,
+) -> Result<JoinGroupResponse> {
+    join_member(controller, 3, session_timeout_ms, member_id, None).await
+}
+
+pub(super) async fn join_member(
+    controller: &Controller<ArcDynStorage>,
+    api_version: i16,
+    session_timeout_ms: i32,
+    member_id: &str,
+    group_instance_id: Option<&str>,
+) -> Result<JoinGroupResponse> {
+    let body = controller
+        .join(
+            api_version,
+            Some(CLIENT_ID),
+            Some(CLIENT_HOST),
+            GROUP,
+            session_timeout_ms,
+            Some(300_000),
+            member_id,
+            group_instance_id,
+            PROTOCOL_TYPE,
+            Some(&protocols(b"")),
+            None,
+        )
+        .await?;
+
+    Ok(JoinGroupResponse::try_from(body)?)
 }
 
 #[track_caller]
