@@ -491,8 +491,11 @@ impl LakeHouse for Iceberg {
         )?;
 
         // The check has matched each of the batch's fields with the table's field of the same
-        // name, so the writer matches them by name. Matching by field id, the writer's default,
-        // fails the write if the table's ids differ from the batch's.
+        // name, so the writer matches them by name too. The writer matches fields only to count
+        // each column's NaN values for the data file's statistics. If the writer matches by field
+        // id, its default, that count fails with `Field id {} not found in struct array` when
+        // the table's ids differ from the batch's, as they do after a column is dropped and added
+        // again.
         let parquet_writer_builder = ParquetWriterBuilder::new_with_match_mode(
             WriterProperties::default(),
             table.metadata().current_schema().clone(),
