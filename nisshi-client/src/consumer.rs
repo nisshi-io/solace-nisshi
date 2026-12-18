@@ -457,9 +457,12 @@ impl Consumer {
 
         // The member can stop waiting for the revocation, which ends `is_revoking`, in the same
         // step that releases the held revocation event, so the call also waits for that event.
+        // The call reads the change count before it runs the queued events: an event that the
+        // driver queues after the queue is found empty then changes the count, and wakes the
+        // wait.
         loop {
-            self.run_rebalances().await?;
             let seen = self.shared.changes.seen();
+            self.run_rebalances().await?;
             let waits = self.shared.update(|state| {
                 state.consumer.is_revoking()
                     || state.rebalance.front().and_then(Rebalance::of).is_some()

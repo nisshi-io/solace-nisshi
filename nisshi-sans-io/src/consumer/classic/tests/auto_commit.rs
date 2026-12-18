@@ -363,17 +363,28 @@ fn second_close_with_a_shorter_timeout_ends_the_close_sooner() -> Result<(), Err
     Ok(())
 }
 
-/// A second close with a timeout that ends later keeps the first close's deadline.
+/// A second close with a timeout that ends later keeps the first close's deadline, so an
+/// asynchronous commit that only the close deadline ends still fails at it.
 #[test]
 fn second_close_with_a_longer_timeout_keeps_the_close_deadline() -> Result<(), Error> {
     let now = Instant::now();
     let mut consumer = consuming(auto_committing(), &[0], now)?;
     consumer.seek(&tp(0), 5)?;
-    consumer.close_within(Duration::from_secs(5), now);
+    // The commit is in flight and does not retry, so its own deadline does not end it.
+    let pending = consumer.commit_async(None, now)?;
     _ = commit_request(&mut consumer, now)?;
+    consumer.close_within(Duration::from_secs(5), now);
 
     consumer.close_within(Duration::from_secs(20), now + Duration::from_secs(1));
-    assert_eq!(Some(now + Duration::from_secs(5)), consumer.next_deadline());
+    consumer.expire(now + Duration::from_secs(5));
+
+    assert!(
+        events(&mut consumer).iter().any(|event| matches!(
+            event,
+            ConsumerEvent::CommitCompleted { handle, result: Err(_), .. } if *handle == pending
+        )),
+        "the asynchronous commit did not fail at the first close's deadline"
+    );
     Ok(())
 }
 
