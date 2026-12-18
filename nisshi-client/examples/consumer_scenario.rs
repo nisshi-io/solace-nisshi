@@ -50,16 +50,20 @@ const SUFFIXED_CONFIGS: [&str; 3] = ["group.id", "group.instance.id", "transacti
 /// would bypass the recording proxy, or hide the consumer's requests from the comparison.
 const RESERVED_CONFIGS: [&str; 2] = ["bootstrap.servers", "client.id"];
 
-/// Fails unless `name`, the name of an actor or a barrier, holds only ASCII letters, digits,
-/// `-` and `_`. A barrier file is named `BARRIER.ACTOR`, so such a name keeps the file in the
-/// barrier folder and names one pair.
+/// Fails unless `name`, the name of an actor or a barrier, holds only lowercase ASCII letters,
+/// digits, `-` and `_`. A barrier file is named `BARRIER.ACTOR`, so such a name keeps the file
+/// in the barrier folder and names one pair, also on a volume that ignores case, where `M1`
+/// and `m1` would name one file.
 fn check_name(kind: &str, name: &str, line: &str) -> Result<()> {
     if name.is_empty()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
     {
-        bail!("the {kind} name {name:?} may hold only ASCII letters, digits, - and _: {line}");
+        bail!(
+            "the {kind} name {name:?} may hold only lowercase ASCII letters, digits, - and _: \
+             {line}"
+        );
     }
     Ok(())
 }
@@ -648,4 +652,35 @@ async fn main() -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    fn parse(scenario: &str) -> Result<Run> {
+        Run::parse(
+            scenario,
+            String::from("localhost:9092"),
+            String::from("suffix"),
+            PathBuf::from("barriers"),
+        )
+    }
+
+    #[test]
+    fn lowercase_names_are_accepted() {
+        assert_matches!(parse("consumer m-1_a\nm-1_a barrier ready-2_b\n"), Ok(_));
+    }
+
+    #[test]
+    fn an_uppercase_actor_name_is_refused() {
+        assert_matches!(parse("consumer M1\n"), Err(_));
+    }
+
+    #[test]
+    fn an_uppercase_barrier_name_is_refused() {
+        assert_matches!(parse("consumer m1\nm1 barrier Ready\n"), Err(_));
+    }
 }

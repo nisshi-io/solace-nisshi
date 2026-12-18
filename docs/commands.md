@@ -357,7 +357,9 @@ reach the proxy listener gets the proxy's access to the origin.
 The hidden option `--record <FILE>` writes each request of a client and each
 response that it receives to a new file, one JSON object per line. The proxy
 leaves out the response to a successful `acks=0` Produce, because the client
-receives none. Each line holds the message metadata and body:
+receives none. The first line is the recording header. Each request and response line holds
+the message metadata and a body, and a proxy error line holds an error message instead of a
+body. In a body:
 
 - Record data and other byte fields are reduced to their length and SHA-256.
 - Passwords, SCRAM credentials and token HMACs are reduced to their length.

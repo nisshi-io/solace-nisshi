@@ -108,8 +108,9 @@ consumer NAME [KEY=VALUE ...]     a consumer with this configuration
 NAME STEP [ARGUMENT ...]          a step of the actor NAME
 ```
 
-The name of an actor or a barrier holds only ASCII letters, digits, `-` and `_`, because each
-barrier is a file named after both.
+The name of an actor or a barrier holds only lowercase ASCII letters, digits, `-` and `_`,
+because each barrier is a file named after both, and a volume that ignores case would give `M1`
+and `m1` one file.
 
 A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 
@@ -120,7 +121,7 @@ A partition is written `TOPIC:INDEX` in a step, and `TOPIC-INDEX` in the output.
 | `start` | consumer | creates the consumer (again after a `close`) |
 | `subscribe T[,T...]` | consumer | subscribes, with a listener that prints each callback |
 | `assign P[,P...]` | consumer | assigns partitions by hand |
-| `poll records=N\|assigned=N\|ms=N [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, or `N` ms passed; the timeout is 30 s by default |
+| `poll records=N\|assigned=N\|ms=N [timeout=MS]` | consumer | polls until the consumer received at least `N` records since `start`, owns exactly `N` partitions, or `N` ms passed; for `records` and `assigned` the timeout is 30 s, and `timeout=MS` replaces it; for `ms`, `timeout=MS` replaces `N` |
 | `commit-sync [P=OFFSET,...]` | consumer | commits the positions, or the given offsets |
 | `commit-async` | consumer | starts an asynchronous commit of the positions, waits for the result or the timeout before the next step, and prints the outcome |
 | `position P`, `committed P[,P...]` | consumer | prints the position, or the committed offsets |
@@ -195,8 +196,10 @@ Each difference is printed with its key, such as `trace:m1:group:JoinGroup.sessi
 and the entries on both sides. `expected-diffs.txt` lists the keys of the differences that are
 expected, each with the row of `FINDINGS.md` that records it.
 
-The proxy records byte fields as their length and SHA-256, which a reader of a recording can use
-to tell whether two batches hold the same records. The comparison does not compare the hashes:
+The proxy records the length and SHA-256 of each batch's encoded record data, so a reader of a
+recording can compare the bytes. Two batches of the same records can hash differently, such as
+when they use different compression. The hash leaves out the batch header, such as its base
+offset and base timestamp, which the recording holds as fields of their own. The comparison does not compare the hashes:
 it checks which partitions of the Fetch requests returned batches, and compares the records
 that the consumers printed. The proxy keeps the consumer protocol's JoinGroup and SyncGroup
 bytes whole, to decode the subscriptions and assignments.
