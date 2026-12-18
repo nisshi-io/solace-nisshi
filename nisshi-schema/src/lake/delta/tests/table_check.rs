@@ -194,6 +194,72 @@ async fn table_replaced_under_a_cached_table_is_a_mismatch_with_generated_column
     Ok(())
 }
 
+#[tokio::test]
+async fn commit_refused_after_a_schema_change_drops_the_cached_table() -> Result<()> {
+    use arrow::{
+        array::{Array as _, ArrayRef, Float64Array, StructArray},
+        datatypes::DataType,
+    };
+    use deltalake::{
+        DeltaTableError,
+        kernel::transaction::{CommitConflictError, TransactionError},
+        operations::write::SchemaMode,
+    };
+
+    let _guard = init_tracing()?;
+
+    let location = tempdir()?;
+    let lake = lake_with(location.path(), score("integer")).await?;
+    store(&lake, 0, json!({ "score": 40 }), generating(&[])).await?;
+
+    // Another writer overwrites the table and its schema with one whose `score` is a double.
+    // The overwrite is a later version of the same table, so `lake` still holds the version
+    // that it created.
+    let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
+        "file://{}/{DATABASE}.{TOPIC}",
+        location.path().display()
+    ))?)?
+    .build()?;
+    table.load().await?;
+    let value = StructArray::from(vec![(
+        Arc::new(Field::new("score", DataType::Float64, true)),
+        Arc::new(Float64Array::from(vec![40.5])) as ArrayRef,
+    )]);
+    let overwrite = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![Field::new(
+            "value",
+            value.data_type().clone(),
+            true,
+        )])),
+        vec![Arc::new(value)],
+    )?;
+    _ = table
+        .write([overwrite])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_schema_mode(SchemaMode::Overwrite)
+        .await?;
+
+    // The cached table's commit conflicts with the overwrite's change of the schema.
+    assert_matches!(
+        store(&lake, 1, json!({ "score": 41 }), generating(&[])).await,
+        Err(Error::DeltaTable(err)) if matches!(
+            *err,
+            DeltaTableError::Transaction {
+                source: TransactionError::CommitConflict(CommitConflictError::MetadataChanged)
+            }
+        )
+    );
+
+    assert_matches!(
+        store(&lake, 2, json!({ "score": 42 }), generating(&[])).await,
+        Err(Error::ColumnTypeMismatch { column, table, batch })
+            if column == "value.score" && table == "double" && batch == "long"
+    );
+    assert_eq!(1, rows(location.path()).await?);
+
+    Ok(())
+}
+
 /// An earlier version of the broker stored `meta.timestamp` as a string. A JSON Schema topic's
 /// batch now holds a timestamp there, so the table refuses it.
 #[tokio::test]

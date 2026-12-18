@@ -765,17 +765,24 @@ impl LakeHouse for Delta {
             otherwise => otherwise?,
         };
 
-        if config.generated_fields().is_empty() {
-            _ = self.write(topic, table, record_batch).await?;
+        let written = if config.generated_fields().is_empty() {
+            self.write(topic, table, record_batch).await
         } else {
-            _ = self
-                .write_with_datafusion(topic, table, [record_batch].into_iter(), &config)
+            self.write_with_datafusion(topic, table, [record_batch].into_iter(), &config)
                 .await
-                .inspect(|delta_table| debug!(?delta_table))
-                .inspect_err(|err| debug!(?err))?;
+                .inspect_err(|err| debug!(?err))
+        };
+
+        // A failed write drops the cached table, because Delta refuses each commit on the cached
+        // version after another writer changes the table's schema. The next store then loads the
+        // table from its location and checks the batch against its schema.
+        if written.is_err()
+            && let Err(forget) = self.forget(topic)
+        {
+            warn!(?forget, topic);
         }
 
-        Ok(())
+        written
     }
 
     #[instrument(skip(self), ret)]
