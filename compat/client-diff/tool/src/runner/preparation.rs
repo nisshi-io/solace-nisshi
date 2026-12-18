@@ -19,7 +19,7 @@ use std::{fs, path::Path, time::Duration};
 use sha2::{Digest as _, Sha256};
 
 use crate::runner::{
-    Error, docker, process,
+    self, Error, docker, process,
     settings::{
         JAVA_IMAGE, KAFKA_CLIENTS_SHA256, KAFKA_VERSION, RUST_IMAGE, RUST_IMAGE_TOOLCHAIN,
         SLF4J_API_SHA256, SLF4J_VERSION, Settings,
@@ -146,8 +146,7 @@ pub(crate) async fn compile_java_driver(settings: &Settings) -> Result<(), Error
     )
     .await;
     // A `docker run` that ran out of time leaves its container running.
-    docker::remove(&[&container]).await;
-    compiled
+    runner::first_error(compiled, docker::remove(&[&container]).await)
 }
 
 /// Returns the start of the `docker run` command of a build step: a container named
@@ -211,8 +210,7 @@ pub(crate) async fn build_librdkafka(settings: &Settings) -> Result<(), Error> {
         let built = process::check(process::command("docker", &arguments), limit, &failure).await;
         // A `docker run` that ran out of time leaves its container running, and the build in
         // it would hold Cargo's lock on the target folder.
-        docker::remove(&[&container]).await;
-        built?;
+        runner::first_error(built, docker::remove(&[&container]).await)?;
     }
     Ok(())
 }
