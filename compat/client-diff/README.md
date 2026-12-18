@@ -318,11 +318,11 @@ names the member under "failures not checked", and its last line counts them. Th
 keys start with `mixed:` for a mixed run and `group:` for another, and no line of
 `expected-diffs.txt` can accept them. For a driver without `ordered_events`, each callback must run
 inside its member's session and during a step that polls (`run:RUN:MEMBER:callback-*`). Against
-Nisshi, `client-diff diff` also compares each run with the same run against Kafka, under keys that
-start with `broker:` and the run's name: the outcomes of every run, with `#! group-records` the
-group's records, and the requests of the runs of a `broker_traced` driver. `client-diff run` passes
-the Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that
-are not mixed are compared with Kafka. For each scenario, the report lists the runs that it
+Nisshi, for each run that is not mixed and has a Kafka baseline, `client-diff diff` compares its
+outcomes with the same run against Kafka, with `#! group-records` the group's records, and also its
+requests if its driver sets `broker_traced`, under keys that start with `broker:` and the run's
+name. `client-diff run` passes the Kafka results only when the `kafka` run finished and wrote its
+`report.txt`. For each scenario, the report lists the runs that it
 compared on a line "broker comparison of runs", and under "no Kafka baseline" each other run that
 is not mixed, with the reason: the Kafka results lack the scenario, skipped it or ran another
 version of its `scenario.txt` (any change to the file, comments and directives included), or the
