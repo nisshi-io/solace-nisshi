@@ -107,7 +107,7 @@ impl Report {
                 Ok(comparison) => comparison,
                 Err(error) => {
                     let cause = match error {
-                        Error::Format(_) => "a recording or an output lacks a field",
+                        Error::Format(_) => "a recording or an output is missing or lacks a field",
                         Error::Io { .. } | Error::Json { .. } => "a file of a run can't be read",
                     };
                     problems.push(format!("{scenario}: {cause}: {error}"));

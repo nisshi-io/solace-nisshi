@@ -83,7 +83,9 @@ impl Fixture {
         let mut text = lines(&[header]);
         text.push_str(&lines(requests));
         fs::write(folder.join("trace-host.jsonl"), text).unwrap();
-        fs::write(folder.join("trace-java.jsonl"), "").unwrap();
+        // The other proxy recorded nothing but its header.
+        let other = json!({"format": 1, "recording": format!("{run:1>8}")});
+        fs::write(folder.join("trace-java.jsonl"), lines(&[other])).unwrap();
     }
 
     /// Returns the key of each difference that the report finds: `expected-diffs.txt` is

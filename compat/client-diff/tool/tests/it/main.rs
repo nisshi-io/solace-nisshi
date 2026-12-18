@@ -20,5 +20,6 @@ pub mod expected_errors;
 pub mod fixture;
 pub mod golden;
 pub mod mixed_group;
+pub mod recordings;
 pub mod report;
 pub mod request_order;
