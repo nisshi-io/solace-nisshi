@@ -66,15 +66,17 @@ of which an empty one means its default:
 - `RUNS`: the runs to run, comma-separated (default: every run of `drivers.json`).
 
 The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
-`report.txt`. `client-diff run` exits with 1 when a difference is not in `expected-diffs.txt`, a
-line there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched
-nothing. A citation `SECTION: ROW` names a row when ROW starts the first cell of a table row
-under the heading `## SECTION`. A `broker:` line fails the check for a line that matched nothing
-only if its run was compared with its Kafka run in a scenario that it names, or if it names no
-scenario, so a Kafka run that failed or is missing makes no line stale. Any other line fails it
-only if the run that its key names was compared. It exits with 2, before it writes `report.txt`, when a step that is not a client's
-fails: a broker that does not start, a driver that does not build, a container that can't reach
-the proxy.
+`report.txt`. `client-diff run` and `client-diff diff` exit with 1 when the report fails: a
+difference is not in `expected-diffs.txt`, or the report lists a problem, such as a line there
+that cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing. A
+citation `SECTION: ROW` names a row when ROW starts the first cell of a table row under the
+heading `## SECTION`. A `broker:` line fails the check for a line that matched nothing only if
+its run was compared with its Kafka run in a scenario that it names, or if it names no scenario,
+so a Kafka run that failed or is missing makes no line stale. Any other line fails it only if the
+run that its key names was compared. They exit with 2 when no report is produced: an input such
+as `drivers.json`, `FINDINGS.md` or `expected-diffs.txt` can't be read or is malformed,
+`report.txt` can't be written, or, for `client-diff run`, a step that is not a client's fails: a
+broker that does not start, a driver that does not build, a container that can't reach the proxy.
 
 ## CI
 

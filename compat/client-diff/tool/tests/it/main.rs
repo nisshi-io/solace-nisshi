@@ -15,6 +15,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod broker_comparison;
+pub mod cli;
 pub mod expected_errors;
 pub mod fixture;
 pub mod golden;
