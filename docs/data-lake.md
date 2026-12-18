@@ -151,7 +151,8 @@ records.
 The log names the limit that the schema reached:
 
 - **Work.** Each subschema that the broker visits counts one, so a definition counts once for
-  each `$ref` that reaches it, also through other definitions. Each property shape that the
+  each `$ref` that reaches it, also through other definitions. The first `$ref` to an anchor in a
+  schema resource visits every subschema of that resource. Each property shape that the
   broker copies or merges counts one as well: for `if`, `then` and `else`, for each dependent
   schema, and for each `anyOf` or `oneOf` alternative that it merges with the ones before it. A
   schema of a few hundred subschemas can reach the limit this way.
