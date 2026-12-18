@@ -765,10 +765,9 @@ jobs:
     timeout-minutes: 80
     continue-on-error: true
     env:
-      # The longest run took 14 s on a laptop. 45 s is above the drivers' 30 s poll timeout and
-      # static-restart's 30 s session timeout, and keeps a target whose every run hangs (34 runs
-      # with the warm-up against Kafka, about 26 minutes) inside its step's timeout, so that a
-      # hang is recorded as a failed run under its scenario.
+      # The limit of each run, as in compat-client-diff: above the drivers' 30 s poll timeout and
+      # static-restart's 30 s session timeout, and small enough that a target whose every run
+      # hangs ends inside its step's limit.
       RUN_SECONDS: 45
       RUNS: java,librdkafka,nisshi-rdkafka,mixed-librdkafka,mixed-librdkafka-swapped
     steps:
@@ -792,9 +791,9 @@ jobs:
       - name: Build the librdkafka driver
         timeout-minutes: 20
         run: ./compat/client-diff/run.sh build-librdkafka
-      # RUST_* on the step, not the job, for the cache key (see `test`). The kafka step also
-      # builds nisshi and the nisshi-rdkafka driver. Each target took under 4 minutes on a
-      # laptop.
+      # RUST_* on the step, not the job, for the cache key (see `test`). Each step's limit must
+      # exceed RUN_SECONDS times its target's runs, with the warm-up, and its builds. Raise it
+      # when scenarios or runs are added.
       - id: kafka
         timeout-minutes: 35
         run: just compat-client-diff kafka
