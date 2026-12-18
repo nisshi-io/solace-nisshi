@@ -17,6 +17,7 @@
 .zed
 Cargo.lock
 !/fuzz/Cargo.lock
+!/compat/client-diff/driver-rdkafka/Cargo.lock
 cargo-flamegraph.trace
 /dist
 debug

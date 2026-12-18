@@ -1,3 +1,4 @@
+#! skip-run librdkafka | librdkafka: `assign` without a `group.id` fails
 # A consumer without a group assigns partitions by hand, seeks, pauses one partition while new
 # records arrive, and resumes it.
 producer p
