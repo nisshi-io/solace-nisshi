@@ -109,7 +109,9 @@ message says instead that no batch can hold the record, and that the record or t
 schema has to change. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java producer
 splits a batch that fails with it only to fit `batch.size`, so it sends a batch that already fits
 again unchanged until its delivery timeout. The broker's log names the column of a refused value,
-such as `value.order.amount`, and the reason.
+such as `value.order.amount`, and the reason. For a number that the float changes, the log names
+only `key` or `value`, not the property, because the broker checks the numbers in the record's
+text before it reads any column, and the error that it logs holds no part of the record.
 
 On S3, Google Cloud Storage and memory, the broker can merge the batches that producers without
 idempotence, such as a producer with `enable.idempotence=false`, send to one partition at the
