@@ -376,6 +376,9 @@ impl Generator for Schema {
 
 type SchemaCache = Arc<Mutex<BTreeMap<String, CachedSchema>>>;
 
+/// One lock per topic, held by the lookup that reads the topic's schema from the store.
+type SchemaLoads = Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
 /// Returns a copy of `url` with any password component removed.
 ///
 /// Intended for logging or displaying a connection URL (storage,
@@ -406,6 +409,7 @@ pub fn redact_url(url: &Url) -> Url {
 pub struct Registry {
     object_store: Arc<DynObjectStore>,
     schemas: SchemaCache,
+    loads: SchemaLoads,
     cache_expiry_after: Option<Duration>,
 }
 
@@ -476,6 +480,7 @@ impl From<Builder> for Registry {
         Self {
             object_store: builder.object_store,
             schemas: Arc::new(Mutex::new(BTreeMap::new())),
+            loads: Arc::new(Mutex::new(BTreeMap::new())),
             cache_expiry_after: builder.cache_expiry_after,
         }
     }
@@ -542,17 +547,18 @@ impl Registry {
 
     #[instrument(skip(self))]
     pub async fn schema(&self, topic: &str) -> Result<Option<Schema>> {
-        if let Some(cached) = self.schemas.lock().map(|guard| guard.get(topic).cloned())? {
-            if self.cache_expiry_after.is_none_or(|cache_expiry_after| {
-                SystemTime::now()
-                    .duration_since(cached.loaded_at)
-                    .unwrap_or_default()
-                    <= cache_expiry_after
-            }) {
-                return Ok(Some(cached.schema));
-            } else {
-                debug!(cache_expiry = topic);
-            }
+        if let Some(schema) = self.cached(topic)? {
+            return Ok(Some(schema));
+        }
+
+        // Only one lookup of a topic reads the store at a time, and a lookup that waited checks
+        // the cache again. Otherwise a read that started before the schema changed could finish
+        // after a newer read, and put the older schema back in the cache.
+        let load = Arc::clone(self.loads.lock()?.entry(topic.to_owned()).or_default());
+        let _loading = load.lock().await;
+
+        if let Some(schema) = self.cached(topic)? {
+            return Ok(Some(schema));
         }
 
         let Some(schema) = self.read(topic).await? else {
@@ -564,6 +570,25 @@ impl Registry {
             .lock()?
             .insert(topic.to_owned(), CachedSchema::new(schema.clone()));
         Ok(Some(schema))
+    }
+
+    /// Returns the cached schema of `topic`, unless it is older than the cache's expiry.
+    fn cached(&self, topic: &str) -> Result<Option<Schema>> {
+        let Some(cached) = self.schemas.lock()?.get(topic).cloned() else {
+            return Ok(None);
+        };
+
+        if self.cache_expiry_after.is_none_or(|cache_expiry_after| {
+            SystemTime::now()
+                .duration_since(cached.loaded_at)
+                .unwrap_or_default()
+                <= cache_expiry_after
+        }) {
+            Ok(Some(cached.schema))
+        } else {
+            debug!(cache_expiry = topic);
+            Ok(None)
+        }
     }
 
     /// Reads the schema of `topic` from the store, trying Protobuf, then JSON, then Avro. It

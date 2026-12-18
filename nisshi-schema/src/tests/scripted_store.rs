@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! An object store that fails one read, so that a test can make a registry's read of a schema
-//! fail.
+//! An object store that fails or holds back one read, so that a test can make a registry's read
+//! of a schema fail, or run another lookup while the first one waits.
 
 use std::{
     fmt,
@@ -26,20 +26,27 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
 };
+use tokio::sync::Notify;
 
 /// What the store does to the next read of an object whose path ends with a suffix.
 #[derive(Clone, Copy, Debug)]
 enum NextRead {
     /// The read fails with an error other than `NotFound`, as a timeout would.
     Fails(&'static str),
+    /// The read fetches the object, then waits until the test calls
+    /// [`ScriptedStore::release`].
+    IsHeld(&'static str),
 }
 
 /// Passes every call through to an [`InMemory`] store, except the one read that
-/// [`fail_next_read_of`](Self::fail_next_read_of) picks.
+/// [`fail_next_read_of`](Self::fail_next_read_of) or [`hold_next_read_of`](Self::hold_next_read_of)
+/// picks.
 #[derive(Debug)]
 pub(super) struct ScriptedStore {
     inner: Arc<InMemory>,
     next_read: Mutex<Option<NextRead>>,
+    reached: Notify,
+    released: Notify,
 }
 
 impl ScriptedStore {
@@ -47,6 +54,8 @@ impl ScriptedStore {
         Self {
             inner,
             next_read: Mutex::new(None),
+            reached: Notify::new(),
+            released: Notify::new(),
         }
     }
 
@@ -59,13 +68,33 @@ impl ScriptedStore {
             .replace(NextRead::Fails(suffix));
     }
 
+    /// Makes the next read of an object whose path ends with `suffix` wait, after it has fetched
+    /// the object, until [`release`](Self::release).
+    pub(super) fn hold_next_read_of(&self, suffix: &'static str) {
+        _ = self
+            .next_read
+            .lock()
+            .expect("next read")
+            .replace(NextRead::IsHeld(suffix));
+    }
+
+    /// Returns once the held read has fetched its object and is waiting.
+    pub(super) async fn read_is_held(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the held read return.
+    pub(super) fn release(&self) {
+        self.released.notify_one();
+    }
+
     /// Takes the scripted read if `location` is the path it picks.
     fn take_next_read(&self, location: &Path) -> Option<NextRead> {
         self.next_read
             .lock()
             .expect("next read")
             .take_if(|next_read| {
-                let NextRead::Fails(suffix) = *next_read;
+                let (NextRead::Fails(suffix) | NextRead::IsHeld(suffix)) = *next_read;
                 location.as_ref().ends_with(suffix)
             })
     }
@@ -106,6 +135,13 @@ impl ObjectStore for ScriptedStore {
                 store: "ScriptedStore",
                 source: "the read timed out".into(),
             }),
+
+            Some(NextRead::IsHeld(_)) => {
+                let result = self.inner.get_opts(location, options).await;
+                self.reached.notify_one();
+                self.released.notified().await;
+                result
+            }
 
             None => self.inner.get_opts(location, options).await,
         }
