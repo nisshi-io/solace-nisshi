@@ -16,6 +16,8 @@
 //! [`Storage::offset_commit_in_generation`], never the generation in the request, so that an
 //! engine can refuse a commit that another broker's rebalance made stale.
 
+use std::time::SystemTime;
+
 use nisshi_broker::{
     Error, Result,
     coordinator::group::{Coordinator as _, OffsetCommit, administrator::Controller},
@@ -66,6 +68,43 @@ pub async fn member_commit_passes_the_generation_of_the_group_it_wrote(
     assert_eq!(generation_id, stored.generation_id);
     assert_eq!(vec![Some(stored.generation_id)], recording.generations());
 
+    Ok(())
+}
+
+pub async fn commit_that_expires_the_last_member_passes_the_new_generation(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let recording = Recording::new(storage.clone());
+    let coordinator = Controller::with_storage(recording.clone())?;
+    let Formed {
+        group,
+        generation_id,
+        member_id,
+    } = group::form_group(&coordinator)
+        .await
+        .map_err(|error| Error::Message(error.to_string()))?;
+    let topic = create_topic(&storage).await?;
+
+    let (mut formed, version) = stored_group(&storage, &group).await?;
+    formed
+        .members
+        .get_mut(&member_id)
+        .expect("the sole member")
+        .last_contact = Some(SystemTime::UNIX_EPOCH);
+    _ = storage
+        .update_group(&group, formed, Some(version))
+        .await
+        .map_err(|error| Error::Message(format!("update_group: {error:?}")))?;
+
+    assert_eq!(
+        vec![ErrorCode::None],
+        commit(&coordinator, &group, NO_GENERATION, "", &topic).await?
+    );
+
+    let (empty, _) = stored_group(&storage, &group).await?;
+    assert!(empty.members.is_empty(), "{empty:?}");
+    assert_eq!(generation_id + 1, empty.generation_id);
+    assert_eq!(vec![Some(empty.generation_id)], recording.generations());
     Ok(())
 }
 

@@ -15,21 +15,33 @@
 use std::{
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use nisshi_sans_io::{
-    Frame, FrameInput, Header, MetadataResponse,
+    ApiKey as _, Frame, FrameInput, Header, HeartbeatRequest, MetadataResponse,
     consumer::{GroupConsumer, MemberAssignment},
 };
 use nisshi_service::routable_max_version;
 use rama::{Layer, Service, extensions::Extensions};
+use tokio::time::sleep;
 use tracing::debug;
 
+/// Configures a consumer group and its heartbeats.
+///
+/// The service needs a Tokio runtime with time enabled, even with a custom inner service.
+/// Without a timer, the first heartbeat wait panics.
+///
+/// The service rejects either JoinGroup timeout before sending a request if the number of
+/// whole milliseconds exceeds [`i32::MAX`].
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConsumerGroupLayer {
     group_id: String,
     topics: Vec<String>,
     metadata: MetadataResponse,
+    rebalance_timeout: Option<Duration>,
+    session_timeout: Option<Duration>,
+    heartbeat_interval: Option<Duration>,
 }
 
 impl ConsumerGroupLayer {
@@ -42,6 +54,53 @@ impl ConsumerGroupLayer {
             group_id: group_id.into(),
             topics: topics.into_iter().map(Into::into).collect(),
             metadata,
+            rebalance_timeout: None,
+            session_timeout: None,
+            heartbeat_interval: None,
+        }
+    }
+
+    /// Sets the rebalance timeout this member requests in JoinGroup. `None` sends 60 s.
+    ///
+    /// With the defaults, the connection pool waits 65 s for a JoinGroup reply. See
+    /// [`crate::Builder::request_timeout`] for how the pool caps the wait. The coordinator
+    /// can still be waiting for members to rejoin when the pool times out.
+    pub fn rebalance_timeout(self, rebalance_timeout: Option<Duration>) -> Self {
+        Self {
+            rebalance_timeout,
+            ..self
+        }
+    }
+
+    /// Sets the session timeout this member requests in JoinGroup. `None` sends 10 s.
+    ///
+    /// Nisshi keeps the first member's session timeout for the whole group across rebalances.
+    /// During a rolling upgrade, keep the [heartbeat interval][Self::heartbeat_interval] below
+    /// the existing timeout even if this member requests a longer session.
+    pub fn session_timeout(self, session_timeout: Option<Duration>) -> Self {
+        Self {
+            session_timeout,
+            ..self
+        }
+    }
+
+    /// Sets the heartbeat interval. The service waits this long after a successful SyncGroup
+    /// or Heartbeat reply before sending the next Heartbeat. `None` waits a third of the
+    /// requested session timeout, rounded down to whole milliseconds.
+    ///
+    /// [Kafka's Java consumer] starts the interval when it sends a Heartbeat. This service
+    /// waits for the reply before starting the interval to avoid sending heartbeats back to
+    /// back after a slow reply. A 1 s reply and a 3 s interval put sends 4 s apart.
+    ///
+    /// Before joining, the service rejects an interval at or above the requested session
+    /// timeout in whole milliseconds. Leave time for the reply within the session and for
+    /// both a Heartbeat and a JoinGroup within the group's rebalance timeout.
+    ///
+    /// [Kafka's Java consumer]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Heartbeat.java#L79-L107
+    pub fn heartbeat_interval(self, heartbeat_interval: Option<Duration>) -> Self {
+        Self {
+            heartbeat_interval,
+            ..self
         }
     }
 }
@@ -50,28 +109,42 @@ impl<S> Layer<S> for ConsumerGroupLayer {
     type Service = ConsumerGroupService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        let consumer = Arc::new(Mutex::new(
-            GroupConsumer::builder(self.group_id.clone())
-                .topics(self.topics.clone())
-                .metadata(self.metadata.clone())
-                .on_assignment(Some(Arc::new(
-                    |group: String, assignment: MemberAssignment| debug!(group, %assignment),
-                )))
-                .build(),
-        ));
+        let consumer = GroupConsumer::builder(self.group_id.clone())
+            .topics(self.topics.clone())
+            .metadata(self.metadata.clone())
+            .rebalance_timeout(self.rebalance_timeout)
+            .session_timeout(self.session_timeout)
+            .on_assignment(Some(Arc::new(
+                |group: String, assignment: MemberAssignment| debug!(group, %assignment),
+            )))
+            .build();
+
+        let heartbeat_interval = self
+            .heartbeat_interval
+            .unwrap_or_else(|| third_in_whole_millis(consumer.session_timeout()));
+
+        let consumer = Arc::new(Mutex::new(consumer));
 
         Self::Service {
             inner,
             consumer,
+            heartbeat_interval,
             extensions: Extensions::default(),
         }
     }
+}
+
+/// Returns a third of `session_timeout`, rounded down to a whole millisecond, as Kafka counts
+/// its heartbeat interval.
+fn third_in_whole_millis(session_timeout: Duration) -> Duration {
+    Duration::from_millis(u64::try_from(session_timeout.as_millis() / 3).unwrap_or(u64::MAX))
 }
 
 #[derive(Clone)]
 pub struct ConsumerGroupService<S> {
     inner: S,
     consumer: Arc<Mutex<GroupConsumer>>,
+    heartbeat_interval: Duration,
     extensions: Extensions,
 }
 
@@ -92,39 +165,51 @@ where
     type Error = S::Error;
 
     async fn serve(&self, _: ()) -> Result<Self::Output, Self::Error> {
+        if self.heartbeat_interval.as_millis()
+            >= self.consumer.lock()?.session_timeout().as_millis()
+        {
+            return Err(nisshi_sans_io::Error::Message(
+                "heartbeat interval must be shorter than the session timeout".into(),
+            )
+            .into());
+        }
+
         let mut input = None;
 
         loop {
             debug!(?input);
 
-            let next_action = self
-                .consumer
-                .lock()
-                .map_err(Self::Error::from)
-                .and_then(|mut consumer| {
-                    consumer
-                        .next_action(input)
-                        .inspect(|next_action| debug!(?next_action))
-                        .map_err(Into::into)
-                })
-                .map(|next_action| {
-                    let api_key = next_action.api_key();
-                    let api_version = routable_max_version(api_key).unwrap_or_default();
+            let body =
+                self.consumer
+                    .lock()
+                    .map_err(Self::Error::from)
+                    .and_then(|mut consumer| {
+                        consumer
+                            .next_action(input)
+                            .inspect(|next_action| debug!(?next_action))
+                            .map_err(Into::into)
+                    })?;
 
-                    FrameInput {
-                        frame: Frame {
-                            size: 0,
-                            header: Header::Request {
-                                api_key,
-                                api_version,
-                                correlation_id: 0,
-                                client_id: Some(env!("CARGO_PKG_NAME").into()),
-                            },
-                            body: next_action,
-                        },
-                        extensions: self.extensions.clone(),
-                    }
-                })?;
+            // After REBALANCE_IN_PROGRESS, delaying JoinGroup would use up time the
+            // member has left to rejoin.
+            let api_key = body.api_key();
+            if api_key == HeartbeatRequest::KEY {
+                sleep(self.heartbeat_interval).await;
+            }
+
+            let next_action = FrameInput {
+                frame: Frame {
+                    size: 0,
+                    header: Header::Request {
+                        api_key,
+                        api_version: routable_max_version(api_key).unwrap_or_default(),
+                        correlation_id: 0,
+                        client_id: Some(env!("CARGO_PKG_NAME").into()),
+                    },
+                    body,
+                },
+                extensions: self.extensions.clone(),
+            };
 
             input = self
                 .inner

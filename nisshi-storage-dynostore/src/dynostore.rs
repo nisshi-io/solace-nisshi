@@ -181,6 +181,10 @@ const BATCH_SETTLED_AFTER: Duration = Duration::from_secs(10 * 60);
 /// any small bound gives most of the speed-up.
 const CONCURRENT_GROUP_STATE_READS: usize = 16;
 
+/// Limits concurrent object reads per group so a fetch of all committed offsets
+/// can overlap network requests without opening a connection per partition.
+const CONCURRENT_OFFSET_READS: usize = 16;
+
 /// How many partitions one `maintain` pass visits at once, to read their watermarks (see
 /// [`DynoStore::reclaim_records`]).
 ///
@@ -1531,6 +1535,34 @@ impl DynoStore {
         Ok(location
             .join("partitions")
             .join(format!("{:0>10}.json", topition.partition)))
+    }
+
+    /// Returns an uncommitted offset if the object is missing. A failed read
+    /// may succeed on retry, so it stays distinct from a decoding error.
+    async fn read_committed_offset(
+        &self,
+        group_id: &str,
+        topition: &Topition,
+    ) -> Result<CommittedOffset> {
+        let location = self.committed_offset_location(group_id, topition)?;
+        match self.object_store.get(&location).await {
+            Ok(get_result) => {
+                let encoded = get_result
+                    .bytes()
+                    .await
+                    .inspect_err(|error| error!(?error, ?group_id, ?topition))?;
+
+                serde_json::from_slice::<OffsetCommitRequest>(&encoded)
+                    .map(CommittedOffset::from)
+                    .inspect_err(|error| error!(?error, ?group_id, ?topition))
+                    .map_err(Error::from)
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(CommittedOffset::uncommitted()),
+            Err(error) => {
+                error!(?error, ?group_id, ?topition);
+                Err(Error::from(error))
+            }
+        }
     }
 
     /// Removes the batch objects of one partition that lie entirely below
@@ -4837,41 +4869,18 @@ impl Storage for DynoStore {
         topics: &[Topition],
         _require_stable: Option<bool>,
     ) -> Result<BTreeMap<Topition, CommittedOffset>> {
-        let mut responses = BTreeMap::new();
+        let Some(group_id) = group_id else {
+            return Ok(BTreeMap::new());
+        };
 
-        if let Some(group_id) = group_id {
-            for topition in topics {
-                let location = self.committed_offset_location(group_id, topition)?;
-
-                // Both failures stay plain errors, and the service that answers
-                // sorts them with `Error::error_code`: an object store failure
-                // may clear on a retry, and an offset that doesn't decode won't.
-                let committed = match self.object_store.get(&location).await {
-                    Ok(get_result) => {
-                        let encoded = get_result
-                            .bytes()
-                            .await
-                            .inspect_err(|error| error!(?error, ?group_id, ?topition))?;
-
-                        serde_json::from_slice::<OffsetCommitRequest>(&encoded[..])
-                            .map(CommittedOffset::from)
-                            .inspect_err(|error| error!(?error, ?group_id, ?topition))
-                            .map_err(Error::from)
-                    }
-
-                    Err(object_store::Error::NotFound { .. }) => Ok(CommittedOffset::uncommitted()),
-
-                    Err(error) => {
-                        error!(?error, ?group_id, ?topition);
-                        Err(Error::from(error))
-                    }
-                }?;
-
-                _ = responses.insert(topition.to_owned(), committed);
-            }
-        }
-
-        Ok(responses)
+        stream::iter(topics.iter().cloned())
+            .map(|topition| async move {
+                let committed = self.read_committed_offset(group_id, &topition).await?;
+                Ok((topition, committed))
+            })
+            .buffered(CONCURRENT_OFFSET_READS)
+            .try_collect()
+            .await
     }
 
     /// A `TxnOffsetCommit` holds its offsets in the detail of the producer's current epoch,

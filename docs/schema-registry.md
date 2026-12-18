@@ -19,6 +19,26 @@ A `.json` extension is used for JSON schema, `.avsc` for Apache Avro, and  `.pro
 For example the JSON schema for the person topic would be stored in `person.json`,
 or `person.avsc` for an Apache Avro schema, `person.proto` for protocol buffer schema.
 
+By default, the broker keeps a topic's schema until restart. With
+`--schema-registry-cache-expiry 5m`, the broker reloads the schema on the first lookup when the
+cached copy is more than five minutes old.
+
+If the broker can't read a topic's schema from the registry, for example because the read times
+out, it answers the produce with `KAFKA_STORAGE_ERROR`, also when an expired copy is still cached.
+The error is retriable: whether a producer sends the batch again depends on the client and its
+retry settings. With `acks=0`, the broker sends no response and closes the connection instead.
+This applies to every topic the broker validates: all topics, unless `nisshi.schema.validation` is
+`false` and the topic has no lake sink.
+
+The broker skips validation if it finds no schema file. If you delete a file after the broker loads
+it, validation continues until the cached copy expires or the broker restarts.
+
+On Amazon S3 general purpose buckets, give the broker `s3:ListBucket` on the registry's bucket as
+well as `s3:GetObject`. Without `s3:ListBucket`, S3 answers a read of a missing file with 403 rather
+than 404. The broker looks for `.proto`, then `.json`, then `.avsc`, and stops at the first read
+that fails for any reason other than a missing file, so a 403 for a missing `.proto` fails the
+produce of every JSON and Avro topic.
+
 All schema types require a definition of the "Key" and/or "Value" of the Kafka message.
 
 ## JSON schema

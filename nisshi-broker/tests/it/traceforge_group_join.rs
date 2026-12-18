@@ -28,16 +28,13 @@
 //! them automatically while every step still calls the genuine `Wrapper::
 //! join` and `Storage::update_group` implementations.
 //!
-//! What's modeled and what isn't: this drives `Wrapper<O>::join` and
+//! What's modeled and what isn't: this drives `Wrapper::join` and
 //! `Storage::update_group` directly, skipping `Controller::join`'s outer
 //! request-handler loop (which holds a request until the group's phase ends,
 //! with real `tokio` waits, which TraceForge cannot fork the search on, so
 //! exhaustive `verify()` would just run the loop to completion instead of
-//! exploring its interleavings). Each member is pre-assigned a member id, so
-//! the separate empty-member-id round trip (`MemberIdRequired`) isn't
-//! exercised here; that path has no shared mutable state and isn't part of
-//! this hazard. Each test stores the member ids as pending member ids, as
-//! `MemberIdRequired` would, before the members join with them.
+//! exploring its interleavings). Each test starts with the member IDs stored
+//! as pending, so it skips the initial join that returns `MemberIdRequired`.
 //!
 //! The invariant checked is not just "exactly one leader" (the code trivially
 //! enforces that per call) but "the leader is always whichever member's join
@@ -102,18 +99,18 @@ fn join_member(
     group_id: &str,
     member_id: &str,
     protocols: &[JoinGroupRequestProtocol],
-    cache: &mut Option<(Wrapper<ArcDynStorage>, Option<Version>)>,
+    cache: &mut Option<(Wrapper, Option<Version>)>,
     simulate_cache_miss: bool,
 ) {
     let mut first_attempt = true;
 
     loop {
         let (original, version) = if first_attempt && simulate_cache_miss {
-            (Wrapper::Forming(Inner::new(storage.clone())), None)
+            (Wrapper::Forming(Inner::new()), None)
         } else {
             cache
                 .take()
-                .unwrap_or_else(|| (Wrapper::Forming(Inner::new(storage.clone())), None))
+                .unwrap_or_else(|| (Wrapper::Forming(Inner::new()), None))
         };
         first_attempt = false;
 
@@ -151,10 +148,7 @@ fn join_member(
             Err(UpdateError::Outdated { current, version }) => {
                 cover!("join_cas_retry_occurred");
 
-                *cache = Some((
-                    Wrapper::with_storage_group_detail(storage.clone(), *current),
-                    Some(version),
-                ));
+                *cache = Some((Wrapper::from_group_detail(*current), Some(version)));
                 continue;
             }
 
@@ -176,18 +170,18 @@ fn sync_member(
     protocol_type: &str,
     protocol_name: &str,
     assignments: Option<&[SyncGroupRequestAssignment]>,
-    cache: &mut Option<(Wrapper<ArcDynStorage>, Option<Version>)>,
+    cache: &mut Option<(Wrapper, Option<Version>)>,
     simulate_cache_miss: bool,
 ) -> Reply {
     let mut first_attempt = true;
 
     loop {
         let (original, version) = if first_attempt && simulate_cache_miss {
-            (Wrapper::Forming(Inner::new(storage.clone())), None)
+            (Wrapper::Forming(Inner::new()), None)
         } else {
             cache
                 .take()
-                .unwrap_or_else(|| (Wrapper::Forming(Inner::new(storage.clone())), None))
+                .unwrap_or_else(|| (Wrapper::Forming(Inner::new()), None))
         };
         first_attempt = false;
 
@@ -219,10 +213,7 @@ fn sync_member(
             Err(UpdateError::Outdated { current, version }) => {
                 cover!("sync_cas_retry_occurred");
 
-                *cache = Some((
-                    Wrapper::with_storage_group_detail(storage.clone(), *current),
-                    Some(version),
-                ));
+                *cache = Some((Wrapper::from_group_detail(*current), Some(version)));
                 continue;
             }
 
@@ -254,13 +245,13 @@ fn create_group_with_pending_members(storage: &ArcDynStorage, group_id: &str) {
 fn end_join_phase(
     storage: &ArcDynStorage,
     group_id: &str,
-    cache: &mut Option<(Wrapper<ArcDynStorage>, Option<Version>)>,
+    cache: &mut Option<(Wrapper, Option<Version>)>,
 ) {
     let (detail, version) = future::block_on(storage.group_with_version(group_id))
         .expect("read the group")
         .expect("the group");
 
-    let ended = Wrapper::with_storage_group_detail(storage.clone(), detail)
+    let ended = Wrapper::from_group_detail(detail)
         .settle(group_id, SystemTime::now() + Duration::from_secs(3_600));
 
     let version =
@@ -290,7 +281,7 @@ fn three_members_join_with_simulated_cache_misses() {
             order.push(remaining.remove(i));
         }
 
-        let mut cache: Option<(Wrapper<ArcDynStorage>, Option<Version>)> = None;
+        let mut cache: Option<(Wrapper, Option<Version>)> = None;
 
         for &member_index in &order {
             let simulate_cache_miss = bool::nondet();
@@ -385,7 +376,7 @@ fn sync_forms_group_with_races() {
             join_order.push(join_remaining.remove(i));
         }
 
-        let mut cache: Option<(Wrapper<ArcDynStorage>, Option<Version>)> = None;
+        let mut cache: Option<(Wrapper, Option<Version>)> = None;
 
         for &member_index in &join_order {
             join_member(

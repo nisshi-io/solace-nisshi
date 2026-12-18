@@ -115,7 +115,8 @@ async fn main() -> Result<()> {
         .await?;
 
     (
-        ConsumerGroupLayer::new(arg.group, arg.topics, metadata),
+        ConsumerGroupLayer::new(arg.group, arg.topics, metadata)
+            .heartbeat_interval(Some(arg.heartbeat_interval)),
         FramePoolLayer::new(pool.clone()),
         FrameConnectionLayer,
     )
