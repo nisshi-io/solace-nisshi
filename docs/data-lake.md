@@ -100,15 +100,25 @@ A produce to the topic fails, although the batch is valid for the schema, when t
   as does each field nested in it. A batch of small records, with a schema of many properties,
   would otherwise take far more memory than the batch.
 
-The broker checks these before it reserves the batch's offsets, and before it merges the batch
-with other producers' batches, so a refused batch takes no offsets and fails no other producer.
-It answers each of these with `INVALID_RECORD`, which a producer does not retry. For a batch with
-too many values, the response's error message says to send fewer records in each batch: lower the
-producer's `batch.size`. If the batch holds one record, the message says instead that no batch can
-hold the record, and that the record or the topic's schema has to change. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java
-producer splits a batch that fails with it only to fit `batch.size`, so it sends a batch that
-already fits again unchanged until its delivery timeout. The broker's log names the column of a
-refused value, such as `value.order.amount`, and the reason.
+The broker checks each batch on its own, before it reserves the batch's offsets and before it
+merges the batch with other producers' batches, so a batch that it refuses takes no offsets and
+fails no other producer. It answers each of these with `INVALID_RECORD`, which a producer does
+not retry. For a batch with too many values, the response's error message says to send fewer
+records in each batch: lower the producer's `batch.size`. If the batch holds one record, the
+message says instead that no batch can hold the record, and that the record or the topic's
+schema has to change. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java producer
+splits a batch that fails with it only to fit `batch.size`, so it sends a batch that already fits
+again unchanged until its delivery timeout. The broker's log names the column of a refused value,
+such as `value.order.amount`, and the reason.
+
+On S3, Google Cloud Storage and memory, the broker can merge the batches that producers without
+idempotence, such as a producer with `enable.idempotence=false`, send to one partition at the
+same time. The lake then converts the merged batch at once, and two batches that each fit can
+together hold more than 13,107,200 values. The lake write of the merged batch then fails after the
+broker has reserved its offsets. Each producer in the merged batch gets `UNKNOWN_SERVER_ERROR`,
+which a producer does not retry, the broker stores none of the records, in the topic or in the
+lake, and the reserved offsets stay empty. A smaller `batch.size` makes this less likely. The
+PostgreSQL and libSQL engines do not merge batches.
 
 A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1` or
 `6.02e23`, and an `integer` column stores an integer written with a fraction or an exponent,
@@ -128,9 +138,13 @@ directory, and a reader that merges their schemas may fail.
 
 The broker declares a topic's columns from its schema the first time that a produce to the topic
 needs them, and it stops at two limits: 100,000 units of work, and a nesting depth of 128. On a
-broker that writes a lake, a schema past either limit fails every produce to the topic with
-`UNKNOWN_SERVER_ERROR`, and the broker logs the reason. A broker without a lake does not declare
-columns, so it only validates the records.
+broker that writes a lake, a schema past either limit fails, with `UNKNOWN_SERVER_ERROR`, every
+produce to a topic that validates its records, and the broker logs the reason. Every topic
+validates, except one that sets `nisshi.schema.validation` to `false` without `nisshi.lake.sink`.
+The broker does not write such a topic to the lake, so it does not declare the topic's columns,
+and each produce to the topic succeeds. The broker logs a warning, once, that it does not write
+the topic to the lake. A broker without a lake does not declare columns, so it only validates the
+records.
 
 The log names the limit that the schema reached:
 
