@@ -95,8 +95,10 @@ pub(crate) struct RunPair<'a> {
 }
 
 impl Run {
-    /// Reads the run that `client-diff run` wrote into `folder`.
-    pub(crate) fn read(folder: &Path) -> Result<Self, Error> {
+    /// Returns each driver of the run in `folder` that exited with a status other than 0,
+    /// from the run's `status` file alone, so that a caller can skip a failed run without
+    /// reading its recordings.
+    pub(crate) fn failed_drivers(folder: &Path) -> Result<Vec<FailedDriver>, Error> {
         let mut failed = Vec::new();
         for line in files::read_lines(&folder.join("status"))? {
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -115,6 +117,12 @@ impl Run {
                 });
             }
         }
+        Ok(failed)
+    }
+
+    /// Reads the run that `client-diff run` wrote into `folder`.
+    pub(crate) fn read(folder: &Path) -> Result<Self, Error> {
+        let failed = Self::failed_drivers(folder)?;
 
         let events_path = folder.join("events.jsonl");
         let mut events = Vec::new();

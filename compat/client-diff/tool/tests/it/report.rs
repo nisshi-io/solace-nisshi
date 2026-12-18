@@ -38,8 +38,8 @@ const DRIVERS: &str = r#"{
 const FINDINGS: &str =
     "# Findings\n\n## Consumer\n\n| The consumer does not ask for stable offsets | ... |\n";
 
-/// A results folder of the target `kafka` with one scenario, `fetch-offsets`, and the files
-/// that a comparison reads beside it.
+/// Results folders of the targets `kafka` and `nisshi`, each with one scenario, `fetch-offsets`,
+/// and the files that a comparison reads beside them.
 struct Fixture {
     folder: TempDir,
 }
@@ -52,13 +52,15 @@ impl Fixture {
         fs::write(fixture.path("drivers.json"), DRIVERS).unwrap();
         fs::write(fixture.path("FINDINGS.md"), FINDINGS).unwrap();
         fs::write(fixture.path("expected-diffs.txt"), "").unwrap();
-        let scenario = fixture.path("kafka/fetch-offsets");
-        fs::create_dir_all(&scenario).unwrap();
-        fs::write(
-            scenario.join("scenario.txt"),
-            "consumer m1 group.id=g\nm1 subscribe t\nm1 poll records=1\n",
-        )
-        .unwrap();
+        for target in ["kafka", "nisshi"] {
+            let scenario = fixture.path(&format!("{target}/fetch-offsets"));
+            fs::create_dir_all(&scenario).unwrap();
+            fs::write(
+                scenario.join("scenario.txt"),
+                "consumer m1 group.id=g\nm1 subscribe t\nm1 poll records=1\n",
+            )
+            .unwrap();
+        }
         fixture
     }
 
@@ -69,7 +71,34 @@ impl Fixture {
     /// Writes the run `name`, whose member `m1` received offset 0 of `t-0` and sent one
     /// OffsetFetch request with `require_stable`, and whose driver exited with `status`.
     fn write_run(&self, name: &str, require_stable: bool, status: u8) {
-        let run = self.path(&format!("kafka/fetch-offsets/{name}"));
+        self.write_run_of("kafka", name, require_stable, status);
+    }
+
+    /// Writes the run `name` of `target`, as [`Fixture::write_run`] does.
+    fn write_run_of(&self, target: &str, name: &str, require_stable: bool, status: u8) {
+        self.write_run_in(target, "fetch-offsets", name, require_stable, status);
+    }
+
+    /// Writes the run `name` of `scenario` of `target`, as [`Fixture::write_run`] does, and the
+    /// scenario's file if it has none.
+    fn write_run_in(
+        &self,
+        target: &str,
+        scenario: &str,
+        name: &str,
+        require_stable: bool,
+        status: u8,
+    ) {
+        let scenario_file = self.path(&format!("{target}/{scenario}/scenario.txt"));
+        if !scenario_file.exists() {
+            fs::create_dir_all(scenario_file.parent().unwrap()).unwrap();
+            _ = fs::copy(
+                self.path("kafka/fetch-offsets/scenario.txt"),
+                &scenario_file,
+            )
+            .unwrap();
+        }
+        let run = self.path(&format!("{target}/{scenario}/{name}"));
         fs::create_dir_all(&run).unwrap();
         fs::write(run.join("status"), format!("{name} {status}\n")).unwrap();
         // The drivers add a suffix to each topic and group name, which the comparison removes.
@@ -129,6 +158,20 @@ impl Fixture {
             findings: self.path("FINDINGS.md"),
             drivers: self.path("drivers.json"),
             baseline: None,
+            complete,
+        })
+        .unwrap()
+    }
+
+    /// Returns the report on the `nisshi` results, compared with the `kafka` results when
+    /// `with_kafka` is set.
+    fn nisshi_report(&self, with_kafka: bool, complete: bool) -> Report {
+        Report::build(&ReportOptions {
+            results: self.path("nisshi"),
+            expected: self.path("expected-diffs.txt"),
+            findings: self.path("FINDINGS.md"),
+            drivers: self.path("drivers.json"),
+            baseline: with_kafka.then(|| self.path("kafka")),
             complete,
         })
         .unwrap()
@@ -389,5 +432,192 @@ fn a_fetch_compares_only_the_partitions_that_returned_a_received_record() {
             "trace:m1:fetch:partitions:only-rust:fetch_offset=0,partition=t-0",
             "trace:m1:apis:only-rust:Fetch",
         ]
+    );
+}
+
+#[test]
+fn a_nisshi_report_without_kafka_results_says_so_once() {
+    let fixture = Fixture::new();
+    fixture.write_run_of("nisshi", "java", true, 0);
+    fixture.write_run_of("nisshi", "rust", true, 0);
+
+    let report = fixture.nisshi_report(false, true);
+    assert!(report.passed, "{:#?}", report.lines);
+    assert_eq!(
+        report.lines.first().unwrap(),
+        "no Kafka baseline: no run is compared with a run against Kafka"
+    );
+    assert!(
+        !report
+            .lines
+            .iter()
+            .any(|line| line.starts_with("  no Kafka baseline for")),
+        "{:#?}",
+        report.lines
+    );
+    assert_eq!(
+        report.lines.last().unwrap(),
+        "nisshi: 0 unexpected differences, 0 other problems, no Kafka baseline"
+    );
+}
+
+#[test]
+fn a_kafka_run_whose_driver_failed_leaves_its_run_without_a_baseline() {
+    let fixture = Fixture::new();
+    fixture.write_run("java", true, 124);
+    fixture.write_run("rust", true, 0);
+    fixture.write_run_of("nisshi", "java", true, 0);
+    fixture.write_run_of("nisshi", "rust", true, 0);
+
+    let report = fixture.nisshi_report(true, true);
+    let kafka_java = fixture.path("kafka/fetch-offsets/java");
+    assert!(
+        report.lines.contains(&format!(
+            "  no Kafka baseline for java: the Kafka run failed (java), see {}",
+            kafka_java.display()
+        )),
+        "{:#?}",
+        report.lines
+    );
+    assert_eq!(
+        report.lines.last().unwrap(),
+        "nisshi: 0 unexpected differences, 0 other problems, 1 runs without a Kafka baseline"
+    );
+}
+
+#[test]
+fn a_kafka_run_that_finished_is_compared_even_when_its_runs_differ() {
+    let fixture = Fixture::new();
+    // The Kafka target's own comparison fails on this difference of its java and rust runs,
+    // but both of its runs finished, so each is a baseline.
+    fixture.write_run("java", true, 0);
+    fixture.write_run("rust", false, 0);
+    fixture.write_run_of("nisshi", "java", false, 0);
+    fixture.write_run_of("nisshi", "rust", false, 0);
+
+    let report = fixture.nisshi_report(true, false);
+    assert!(
+        report.lines.iter().any(|line| line
+            .starts_with("  UNEXPECTED broker:java:trace:m1:group:OffsetFetch.require_stable")),
+        "{:#?}",
+        report.lines
+    );
+    assert_eq!(
+        report.lines.last().unwrap(),
+        "nisshi: 1 unexpected differences, 0 other problems, 0 runs without a Kafka baseline"
+    );
+}
+
+#[test]
+fn a_damaged_recording_of_a_failed_kafka_run_keeps_the_other_differences() {
+    let fixture = Fixture::new();
+    fixture.write_run("java", true, 124);
+    fixture.write_run("rust", true, 0);
+    // The failed driver's recording ends with a line that lacks its direction.
+    let damaged = fixture.path("kafka/fetch-offsets/java/trace-host.jsonl");
+    let mut text = fs::read_to_string(&damaged).unwrap();
+    text.push_str(&lines(&[json!({"connection": 1, "time_us": 20})]));
+    fs::write(damaged, text).unwrap();
+    fixture.write_run_of("nisshi", "java", true, 0);
+    fixture.write_run_of("nisshi", "rust", false, 0);
+
+    let report = fixture.nisshi_report(true, false);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.starts_with("  UNEXPECTED trace:m1:group:OffsetFetch.require_stable")),
+        "{:#?}",
+        report.lines
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.starts_with("  no Kafka baseline for java: the Kafka run failed")),
+        "{:#?}",
+        report.lines
+    );
+    assert_eq!(
+        report.lines.last().unwrap(),
+        "nisshi: 1 unexpected differences, 0 other problems, 1 runs without a Kafka baseline"
+    );
+}
+
+#[test]
+fn a_complete_run_holds_a_broker_line_only_where_its_kafka_comparison_ran() {
+    let fixture = Fixture::new();
+    fixture.write_run("java", true, 124);
+    fixture.write_run("rust", true, 0);
+    fixture.write_run_of("nisshi", "java", true, 0);
+    fixture.write_run_of("nisshi", "rust", true, 0);
+    fs::write(
+        fixture.path("expected-diffs.txt"),
+        concat!(
+            "nisshi fetch-* broker:java:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
+            "nisshi fetch-* trace:*:apis:only-java:Fetch | Consumer: The consumer does not ask for stable offsets\n",
+        ),
+    )
+    .unwrap();
+
+    // The Kafka java run failed, so the broker line is not stale, but the other line is.
+    let report = fixture.nisshi_report(true, true);
+    assert!(!report.passed);
+    let problems: Vec<&String> = report
+        .lines
+        .iter()
+        .filter(|line| line.starts_with("expected-diffs.txt:"))
+        .collect();
+    assert_eq!(
+        problems,
+        ["expected-diffs.txt:2 matched no difference (fetch-* trace:*:apis:only-java:Fetch)"],
+        "{:#?}",
+        report.lines
+    );
+
+    // Once the Kafka java run is compared, the broker line that matched nothing is stale.
+    fixture.write_run("java", true, 0);
+    let report = fixture.nisshi_report(true, true);
+    assert!(
+        report.lines.contains(
+            &"expected-diffs.txt:1 matched no difference (fetch-* broker:java:trace:*:group:OffsetFetch.require_stable)"
+                .to_owned()
+        ),
+        "{:#?}",
+        report.lines
+    );
+}
+
+#[test]
+fn a_complete_run_holds_a_broker_line_by_the_scenarios_it_names() {
+    let fixture = Fixture::new();
+    fixture.write_run("java", true, 0);
+    fixture.write_run_of("nisshi", "java", true, 0);
+    // A second scenario whose java run has no Kafka run.
+    fixture.write_run_in("nisshi", "other-offsets", "java", true, 0);
+    fs::write(
+        fixture.path("expected-diffs.txt"),
+        concat!(
+            "nisshi other-* broker:java:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
+            "nisshi fetch-offest broker:java:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
+        ),
+    )
+    .unwrap();
+
+    // fetch-offsets compared its java run with Kafka, but other-offsets did not, so the first
+    // line is not stale; the second names no scenario, so it is.
+    let report = fixture.nisshi_report(true, true);
+    let problems: Vec<&String> = report
+        .lines
+        .iter()
+        .filter(|line| line.starts_with("expected-diffs.txt:"))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            "expected-diffs.txt:2 matched no difference (fetch-offest broker:java:trace:*:group:OffsetFetch.require_stable)"
+        ],
+        "{:#?}",
+        report.lines
     );
 }

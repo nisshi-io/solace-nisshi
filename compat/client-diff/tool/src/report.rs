@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -77,6 +77,8 @@ impl Report {
         let mut unexpected = 0;
         let mut unbased_runs = 0;
         let mut compared_runs = BTreeSet::new();
+        let mut scenarios = BTreeSet::new();
+        let mut runs_compared_with_kafka: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         if target == "nisshi" && baseline.is_none() {
             lines.push("no Kafka baseline: no run is compared with a run against Kafka".to_owned());
         }
@@ -85,6 +87,7 @@ impl Report {
             if !folder.is_dir() {
                 continue;
             }
+            _ = scenarios.insert(scenario.clone());
             let skipped = folder.join("skipped");
             if skipped.exists() {
                 let citation = files::read_text(&skipped)?.trim().to_owned();
@@ -119,6 +122,7 @@ impl Report {
                 lines.push(format!("   run {}: {}", run.name, run.folder.display()));
             }
             compared_runs.extend(comparison.runs.into_keys());
+            _ = runs_compared_with_kafka.insert(scenario.clone(), comparison.kafka_compared);
             // `client-diff run` writes RUN.skipped for a run that a `#! skip-run RUN | SECTION: ROW` skips.
             for name in files::sorted_names(&folder)? {
                 let Some(run) = name.strip_suffix(".skipped") else {
@@ -165,12 +169,26 @@ impl Report {
             if entry.used || !crate::glob::matches(&target, &entry.target) {
                 continue;
             }
-            // Without a baseline no `broker:` difference can occur, and without the run that a
-            // key names none of its, so their lines are not stale.
-            if baseline.is_none() && entry.key.starts_with("broker:") {
-                continue;
-            }
-            if !compared_runs.contains(drivers.run_of_key(&entry.key)) {
+            // A `broker:` line can match a difference only if its run was compared with its
+            // Kafka run in a scenario that the line's glob matches, so it is stale only then,
+            // or if its glob matches no scenario of the results. Any other line can match one
+            // only if its run was compared in some scenario.
+            let run = drivers.run_of_key(&entry.key);
+            let could_match = if entry.key.starts_with("broker:") {
+                let mut named = scenarios
+                    .iter()
+                    .filter(|scenario| crate::glob::matches(scenario, &entry.scenario))
+                    .peekable();
+                named.peek().is_none()
+                    || named.any(|scenario| {
+                        runs_compared_with_kafka
+                            .get(scenario)
+                            .is_some_and(|runs| runs.contains(run))
+                    })
+            } else {
+                compared_runs.contains(run)
+            };
+            if !could_match {
                 continue;
             }
             let note = format!(

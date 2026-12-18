@@ -68,7 +68,9 @@ of which an empty one means its default:
 The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
 `report.txt`. `client-diff run` exits with 1 when a difference is not in `expected-diffs.txt`, a
 line there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched
-nothing. It exits with 2, before it writes `report.txt`, when a step that is not a client's
+nothing. A `broker:` line fails that check only if its run was compared with its Kafka run in a
+scenario that it names, or if it names no scenario, so a Kafka run that failed or is missing makes
+no line stale. It exits with 2, before it writes `report.txt`, when a step that is not a client's
 fails: a broker that does not start, a driver that does not build, a container that can't reach
 the proxy.
 
@@ -300,10 +302,11 @@ for another, and no line of `expected-diffs.txt` can accept them. For a driver w
 polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, `client-diff diff` also compares each run with the
 same run against Kafka, under keys that start with `broker:` and the run's name: the outcomes of
 every run, and the requests of the runs of a `broker_traced` driver. `client-diff run` passes the
-Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that are not mixed are compared with Kafka: the report
-lists under "no Kafka baseline" each of them whose Kafka run is missing or has a driver that
-failed, and its last line counts them. Without the Kafka results, the report instead has one
-line, "no Kafka baseline: no run is compared with a run against Kafka".
+Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that
+are not mixed are compared with Kafka: the report lists under "no Kafka baseline" each of them
+whose Kafka run is missing or has a driver that failed, and its last line counts them. Without
+the Kafka results, the report instead has one line, "no Kafka baseline: no run is compared with
+a run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
 and the entries on both sides. A difference of the `librdkafka` or `nisshi-rdkafka` run has a key

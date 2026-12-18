@@ -34,12 +34,13 @@ use crate::{
 /// The steps during which a client polls, the only ones in which a rebalance callback may run.
 const POLLING_STEPS: [&str; 5] = ["poll", "barrier", "close", "commit-async", "unsubscribe"];
 
-/// The runs of a scenario, their differences, and why each run that has no Kafka run to
-/// compare with has none.
+/// The runs of a scenario, their differences, the runs compared with a Kafka run, and why
+/// each run that has no Kafka run to compare with has none.
 #[derive(Debug)]
 pub(crate) struct ScenarioComparison {
     pub(crate) runs: BTreeMap<String, Run>,
     pub(crate) differences: Vec<Difference>,
+    pub(crate) kafka_compared: BTreeSet<String>,
     pub(crate) unbased: Vec<String>,
 }
 
@@ -105,6 +106,7 @@ pub(crate) fn compare(
     }
 
     let mut unbased = Vec::new();
+    let mut kafka_compared = BTreeSet::new();
     if let Some(baseline) = baseline {
         for (name, run) in &runs {
             let (definition, driver) = drivers.run(name)?;
@@ -119,13 +121,12 @@ pub(crate) fn compare(
                 ));
                 continue;
             }
-            let kafka = Run::read(&folder)?;
-            if !kafka.failed.is_empty() {
-                let failed: Vec<&str> = kafka
-                    .failed
-                    .iter()
-                    .map(|failed| failed.driver.as_str())
-                    .collect();
+            // A failed driver can leave a damaged recording, so the run's status is read
+            // first, and a failed run is not read, which would fail the whole scenario.
+            let failed = Run::failed_drivers(&folder)?;
+            if !failed.is_empty() {
+                let failed: Vec<&str> =
+                    failed.iter().map(|failed| failed.driver.as_str()).collect();
                 unbased.push(format!(
                     "{name}: the Kafka run failed ({}), see {}",
                     failed.join(", "),
@@ -133,6 +134,8 @@ pub(crate) fn compare(
                 ));
                 continue;
             }
+            let kafka = Run::read(&folder)?;
+            _ = kafka_compared.insert(name.clone());
             compare_with_kafka(
                 &mut differences,
                 name,
@@ -147,6 +150,7 @@ pub(crate) fn compare(
     Ok(ScenarioComparison {
         runs,
         differences,
+        kafka_compared,
         unbased,
     })
 }
