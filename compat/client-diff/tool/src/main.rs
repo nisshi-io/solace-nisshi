@@ -35,7 +35,8 @@ enum Command {
     /// Run the scenarios with each driver against a broker, compare the runs as `diff` does,
     /// and exit with 1 when the report fails (a difference is unexpected or the report lists a
     /// problem), and with 2 when no report is produced: an input can't be read, or a step that
-    /// is not a client's fails
+    /// is not a client's fails. When the cleanup after a report that passed fails, it prints
+    /// the report and exits with 2
     Run(RunArguments),
 
     /// Build the librdkafka driver alone, in the Rust image
@@ -182,7 +183,20 @@ async fn run(arguments: RunArguments) -> ExitCode {
         .init();
 
     match runner::run(&options, &log).await {
-        Ok(report) => print_report(&report),
+        Ok(runner::Finished { report, cleanup }) => {
+            let code = print_report(&report);
+            match cleanup {
+                Ok(()) => code,
+                Err(error) => {
+                    eprintln!("client-diff run: {error}");
+                    if report.passed {
+                        ExitCode::from(2)
+                    } else {
+                        code
+                    }
+                }
+            }
+        }
         Err(error) => {
             eprintln!("client-diff run: {error}");
             ExitCode::from(2)

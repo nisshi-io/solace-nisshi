@@ -25,8 +25,9 @@ use crate::{Error, files, glob};
 /// driver.
 pub(crate) const NEVER_EXPECTED: [&str; 3] = ["run:", "mixed:", "group:"];
 
-/// The first cell of each table row of `FINDINGS.md`, other than a header row, under each
-/// `## ` heading, by the heading.
+/// The first cell of each row of the tables of `FINDINGS.md` that have a `Classification`
+/// column, other than a header row, under each `## ` heading, by the heading. The other tables
+/// list the findings that Nisshi fixed, which no difference can stand for.
 #[derive(Debug)]
 pub(crate) struct Findings {
     sections: HashMap<String, Vec<String>>,
@@ -38,17 +39,23 @@ impl Findings {
         let lines: Vec<&str> = text.lines().collect();
         let mut sections: HashMap<String, Vec<String>> = HashMap::new();
         let mut section = None;
+        let mut classified = false;
         for (number, line) in lines.iter().enumerate() {
             if let Some(heading) = line.strip_prefix("## ") {
                 let heading = heading.trim().to_owned();
                 _ = sections.insert(heading.clone(), Vec::new());
                 section = Some(heading);
+                classified = false;
                 continue;
             }
             let header = lines
                 .get(number + 1)
                 .is_some_and(|next| is_table_separator(next));
+            if header {
+                classified = line.split('|').any(|cell| cell.trim() == "Classification");
+            }
             if let Some(section) = &section
+                && classified
                 && line.starts_with('|')
                 && !header
                 && !is_table_separator(line)
@@ -213,7 +220,9 @@ mod tests {
                 "## Consumer \nChecked by the memory engine.\n\n",
                 "| Finding | Classification |\n| --- | :-: |\n| row one | Looser |\n",
                 "### Sub\n| row two | Missing |\n",
-                "## Broker\n| row three | x |\n",
+                "### Fixed\n| Finding | Was | Now |\n| --- | --- | --- |\n| fixed | Differed | Matches |\n",
+                "## Broker\n| Finding | Classification |\n| --- | --- |\n| row three | x |\n",
+                "## Unclassified\n| row four | x |\n",
                 "## Empty\n",
             ),
         )
@@ -222,7 +231,9 @@ mod tests {
         assert_eq!(findings.sections["Consumer"], ["row one", "row two"]);
         assert_eq!(findings.sections["Broker"], ["row three"]);
         assert!(findings.sections["Empty"].is_empty());
-        assert_eq!(findings.sections.len(), 3);
+        assert!(findings.sections["Unclassified"].is_empty());
+        assert_eq!(findings.sections.len(), 4);
+        assert!(findings.problem_with("Consumer: fixed").is_some());
         assert!(findings.problem_with("Consumer: memory engine").is_some());
         assert!(findings.problem_with("Consumer: Finding").is_some());
         assert!(findings.problem_with("Consumer: Looser").is_some());

@@ -35,8 +35,7 @@ const DRIVERS: &str = r#"{
   }
 }"#;
 
-const FINDINGS: &str =
-    "# Findings\n\n## Consumer\n\n| The consumer does not ask for stable offsets | ... |\n";
+const FINDINGS: &str = "# Findings\n\n## Consumer\n\n| Finding | Classification |\n| --- | --- |\n| The consumer does not ask for stable offsets | ... |\n";
 
 /// Results folders of the targets `kafka` and `nisshi`, each with one scenario, `fetch-offsets`,
 /// and the files that a comparison reads beside them.

@@ -163,14 +163,14 @@ fn event_label(event: &Value) -> Result<Value, Error> {
 /// The number puts each repeat of an error under a key of its own, so that a line of
 /// `expected-diffs.txt` that accepts one error does not accept a second.
 fn numbered_errors(events: Vec<Value>) -> Result<Vec<Value>, Error> {
-    let mut seen: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut seen: BTreeMap<FailedStep, u64> = BTreeMap::new();
     let mut numbered = Vec::with_capacity(events.len());
     for mut event in events {
         if *json::get(&event, "event") == "error" {
-            let error = (
-                python::text(json::field(&event, "step")?),
-                python::text(json::field(&event, "error")?),
-            );
+            let error = FailedStep {
+                step: python::text(json::field(&event, "step")?),
+                exception: python::text(json::field(&event, "error")?),
+            };
             let count = seen.entry(error).or_default();
             *count += 1;
             if *count > 1
@@ -182,6 +182,13 @@ fn numbered_errors(events: Vec<Value>) -> Result<Vec<Value>, Error> {
         numbered.push(event);
     }
     Ok(numbered)
+}
+
+/// A step that failed, and the exception that the driver printed for it.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FailedStep {
+    step: String,
+    exception: String,
 }
 
 fn in_sequence(
@@ -280,4 +287,64 @@ fn records_by_partition(
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use std::assert_matches;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn error(step: &str, exception: &str) -> Value {
+        json!({"event": "error", "step": step, "error": exception})
+    }
+
+    fn labels(events: Vec<Value>) -> Vec<Value> {
+        numbered_errors(events)
+            .unwrap()
+            .iter()
+            .map(|event| event_label(event).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_error_label_names_its_step_and_exception() {
+        assert_eq!(
+            labels(vec![
+                json!({"event": "commit", "mode": "sync", "error": "TimeoutException"}),
+                error("enforce-rebalance", "Unsupported"),
+            ]),
+            [
+                json!("commit"),
+                json!("error:enforce-rebalance:Unsupported")
+            ]
+        );
+    }
+
+    #[test]
+    fn each_repeat_of_an_error_gets_its_number() {
+        assert_eq!(
+            labels(vec![
+                error("seek", "IllegalStateException"),
+                error("seek", "IllegalStateException"),
+                error("poll", "IllegalStateException"),
+                error("seek", "TimeoutException"),
+                error("seek", "IllegalStateException"),
+            ]),
+            [
+                json!("error:seek:IllegalStateException"),
+                json!("error:seek:IllegalStateException:2"),
+                json!("error:poll:IllegalStateException"),
+                json!("error:seek:TimeoutException"),
+                json!("error:seek:IllegalStateException:3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_error_without_its_step_is_a_format_error() {
+        assert_matches!(
+            numbered_errors(vec![json!({"event": "error", "error": "Unsupported"})]),
+            Err(Error::Format(_))
+        );
+    }
+}

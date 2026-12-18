@@ -64,12 +64,14 @@ pub(crate) async fn remove(names: &[&str]) -> Result<(), Error> {
 }
 
 /// Returns whether `stderr` of a failed `docker rm` says only that no container has a name.
+/// Docker writes "No such container", and Podman "no such container".
 fn is_absent(stderr: &str) -> bool {
     let mut lines = stderr
         .lines()
         .filter(|line| !line.trim().is_empty())
         .peekable();
-    lines.peek().is_some() && lines.all(|line| line.contains("No such container"))
+    lines.peek().is_some()
+        && lines.all(|line| line.to_ascii_lowercase().contains("no such container"))
 }
 
 /// Returns the log of the container `name`: its standard output, then its standard error.
@@ -93,6 +95,7 @@ mod tests {
             "Error response from daemon: No such container: x\n\
              Error response from daemon: cannot remove container y: device busy\n"
         ));
+        assert!(is_absent("Error: no such container: x\n"));
         // A failure that printed nothing is not an absent container.
         assert!(!is_absent(""));
     }
