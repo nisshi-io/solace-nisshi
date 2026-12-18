@@ -212,7 +212,7 @@ async fn consumer_holding_a_revocation(
     (consumer, commit)
 }
 
-/// Answers the held commit, which releases the revocation event.
+/// Answers the held commit outside the driver, which releases the revocation event.
 fn answer(consumer: &Consumer, commit: &OutboundRequest) {
     consumer
         .shared
@@ -222,7 +222,6 @@ fn answer(consumer: &Consumer, commit: &OutboundRequest) {
                 .on_response(commit.id, Ok(committed()), std::time::Instant::now());
         })
         .unwrap();
-    consumer.shared.changes.notify();
 }
 
 /// An empty subscription while an auto-commit holds back a revocation keeps the listener
@@ -272,8 +271,10 @@ async fn unsubscribe_delivers_a_held_revocation_before_it_returns() {
     assert!(!unsubscribing.is_finished());
     assert!(listener.heard().is_empty());
 
+    // The answer wakes the unsubscribe at once, well before the member's next heartbeat
+    // would.
     answer(&consumer, &commit);
-    tokio::time::timeout(Duration::from_secs(5), unsubscribing)
+    tokio::time::timeout(Duration::from_secs(1), unsubscribing)
         .await
         .unwrap()
         .unwrap()
