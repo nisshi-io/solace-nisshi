@@ -477,6 +477,16 @@ impl Arg {
             .map_err(Into::into)
     }
 
+    /// Returns the settings of the group coordinator that the options set.
+    fn group_coordinator(&self) -> GroupCoordinatorConfig {
+        GroupCoordinatorConfig {
+            initial_rebalance_delay: self.group_initial_rebalance_delay,
+            poll_interval: self.group_poll_interval,
+            min_session_timeout: self.group_min_session_timeout,
+            max_session_timeout: self.group_max_session_timeout,
+        }
+    }
+
     async fn build(self) -> Result<Broker> {
         // A bad TLS configuration must fail startup loudly rather than silently
         // falling back to a plaintext listener. It is checked first: it is a
@@ -504,6 +514,7 @@ impl Arg {
             );
         }
 
+        let group_coordinator = self.group_coordinator();
         let cluster_id = self.cluster_id;
         let incarnation_id = Uuid::now_v7();
         let otlp_endpoint_url = self
@@ -607,12 +618,7 @@ impl Arg {
             .authentication(self.authentication)
             .tls_server_config(tls_server_config)
             .silent(self.silent)
-            .group_coordinator(GroupCoordinatorConfig {
-                initial_rebalance_delay: self.group_initial_rebalance_delay,
-                poll_interval: self.group_poll_interval,
-                min_session_timeout: self.group_min_session_timeout,
-                max_session_timeout: self.group_max_session_timeout,
-            })
+            .group_coordinator(group_coordinator)
             .topic_creation(TopicCreationConfig {
                 auto_create_topics_enable: self.auto_create_topics_enable,
                 num_partitions: self.num_partitions,
@@ -760,6 +766,53 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Arg, clap::Error> {
         Arg::try_parse_from(std::iter::once("nisshi").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn group_options_set_the_group_coordinator() {
+        temp_env::with_vars_unset(
+            [
+                "GROUP_INITIAL_REBALANCE_DELAY",
+                "GROUP_POLL_INTERVAL",
+                "GROUP_MIN_SESSION_TIMEOUT",
+                "GROUP_MAX_SESSION_TIMEOUT",
+            ],
+            || {
+                let arg = parse(&[
+                    "--group-initial-rebalance-delay=4s",
+                    "--group-poll-interval=250ms",
+                    "--group-min-session-timeout=100ms",
+                    "--group-max-session-timeout=60s",
+                ])
+                .expect("group options parse");
+
+                assert_eq!(
+                    GroupCoordinatorConfig {
+                        initial_rebalance_delay: Duration::from_secs(4),
+                        poll_interval: Duration::from_millis(250),
+                        min_session_timeout: Duration::from_millis(100),
+                        max_session_timeout: Duration::from_secs(60),
+                    },
+                    arg.group_coordinator()
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn group_coordinator_defaults_are_the_coordinators_defaults() {
+        temp_env::with_vars_unset(
+            [
+                "GROUP_INITIAL_REBALANCE_DELAY",
+                "GROUP_POLL_INTERVAL",
+                "GROUP_MIN_SESSION_TIMEOUT",
+                "GROUP_MAX_SESSION_TIMEOUT",
+            ],
+            || {
+                let arg = parse(&[]).expect("defaults parse");
+                assert_eq!(GroupCoordinatorConfig::DEFAULT, arg.group_coordinator());
+            },
+        );
     }
 
     /// With neither flag nor environment variable overriding them, the listener binds
