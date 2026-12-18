@@ -151,6 +151,8 @@ const LIBRDKAFKA_ONLY: &[&str] = &[
     "ssl_key",
     "statistics.interval.ms",
     "stats_cb",
+    "test.mock.broker.rtt",
+    "test.mock.num.brokers",
     "throttle_cb",
     "topic.blacklist",
     "topic.metadata.propagation.max.ms",
@@ -162,7 +164,7 @@ const LIBRDKAFKA_ONLY: &[&str] = &[
 
 /// The key of Kafka's Java consumer to use in place of a refused librdkafka key, where one
 /// exists.
-const HINTS: [(&str, &str); 7] = [
+const HINTS: [(&str, &str); 9] = [
     (
         "debug",
         "set a tracing filter, such as RUST_LOG=nisshi_client=debug",
@@ -180,6 +182,14 @@ const HINTS: [(&str, &str); 7] = [
     (
         "statistics.interval.ms",
         "the consumer reports no statistics",
+    ),
+    (
+        "test.mock.broker.rtt",
+        "the consumer has no mock cluster; run a broker, such as nisshi with its memory:// engine",
+    ),
+    (
+        "test.mock.num.brokers",
+        "the consumer has no mock cluster; run a broker, such as nisshi with its memory:// engine",
     ),
     (
         "topic.metadata.refresh.interval.ms",
@@ -475,18 +485,6 @@ fn jaas_config(config: &HashMap<String, String>, java: &JavaConfig) -> KafkaResu
         ));
     }
 
-    // nisshi_client reads an option of `sasl.jaas.config` from its first name that follows
-    // white space, and reads a quoted value up to the next quote, without an escape. A user name
-    // with white space could hold a second `password=`, and a quote ends a value early.
-    if username.chars().any(|c| c.is_whitespace() || c == '"') || password.contains('"') {
-        return Err(invalid(
-            "nisshi_client's sasl.jaas.config can't hold a user name with white space or a \
-             double quote, or a password with a double quote",
-            SASL_USERNAME,
-            HIDDEN,
-        ));
-    }
-
     let module = match java.get("sasl.mechanism").map(str::trim) {
         Some("PLAIN") => "org.apache.kafka.common.security.plain.PlainLoginModule",
         Some("SCRAM-SHA-256" | "SCRAM-SHA-512") => {
@@ -502,9 +500,29 @@ fn jaas_config(config: &HashMap<String, String>, java: &JavaConfig) -> KafkaResu
         }
     };
 
+    let username = quoted(username);
+    let password = quoted(password);
     Ok(Some(format!(
-        "{module} required username=\"{username}\" password=\"{password}\";"
+        "{module} required username={username} password={password};"
     )))
+}
+
+/// Returns `value` as a quoted value of `sasl.jaas.config`, with each backslash and each double
+/// quote escaped. Kafka's [`JaasConfig`] reads a quoted value with Java's `StreamTokenizer`,
+/// which reads a backslash as the start of an escape and a double quote as the end of the value.
+///
+/// [`JaasConfig`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/security/JaasConfig.java#L52-L122
+fn quoted(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for c in value.chars() {
+        if matches!(c, '\\' | '"') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Returns the refusal of `value` of `key`, which shows the value only when the key does not

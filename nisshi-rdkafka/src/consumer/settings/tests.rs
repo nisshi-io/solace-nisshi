@@ -142,6 +142,17 @@ fn librdkafka_only_key_is_refused_by_name() {
 }
 
 #[test]
+fn mock_cluster_keys_are_refused_with_a_hint_to_run_a_broker() {
+    for key in ["test.mock.num.brokers", "test.mock.broker.rtt"] {
+        assert_matches!(
+            translate(&[("bootstrap.servers", "localhost:9092"), (key, "3")]),
+            Err(KafkaError::ClientConfig(RDKafkaConfRes::RD_KAFKA_CONF_UNKNOWN, description, refused, _))
+                if refused == key && description.contains("mock cluster")
+        );
+    }
+}
+
+#[test]
 fn librdkafka_only_keys_are_not_java_keys() {
     for key in LIBRDKAFKA_ONLY {
         assert!(
@@ -217,11 +228,6 @@ fn sasl_username_without_its_pair_or_mechanism_is_refused() {
             ("sasl.mechanism", "GSSAPI"),
             ("sasl.username", "alice"),
             ("sasl.password", "secret"),
-        ],
-        &[
-            ("sasl.mechanism", "PLAIN"),
-            ("sasl.username", "alice"),
-            ("sasl.password", "a\"quote"),
         ],
         &[
             ("sasl.mechanism", "PLAIN"),
@@ -456,18 +462,39 @@ fn certificate_and_key_become_an_inline_key_store() {
     }
 }
 
-#[test]
-fn username_that_could_hold_another_jaas_option_is_refused() {
-    for username in ["alice password=evil", "a\"b"] {
-        assert!(
-            translate(&[
-                ("sasl.mechanism", "PLAIN"),
-                ("sasl.username", username),
-                ("sasl.password", "secret"),
-            ])
-            .is_err(),
-            "{username}"
+/// Each value reaches the consumer as it was set, also with a character that a quoted JAAS
+/// value escapes.
+#[tokio::test]
+async fn sasl_values_are_escaped_in_the_jaas_config() {
+    for (value, quoted) in [
+        (r"a\nb", r"a\\nb"),
+        (r"abc\", r"abc\\"),
+        ("a\"b", r#"a\"b"#),
+        ("a b", "a b"),
+        ("alice password=evil", "alice password=evil"),
+    ] {
+        let settings = translate(&[
+            ("bootstrap.servers", "127.0.0.1:1"),
+            ("security.protocol", "SASL_PLAINTEXT"),
+            ("sasl.mechanism", "PLAIN"),
+            ("sasl.username", value),
+            ("sasl.password", value),
+        ])
+        .unwrap();
+        assert_eq!(
+            Some(
+                format!(
+                    "org.apache.kafka.common.security.plain.PlainLoginModule required \
+                     username=\"{quoted}\" password=\"{quoted}\";"
+                )
+                .as_str()
+            ),
+            entry(&settings, "sasl.jaas.config"),
+            "{value}"
         );
+        // nisshi_client refuses a `sasl.jaas.config` that it can't read, such as a quoted
+        // value that does not end.
+        _ = nisshi_client::Consumer::new(settings.java).unwrap();
     }
 }
 

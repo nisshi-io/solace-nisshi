@@ -30,6 +30,8 @@ use crate::{
 };
 
 pub mod base_consumer;
+mod commits;
+mod gate;
 mod listener;
 mod settings;
 pub mod stream_consumer;
@@ -48,18 +50,28 @@ pub enum Rebalance<'a> {
 
 /// The callbacks of a consumer.
 ///
-/// The consumer calls each callback on the thread or task that polls it, or that unsubscribes
+/// The consumer calls each callback on the thread or task that polls it, commits, unsubscribes
 /// or drops it, as Kafka's Java consumer calls its `ConsumerRebalanceListener`. A drop on a
-/// current-thread Tokio runtime closes the consumer in the background, so the callbacks of that
-/// close run on a thread of the consumer's runtime. A callback may call the consumer, for
-/// example to commit offsets before it gives up partitions.
+/// current-thread Tokio runtime, or inside a callback of an unsubscribe, closes the consumer
+/// on a thread of its own, so the callbacks of that close run there. A callback may call the
+/// consumer, for example to commit offsets before it gives up partitions. A callback that
+/// unsubscribes or unassigns inside an unsubscribe or a close returns at once, because the
+/// consumer leaves already. Inside a poll's rebalance or a commit callback, the call returns
+/// `Ok` at once too, and the consumer leaves when that callback's call ends, before it returns:
+/// an error of that leave goes to [`ClientContext::error`]. A later `subscribe` or `assign` of
+/// the same callback replaces that leave, and `assign` is then refused while the subscription
+/// stays. A close ends with no leave left to run.
 pub trait ConsumerContext: ClientContext + Sized + 'static {
     /// Runs before the consumer gives up or receives the partitions of `rebalance`.
     ///
-    /// For [`Rebalance::Revoke`], the consumer still owns the partitions, so a commit of
-    /// their offsets succeeds, and the consumer gives them up only after this returns, as
-    /// Kafka's `onPartitionsRevoked` runs. For [`Rebalance::Assign`], the consumer already
-    /// owns the partitions, because Kafka's Java consumer assigns them before it calls
+    /// For [`Rebalance::Revoke`] of partitions that the consumer gives up, it still owns
+    /// them, and gives them up only after this returns, as Kafka's `onPartitionsRevoked` runs.
+    /// Lost partitions arrive as [`Rebalance::Revoke`] too, with [`Consumer::assignment_lost`]
+    /// set, where Kafka calls `onPartitionsLost`: another consumer may own them already, so a
+    /// commit of their offsets fails. A commit here can also fail for other reasons, such as a
+    /// rebalance that the coordinator started, so check `assignment_lost` before you commit,
+    /// and handle the commit's error. For [`Rebalance::Assign`], the consumer already owns the
+    /// partitions, because Kafka's Java consumer assigns them before it calls
     /// `onPartitionsAssigned`.
     fn pre_rebalance(&self, base_consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
         _ = (base_consumer, rebalance);
@@ -71,12 +83,24 @@ pub trait ConsumerContext: ClientContext + Sized + 'static {
     }
 
     /// Runs after a commit of [`Consumer::commit`], [`Consumer::commit_consumer_state`] or
-    /// [`Consumer::commit_message`] ends, with its outcome and its offsets.
+    /// [`Consumer::commit_message`] ends, with its outcome and the partitions that it named.
+    /// For `commit` and `commit_message`, `offsets` holds the committed offsets. For
+    /// `commit_consumer_state`, it holds each assigned partition with [`Offset::Invalid`],
+    /// because the consumer commits its positions without reporting them. A commit that fails
+    /// before the consumer sends it, such as one with an element that has no
+    /// [`Offset::Offset`], returns its error from the call and does not run this callback.
     ///
-    /// A synchronous commit calls it on the caller's thread before the commit returns, and an
-    /// asynchronous commit on a thread of the consumer's runtime, before the consumer's drop
-    /// returns. An auto-commit does not call it, as Kafka's Java consumer calls no callback for
-    /// one. The consumer logs a panic of the callback of an asynchronous commit.
+    /// The callbacks run in the order of the commits, on the application's threads, as
+    /// Kafka's Java consumer runs them. A synchronous commit runs the callbacks of the
+    /// asynchronous commits before it, then its own, before it returns. An asynchronous
+    /// commit's callback runs inside a later poll, commit or close of the consumer, once the
+    /// commit ended, so an application that stops polling sees it at its next commit or at the
+    /// drop. A drop that blocks runs every callback before it returns. A drop on a
+    /// current-thread Tokio runtime returns at once, and its close runs the callbacks later,
+    /// on a thread of its own: to know that they ran, make the last commit synchronous before
+    /// the drop, or drop the consumer outside the runtime and wait for that thread. An
+    /// auto-commit does not call it, as Kafka's Java consumer calls no callback for one. The
+    /// consumer logs a panic of the callback of an asynchronous commit.
     fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
         _ = (result, offsets);
     }
@@ -126,11 +150,15 @@ where
         self.client().context()
     }
 
-    /// Subscribes to `topics`, in place of the subscription or the assignment, as Kafka's
-    /// `subscribe` does. The group assigns the partitions while the consumer polls.
+    /// Subscribes to `topics`, in place of an earlier subscription, as Kafka's `subscribe`
+    /// does. The group assigns the partitions while the consumer polls. An empty `topics`
+    /// unsubscribes, as [`Consumer::unsubscribe`] does, and returns its error.
     ///
     /// Returns [`KafkaError::Subscription`] for a topic that starts with `^`, which librdkafka
-    /// reads as a pattern: this crate does not subscribe to patterns.
+    /// reads as a pattern: this crate does not subscribe to patterns. Returns it too while the
+    /// consumer has a manual assignment, as Kafka throws `IllegalStateException`: call
+    /// [`Consumer::unsubscribe`] first. A consumer without `group.id` returns it for an empty
+    /// `topics` as well, and keeps its assignment, as Kafka throws `InvalidGroupIdException`.
     fn subscribe(&self, topics: &[&str]) -> KafkaResult<()>;
 
     /// Gives up the subscription or the assignment, and leaves the group, as Kafka's
@@ -140,11 +168,19 @@ where
 
     /// Assigns the partitions of `assignment` by hand, as Kafka's `assign` does, and seeks
     /// each partition to its offset: [`Offset::Offset`], [`Offset::Beginning`] or
-    /// [`Offset::End`]. A partition with [`Offset::Stored`] or [`Offset::Invalid`] starts at
-    /// its committed offset, or by `auto.offset.reset`.
+    /// [`Offset::End`]. A partition that the assignment adds, with [`Offset::Stored`] or
+    /// [`Offset::Invalid`], starts at its committed offset, or by `auto.offset.reset`. A
+    /// partition that stays assigned keeps its position, as in Kafka's `assign`, where
+    /// librdkafka restarts it at its committed offset: to read it again from offset `n`, pass
+    /// [`Offset::Offset`]`(n)`.
+    ///
+    /// Returns [`KafkaError::Subscription`] while the consumer has a nonempty subscription,
+    /// as Kafka throws `IllegalStateException`: call [`Consumer::unsubscribe`] first.
     fn assign(&self, assignment: &TopicPartitionList) -> KafkaResult<()>;
 
-    /// Gives up the assignment, as Kafka's `assign` with an empty set does.
+    /// Gives up the assignment, as Kafka's `assign` with an empty set does, and returns the
+    /// error of the unsubscribe that it runs. Inside a callback, see [`ConsumerContext`] for
+    /// when that unsubscribe runs.
     fn unassign(&self) -> KafkaResult<()>;
 
     /// Adds the partitions of `assignment` to the manual assignment, as [`Consumer::assign`]

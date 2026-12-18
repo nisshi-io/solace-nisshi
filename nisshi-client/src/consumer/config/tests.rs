@@ -349,6 +349,33 @@ fn sasl_takes_its_credentials_from_the_jaas_config() -> Result<(), ConfigError> 
     Ok(())
 }
 
+/// A quoted value of `sasl.jaas.config` keeps white space, and reads `\\` as a backslash and
+/// `\"` as a double quote.
+#[test]
+fn escaped_jaas_values_are_read_as_set() -> Result<(), ConfigError> {
+    for (value, quoted) in [
+        (r"a\nb", r"a\\nb"),
+        (r"abc\", r"abc\\"),
+        ("a\"b", r#"a\"b"#),
+        ("a b", "a b"),
+    ] {
+        let settings = parse(&[
+            ("security.protocol", "SASL_PLAINTEXT"),
+            ("sasl.mechanism", "PLAIN"),
+            (
+                "sasl.jaas.config",
+                &format!("M required username=\"{quoted}\" password=\"{quoted}\";"),
+            ),
+        ])?;
+        assert_eq!(
+            Security::default().sasl(Sasl::new(SaslMechanism::Plain, value, value)),
+            settings.security,
+            "{value}"
+        );
+    }
+    Ok(())
+}
+
 fn option(jaas: &str, name: &str) -> Option<String> {
     jaas_options(jaas).ok()?.remove(name)
 }

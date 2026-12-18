@@ -44,6 +44,18 @@ fn debug_hides_secret_values() {
 }
 
 #[test]
+fn debug_hides_pem_certificates() {
+    let mut config = ClientConfig::new();
+    _ = config
+        .set("ssl.truststore.certificates", "TRUSTSTORE-SENTINEL")
+        .set("ssl.ca.pem", "CA-SENTINEL");
+
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("TRUSTSTORE-SENTINEL"), "{debug}");
+    assert!(!debug.contains("CA-SENTINEL"), "{debug}");
+}
+
+#[test]
 fn secret_keys_are_recognized() {
     for key in [
         "sasl.password",
@@ -52,6 +64,10 @@ fn secret_keys_are_recognized() {
         "ssl.key.pem",
         "ssl.key.password",
         "sasl.oauthbearer.client.secret",
+        "ssl.keystore.certificate.chain",
+        "ssl.truststore.certificates",
+        "ssl.ca.pem",
+        "ssl.certificate.pem",
     ] {
         assert!(is_secret(key), "{key}");
     }

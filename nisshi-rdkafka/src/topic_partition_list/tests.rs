@@ -174,6 +174,26 @@ fn lists_are_equal_whatever_their_order() {
     );
 }
 
+fn list(partitions: &[i32]) -> TopicPartitionList {
+    let mut list = TopicPartitionList::new();
+    for partition in partitions {
+        _ = list.add_partition("orders", *partition);
+    }
+    list
+}
+
+#[test]
+fn list_with_a_duplicate_differs_from_a_list_without_it_both_ways() {
+    assert_ne!(list(&[0, 0]), list(&[0, 1]));
+    assert_ne!(list(&[0, 1]), list(&[0, 0]));
+}
+
+#[test]
+fn lists_with_the_same_duplicates_are_equal_whatever_their_order() {
+    assert_eq!(list(&[0, 1, 0]), list(&[0, 0, 1]));
+    assert_eq!(list(&[0, 0, 1]), list(&[1, 0, 0]));
+}
+
 #[test]
 fn subscription_topic_has_no_partition() {
     let mut list = TopicPartitionList::new();
@@ -189,7 +209,7 @@ fn partitions_convert_both_ways() {
     let mut list = TopicPartitionList::of_partitions(&partitions);
 
     list.set_offset_and_metadata(&partitions[0], Offset::Offset(4), "m");
-    list.set_error(&partitions[1], RDKafkaErrorCode::State);
+    list.set_error_at(1, Some(RDKafkaErrorCode::State));
 
     let entries = list
         .entries()

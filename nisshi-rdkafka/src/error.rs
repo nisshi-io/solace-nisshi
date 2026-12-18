@@ -185,6 +185,7 @@ fn consumer_code(error: &ConsumerError) -> RDKafkaErrorCode {
         | ConsumerError::PartitionResponse { error, .. }
         | ConsumerError::UnexpectedFetchError { error, .. } => RDKafkaErrorCode::of(*error),
         ConsumerError::TopicAuthorization(_) => RDKafkaErrorCode::TopicAuthorizationFailed,
+        ConsumerError::InvalidTopics(_) => RDKafkaErrorCode::InvalidTopic,
         ConsumerError::NoOffsetForPartition(_) => RDKafkaErrorCode::AutoOffsetReset,
         ConsumerError::OffsetOutOfRange(_) => RDKafkaErrorCode::OffsetOutOfRange,
         ConsumerError::UnknownTopicOrPartition(_) => RDKafkaErrorCode::UnknownTopicOrPartition,
@@ -219,6 +220,8 @@ fn member_code(error: &MemberError) -> RDKafkaErrorCode {
         | MemberError::NoCommonRebalanceProtocol
         | MemberError::DurationOutOfRange(_) => RDKafkaErrorCode::InvalidArgument,
         MemberError::UnknownProtocol(_) => RDKafkaErrorCode::UnknownProtocol,
+        MemberError::TopicAuthorization(_) => RDKafkaErrorCode::TopicAuthorizationFailed,
+        MemberError::InvalidTopics(_) => RDKafkaErrorCode::InvalidTopic,
         _ => RDKafkaErrorCode::Fail,
     }
 }

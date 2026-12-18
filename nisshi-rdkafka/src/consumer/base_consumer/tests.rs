@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::assert_matches;
+
 use super::*;
 use crate::{client::ClientContext, message::Message as _};
+
+mod assignment;
+mod callbacks;
 
 /// A callback of the context: before or after, assign or revoke, its partitions, and the
 /// value of `assignment_lost` during the call.
@@ -21,6 +26,9 @@ use crate::{client::ClientContext, message::Message as _};
 enum Callback {
     Pre(&'static str, BTreeSet<Partition>, bool),
     Post(&'static str, BTreeSet<Partition>, bool),
+    /// A `commit_callback`: the committed partitions, whether the commit succeeded, and the
+    /// thread that ran the callback.
+    Commit(BTreeSet<Partition>, bool, thread::ThreadId),
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +53,15 @@ impl ConsumerContext for Recorder {
     fn post_rebalance(&self, consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
         let (kind, partitions) = describe(rebalance);
         lock(&self.0).push(Callback::Post(kind, partitions, consumer.assignment_lost()));
+    }
+
+    fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
+        let partitions = offsets.entries().map(|(p, _, _)| p).collect();
+        lock(&self.0).push(Callback::Commit(
+            partitions,
+            result.is_ok(),
+            thread::current().id(),
+        ));
     }
 }
 

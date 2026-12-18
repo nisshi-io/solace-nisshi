@@ -293,3 +293,33 @@ fn error_reports_its_code_and_source() {
         RDKafkaErrorCode::OperationTimedOut.to_string()
     );
 }
+
+#[test]
+fn member_topic_authorization_is_topic_authorization_failed() {
+    assert_eq!(
+        RDKafkaErrorCode::TopicAuthorizationFailed,
+        code(&member(MemberError::TopicAuthorization(BTreeSet::from([
+            "orders".to_owned()
+        ]))))
+    );
+}
+
+#[test]
+fn member_invalid_topics_is_invalid_topic() {
+    assert_eq!(
+        RDKafkaErrorCode::InvalidTopic,
+        code(&member(MemberError::InvalidTopics(BTreeSet::from([
+            "bad topic".to_owned()
+        ]))))
+    );
+}
+
+#[test]
+fn consumer_invalid_topics_is_invalid_topic() {
+    assert_eq!(
+        RDKafkaErrorCode::InvalidTopic,
+        code(&consumer(ConsumerError::InvalidTopics(BTreeSet::from([
+            "bad topic".to_owned()
+        ]))))
+    );
+}

@@ -19,16 +19,17 @@
 //! `spawn_blocking` and from a task.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread::ThreadId,
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use futures::StreamExt as _;
 use nisshi_client::consumer::Partition;
 use nisshi_rdkafka::{
@@ -74,6 +75,14 @@ struct Recorder {
     committed: Mutex<Vec<Vec<(Partition, Offset)>>>,
     /// Whether `pre_rebalance` commits the consumer's positions before a revocation.
     commit_on_revoke: bool,
+    /// Whether `pre_rebalance` commits the consumer's positions asynchronously before a
+    /// revocation.
+    async_commit_on_revoke: bool,
+    /// Whether `pre_rebalance` unsubscribes before a revocation.
+    unsubscribe_on_revoke: bool,
+    /// When set, `pre_rebalance` of a revocation sends on the first channel, and then waits
+    /// until the second ends.
+    hold_revoke: Option<Mutex<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// How long `commit_callback` takes before it records the commit.
     commit_callback_delay: Duration,
 }
@@ -147,6 +156,18 @@ impl ConsumerContext for Recorder {
             let outcome = consumer.commit_consumer_state(CommitMode::Sync);
             self.commits.lock().unwrap().push(outcome);
         }
+        if self.async_commit_on_revoke && kind == Kind::Revoke {
+            let outcome = consumer.commit_consumer_state(CommitMode::Async);
+            self.commits.lock().unwrap().push(outcome);
+        }
+        if self.unsubscribe_on_revoke && kind == Kind::Revoke {
+            consumer.unsubscribe();
+        }
+        if let Some(hold) = self.hold_revoke.as_ref().filter(|_| kind == Kind::Revoke) {
+            let hold = hold.lock().unwrap();
+            _ = hold.0.send(());
+            _ = hold.1.recv();
+        }
     }
 
     fn post_rebalance(&self, consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
@@ -218,6 +239,22 @@ fn owns<C: ConsumerContext>(consumer: &impl Consumer<C>, count: usize) -> bool {
         .is_ok_and(|assignment| assignment.count() == count)
 }
 
+/// Awaits a message of `consumer` for at most [`RECV`], and drops it. Returns the error of a
+/// receive that fails, and `Ok` when [`RECV`] passes first.
+async fn recv_or_idle(consumer: &StreamConsumer<Recorder>) -> Result<()> {
+    match timeout(RECV, consumer.recv()).await {
+        Ok(received) => received.map(drop).map_err(Into::into),
+        Err(_elapsed) => Ok(()),
+    }
+}
+
+/// Awaits the messages of `consumer` until a receive fails.
+async fn recv_forever(consumer: &StreamConsumer<Recorder>) -> Result<()> {
+    loop {
+        recv_or_idle(consumer).await?;
+    }
+}
+
 /// Awaits a message of each consumer in turn, for at most [`RECV`] each, until `done` holds.
 async fn recv_until(
     consumers: &[&StreamConsumer<Recorder>],
@@ -226,12 +263,12 @@ async fn recv_until(
     timeout(TEST_TIMEOUT, async {
         while !done() {
             for consumer in consumers {
-                _ = timeout(RECV, consumer.recv()).await;
+                recv_or_idle(consumer).await?;
             }
         }
+        Ok(())
     })
-    .await
-    .map_err(Into::into)
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -323,11 +360,16 @@ async fn dropped_streams_do_not_stall_the_group() -> Result<()> {
     timeout(TEST_TIMEOUT, async {
         while !owns(&first, 2) || !owns(&second, 2) {
             // Each wait drops a new stream of the first consumer after a few milliseconds.
-            _ = timeout(Duration::from_millis(5), first.stream().next()).await;
-            _ = timeout(RECV, second.recv()).await;
+            if let Ok(Some(received)) =
+                timeout(Duration::from_millis(5), first.stream().next()).await
+            {
+                _ = received?;
+            }
+            recv_or_idle(&second).await?;
         }
+        Ok::<_, anyhow::Error>(())
     })
-    .await?;
+    .await??;
 
     let revocations = first_recorder
         .callbacks()
@@ -346,10 +388,11 @@ async fn dropped_streams_do_not_stall_the_group() -> Result<()> {
     drop(first);
     timeout(Duration::from_secs(5), async {
         while !owns(&second, 4) {
-            _ = timeout(RECV, second.recv()).await;
+            recv_or_idle(&second).await?;
         }
+        Ok::<_, anyhow::Error>(())
     })
-    .await?;
+    .await??;
     Ok(())
 }
 
@@ -465,31 +508,69 @@ async fn base_consumer_polls_from_a_plain_thread() -> Result<()> {
     Ok(())
 }
 
-/// A blocking task polls, commits synchronously and looks up the committed offsets.
-#[tokio::test(flavor = "multi_thread")]
-async fn base_consumer_polls_and_commits_inside_spawn_blocking() -> Result<()> {
+/// What commits the position of a consumer.
+#[derive(Clone, Copy, Debug)]
+enum Committer {
+    /// The application calls `commit_consumer_state`.
+    Application,
+    /// The close commits, because `enable.auto.commit` is set and its interval does not pass
+    /// before the close.
+    AutoCommitOfClose,
+}
+
+/// A blocking task polls one message of a partition, and `committer` commits the consumer's
+/// position. The commit covers only the delivered message, also when the consumer fetched
+/// more, so a new consumer of the group resumes at the next message.
+async fn poll_one_and_commit_inside_spawn_blocking(committer: Committer) -> Result<()> {
     let _guard = init_tracing()?;
     let topic = Topic::new().await?;
     let partition = topic.all.first().cloned().unwrap();
-    let consumer: BaseConsumer = client_config(&topic.broker, Some(&topic.group)).create()?;
+    let mut config = client_config(&topic.broker, Some(&topic.group));
+    if let Committer::AutoCommitOfClose = committer {
+        _ = config
+            .set("enable.auto.commit", "true")
+            .set("auto.commit.interval.ms", "600000");
+    }
+    let consumer: BaseConsumer = config.create()?;
 
-    let (offsets, committed) = tokio::task::spawn_blocking(move || -> Result<_> {
-        consumer.assign(&assignment_of(&partition, Offset::Beginning)?)?;
-        let offsets = poll_offsets(&consumer, 5)?;
-        consumer.commit_consumer_state(CommitMode::Sync)?;
-        let committed = consumer.committed(Duration::from_secs(10))?;
-        let position = consumer.position()?;
-        ensure!(
-            position.elements()[0].offset() == Offset::Offset(5),
-            "{position:?}"
-        );
-        Ok((offsets, committed))
+    let task_partition = partition.clone();
+    let (offsets, position) = tokio::task::spawn_blocking(move || -> Result<_> {
+        consumer.assign(&assignment_of(&task_partition, Offset::Beginning)?)?;
+        let offsets = poll_offsets(&consumer, 1)?;
+        let position = consumer.position()?.elements()[0].offset();
+        if let Committer::Application = committer {
+            consumer.commit_consumer_state(CommitMode::Sync)?;
+            let committed = consumer.committed(Duration::from_secs(10))?;
+            ensure!(
+                committed.elements()[0].offset() == Offset::Offset(1),
+                "{committed:?}"
+            );
+        }
+        drop(consumer);
+        Ok((offsets, position))
     })
     .await??;
+    assert_eq!(vec![0], offsets);
+    assert_eq!(Offset::Offset(1), position);
 
-    assert_eq!(vec![0, 1, 2, 3, 4], offsets);
-    assert_eq!(Offset::Offset(5), committed.elements()[0].offset());
+    let next: BaseConsumer = client_config(&topic.broker, Some(&topic.group)).create()?;
+    next.assign(&assignment_of(&partition, Offset::Stored)?)?;
+    assert_eq!(
+        Offset::Offset(1),
+        next.committed(Duration::from_secs(10))?.elements()[0].offset()
+    );
+    assert_eq!(vec![1], poll_offsets(&next, 1)?);
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_consumer_polls_and_commits_inside_spawn_blocking() -> Result<()> {
+    poll_one_and_commit_inside_spawn_blocking(Committer::Application).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_consumer_polls_and_auto_commits_on_close_inside_spawn_blocking() -> Result<()> {
+    poll_one_and_commit_inside_spawn_blocking(Committer::AutoCommitOfClose).await
 }
 
 /// A task of a multi-thread runtime polls and commits directly, as rust-rdkafka allows: the
@@ -591,6 +672,125 @@ async fn async_commit_calls_commit_callback_with_its_offsets_before_drop_returns
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn async_commit_in_the_revocation_of_drop_calls_commit_callback_before_drop_returns()
+-> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = Topic::new().await?;
+    // The callback outlasts the close, so the drop returns before it unless the drop waits.
+    let consumer = topic.consumer(Recorder {
+        async_commit_on_revoke: true,
+        commit_callback_delay: Duration::from_secs(1),
+        ..Recorder::default()
+    })?;
+    let recorder = Arc::clone(consumer.context());
+    recv_until(&[&consumer], || owns(&consumer, 4)).await?;
+
+    drop(consumer);
+
+    // The commit of `pre_rebalance`, and its `commit_callback`. The close may leave the
+    // group before the coordinator answers the commit, so the test checks only that the
+    // callback reported it.
+    assert_eq!(2, recorder.commits().len(), "{:?}", recorder.commits());
+    let committed = recorder.committed.lock().unwrap().clone();
+    assert_eq!(1, committed.len(), "{committed:?}");
+    assert_eq!(
+        topic.all,
+        committed[0]
+            .iter()
+            .map(|(partition, _)| partition.clone())
+            .collect()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubscribe_while_a_poll_runs_a_revocation_runs_its_callback_once() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = Topic::new().await?;
+    let (entered, entering) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let first = Arc::new(topic.consumer(Recorder {
+        hold_revoke: Some(Mutex::new((entered, released))),
+        ..Recorder::default()
+    })?);
+    let recorder = Arc::clone(first.context());
+    recv_until(&[&first], || owns(&*first, 4)).await?;
+
+    // The second member's join revokes the partitions of the first, whose poll then holds
+    // in `pre_rebalance`.
+    let second = topic.consumer(Recorder::default())?;
+    let polling = {
+        let first = Arc::clone(&first);
+        tokio::spawn(async move { recv_forever(&first).await })
+    };
+    timeout(TEST_TIMEOUT, async {
+        while entering.try_recv().is_err() {
+            recv_or_idle(&second).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    let unsubscribing = {
+        let first = Arc::clone(&first);
+        tokio::task::spawn_blocking(move || first.unsubscribe())
+    };
+    // The fix is checked only when the unsubscribe reaches the poll's step before the release;
+    // on a slow machine it may not, and the test then passes without checking it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(release);
+    timeout(TEST_TIMEOUT, unsubscribing).await??;
+    polling.abort();
+
+    let revocations = recorder
+        .callbacks()
+        .into_iter()
+        .filter(|callback| *callback == Callback::Pre(Kind::Revoke, topic.all.clone(), 4))
+        .count();
+    assert_eq!(1, revocations, "{:?}", recorder.callbacks());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_callback_of_a_poll_that_unsubscribes_runs_once_and_leaves() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = Topic::new().await?;
+    let first = topic.consumer(Recorder {
+        unsubscribe_on_revoke: true,
+        ..Recorder::default()
+    })?;
+    let recorder = Arc::clone(first.context());
+    recv_until(&[&first], || owns(&first, 4)).await?;
+
+    // The second member's join revokes the partitions of the first inside its poll. The
+    // poll in which the first leaves fails, as Kafka's poll without a subscription does, so
+    // the test stops polling it then.
+    let second = topic.consumer(Recorder::default())?;
+    timeout(TEST_TIMEOUT, async {
+        while !owns(&second, 4) {
+            recv_or_idle(&second).await?;
+            if first.subscription()?.count() > 0
+                && let Err(error) = recv_or_idle(&first).await
+                && first.subscription()?.count() > 0
+            {
+                return Err(error);
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    assert!(owns(&first, 0));
+    let revocations = recorder
+        .callbacks()
+        .into_iter()
+        .filter(|callback| *callback == Callback::Pre(Kind::Revoke, topic.all.clone(), 4))
+        .count();
+    assert_eq!(1, revocations, "{:?}", recorder.callbacks());
+    Ok(())
+}
+
 /// rust-rdkafka's poll returns `None` after it served a rebalance, also when the timeout has
 /// not passed and a message is ready.
 #[tokio::test(flavor = "multi_thread")]
@@ -621,7 +821,8 @@ async fn base_consumer_poll_returns_none_after_a_rebalance() -> Result<()> {
 }
 
 /// The first consumer commits in `pre_rebalance` of the revocation, inside a poll, so the
-/// second consumer starts each of its partitions after the records that the first read.
+/// second consumer starts each of its partitions at the offset after the records that the first
+/// read.
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_in_pre_rebalance_succeeds_when_a_second_consumer_joins() -> Result<()> {
     let _guard = init_tracing()?;
@@ -643,26 +844,59 @@ async fn commit_in_pre_rebalance_succeeds_when_a_second_consumer_joins() -> Resu
     .await??;
 
     let second = topic.consumer(Recorder::default())?;
-    let mut second_read = 0;
     timeout(TEST_TIMEOUT, async {
         while !owns(&first, 2) || !owns(&second, 2) {
-            _ = timeout(RECV, first.recv()).await;
-            if let Ok(message) = timeout(RECV, second.recv()).await {
-                _ = message?;
-                second_read += 1;
+            recv_or_idle(&first).await?;
+            if let Ok(received) = timeout(RECV, second.recv()).await {
+                let message = received?;
+                bail!(
+                    "the second consumer received {}/{} at {} before the markers",
+                    message.topic(),
+                    message.partition(),
+                    message.offset()
+                );
             }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok(())
     })
     .await??;
-    for _ in 0..3 {
-        if timeout(RECV, second.recv()).await.is_ok() {
-            second_read += 1;
-        }
+    assert_eq!(Some(true), recorder.commits().first().map(Result::is_ok));
+
+    let transferred = partitions_of(&second.assignment()?);
+    for element in second.committed(Duration::from_secs(10))?.elements() {
+        assert_eq!(Offset::Offset(5), element.offset(), "{element:?}");
     }
 
-    assert_eq!(Some(true), recorder.commits().first().map(Result::is_ok));
-    assert_eq!(0, second_read);
+    // Each transferred partition gets a marker at offset 5. A second consumer that starts at
+    // the committed offset receives the markers before any other message.
+    let markers = produce_to_each(
+        &topic.broker,
+        &transferred.iter().cloned().collect::<Vec<_>>(),
+        1,
+    )
+    .await?;
+    let mut received = BTreeMap::new();
+    timeout(TEST_TIMEOUT, async {
+        while received.len() < transferred.len() {
+            let message = second.recv().await?;
+            let partition = Partition::new(message.topic(), message.partition());
+            let payload = message.payload_view::<str>().unwrap()?.to_owned();
+            ensure!(
+                received
+                    .insert(partition.clone(), (message.offset(), payload))
+                    .is_none(),
+                "{partition:?} delivered twice: {received:?}"
+            );
+        }
+        Ok(())
+    })
+    .await??;
+
+    let expected = markers
+        .into_iter()
+        .map(|(partition, mut values)| (partition, (5, values.remove(0))))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(expected, received);
     Ok(())
 }
 
@@ -772,9 +1006,10 @@ async fn drop_on_a_current_thread_runtime_returns_promptly() -> Result<()> {
     let second = topic.consumer(Recorder::default())?;
     timeout(Duration::from_secs(8), async {
         while !owns(&second, 4) {
-            _ = timeout(RECV, second.recv()).await;
+            recv_or_idle(&second).await?;
         }
+        Ok::<_, anyhow::Error>(())
     })
-    .await?;
+    .await??;
     Ok(())
 }
