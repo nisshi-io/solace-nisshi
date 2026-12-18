@@ -68,9 +68,11 @@ of which an empty one means its default:
 The results go to `target/compat/client-diff/<target>/`, a folder per scenario and run, and
 `report.txt`. `client-diff run` exits with 1 when a difference is not in `expected-diffs.txt`, a
 line there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched
-nothing. A `broker:` line fails that check only if its run was compared with its Kafka run in a
-scenario that it names, or if it names no scenario, so a Kafka run that failed or is missing makes
-no line stale. It exits with 2, before it writes `report.txt`, when a step that is not a client's
+nothing. A citation `SECTION: ROW` names a row when ROW starts the first cell of a table row
+under the heading `## SECTION`. A `broker:` line fails the check for a line that matched nothing
+only if its run was compared with its Kafka run in a scenario that it names, or if it names no
+scenario, so a Kafka run that failed or is missing makes no line stale. Any other line fails it
+only if the run that its key names was compared. It exits with 2, before it writes `report.txt`, when a step that is not a client's
 fails: a broker that does not start, a driver that does not build, a container that can't reach
 the proxy.
 
@@ -305,17 +307,19 @@ disjoint partitions that cover what the Java run's members owned, or, for a driv
 print the same failed commits, as in the unmixed run of its own driver: the Java run for a Java
 member (`mixed:RUN:failures:MEMBER`). That unmixed run is itself compared with the Java run. These
 keys start with `mixed:` for a mixed run and `group:` for another, and no line of
-`expected-diffs.txt` can accept them. For a driver without
-`ordered_events`, each callback must run inside its member's session and during a step that
-polls (`run:RUN:MEMBER:callback-*`). Against Nisshi, `client-diff diff` also compares each run with the
-same run against Kafka, under keys that start with `broker:` and the run's name: the outcomes of
-every run, with `#! group-records` the group's records, and the requests of the runs of a
-`broker_traced` driver. `client-diff run` passes the
-Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that
-are not mixed are compared with Kafka: the report lists under "no Kafka baseline" each of them
-whose Kafka run is missing or has a driver that failed, and its last line counts them. Without
-the Kafka results, the report instead has one line, "no Kafka baseline: no run is compared with
-a run against Kafka".
+`expected-diffs.txt` can accept them. For a driver without `ordered_events`, each callback must run
+inside its member's session and during a step that polls (`run:RUN:MEMBER:callback-*`). Against
+Nisshi, `client-diff diff` also compares each run with the same run against Kafka, under keys that
+start with `broker:` and the run's name: the outcomes of every run, with `#! group-records` the
+group's records, and the requests of the runs of a `broker_traced` driver. `client-diff run` passes
+the Kafka results only when the `kafka` run finished and wrote its `report.txt`. Only the runs that
+are not mixed are compared with Kafka. For each scenario, the report lists the runs that it
+compared on a line "broker comparison of runs", and under "no Kafka baseline" each other run that
+is not mixed, with the reason: the Kafka results lack the scenario, skipped it or ran another
+version of its `scenario.txt`, or the Kafka run is missing, has a driver that failed or has a poll
+whose condition did not hold. The report's last line counts the runs without a baseline. Without
+the Kafka results, the report instead has one line, "no Kafka baseline: no run is compared with a
+run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
 and the entries on both sides. A difference of the `librdkafka` or `nisshi-rdkafka` run has a key

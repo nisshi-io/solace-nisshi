@@ -14,14 +14,18 @@
 
 //! Compares the report on `golden/` with the report that `diff.py`, the comparison's first
 //! implementation, wrote on the same results. The golden reports differ from `diff.py`'s only
-//! in the key of each `error` difference, which names the error's step and exception.
+//! in the key of each `error` difference, which names the error's step and exception, and in
+//! the line that lists the runs that the comparison compared with Kafka.
 //!
 //! `golden/` holds the `eager-takeover` scenario's eight runs against Kafka and against Nisshi,
 //! with the lines of the producer and the response fields that the comparison does not read
 //! left out. Its `expected-diffs.txt` is empty, so the report lists every difference, and the
 //! test fails when a key or a detail changes.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{MAIN_SEPARATOR, Path},
+};
 
 use nisshi_client_diff::{Report, ReportOptions};
 
@@ -38,8 +42,19 @@ fn report(target: &str, baseline: Option<&str>) -> String {
     .unwrap();
     assert!(!report.passed);
     // The report names each run's folder, and diff.py ran in `golden/` with relative paths.
+    // A folder's path has the platform's separators, which become `/` as in diff.py's report.
+    // Only the lines that name a folder change, because other lines hold JSON with a `\`.
+    let root = format!("{}{MAIN_SEPARATOR}", golden.display());
     let text = report.lines.join("\n") + "\n";
-    text.replace(&format!("{}/", golden.display()), "")
+    text.split_inclusive('\n')
+        .map(|line| {
+            if line.contains(&root) {
+                line.replace(&root, "").replace(MAIN_SEPARATOR, "/")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect()
 }
 
 fn golden_report(name: &str) -> String {

@@ -295,7 +295,7 @@ fn a_skip_that_cites_a_missing_row_is_a_problem() {
         report.lines,
         [
             "== fetch-offsets: skipped: Broker: no such row",
-            "fetch-offsets: the skip cites a row that is wrong: FINDINGS.md has no row \"no such row\" in \"Broker\"",
+            "fetch-offsets: the skip cites a row that is wrong: FINDINGS.md has no row that starts \"no such row\" in \"Broker\"",
             "kafka: 0 unexpected differences, 1 other problems",
         ]
     );

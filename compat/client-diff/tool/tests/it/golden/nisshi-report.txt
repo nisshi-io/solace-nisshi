@@ -7,6 +7,7 @@
    run mixed-swapped: nisshi/eager-takeover/mixed-swapped
    run nisshi-rdkafka: nisshi/eager-takeover/nisshi-rdkafka
    run rust: nisshi/eager-takeover/rust
+   broker comparison of runs: java, librdkafka, nisshi-rdkafka, rust
   UNEXPECTED librdkafka:outcome:m1:callbacks:only-java:assigned
     java[6] {"event": "assigned", "partitions": 4}
   UNEXPECTED librdkafka:outcome:m1:callbacks:only-java:revoked

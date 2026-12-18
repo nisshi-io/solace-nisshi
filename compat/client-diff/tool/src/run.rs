@@ -237,6 +237,13 @@ impl Run {
         Ok(python::text(&self.normal(&chosen)))
     }
 
+    /// Returns each `poll` event whose condition did not hold.
+    pub(crate) fn unmet_polls(&self) -> impl Iterator<Item = &Value> {
+        self.events.iter().filter(|event| {
+            *json::get(event, "event") == "poll" && !python::truthy(json::get(event, "met"))
+        })
+    }
+
     /// Returns each step of `member` that failed, and each commit that it printed as failed,
     /// as [`Run::member_events`] returns them.
     pub(crate) fn failures(&self, member: &str) -> Vec<Value> {
