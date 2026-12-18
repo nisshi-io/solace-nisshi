@@ -18,8 +18,11 @@
 //!
 //! [`ClassicConsumer`] does no I/O and reads no clock, as the member does. A driver sends each
 //! request that [`ClassicConsumer::next_request`] returns, reports each outcome to
-//! [`ClassicConsumer::on_response`], and passes the time into each call. The application calls
-//! [`ClassicConsumer::poll`] for records, and reads each [`ConsumerEvent`] in order.
+//! [`ClassicConsumer::on_response`], and passes the time into each call. A driver that holds a
+//! request before it sends it drops each request that [`ClassicConsumer::next_abandoned`]
+//! returns after a call, so that the broker does not receive a commit that the application has
+//! seen fail. The application calls [`ClassicConsumer::poll`] for records, and reads each
+//! [`ConsumerEvent`] in order.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -91,6 +94,12 @@ pub struct ClassicConsumer {
     metadata: MetadataCache,
     buffer: FetchBuffer,
     in_flight: BTreeMap<RequestId, InFlight>,
+    /// The requests that the consumer stopped waiting for before their outcome came, such as a
+    /// commit that expired, each with the time at which the request itself expires.
+    /// [`ClassicConsumer::next_abandoned`] returns them, so that a driver does not send one that
+    /// it still holds. The consumer forgets each one after the request expires, because a driver
+    /// then drops the request anyway.
+    abandoned: VecDeque<(RequestId, Instant)>,
     /// The request ids of a consumer without a group. A consumer in a group takes its ids from
     /// the member, so that the ids of both never collide.
     request_ids: RequestIds,
@@ -122,6 +131,8 @@ pub struct ClassicConsumer {
     /// When the application closed the consumer. Its commits and its membership stop waiting
     /// one close timeout later.
     closed_at: Option<Instant>,
+    /// The timeout that the application gave the close, before the request timeout caps it.
+    close_timeout: Duration,
     events: VecDeque<ConsumerEvent>,
     /// The fatal error of the member, which `poll` raises.
     member_error: Option<Error>,
@@ -299,6 +310,7 @@ impl ClassicConsumer {
             metadata: MetadataCache::default(),
             buffer: FetchBuffer::default(),
             in_flight: BTreeMap::new(),
+            abandoned: VecDeque::new(),
             request_ids: RequestIds::default(),
             member_metadata: BTreeMap::new(),
             node_backoffs: BTreeMap::new(),
@@ -312,6 +324,7 @@ impl ClassicConsumer {
             revoking: BTreeSet::new(),
             invalid_topics: BTreeSet::new(),
             closed_at: None,
+            close_timeout: Duration::ZERO,
             events: VecDeque::new(),
             member_error: None,
             positions_error: None,
@@ -435,6 +448,22 @@ impl ClassicConsumer {
         self.drain_member_events(now);
         self.leaving = false;
 
+        // An auto-commit that holds back a revocation ends when the member stops waiting for
+        // the revocation, instead of at its own later deadline, so that the application hears
+        // of the revocation before the member leaves without it. The consumer expires commits
+        // before the member steps, so the commit fails first at that time.
+        if let Some(leave_deadline) = self
+            .member
+            .as_ref()
+            .and_then(|member| member.leave_deadline())
+        {
+            for commit in &mut self.commits {
+                if matches!(commit.kind, CommitKind::Revocation(_)) && commit.outcome.is_none() {
+                    commit.deadline = commit.deadline.min(leave_deadline);
+                }
+            }
+        }
+
         if self.revoking.is_empty() {
             self.subscriptions.unsubscribe();
         } else {
@@ -508,7 +537,7 @@ impl ClassicConsumer {
     ///
     /// [`position`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L836-L857
     pub fn position(&mut self, partition: &Partition) -> Result<Option<i64>, Error> {
-        self.ensure_open()?;
+        self.ensure_open_or_revoking()?;
         let state = self.assigned_state(partition)?;
 
         if state.fetch_state == FetchState::Fetching {
@@ -526,7 +555,7 @@ impl ClassicConsumer {
     ///
     /// [`seek`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L758-L773
     pub fn seek(&mut self, partition: &Partition, offset: i64) -> Result<(), Error> {
-        self.ensure_open()?;
+        self.ensure_open_or_revoking()?;
 
         if offset < 0 {
             return Err(ConsumerError::NegativeOffset(offset).into());
@@ -760,18 +789,42 @@ impl ClassicConsumer {
     /// [`ConsumerError::Closed`].
     ///
     /// After the call, [`ClassicConsumer::next_request`] returns only the requests of the
-    /// commits and of leaving the group, and every other call fails. Once
+    /// commits and of leaving the group, and every other call fails, except a commit before
+    /// the application completes the revocation of the close, as Kafka's listener commits in
+    /// `close`. Once
     /// [`ClassicConsumer::is_closed`] holds, the application reads the events left, the
     /// outcomes of its commits and lookups, until [`ClassicConsumer::next_event`] returns
     /// `None`.
     ///
     /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1128-L1171
     pub fn close(&mut self, now: Instant) {
+        self.close_within(self.config.member.close_timeout, now);
+    }
+
+    /// Closes the consumer as [`ClassicConsumer::close`] does, with `timeout` in place of the
+    /// member's close timeout for the commits of the close, as Kafka's [`close`] takes the
+    /// timeout of the application. The member's wait for the revocation keeps its own close
+    /// timeout.
+    ///
+    /// A second call ends the close at its own deadline when that comes first, and otherwise
+    /// changes nothing, so an application that retries a cancelled close with a shorter
+    /// timeout still hears of the revocation before that timeout passes.
+    ///
+    /// [`close`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ClassicKafkaConsumer.java#L1101-L1110
+    pub fn close_within(&mut self, timeout: Duration, now: Instant) {
         if self.closed {
+            let first = (self.close_timeout, self.closed_at);
+            let first_deadline = self.close_deadline();
+            self.close_timeout = timeout;
+            self.closed_at = Some(now);
+            if self.close_deadline() >= first_deadline {
+                (self.close_timeout, self.closed_at) = first;
+            }
             return;
         }
 
         self.closed = true;
+        self.close_timeout = timeout;
         self.closed_at = Some(now);
         self.buffer.clear();
         self.end_offsets_wanted.clear();
@@ -800,11 +853,7 @@ impl ClassicConsumer {
     /// The driver calls this until it returns `None`, after every other call. A request that
     /// has no outcome after its timeout fails as [`RequestFailure::TimedOut`].
     pub fn next_request(&mut self, now: Instant) -> Option<OutboundRequest> {
-        self.expire_requests(now);
-        self.fail_requests_to_a_lost_coordinator(now);
-        self.clear_elapsed_backoffs(now);
-        self.expire_commits(now);
-        self.expire_lookups(now);
+        self.expire(now);
 
         let coordinator_needed = self.coordinator_needed();
         if let Some(member) = self.member.as_mut() {
@@ -841,6 +890,32 @@ impl ClassicConsumer {
             .or_else(|| self.reset_step(now))
             .or_else(|| self.end_offsets_step(now))
             .or_else(|| self.fetch_step(now))
+    }
+
+    /// Fails each request, commit and lookup whose time has run out at `now`, and each request
+    /// to a coordinator that the member no longer knows.
+    ///
+    /// [`ClassicConsumer::next_request`] does this first. An application that stops waiting at
+    /// a deadline calls it too, so that it reads the events of that deadline, such as the
+    /// revocation of a close whose last commit expired, without waiting for the driver.
+    pub fn expire(&mut self, now: Instant) {
+        self.abandoned.retain(|(_, expires_at)| now < *expires_at);
+        self.expire_requests(now);
+        self.fail_requests_to_a_lost_coordinator(now);
+        self.clear_elapsed_backoffs(now);
+        self.expire_commits(now);
+        self.expire_lookups(now);
+    }
+
+    /// Returns the next request that the consumer stopped waiting for before its outcome came,
+    /// such as an OffsetCommit request whose commit expired, or a request to a coordinator that
+    /// the member no longer knows. A driver that has not sent the request yet drops it, so that
+    /// the broker never receives a commit that the application has seen fail.
+    ///
+    /// The consumer reports only its own requests, not those of its member. It forgets a
+    /// request once the request has expired, because a driver drops an expired request anyway.
+    pub fn next_abandoned(&mut self) -> Option<RequestId> {
+        self.abandoned.pop_front().map(|(id, _)| id)
     }
 
     /// Reports the outcome of the request `id`. The consumer ignores an outcome for a request
@@ -1004,11 +1079,31 @@ impl ClassicConsumer {
 
     /// Returns when [`ClassicConsumer::poll`] sends the next auto-commit, as Kafka's `poll`
     /// wakes for it. A driver that waits in `poll` for records calls `poll` again by then.
+    ///
+    /// Returns `None` while a group member has no coordinator or is not stable, when `poll`
+    /// can't send the commit: the commit waits for the member, whose change wakes the driver,
+    /// so a time that has passed would only make the driver poll without end.
     pub fn next_auto_commit(&self) -> Option<Instant> {
-        self.config
-            .enable_auto_commit
-            .then_some(self.auto_commit_at)
-            .flatten()
+        if !self.config.enable_auto_commit {
+            return None;
+        }
+
+        let waits_for_the_group = self.group_managed()
+            && self.member.as_ref().is_some_and(|member| {
+                member.coordinator().is_none() || member.generation_if_stable().is_none()
+            });
+        if waits_for_the_group {
+            return None;
+        }
+
+        self.auto_commit_at
+    }
+
+    /// Returns whether the consumer gives up partitions that the application has not completed
+    /// the revocation of, from the start of a rebalance, also while an auto-commit holds back
+    /// the revocation event, until [`ClassicConsumer::revocation_complete`].
+    pub fn is_revoking(&self) -> bool {
+        !self.revoking.is_empty()
     }
 
     /// Returns whether the consumer has closed: its last commit has ended, and the driver has
@@ -1030,8 +1125,20 @@ impl ClassicConsumer {
 }
 
 impl ClassicConsumer {
+    /// Returns `Ok` while the consumer is open, and also after `close` until the application
+    /// completes the revocation of the close. Kafka's close calls the rebalance listener
+    /// before it marks the consumer closed, so a listener can commit, seek, or read the
+    /// positions of the partitions that the close gives up.
+    fn ensure_open_or_revoking(&self) -> Result<(), Error> {
+        if self.closed && !self.revoking.is_empty() {
+            Ok(())
+        } else {
+            self.ensure_open()
+        }
+    }
+
     fn ensure_can_commit(&self) -> Result<(), Error> {
-        self.ensure_open()?;
+        self.ensure_open_or_revoking()?;
 
         if self.member.is_none() {
             Err(ConsumerError::NoGroupId.into())
@@ -1154,10 +1261,7 @@ impl ClassicConsumer {
     /// Returns the close timeout: the shorter of the member's close timeout and the request
     /// timeout, as Kafka's `close` computes it.
     fn close_timeout(&self) -> Duration {
-        self.config
-            .member
-            .close_timeout
-            .min(self.config.member.request_timeout)
+        self.close_timeout.min(self.config.member.request_timeout)
     }
 
     /// Returns when a closing consumer stops waiting for its commits and its membership.
@@ -1543,8 +1647,10 @@ impl ClassicConsumer {
             return;
         };
 
-        if let Some(id) = commit.in_flight.take() {
-            _ = self.in_flight.remove(&id);
+        if let Some(id) = commit.in_flight.take()
+            && let Some(in_flight) = self.in_flight.remove(&id)
+        {
+            self.abandoned.push_back((id, in_flight.expires_at));
         }
 
         if let Err(error) = &result {
@@ -1713,8 +1819,9 @@ impl ClassicConsumer {
             .lookups
             .remove(index)
             .and_then(|lookup| lookup.in_flight)
+            && let Some(in_flight) = self.in_flight.remove(&id)
         {
-            _ = self.in_flight.remove(&id);
+            self.abandoned.push_back((id, in_flight.expires_at));
         }
 
         self.events
@@ -2146,6 +2253,7 @@ impl ClassicConsumer {
 
         for id in expired {
             if let Some(in_flight) = self.in_flight.remove(&id) {
+                self.abandoned.push_back((id, in_flight.expires_at));
                 self.on_failure(in_flight.purpose, RequestFailure::TimedOut, now);
             }
         }
@@ -2173,6 +2281,7 @@ impl ClassicConsumer {
 
         for id in lost {
             if let Some(in_flight) = self.in_flight.remove(&id) {
+                self.abandoned.push_back((id, in_flight.expires_at));
                 self.on_failure(in_flight.purpose, RequestFailure::Disconnected, now);
             }
         }

@@ -341,6 +341,53 @@ fn failed_close_commit_still_leaves() -> Result<(), Error> {
     Ok(())
 }
 
+/// A second close with a timeout that ends sooner brings the close forward, so the commit of
+/// the first close expires at the second close's deadline and releases the revocation.
+#[test]
+fn second_close_with_a_shorter_timeout_ends_the_close_sooner() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = consuming(auto_committing(), &[0], now)?;
+    consumer.seek(&tp(0), 5)?;
+    consumer.close_within(Duration::from_secs(5), now);
+    _ = commit_request(&mut consumer, now)?;
+
+    let retried = now + Duration::from_millis(25);
+    consumer.close_within(Duration::ZERO, retried);
+    assert_eq!(Some(retried), consumer.next_deadline());
+    consumer.expire(retried);
+
+    assert_matches!(
+        events(&mut consumer).as_slice(),
+        [ConsumerEvent::PartitionsRevoked(revoked)] if *revoked == BTreeSet::from([tp(0)])
+    );
+    Ok(())
+}
+
+/// A second close with a timeout that ends later keeps the first close's deadline, so an
+/// asynchronous commit that only the close deadline ends still fails at it.
+#[test]
+fn second_close_with_a_longer_timeout_keeps_the_close_deadline() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = consuming(auto_committing(), &[0], now)?;
+    consumer.seek(&tp(0), 5)?;
+    // The commit is in flight and does not retry, so its own deadline does not end it.
+    let pending = consumer.commit_async(None, now)?;
+    _ = commit_request(&mut consumer, now)?;
+    consumer.close_within(Duration::from_secs(5), now);
+
+    consumer.close_within(Duration::from_secs(20), now + Duration::from_secs(1));
+    consumer.expire(now + Duration::from_secs(5));
+
+    assert!(
+        events(&mut consumer).iter().any(|event| matches!(
+            event,
+            ConsumerEvent::CommitCompleted { handle, result: Err(_), .. } if *handle == pending
+        )),
+        "the asynchronous commit did not fail at the first close's deadline"
+    );
+    Ok(())
+}
+
 /// Kafka's `poll` reaches the auto-commit only while the member knows its coordinator, so an
 /// auto-commit that is due waits for the next poll after the member found the coordinator.
 #[test]
@@ -429,5 +476,23 @@ fn auto_commit_waiting_for_the_coordinator_ends_after_the_request_timeout() -> R
     let timeout = due + Duration::from_secs(30);
     _ = std::iter::from_fn(|| consumer.next_request(timeout)).count();
     assert!(consumer.commits.is_empty());
+    Ok(())
+}
+
+/// While the member joins, `poll` can't send the auto-commit, so the consumer gives no time
+/// for it, which would otherwise pass and make a driver poll without end. It gives the time
+/// again once the member is stable.
+#[test]
+fn auto_commit_has_no_wake_up_time_while_the_member_joins() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut config = grouped();
+    config.enable_auto_commit = true;
+    let mut consumer = ClassicConsumer::new(config)?;
+    consumer.subscribe([TOPIC.to_owned()], now)?;
+    _ = consumer.poll(now)?;
+    assert_eq!(None, consumer.next_auto_commit());
+
+    _ = join_group(&mut consumer, now, 1, &[0])?;
+    assert!(consumer.next_auto_commit().is_some());
     Ok(())
 }

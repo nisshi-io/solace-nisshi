@@ -6002,6 +6002,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "nisshi-auth",
+ "nisshi-client",
  "nisshi-model",
  "nisshi-otel",
  "nisshi-sans-io",
@@ -6114,6 +6115,7 @@ name = "nisshi-client"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "backoff",
  "bytes",
  "clap",
