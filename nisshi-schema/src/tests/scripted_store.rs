@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! An object store that fails or holds back one read, so that a test can make a registry's read
-//! of a schema fail, or run another lookup while the first one waits.
+//! of a schema fail, or run another lookup while the first one waits. It counts the reads of
+//! each path.
 
 use std::{
     fmt,
@@ -45,6 +46,7 @@ enum NextRead {
 pub(super) struct ScriptedStore {
     inner: Arc<InMemory>,
     next_read: Mutex<Option<NextRead>>,
+    reads: Mutex<Vec<Path>>,
     reached: Notify,
     released: Notify,
 }
@@ -54,6 +56,7 @@ impl ScriptedStore {
         Self {
             inner,
             next_read: Mutex::new(None),
+            reads: Mutex::new(Vec::new()),
             reached: Notify::new(),
             released: Notify::new(),
         }
@@ -86,6 +89,16 @@ impl ScriptedStore {
     /// Lets the held read return.
     pub(super) fn release(&self) {
         self.released.notify_one();
+    }
+
+    /// Returns how many reads, of an object or of a missing one, had a path ending with `suffix`.
+    pub(super) fn reads_of(&self, suffix: &str) -> usize {
+        self.reads
+            .lock()
+            .expect("reads")
+            .iter()
+            .filter(|location| location.as_ref().ends_with(suffix))
+            .count()
     }
 
     /// Takes the scripted read if `location` is the path it picks.
@@ -130,6 +143,8 @@ impl ObjectStore for ScriptedStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        self.reads.lock().expect("reads").push(location.clone());
+
         match self.take_next_read(location) {
             Some(NextRead::Fails(_)) => Err(object_store::Error::Generic {
                 store: "ScriptedStore",

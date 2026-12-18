@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! How the registry reads and caches a topic's schema, and what a lookup returns when a read
-//! fails or two lookups read at once.
+//! How the registry reads and caches a topic's schema, what a lookup returns when a read fails
+//! or several lookups read at once, and that a topic's load lock lasts only while lookups use it.
 
 use std::{assert_matches, pin::pin, sync::Arc, time::Duration};
 
@@ -174,5 +174,81 @@ async fn lookup_that_waits_for_another_lookup_uses_the_schema_it_read() -> Resul
     assert_matches!(first.await.expect("first lookup")?, Some(Schema::Json(_)));
     assert_matches!(second.await?, Some(Schema::Json(_)));
     assert_matches!(registry.schema("pqr").await?, Some(Schema::Json(_)));
+    assert!(registry.loads.lock()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookups_that_wait_share_the_read_that_finds_no_schema() -> Result<()> {
+    let (object_store, registry) = registry_over_scripted_store("pqr").await?;
+
+    // The first lookup of a topic with no schema file is held after it reads `.proto`.
+    object_store.hold_next_read_of("xyz.proto");
+    let first = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.schema("xyz").await }
+    });
+    object_store.read_is_held().await;
+
+    // Three more lookups start, and wait for the first one, sharing its lock.
+    let mut waiters = (0..3)
+        .map(|_| {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.schema("xyz").await })
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        timeout(Duration::from_secs(1), &mut waiters[0])
+            .await
+            .is_err()
+    );
+    assert_eq!(1, registry.loads.lock()?.len());
+
+    object_store.release();
+    assert_matches!(first.await.expect("first lookup")?, None);
+    for waiter in waiters {
+        assert_matches!(waiter.await.expect("waiting lookup")?, None);
+    }
+
+    // The first lookup read each format once, and the lookups that waited read nothing.
+    for format in ["xyz.proto", "xyz.json", "xyz.avsc"] {
+        assert_eq!(1, object_store.reads_of(format), "{format}");
+    }
+    assert!(registry.loads.lock()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookup_after_a_read_that_found_no_schema_reads_again() -> Result<()> {
+    let (object_store, registry) = registry_over_scripted_store("pqr").await?;
+    assert_matches!(registry.schema("xyz").await?, None);
+
+    let payload = PutPayload::from(serde_json::to_vec(&json!({"type": "object"}))?);
+    _ = object_store.put(&Path::from("xyz.json"), payload).await?;
+
+    assert_matches!(registry.schema("xyz").await?, Some(Schema::Json(_)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookup_cancelled_while_it_waits_leaves_no_load_lock() -> Result<()> {
+    let (object_store, registry) = registry_over_scripted_store("pqr").await?;
+
+    object_store.hold_next_read_of("pqr.json");
+    let first = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.schema("pqr").await }
+    });
+    object_store.read_is_held().await;
+
+    // A second lookup waits for the first one's lock, and is dropped while it waits.
+    {
+        let mut second = pin!(registry.schema("pqr"));
+        assert!(timeout(Duration::from_secs(1), &mut second).await.is_err());
+    }
+
+    object_store.release();
+    assert_matches!(first.await.expect("first lookup")?, Some(Schema::Json(_)));
+    assert!(registry.loads.lock()?.is_empty());
     Ok(())
 }

@@ -25,7 +25,7 @@ use std::{
     collections::BTreeMap,
     env::{self},
     fmt::{self, Display, Formatter},
-    io,
+    io, mem,
     num::TryFromIntError,
     result,
     str::FromStr,
@@ -379,8 +379,55 @@ impl Generator for Schema {
 
 type SchemaCache = Arc<Mutex<BTreeMap<String, CachedSchema>>>;
 
-/// One lock per topic, held by the lookup that reads the topic's schema from the store.
-type SchemaLoads = Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+/// A topic's load lock, held by the lookup that reads the topic's schema from the store. It
+/// guards the result of the last read made under it.
+type SchemaLoad = Arc<tokio::sync::Mutex<Option<LastRead>>>;
+
+/// The load lock of each topic that a lookup is reading or waiting to read.
+type SchemaLoads = Arc<Mutex<BTreeMap<String, SchemaLoad>>>;
+
+/// What a read of a topic's schema found, and when it finished, so that a lookup that waited for
+/// the read can use what it found, including that the topic has no schema.
+#[derive(Clone, Debug)]
+struct LastRead {
+    finished: Instant,
+    schema: Option<Schema>,
+}
+
+/// A lookup's hold on its topic's entry in [`SchemaLoads`]. When the last lookup that holds an
+/// entry drops it, cancellation included, the entry is removed, so the map keeps only the topics
+/// that lookups are using.
+struct LoadEntry<'a> {
+    loads: &'a Mutex<BTreeMap<String, SchemaLoad>>,
+    topic: &'a str,
+    load: SchemaLoad,
+}
+
+impl<'a> LoadEntry<'a> {
+    /// Takes a hold on the entry of `topic`, adding the entry if no lookup holds it.
+    fn hold(loads: &'a Mutex<BTreeMap<String, SchemaLoad>>, topic: &'a str) -> Result<Self> {
+        let load = Arc::clone(loads.lock()?.entry(topic.to_owned()).or_default());
+        Ok(Self { loads, topic, load })
+    }
+}
+
+impl Drop for LoadEntry<'_> {
+    fn drop(&mut self) {
+        // Every hold is taken and released under the map's lock, so once this hold is released
+        // there, a count of one, the map's own reference, means that no other lookup holds the
+        // entry.
+        if let Ok(mut loads) = self.loads.lock() {
+            drop(mem::take(&mut self.load));
+
+            if loads
+                .get(self.topic)
+                .is_some_and(|load| Arc::strong_count(load) == 1)
+            {
+                _ = loads.remove(self.topic);
+            }
+        }
+    }
+}
 
 /// Returns a copy of `url` with any password component removed.
 ///
@@ -554,25 +601,34 @@ impl Registry {
             return Ok(Some(schema));
         }
 
-        // Only one lookup of a topic reads the store at a time, and a lookup that waited checks
-        // the cache again. Otherwise a read that started before the schema changed could finish
-        // after a newer read, and put the older schema back in the cache.
-        let load = Arc::clone(self.loads.lock()?.entry(topic.to_owned()).or_default());
-        let _loading = load.lock().await;
+        // Only one lookup of a topic reads the store at a time. A lookup that waited uses what
+        // the read it waited for found, so an older read can't replace a newer schema in the
+        // cache, and lookups of a topic without a schema don't each repeat the reads.
+        let started = Instant::now();
+        let entry = LoadEntry::hold(&self.loads, topic)?;
+        let mut last_read = entry.load.lock().await;
 
-        if let Some(schema) = self.cached(topic)? {
-            return Ok(Some(schema));
+        if let Some(last_read) = last_read
+            .as_ref()
+            .filter(|last_read| last_read.finished >= started)
+        {
+            return Ok(last_read.schema.clone());
         }
 
-        let Some(schema) = self.read(topic).await? else {
-            return Ok(None);
-        };
+        let schema = self.read(topic).await?;
 
-        _ = self
-            .schemas
-            .lock()?
-            .insert(topic.to_owned(), CachedSchema::new(schema.clone()));
-        Ok(Some(schema))
+        if let Some(schema) = &schema {
+            _ = self
+                .schemas
+                .lock()?
+                .insert(topic.to_owned(), CachedSchema::new(schema.clone()));
+        }
+
+        *last_read = Some(LastRead {
+            finished: Instant::now(),
+            schema: schema.clone(),
+        });
+        Ok(schema)
     }
 
     /// Returns the cached schema of `topic`, unless it is older than the cache's expiry.
