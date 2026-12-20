@@ -2,6 +2,7 @@
 //
 // Contributors outside Solace:
 //   Or Hayat
+//   Sercan Degirmenci
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -170,6 +171,10 @@ where
 
     fn produce_permits(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         self.storage.produce_permits()
+    }
+
+    fn fetch_wakeup(&self) -> Option<&crate::FetchWakeup> {
+        self.storage.fetch_wakeup()
     }
 
     async fn delete_topic(&self, topic: &TopicId) -> Result<ErrorCode> {

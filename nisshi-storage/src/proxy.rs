@@ -217,6 +217,10 @@ where
         1
     }
 
+    fn fetch_wakeup(&self) -> Option<&crate::FetchWakeup> {
+        self.storage.fetch_wakeup()
+    }
+
     async fn delete_topic(&self, topic: &TopicId) -> Result<ErrorCode> {
         let start = SystemTime::now();
         let _permit = self.semaphore.acquire().await.inspect(|_| {
