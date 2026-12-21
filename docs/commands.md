@@ -354,6 +354,27 @@ over plain TCP without SASL. So the origin listener must not require
 authentication, as with a Kafka `PLAINTEXT` listener. Every client that can
 reach the proxy listener gets the proxy's access to the origin.
 
+The hidden option `--record <FILE>` writes each request of a client and each
+response that it receives to a new file, one JSON object per line. The proxy
+leaves out the response to a successful `acks=0` Produce, because the client
+receives none. The first line is the recording header. Each request and response line holds
+the message metadata and a body, and a proxy error line holds an error message instead of a
+body. In a body:
+
+- Record data and other byte fields are reduced to their length and SHA-256.
+- Passwords, SCRAM credentials and token HMACs are reduced to their length.
+- Each configuration value of an AlterConfigs or IncrementalAlterConfigs
+  request is written as `[hidden]`.
+- Every byte field of a JoinGroup or SyncGroup request or response is written
+  whole, in hexadecimal. These fields hold the consumer protocol's
+  subscriptions and assignments, with the user data of a custom assignor, so
+  anyone who reads the file can recover them.
+
+The proxy creates the file once it reaches the origin, refuses a file that
+exists, and does not rotate it. On Unix, only the file's owner can read it. On
+other platforms the file gets the platform's default permissions. The format is
+unstable, and is for the client comparison in `compat/client-diff/`.
+
 The proxy is for development and demos, not for production, and that includes
 a proxy in front of a broker on PostgreSQL. A Postgres broker limits each
 connection, and each client, to its share of the Fetch and ListOffsets reads in

@@ -16,6 +16,7 @@ use crate::EnvVarExp;
 
 use super::DEFAULT_BROKER;
 use clap::Args;
+use std::path::PathBuf;
 use url::Url;
 
 #[derive(Args, Clone, Debug)]
@@ -45,6 +46,10 @@ pub(super) struct Arg {
     /// OTEL Exporter OTLP endpoint
     #[arg(hide_env_values = true, long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
     pub(super) otlp_endpoint_url: Option<EnvVarExp<Url>>,
+
+    /// Record each client request and response, with message metadata, in this new file, one JSON object per line, without rotation (unstable format)
+    #[arg(long, hide = true)]
+    pub(super) record: Option<PathBuf>,
 }
 
 #[cfg(test)]

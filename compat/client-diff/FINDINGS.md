@@ -71,8 +71,9 @@ case has such a group.
 
 Checked by `consumer/classic/tests/`: ports of Kafka's `FetcherTest`, `FetchCollectorTest`,
 `CompletedFetchTest`, `OffsetFetcherTest`, `SubscriptionStateTest`, `ConsumerCoordinatorTest` and
-`KafkaConsumerTest`, each naming its Java test. `ClassicConsumer` is new, so each finding
-compares it with Kafka's classic `KafkaConsumer` directly.
+`KafkaConsumerTest`, each naming its Java test, and by the trace diff (`README.md`).
+`ClassicConsumer` is new, so each finding compares it with Kafka's classic `KafkaConsumer`
+directly.
 
 | Finding | Classification |
 | --- | --- |
@@ -102,7 +103,7 @@ compares it with Kafka's classic `KafkaConsumer` directly.
 | `nisshi_client::Consumer` sends a request for any broker to a bootstrap broker, and tries the next bootstrap broker after a failed connection. Kafka sends it to its least loaded known broker, from the brokers of its last Metadata response. A single-node broker is its own bootstrap broker. | Not applicable by design |
 | `nisshi_client::Consumer` refuses a response frame larger than its limit, and reads none of it. Until a connection is set up, the limit is 64 KiB: for the responses of the SASL exchange, and for the ApiVersions response that follows the login. The TLS handshake has no Kafka frames. After it, the limit is the larger of `fetch.max.bytes` and `max.partition.fetch.bytes`, plus 100 MiB, for every response, Metadata included, not only Fetch. It logs the refusal with the broker, the size and the limit, and the next `poll` fails with it. Kafka reads a frame of any size. Any response over its limit can fail a poll. The client grows its buffer in chunks as it reads the response. | Stricter |
 | `nisshi_client::Consumer` keeps at most 128 connections, and closes the least recently used idle one to open another. Kafka opens a connection to every broker that it sends to. | Stricter |
-| `nisshi_client::Consumer` asks each broker for its API versions once, with ApiVersions version 0, after the TLS handshake and the SASL login, and fails the attempt on an error in the response. Kafka exchanges ApiVersions twice: version 0 before the SASL handshake, to choose the SaslHandshake and SaslAuthenticate versions, and its highest version again once the channel is ready, for every other API. A broker answers ApiVersions at any point. | Not applicable by design |
+| Once the connection is ready, after the TLS handshake and the SASL login, both clients send their newest ApiVersions request. On `UNSUPPORTED_VERSION`, both send it again on the same connection, at the broker's advertised maximum, or version 0 if the broker omits it. `nisshi_client::Consumer` retries only once. Kafka retries again whenever a request above version 0 gets `UNSUPPORTED_VERSION` ([`NetworkClient`](https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/NetworkClient.java#L973-L996)), so it differs only with a broker that refuses the version it advertised. `nisshi_client::Consumer` fails the attempt on any other error. With SASL, Kafka's client also sends ApiVersions at version 0 before the SASL handshake, to choose the SaslHandshake and SaslAuthenticate versions ([`SaslClientAuthenticator`](https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/security/authenticator/SaslClientAuthenticator.java#L246-L263)). `nisshi_client::Consumer` sends SaslHandshake and SaslAuthenticate at version 1, which brokers since Kafka 2.2 support, and needs no exchange before the handshake. | Not applicable by design |
 | `nisshi_client::Consumer::commit_async` returns a future of the outcome. Kafka calls the commit's callback inside a later call of the application. Outcomes resolve in the order of the calls, as Kafka's callbacks run. | Not applicable by design |
 | A `RebalanceListener` callback returns nothing, so it can't fail `poll`. Kafka rethrows an exception of the listener from `poll`, after the rebalance step. | Looser |
 | `nisshi_client::Consumer::poll` waits for records until its timeout. Kafka's `poll` also returns an empty list early, when a fetch only moved a position past control records or an aborted transaction. | Looser |
@@ -114,6 +115,31 @@ compares it with Kafka's classic `KafkaConsumer` directly.
 | `partition.assignment.strategy` also accepts the short names `range`, `roundrobin`, `sticky` and `cooperative-sticky`. Kafka accepts only class names. | Looser |
 | The consumer configuration supports the SASL mechanisms `PLAIN`, `SCRAM-SHA-256` and `SCRAM-SHA-512` and PEM stores only. It refuses Kafka's default `sasl.mechanism` `GSSAPI`, a `JKS` or `PKCS12` store, and an encrypted private key (`ssl.key.password`). | Missing |
 | The consumer configuration refuses a negative `session.timeout.ms` or `heartbeat.interval.ms` when it parses them. Kafka's `ConfigDef` accepts them, and the consumer fails later. | Stricter |
+
+### Found by the trace diff
+
+`README.md` describes the trace diff, which runs scenarios with both consumers through a
+recording proxy.
+
+| Finding | Was | Now |
+| --- | --- | --- |
+| A Fetch request of version 15 or later carried the tagged `ReplicaState` with its defaults, replica id -1 and epoch -1. Kafka writes a tagged field only when it differs from its default, so its consumer leaves the field out. A broker reads the same values either way. | Differed | Matches |
+| `nisshi_client::Consumer` sent ApiVersions at version 0, without its software name and version. Kafka sends its newest version, 4, with them, and falls back to the broker's newest version when the broker answers `UNSUPPORTED_VERSION`. | Differed | Matches |
+| Each assignor of a JoinGroup request sent the member's last assignment in its user data, whichever assignor the group had chosen. Kafka tells only the chosen assignor about an assignment, so in a group that chose `range`, the `cooperative-sticky` protocol of a Java member sends generation -1, and the `sticky` protocol sends no user data. A Nisshi member sent the group's generation. A leader reads that generation only from a subscription older than version 2, so no assignment changed. | Differed | Matches |
+
+## Broker
+
+Checked by the trace diff against a Nisshi broker on the memory engine: each scenario's run
+against Nisshi is compared with the same run against `apache/kafka:3.9.1`. These are findings
+about the broker, not the client.
+
+| Finding | Classification |
+| --- | --- |
+| Nisshi answers InitProducerId with a transactional id with `TRANSACTIONAL_ID_AUTHORIZATION_FAILED`, because it does not support transactions. A Java transactional producer fails in `initTransactions`, so the `read-committed` scenario has no records to read, and neither consumer's `read_committed` handling is compared against Nisshi. | Missing |
+| Nisshi returns each batch with the partition leader epoch that the producer wrote, -1, while its Metadata response gives the partition leader epoch 0. Kafka's leader sets the epoch of each batch that it appends to its own. A consumer commits the epoch of the last record that it read, so a Java consumer commits leader epoch -1 to Nisshi, and 0 to Kafka. | Differs |
+| When a third member joins a stable group of two cooperative members, Nisshi ended the rebalance about 2 s later with only the new member, and logged the other two as "removed after its session timeout", although their session timeout of 45 s had not passed and they had sent their last request 3 s before. Their next heartbeat got `UNKNOWN_MEMBER_ID`, they lost their partitions without the commit of their rebalance listener, and the next owner read those records again. Kafka waits for every member to rejoin, up to the rebalance timeout. Seen once, on 2026-12-09; 18 later runs of `cooperative-join` against Nisshi did not reproduce it, with the broker of that commit and of later ones. The scenario runs against Nisshi, so a broker log of `removed after its session timeout` in it is this finding. | Not reproduced |
+| Nisshi does not offer OffsetForLeaderEpoch, so a Java consumer does not validate a position against the log after it starts from a committed offset (KIP-320). Kafka offers versions 0 to 4, and a Java consumer that starts from a committed offset sends it. | Missing |
+| Nisshi offers ListOffsets up to version 6, and Kafka up to version 9. Versions 7 to 9 add timestamps that Nisshi's storage does not look up. A Java consumer sends version 6 to Nisshi and version 9 to Kafka, with the same partitions and timestamps. | Missing |
 
 ## Open, for the group membership step
 

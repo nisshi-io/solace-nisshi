@@ -195,6 +195,14 @@ impl SuppressResponseExtension {
             .get_ref::<Self>()
             .is_some_and(|marker| marker.0.swap(false, Ordering::AcqRel))
     }
+
+    /// Reports whether the marker is set, and leaves it set.
+    #[must_use]
+    pub fn is_marked(extensions: &Extensions) -> bool {
+        extensions
+            .get_ref::<Self>()
+            .is_some_and(|marker| marker.0.load(Ordering::Acquire))
+    }
 }
 
 /// Marks that the connection must close once the response to its in-flight

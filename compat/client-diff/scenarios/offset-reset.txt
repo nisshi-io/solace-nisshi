@@ -1,0 +1,41 @@
+# auto.offset.reset: m1 (earliest) reads from the first record, m2 (latest) reads only the
+# records produced after it found its position, and m3 (none) fails its first poll.
+producer p
+consumer m1 group.id=earliest auto.offset.reset=earliest enable.auto.commit=false
+consumer m2 group.id=latest auto.offset.reset=latest enable.auto.commit=false
+consumer m3 group.id=none auto.offset.reset=none enable.auto.commit=false
+
+p topic t 1
+p produce t 0 3
+p barrier produced
+
+m1 barrier produced
+m1 start
+m1 subscribe t
+m1 poll records=3
+m1 position t:0
+m1 close
+m1 barrier positioned
+
+m2 barrier produced
+m2 start
+m2 subscribe t
+m2 poll assigned=1
+m2 position t:0
+m2 barrier positioned
+
+p barrier positioned
+p produce t 0 2
+p barrier produced-again
+
+m2 barrier produced-again
+m2 poll records=2
+m2 position t:0
+m2 close
+
+m3 barrier produced
+m3 start
+m3 subscribe t
+m3 poll records=1 timeout=10000
+m3 assignment
+m3 close
