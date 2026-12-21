@@ -45,6 +45,26 @@ The results go to `target/compat/client-diff/<target>/`, a folder per scenario a
 `report.txt`. `run.sh` exits with 1 when a difference is not in `expected-diffs.txt`, a line
 there cites a row that `FINDINGS.md` lacks or, after a run of every scenario, matched nothing.
 
+## CI
+
+The `compat-client-diff` job in `ci.yml` runs both recipes on each pull request to `main` that
+needs the Rust jobs (the `changes` job's `rust` output) and in the merge queue, `kafka` first,
+then `nisshi`, in one job so that the `nisshi` run compares itself with the `kafka` run. The job is
+experimental: it has `continue-on-error`, so it does not fail `ci-gate` and shows green in the
+checks list, and it becomes a required check after 10 runs in a row whose step summary has a PASS
+heading for both targets. Read its verdict in
+the job's step summary: a PASS or FAIL heading for each target, the last line of its
+`report.txt`, and each unexpected difference and each run without a Kafka baseline under its
+scenario. When the `kafka` step fails, the `nisshi` heading says "no Kafka comparison". The job
+sets `RUN_SECONDS=45`, the limit of each run. It must exceed the drivers' 30 s poll timeout and
+static-restart's 30 s session timeout, and be small enough that a target whose every run hangs
+ends inside its step's limit, so that each hang fails under its scenario. A warm-up run that
+fails stops the target before any scenario runs, with no `report.txt`. The
+`compat-client-diff-results` artifact holds `target/compat/client-diff/` without the jars and the
+compiled driver: both targets' `report.txt` and run folders, which [Reading a
+failure](#reading-a-failure) describes. To reproduce a failure, run the two recipes on a machine
+with Docker.
+
 ## Reading a failure
 
 `report.txt` names the folder of each run under its scenario. A difference of the requests in
@@ -190,7 +210,11 @@ For each consumer, between the Java run and the Nisshi run:
 A mixed run must consume each record that the producers committed exactly once, and at each
 labelled `assignment` step its members must own disjoint partitions that cover what the Java
 members owned. Against Nisshi, `diff.py` also compares each run with the same run against Kafka, under
-keys that start with `broker:`.
+keys that start with `broker:`. `run.sh` passes the Kafka results only when the `kafka` run
+finished and wrote its `report.txt`. Only the runs that are not mixed are compared with Kafka:
+the report lists under "no Kafka baseline" each of them whose Kafka run is missing or has a
+driver that failed, and its last line counts them. Without the Kafka results, the report instead
+has one line, "no Kafka baseline: no run is compared with a run against Kafka".
 
 Each difference is printed with its key, such as `trace:m1:group:JoinGroup.session_timeout_ms`,
 and the entries on both sides. `expected-diffs.txt` lists the keys of the differences that are
