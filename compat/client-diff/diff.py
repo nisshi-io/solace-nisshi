@@ -330,15 +330,15 @@ def pick(value, path):
     return value
 
 
-def collapse(entries, wheres):
+def collapse(entries, locations):
     """Drops each entry that repeats the one before it, such as a retried request, and keeps
     where the first of each run of repeats went."""
-    kept, kept_wheres = [], []
+    kept, kept_locations = [], []
     for index, entry in enumerate(entries):
         if index == 0 or entries[index - 1] != entry:
             kept.append(entry)
-            kept_wheres.append(wheres[index])
-    return kept, kept_wheres
+            kept_locations.append(locations[index])
+    return kept, kept_locations
 
 
 class Trace:
@@ -346,7 +346,7 @@ class Trace:
 
     def __init__(self, run, member):
         self.group = []
-        self.group_wheres = []
+        self.group_locations = []
         self.heartbeats = {}
         self.coordinators = {}
         self.metadata = {}
@@ -366,7 +366,7 @@ class Trace:
             body = run.normal(sequenced(api, body))
             if api in SEQUENCED:
                 self.group.append(dict(body, api=api))
-                self.group_wheres.append(where)
+                self.group_locations.append(where)
             elif api == "Heartbeat":
                 # The JoinGroup and SyncGroup requests carry each generation, and a member
                 # that closes soon after a rebalance may or may not heartbeat in the new one.
@@ -377,7 +377,7 @@ class Trace:
             elif api == "Metadata":
                 topics = sorted(topic["name"] for topic in body["topics"] or [])
                 self.metadata.setdefault(label_of(dict(body, topics=topics)), where)
-        self.group, self.group_wheres = collapse(self.group, self.group_wheres)
+        self.group, self.group_locations = collapse(self.group, self.group_locations)
 
     def add_fetch(self, run, where, body, response):
         if body["session_id"] != 0 or body["session_epoch"] != -1:
@@ -466,7 +466,7 @@ def compare_traces(differences, prefix, member, left_name, left_run, right_name,
     left, right = Trace(left_run, member), Trace(right_run, member)
     key = f"{prefix}trace:{member}"
     compare_sequences(differences, f"{key}:group", left_name, left.group, right_name, right.group,
-                      lambda entry: entry["api"], left.group_wheres, right.group_wheres)
+                      lambda entry: entry["api"], left.group_locations, right.group_locations)
     compare_sets(differences, f"{key}:heartbeat", left_name, left.heartbeats, right_name, right.heartbeats)
     compare_sets(differences, f"{key}:metadata", left_name, left.metadata, right_name, right.metadata)
     compare_sets(differences, f"{key}:coordinator", left_name, left.coordinators, right_name,
