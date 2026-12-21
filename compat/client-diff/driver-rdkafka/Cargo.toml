@@ -1,0 +1,20 @@
+# The client-diff scenario driver (src/scenario.rs) built against rust-rdkafka 0.38 and the
+# librdkafka that it bundles. It is a workspace of its own, so that neither rdkafka nor the C
+# toolchain that builds librdkafka reaches Nisshi's workspace: run.sh builds it in a Rust
+# container. nisshi-rdkafka builds the same source as its example `rdkafka_scenario`.
+[package]
+name = "rdkafka-scenario"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+version = "0.0.0"
+
+[dependencies]
+# Without the default `tokio` feature: the driver uses the blocking BaseConsumer.
+rdkafka = { version = "=0.38.0", default-features = false, features = ["libz"] }
+# rdkafka-sys 4.11.1 bundles librdkafka 2.16.0, the version that FINDINGS.md describes. rdkafka
+# 0.38.0 accepts any 4.x from 4.9.0, so the pin keeps an update of the lockfile from changing it.
+rdkafka-sys = { version = "=4.11.1", default-features = false }
+serde_json = "1"
+
+[workspace]

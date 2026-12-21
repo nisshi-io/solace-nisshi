@@ -407,6 +407,7 @@ impl ConsumerActor {
                 .assign(self.run.partitions(argument(1)?)?)?,
             "unsubscribe" => self.consumer()?.unsubscribe().await?,
             "poll" => self.poll(step).await?,
+            "received" => self.received(argument(1)?.parse()?)?,
             "commit-sync" => {
                 let offsets = match step.get(1) {
                     Some(offsets) => Some(
@@ -524,8 +525,9 @@ impl ConsumerActor {
         Ok(())
     }
 
-    /// Polls until the condition of `poll records=N|assigned=N|ms=N [timeout=MS]` holds: N
-    /// records received since start, N partitions assigned, or N milliseconds passed.
+    /// Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,... [timeout=MS]`
+    /// holds: N records received since start, N partitions assigned, N milliseconds passed, or the
+    /// position of each partition P known.
     async fn poll(&mut self, step: &[String]) -> Result<()> {
         let until = step
             .get(1)
@@ -533,7 +535,11 @@ impl ConsumerActor {
         let (condition, target) = until
             .split_once('=')
             .ok_or_else(|| anyhow!("not condition=N: {until}"))?;
-        let target = target.parse::<u64>()?;
+        let target = if condition == "positioned" {
+            0
+        } else {
+            target.parse::<u64>()?
+        };
         let mut timeout = if condition == "ms" {
             Duration::from_millis(target)
         } else {
@@ -549,6 +555,10 @@ impl ConsumerActor {
                 "records" => self.received >= target,
                 "assigned" => u64::try_from(self.consumer()?.assignment()?.len())? == target,
                 "ms" => false,
+                "positioned" => {
+                    self.positioned(until.trim_start_matches("positioned="))
+                        .await?
+                }
                 unknown => bail!("unknown poll condition {unknown}"),
             };
             let now = Instant::now();
@@ -567,6 +577,36 @@ impl ConsumerActor {
             bail!("{}: poll {until} did not hold", self.actor.name);
         }
         Ok(())
+    }
+
+    /// Fails unless the consumer received exactly `expected` records since `start`.
+    fn received(&self, expected: u64) -> Result<()> {
+        if self.received != expected {
+            bail!(
+                "{}: received {} records, not {expected}",
+                self.actor.name,
+                self.received
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns whether the consumer knows the position of each partition of `names`. Only a
+    /// timeout means that it does not know one yet, as in the Java driver: any other error of
+    /// the lookup fails the step, and the actor prints it.
+    async fn positioned(&self, names: &str) -> Result<bool> {
+        for partition in self.run.partitions(names)? {
+            match self
+                .consumer()?
+                .position(&partition, Some(Duration::ZERO))
+                .await
+            {
+                Ok(_) => {}
+                Err(error) if java_exception(&error) == "TimeoutException" => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
     }
 
     async fn poll_once(&mut self, timeout: Duration) -> Result<()> {
