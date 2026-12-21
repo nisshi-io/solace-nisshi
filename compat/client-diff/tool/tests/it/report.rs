@@ -601,7 +601,7 @@ fn a_complete_run_holds_a_broker_line_by_the_scenarios_it_names() {
         fixture.path("expected-diffs.txt"),
         concat!(
             "nisshi other-* broker:java:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
-            "nisshi fetch-offest broker:java:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
+            "nisshi no-such-scenario broker:java:trace:*:group:OffsetFetch.require_stable | Consumer: The consumer does not ask for stable offsets\n",
         ),
     )
     .unwrap();
@@ -617,7 +617,7 @@ fn a_complete_run_holds_a_broker_line_by_the_scenarios_it_names() {
     assert_eq!(
         problems,
         [
-            "expected-diffs.txt:2 matched no difference (fetch-offest broker:java:trace:*:group:OffsetFetch.require_stable)"
+            "expected-diffs.txt:2 matched no difference (no-such-scenario broker:java:trace:*:group:OffsetFetch.require_stable)"
         ],
         "{:#?}",
         report.lines
