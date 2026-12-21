@@ -68,14 +68,6 @@ fn error_code(code: i16) -> ErrorCode {
     ErrorCode::try_from(code).expect("an error code")
 }
 
-fn removed(member_ids: &[&str]) -> ExpireOutcome {
-    ExpireOutcome::Removed {
-        member_ids: member_ids
-            .iter()
-            .map(|member_id| (*member_id).to_owned())
-            .collect(),
-    }
-}
 
 fn held(member_id: &str) -> Reply {
     Reply::Held {
@@ -252,11 +244,7 @@ impl Harness {
     }
 
     fn member_ids(&self) -> BTreeSet<String> {
-        self.group()
-            .members()
-            .into_iter()
-            .map(|member| member.member_id)
-            .collect()
+        self.group().member_ids().into_iter().collect()
     }
 
     fn assignment(member_id: &str) -> Bytes {
@@ -502,7 +490,7 @@ fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_rebalance_
     harness.settle(at(51_000));
     assert!(harness.is_preparing_rebalance());
 
-    assert_eq!(removed(&[crashed]), harness.expire(at(51_001), crashed));
+    assert_eq!(ExpireOutcome::Removed, harness.expire(at(51_001), crashed));
     harness.settle(at(51_001));
     assert!(!harness.member_ids().contains(crashed));
     assert_eq!(2, harness.group().generation_id());
@@ -824,7 +812,7 @@ fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebalance() 
     // The leader never sends SyncGroup, so its session expires 45 s after the join phase ended,
     // and the group rebalances. The followers' syncs are still held, so they haven't heard of the
     // rebalance yet, and they can't heartbeat.
-    assert_eq!(removed(&[&leader]), harness.expire(at(51_001), &leader));
+    assert_eq!(ExpireOutcome::Removed, harness.expire(at(51_001), &leader));
     harness.settle(at(51_001));
     assert!(harness.is_preparing_rebalance());
     assert_eq!(followers, harness.member_ids());
@@ -969,7 +957,7 @@ fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty() -> R
     // ended.
     for member_id in harness.member_ids() {
         assert_eq!(
-            removed(&[&member_id]),
+            ExpireOutcome::Removed,
             harness.expire(at(51_001), &member_id)
         );
     }

@@ -599,13 +599,6 @@ impl Wrapper {
         }
     }
 
-    fn members(&self) -> Vec<JoinGroupResponseMember> {
-        match self {
-            Self::Forming(inner) => inner.member_list(),
-            Self::Formed(inner) => inner.member_list(),
-        }
-    }
-
     /// Expires sessions before settling the group's deadlines. Ending a join phase restarts
     /// every remaining session, even if a static member didn't rejoin.
     #[instrument(skip(self, now))]
@@ -1655,7 +1648,7 @@ where
                         let wrapper =
                             Wrapper::from_group_detail(detail).settle_with_sessions(&group_id, now);
 
-                        (!wrapper.members().is_empty()).then_some(ErrorCode::NonEmptyGroup)
+                        (!wrapper.member_ids().is_empty()).then_some(ErrorCode::NonEmptyGroup)
                     }
 
                     // `Storage::delete_groups` answers for a group that does not
@@ -1952,7 +1945,14 @@ impl Default for Inner<Forming> {
 }
 
 impl Inner<Forming> {
+    /// Returns an empty group, created now by the system clock.
     pub fn new() -> Self {
+        Self::new_at(SystemTime::now())
+    }
+
+    /// Returns an empty group created at `now`. The creation time becomes a deadline when a member
+    /// is stored with no last contact, so a caller that runs the group on its own clock passes it.
+    pub fn new_at(now: SystemTime) -> Self {
         Self {
             session_timeout_ms: Default::default(),
             rebalance_timeout_ms: Default::default(),
@@ -1960,7 +1960,7 @@ impl Inner<Forming> {
             generation_id: 0,
             state: Forming::default(),
             skip_assignment: Some(false),
-            inception: SystemTime::now(),
+            inception: now,
             pending_members: Default::default(),
             pending_sync: None,
         }
@@ -4156,6 +4156,12 @@ mod tests {
 
         let forming = Forming::from_parts(Some("consumer".into()), None, Some("member".into()));
         assert_eq!(None, forming.leader());
+    }
+
+    #[test]
+    fn empty_group_is_created_at_the_given_time() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(now, Wrapper::Forming(Inner::new_at(now)).inception());
     }
 
     #[test]
