@@ -252,11 +252,7 @@ impl Harness {
     }
 
     fn member_ids(&self) -> BTreeSet<String> {
-        self.group()
-            .members()
-            .into_iter()
-            .map(|member| member.member_id)
-            .collect()
+        self.group().member_ids().into_iter().collect()
     }
 
     fn assignment(member_id: &str) -> Bytes {
