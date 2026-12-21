@@ -87,7 +87,10 @@ fn io_error(path: &Path, source: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, fs};
+    use std::{
+        assert_matches, fs, thread,
+        time::{Duration, Instant},
+    };
 
     use super::*;
 
@@ -109,10 +112,26 @@ mod tests {
             );
         }
         drop(first);
-        assert_matches!(
-            WorktreeLock::acquire(work.path(), "client-diff run nisshi"),
-            Ok(_)
-        );
+        assert_matches!(acquire_within(work.path(), REACQUIRE_TIMEOUT), Ok(_));
+    }
+
+    /// How long a test tries to take a hold that its own process released.
+    const REACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Takes the hold on the worktree whose work folder is `work`, and tries again until
+    /// `timeout` passes. Another test of this process can fork a child, which holds a copy of the
+    /// lock file's descriptor until it calls `exec`, and the lock lasts until the last copy
+    /// closes, so a hold that the process released can stay taken for a moment.
+    fn acquire_within(work: &Path, timeout: Duration) -> Result<WorktreeLock, Error> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match WorktreeLock::acquire(work, "client-diff run nisshi") {
+                Err(Error::Run(_)) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
     #[test]
