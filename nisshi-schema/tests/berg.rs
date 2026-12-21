@@ -16,13 +16,13 @@
 // limitations under the License.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use crate::common::alphanumeric_string;
+use crate::common::{ProducedVersion, alphanumeric_string, empty_config};
 use arrow::{array::RecordBatch, util::pretty::pretty_format_batches};
 use bytes::Bytes;
 use common::init_tracing;
 use datafusion::prelude::SessionContext;
 use dotenv::dotenv;
-use iceberg::{Catalog, NamespaceIdent, TableIdent};
+use iceberg::{Catalog, NamespaceIdent, TableIdent, arrow::schema_to_arrow_schema, table::Table};
 use iceberg_datafusion::IcebergStaticTableProvider;
 use nisshi_sans_io::{
     ConfigResource, ErrorCode,
@@ -59,40 +59,57 @@ pub async fn lake_store(
         namespace,
         topic,
         partition,
-        schema_registry,
         config,
-        inflated,
+        vec![ProducedVersion {
+            registry: schema_registry,
+            batches: vec![inflated.to_owned()],
+        }],
+        select_all,
     )
     .await
 }
 
-/// Stores the batch in the lake through the catalog at `catalog_url`, and
-/// returns the rows of the topic's table.
-async fn lake_store_with_catalog(
+/// Returns every row of the table registered as `t`, or the error of the store that the lake
+/// refused.
+async fn select_all(
+    ctx: &SessionContext,
+    _table: &Table,
+    refused: Option<Error>,
+) -> Result<Vec<RecordBatch>> {
+    if let Some(refused) = refused {
+        return Err(refused);
+    }
+
+    ctx.sql("select * from t")
+        .await?
+        .collect()
+        .await
+        .map_err(Error::from)
+}
+
+/// Stores the batches of each version in order in the lake through the
+/// catalog at `catalog_url`, with a lake house for each version, until a store
+/// fails, and returns what `read` reads from the topic's table.
+///
+/// `read` gets a session in which the table is registered as `t`, and the error
+/// of the store that the lake refused, if any. The function removes the
+/// namespace after `read` returns.
+async fn lake_store_with_catalog<T>(
     catalog_url: &Url,
     namespace: &str,
     topic: &str,
     partition: i32,
-    schema_registry: Registry,
     config: DescribeConfigsResult,
-    inflated: &Batch,
-) -> Result<Vec<RecordBatch>> {
+    versions: Vec<ProducedVersion>,
+    read: impl AsyncFnOnce(&SessionContext, &Table, Option<Error>) -> Result<T>,
+) -> Result<T> {
     let catalog_uri = catalog_url.as_str();
     let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
     let warehouse = var("ICEBERG_WAREHOUSE").ok();
 
-    debug!(catalog_uri, location_uri, ?warehouse, namespace, ?inflated);
+    debug!(catalog_uri, location_uri, ?warehouse, namespace);
 
-    let lake_house = House::iceberg()
-        .location(Url::parse(location_uri)?)
-        .catalog(Url::parse(catalog_uri)?)
-        .namespace(Some(namespace.to_owned()))
-        .warehouse(warehouse.clone())
-        .schema_registry(schema_registry)
-        .build()
-        .await?;
-
-    let offset = 543212345;
+    let first_offset = 543212345;
 
     // Build the same catalog (storage factory, path-style pin and all)
     // that nisshi itself uses, rather than re-deriving a `RestCatalogBuilder`
@@ -101,29 +118,50 @@ async fn lake_store_with_catalog(
 
     let namespace_ident = NamespaceIdent::new(namespace.to_owned());
     let results = async {
-        lake_house
-            .store(topic, partition, offset, inflated, config)
-            .await
-            .inspect(|result| debug!(?result))
-            .inspect_err(|err| debug!(?err))?;
+        let mut offset = first_offset;
+        let mut refused = None;
+        'versions: for version in versions {
+            let lake_house = House::iceberg()
+                .location(Url::parse(location_uri)?)
+                .catalog(Url::parse(catalog_uri)?)
+                .namespace(Some(namespace.to_owned()))
+                .warehouse(warehouse.clone())
+                .schema_registry(version.registry)
+                .build()
+                .await?;
+
+            for batch in &version.batches {
+                if let Err(err) = lake_house
+                    .store(topic, partition, offset, batch, config.clone())
+                    .await
+                    .inspect(|result| debug!(?result))
+                    .inspect_err(|err| debug!(?err))
+                {
+                    refused = Some(err);
+                    break 'versions;
+                }
+                offset += i64::try_from(batch.records.len())?;
+            }
+        }
 
         // The test loads only the topic's table. A catalog provider for the
         // whole catalog would load every table of every namespace at once,
         // and with many tests running, that opens hundreds of connections to
-        // the catalog.
-        let table = catalog
+        // the catalog. A store that the lake refused before it created the
+        // table explains the failure better than the missing table does.
+        let table = match catalog
             .load_table(&TableIdent::new(namespace_ident.clone(), topic.to_owned()))
-            .await?;
+            .await
+        {
+            Ok(table) => table,
+            Err(err) => return Err(refused.unwrap_or(err.into())),
+        };
         let ctx = SessionContext::new();
         _ = ctx.register_table(
-            topic,
-            Arc::new(IcebergStaticTableProvider::try_new_from_table(table).await?),
+            "t",
+            Arc::new(IcebergStaticTableProvider::try_new_from_table(table.clone()).await?),
         )?;
-        ctx.sql(&format!("select * from {topic}"))
-            .await?
-            .collect()
-            .await
-            .map_err(Error::from)
+        read(&ctx, &table, refused).await
     }
     .await;
 
@@ -154,15 +192,6 @@ async fn drop_namespace_with_tables(
         catalog.purge_table(&table).await?;
     }
     catalog.drop_namespace(namespace).await.map_err(Into::into)
-}
-
-fn empty_config(topic: &str) -> DescribeConfigsResult {
-    DescribeConfigsResult::default()
-        .error_code(ErrorCode::None.into())
-        .error_message(None)
-        .resource_type(ConfigResource::Topic.into())
-        .resource_name(topic.into())
-        .configs(Some(vec![]))
 }
 
 fn normalized_config(topic: &str) -> DescribeConfigsResult {
@@ -275,12 +304,12 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| meta                                                                                    | key   | value                                   |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | {email: alice@example.com, name: alice} |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | {email: bob@example.com, name: bob}     |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------------------------------------+",
+            "+------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+            "| meta                                                                               | key     | value                                   |",
+            "+------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 12321.0 | {email: alice@example.com, name: alice} |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 32123.0 | {email: bob@example.com, name: bob}     |",
+            "+------------------------------------------------------------------------------------+---------+-----------------------------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -357,26 +386,26 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-            "| meta                                                                                    | key         | value                                                                                                         |",
-            "+-----------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 123-45-6789 | {final: 49.0, first: Aloysius, grade: D-, last: Alfalfa, test1: 40.0, test2: 90.0, test3: 100.0, test4: 83.0} |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 123-12-1234 | {final: 48.0, first: University, grade: D+, last: Alfred, test1: 41.0, test2: 97.0, test3: 96.0, test4: 97.0} |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 567-89-0123 | {final: 44.0, first: Gramma, grade: C, last: Gerty, test1: 41.0, test2: 80.0, test3: 60.0, test4: 40.0}       |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 087-65-4321 | {final: 47.0, first: Electric, grade: B-, last: Android, test1: 42.0, test2: 23.0, test3: 36.0, test4: 45.0}  |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 456-78-9012 | {final: 45.0, first: Fred, grade: A-, last: Bumpkin, test1: 43.0, test2: 78.0, test3: 88.0, test4: 77.0}      |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 234-56-7890 | {final: 46.0, first: Betty, grade: C-, last: Rubble, test1: 44.0, test2: 90.0, test3: 80.0, test4: 90.0}      |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 345-67-8901 | {final: 43.0, first: Cecil, grade: F, last: Noshow, test1: 45.0, test2: 11.0, test3: -1.0, test4: 4.0}        |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 632-79-9939 | {final: 50.0, first: Bif, grade: B+, last: Buff, test1: 46.0, test2: 20.0, test3: 30.0, test4: 40.0}          |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 223-45-6789 | {final: 83.0, first: Andrew, grade: A, last: Airpump, test1: 49.0, test2: 1.0, test3: 90.0, test4: 100.0}     |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 143-12-1234 | {final: 97.0, first: Jim, grade: A+, last: Backus, test1: 48.0, test2: 1.0, test3: 97.0, test4: 96.0}         |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 565-89-0123 | {final: 40.0, first: Art, grade: D+, last: Carnivore, test1: 44.0, test2: 1.0, test3: 80.0, test4: 60.0}      |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 087-75-4321 | {final: 45.0, first: Jim, grade: C+, last: Dandy, test1: 47.0, test2: 1.0, test3: 23.0, test4: 36.0}          |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 456-71-9012 | {final: 77.0, first: Ima, grade: B-, last: Elephant, test1: 45.0, test2: 1.0, test3: 78.0, test4: 88.0}       |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 234-56-2890 | {final: 90.0, first: Benny, grade: B-, last: Franklin, test1: 50.0, test2: 1.0, test3: 90.0, test4: 80.0}     |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 345-67-3901 | {final: 4.0, first: Boy, grade: B, last: George, test1: 40.0, test2: 1.0, test3: 11.0, test4: -1.0}           |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 632-79-9439 | {final: 40.0, first: Harvey, grade: C, last: Heffalump, test1: 30.0, test2: 1.0, test3: 20.0, test4: 30.0}    |",
-            "+-----------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
+            "+------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
+            "| meta                                                                               | key         | value                                                                                                         |",
+            "+------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 123-45-6789 | {final: 49.0, first: Aloysius, grade: D-, last: Alfalfa, test1: 40.0, test2: 90.0, test3: 100.0, test4: 83.0} |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 123-12-1234 | {final: 48.0, first: University, grade: D+, last: Alfred, test1: 41.0, test2: 97.0, test3: 96.0, test4: 97.0} |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 567-89-0123 | {final: 44.0, first: Gramma, grade: C, last: Gerty, test1: 41.0, test2: 80.0, test3: 60.0, test4: 40.0}       |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 087-65-4321 | {final: 47.0, first: Electric, grade: B-, last: Android, test1: 42.0, test2: 23.0, test3: 36.0, test4: 45.0}  |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 456-78-9012 | {final: 45.0, first: Fred, grade: A-, last: Bumpkin, test1: 43.0, test2: 78.0, test3: 88.0, test4: 77.0}      |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 234-56-7890 | {final: 46.0, first: Betty, grade: C-, last: Rubble, test1: 44.0, test2: 90.0, test3: 80.0, test4: 90.0}      |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 345-67-8901 | {final: 43.0, first: Cecil, grade: F, last: Noshow, test1: 45.0, test2: 11.0, test3: -1.0, test4: 4.0}        |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 632-79-9939 | {final: 50.0, first: Bif, grade: B+, last: Buff, test1: 46.0, test2: 20.0, test3: 30.0, test4: 40.0}          |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 223-45-6789 | {final: 83.0, first: Andrew, grade: A, last: Airpump, test1: 49.0, test2: 1.0, test3: 90.0, test4: 100.0}     |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 143-12-1234 | {final: 97.0, first: Jim, grade: A+, last: Backus, test1: 48.0, test2: 1.0, test3: 97.0, test4: 96.0}         |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 565-89-0123 | {final: 40.0, first: Art, grade: D+, last: Carnivore, test1: 44.0, test2: 1.0, test3: 80.0, test4: 60.0}      |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 087-75-4321 | {final: 45.0, first: Jim, grade: C+, last: Dandy, test1: 47.0, test2: 1.0, test3: 23.0, test4: 36.0}          |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 456-71-9012 | {final: 77.0, first: Ima, grade: B-, last: Elephant, test1: 45.0, test2: 1.0, test3: 78.0, test4: 88.0}       |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 234-56-2890 | {final: 90.0, first: Benny, grade: B-, last: Franklin, test1: 50.0, test2: 1.0, test3: 90.0, test4: 80.0}     |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 345-67-3901 | {final: 4.0, first: Boy, grade: B, last: George, test1: 40.0, test2: 1.0, test3: 11.0, test4: -1.0}           |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 632-79-9439 | {final: 40.0, first: Harvey, grade: C, last: Heffalump, test1: 30.0, test2: 1.0, test3: 20.0, test4: 30.0}    |",
+            "+------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -447,13 +476,13 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+",
-            "| meta                                                                                    | key   |",
-            "+-----------------------------------------------------------------------------------------+-------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432 |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543 |",
-            "+-----------------------------------------------------------------------------------------+-------+",
+            "+------------------------------------------------------------------------------------+---------+",
+            "| meta                                                                               | key     |",
+            "+------------------------------------------------------------------------------------+---------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 12321.0 |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 23432.0 |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 34543.0 |",
+            "+------------------------------------------------------------------------------------+---------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -532,12 +561,12 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+-------------------+",
-            "| meta                                                                                    | key   | value             |",
-            "+-----------------------------------------------------------------------------------------+-------+-------------------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | alice@example.com |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | bob@example.com   |",
-            "+-----------------------------------------------------------------------------------------+-------+-------------------+",
+            "+------------------------------------------------------------------------------------+---------+-------------------+",
+            "| meta                                                                               | key     | value             |",
+            "+------------------------------------------------------------------------------------+---------+-------------------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 12321.0 | alice@example.com |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 32123.0 | bob@example.com   |",
+            "+------------------------------------------------------------------------------------+---------+-------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -619,12 +648,12 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+-----------+",
-            "| meta                                                                                    | key   | value     |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | [a, b, c] |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | [p, q, r] |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------+",
+            "+------------------------------------------------------------------------------------+---------+-----------+",
+            "| meta                                                                               | key     | value     |",
+            "+------------------------------------------------------------------------------------+---------+-----------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 12321.0 | [a, b, c] |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30Z, year: 2009} | 32123.0 | [p, q, r] |",
+            "+------------------------------------------------------------------------------------+---------+-----------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -834,6 +863,39 @@ mod json {
 
         Ok(())
     }
+}
+
+mod json_schema {
+    use super::*;
+    use crate::common::json_schema::{SELECT_VALUES, Stored};
+
+    /// Stores the batches of each version in order in a new Iceberg table for
+    /// the topic, in a namespace of its own, and returns what the table holds.
+    async fn store_and_select(topic: &str, versions: Vec<ProducedVersion>) -> Result<Stored> {
+        lake_store_with_catalog(
+            &catalog_url()?,
+            &alphanumeric_string(8),
+            topic,
+            32123,
+            empty_config(topic),
+            versions,
+            async |ctx: &SessionContext, table: &Table, refused: Option<Error>| {
+                let value_type = schema_to_arrow_schema(table.metadata().current_schema())?
+                    .field_with_name("value")?
+                    .data_type()
+                    .to_owned();
+                let rows = ctx.sql(SELECT_VALUES).await?.collect().await?;
+                Ok(Stored {
+                    value_type,
+                    rows,
+                    refused,
+                })
+            },
+        )
+        .await
+    }
+
+    crate::json_schema_cases!(store_and_select);
 }
 
 mod proto {
@@ -3537,9 +3599,12 @@ mod catalog_connections {
             namespace,
             topic,
             32123,
-            schema_registry,
             empty_config(topic),
-            &record_batch,
+            vec![ProducedVersion {
+                registry: schema_registry,
+                batches: vec![record_batch],
+            }],
+            select_all,
         )
         .await?;
         let connections = forwarder.take_count();

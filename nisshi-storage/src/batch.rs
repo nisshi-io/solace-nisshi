@@ -345,6 +345,11 @@ pub struct ProduceRequestBatcher<G> {
     /// can crowd out the batches that a merge would save a decode for.
     hold_decoded: bool,
 
+    /// Whether a flush merges a queue of non-idempotent producers' batches into fewer writes. When
+    /// it is off, the flush writes every queue one batch at a time, as it writes an idempotent
+    /// producer's queue.
+    merges: bool,
+
     /// The decoded size of the batches that queued requests hold, at most `decoded_limit`.
     ///
     /// This bounds the memory that waiting for `maximum_delay` adds: the queues hold at most
@@ -393,6 +398,7 @@ where
             maximum_delay: Default::default(),
             decoded_limit: MAX_DECODED_BATCH_BYTES,
             hold_decoded: true,
+            merges: true,
             decoded_held: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             merge_error: None,
@@ -424,6 +430,12 @@ where
             hold_decoded,
             ..self
         }
+    }
+
+    /// Sets whether a flush merges a queue of non-idempotent producers' batches into fewer writes.
+    /// The default is to merge.
+    pub fn with_merges(self, merges: bool) -> Self {
+        Self { merges, ..self }
     }
 
     /// Makes every merge fail with `merge_error`, because no batch that decodes makes the merge
@@ -481,6 +493,8 @@ where
         // a `LogAppendTime` batch's `max_timestamp` as each record's timestamp, so a merge would
         // give a record a broker time other than the one its produce response returned.
         //
+        // We also write every queue one batch at a time when merging is off (see `merges`).
+        //
         // We also write an idempotent producer's queue one batch at a time. The storage answers a
         // retried batch as a duplicate only when its first and last sequence match a batch that it
         // stored, as Kafka does. After a merge it stores only the merged span, so a retry of one of
@@ -491,7 +505,8 @@ where
                 .map(|queued| &queued.request.batch)
                 .collect::<Vec<_>>();
 
-            if !shares_one_codec(&batches)
+            if !self.merges
+                || !shares_one_codec(&batches)
                 || !shares_one_log_append_time(&batches)
                 || batches.iter().any(|batch| batch.is_idempotent())
             {
@@ -2234,6 +2249,79 @@ mod tests {
             .map(|batch| batch.base_sequence)
             .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], stored_sequences);
+
+        Ok(())
+    }
+
+    /// With merging off, a queue of non-idempotent producers' batches is written one batch at a
+    /// time, so the storage stores each batch as its producer sent it.
+    #[tokio::test(start_paused = true)]
+    async fn queue_is_written_as_sent_when_merging_is_off() -> Result<()> {
+        const MINIMUM_DELAY: Duration = Duration::from_secs(1);
+        const ADVANCE_DELAY: Duration = Duration::from_secs(5);
+
+        let recorder = FlightRecorder::with_max_message_bytes(MAX_MESSAGE_BYTES);
+        let batcher = ProduceRequestBatcher::new(recorder.clone())
+            .with_maximum_delay(Some(MINIMUM_DELAY))
+            .with_merges(false);
+        let topition = Topition::new("abc", 0);
+
+        // Every non-idempotent client has this producer id, so two such clients share a queue.
+        let non_idempotent_producer_id = -1;
+        let first_value = Bytes::from_static(b"first");
+        let second_value = Bytes::from_static(b"second");
+
+        let first_produce = spawn_produce(
+            &batcher,
+            &topition,
+            batch_of(
+                non_idempotent_producer_id,
+                BatchAttribute::default().into(),
+                &first_value,
+            )?,
+        );
+        // Lets the first request join the queue before the second, so their order in it is fixed.
+        yield_now().await;
+        let second_produce = spawn_produce(
+            &batcher,
+            &topition,
+            batch_of(
+                non_idempotent_producer_id,
+                BatchAttribute::default().into(),
+                &second_value,
+            )?,
+        );
+
+        // The clock is paused, so the batching timer fires only here. A request then flushes the
+        // queue that holds both batches.
+        advance(ADVANCE_DELAY).await;
+        yield_now().await;
+
+        assert_matches!(
+            tokio::time::timeout(Duration::from_secs(60), first_produce).await,
+            Ok(Ok(Ok(0)))
+        );
+        assert_matches!(
+            tokio::time::timeout(Duration::from_secs(60), second_produce).await,
+            Ok(Ok(Ok(1)))
+        );
+
+        let stored_values = recorder
+            .produced(&topition)?
+            .unwrap_or_default()
+            .iter()
+            .map(|batch| {
+                batch
+                    .records
+                    .iter()
+                    .map(|record| record.value())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![vec![Some(first_value)], vec![Some(second_value)]],
+            stored_values
+        );
 
         Ok(())
     }

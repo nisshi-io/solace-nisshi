@@ -80,6 +80,7 @@ pub mod proto;
 #[cfg(feature = "delta")]
 pub(crate) mod sql;
 
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 pub(crate) const ARROW_LIST_FIELD_NAME: &str = "element";
 
 /// Error
@@ -88,6 +89,13 @@ pub enum Error {
     Anyhow(#[from] anyhow::Error),
 
     Api(ErrorCode),
+
+    /// A produce fails with `error_code`, and its response carries `message`, which tells the
+    /// producer how to send the batch so that the broker accepts it.
+    Rejected {
+        error_code: ErrorCode,
+        message: String,
+    },
 
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
     Arrow(#[from] ArrowError),
@@ -122,7 +130,26 @@ pub enum Error {
     #[cfg(feature = "delta")]
     DeltaTable(Box<DeltaTableError>),
 
+    /// A batch holds a column with a type that differs from the column's type in the lake's
+    /// table. `column` is the column's path, such as `value.score`, and `table` and `batch` are
+    /// the two types, in the lake's own names for them.
+    ///
+    /// An Iceberg table also refuses a batch whose fields differ from its own in name or in
+    /// order. Then `table` and `batch` each describe the field that holds the position, as
+    /// `name: type`, or are `no field`.
+    ColumnTypeMismatch {
+        column: String,
+        table: String,
+        batch: String,
+    },
+
     Downcast,
+
+    /// The Arrow arrays of a batch would hold more than `limit` values, null slots included.
+    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+    TooManyArrowValues {
+        limit: usize,
+    },
 
     FromUtf8(#[from] FromUtf8Error),
 
@@ -132,6 +159,13 @@ pub enum Error {
     /// Holds the kind of the value, not the value, as [`Error::AvroToJson`]
     /// does.
     InvalidValue(apache_avro::schema::SchemaKind),
+
+    /// The JSON schema of a record's key or value does not compile.
+    InvalidJsonSchema {
+        /// The part of the record that the schema describes: `key` or `value`.
+        message_kind: String,
+        reason: String,
+    },
 
     InsufficientCapacity(#[from] InsufficientCapacity),
 
@@ -149,9 +183,6 @@ pub enum Error {
     KafkaSansIo(#[from] nisshi_sans_io::Error),
 
     Message(String),
-
-    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    NoCommonType(Vec<DataType>),
 
     ObjectStore(#[from] object_store::Error),
 
@@ -193,12 +224,79 @@ pub enum Error {
 
     UnsupportedSchemaRegistryUrl(Url),
 
-    /// Holds the kind of the JSON value, not the value, as
-    /// [`Error::AvroToJson`] does.
+    /// A record holds a value that its column in the lake can't store. `column` is the column's
+    /// path, such as `value.order.amount`. The error holds no part of the value.
     #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    UnsupportedSchemaRuntimeValue(DataType, &'static str),
+    UnstorableValue {
+        column: String,
+        reason: Unstorable,
+    },
 
     Uuid(#[from] uuid::Error),
+}
+
+/// Why a column can't store a value of a record, without the value.
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unstorable {
+    /// An `integer` column holds an `i64`, and the integer is outside its range, -2^63 through
+    /// 2^63 - 1.
+    IntegerOutOfRange,
+
+    /// A `number` column holds a float, and the float would round the integer, as it rounds
+    /// 2^53 + 1 to 2^53.
+    RoundedInteger,
+
+    /// The record writes a number that the JSON parser's 64-bit float changes, positive or
+    /// negative: an integer that the float rounds, or a fraction that the float rounds to an
+    /// integer. An integer written with an exponent is read as the nearest float instead if its
+    /// written magnitude is at least 2^63 and the float is outside the range of an `i64`. The
+    /// error's column is the side that holds the number.
+    InexactNumber,
+
+    /// The value is a `date-time` or a `date` outside the range that its column holds, or a
+    /// string that is not one.
+    DateTime,
+
+    /// A record holds a key, a value or an object property that no column holds, on a topic
+    /// whose lake holds the only copy of its records. The error's column is the side or the
+    /// object that holds it.
+    Undeclared,
+
+    /// The value is of a JSON kind, such as `string`, that the column, of the Arrow `column` type,
+    /// does not hold.
+    Kind {
+        column: DataType,
+        value: &'static str,
+    },
+}
+
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+impl Error {
+    /// Returns an [`Error::UnstorableValue`] with an empty column path. [`Error::within`] puts the
+    /// name of each enclosing column in front as the error passes out of it.
+    pub(crate) fn unstorable(reason: Unstorable) -> Self {
+        Self::UnstorableValue {
+            column: String::new(),
+            reason,
+        }
+    }
+
+    /// Puts `parent` in front of the column path of an [`Error::UnstorableValue`], as the error
+    /// passes out of a nested column. The function leaves any other error as it is.
+    pub(crate) fn within(self, parent: &str) -> Self {
+        match self {
+            Self::UnstorableValue { column, reason } => Self::UnstorableValue {
+                column: if column.is_empty() {
+                    parent.to_owned()
+                } else {
+                    format!("{parent}.{column}")
+                },
+                reason,
+            },
+            other => other,
+        }
+    }
 }
 
 /// The kind of a JSON value, for an error that must not hold the value.
@@ -341,18 +439,29 @@ impl Validator for Schema {
 }
 
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-impl AsArrow for Schema {
+impl Schema {
+    /// Converts the batch to the columns of the topic's table in the lake of `lake_type`.
+    ///
+    /// With `sink`, the lake holds the only copy of the records. A JSON Schema topic's conversion
+    /// then refuses a record with a key, a value or a property that the schema has no column
+    /// for, instead of leaving it out. The conversion of an Avro or a Protobuf topic ignores
+    /// `sink`.
     #[instrument(skip(self, batch))]
-    async fn as_arrow(
+    async fn as_arrow_for_lake(
         &self,
         topic: &str,
         partition: i32,
         batch: &Batch,
         lake_type: lake::LakeHouseType,
+        sink: bool,
     ) -> Result<RecordBatch> {
         match self {
             Self::Avro(schema) => schema.as_arrow(topic, partition, batch, lake_type).await,
-            Self::Json(schema) => schema.as_arrow(topic, partition, batch, lake_type).await,
+            Self::Json(schema) => {
+                schema
+                    .as_arrow_for_lake(topic, partition, batch, lake_type, sink)
+                    .await
+            }
             Self::Proto(schema) => schema.as_arrow(topic, partition, batch, lake_type).await,
         }
     }
@@ -465,6 +574,10 @@ pub struct Registry {
     schemas: SchemaCache,
     loads: SchemaLoads,
     cache_expiry_after: Option<Duration>,
+
+    /// The lake that the broker writes each validated batch to, which
+    /// [`Registry::validate_for_lake`] checks the batch against.
+    lake: lake::LakeHouseType,
 }
 
 impl FromStr for Registry {
@@ -536,6 +649,7 @@ impl From<Builder> for Registry {
             schemas: Arc::new(Mutex::new(BTreeMap::new())),
             loads: Arc::new(Mutex::new(BTreeMap::new())),
             cache_expiry_after: builder.cache_expiry_after,
+            lake: lake::LakeHouseType::None,
         }
     }
 }
@@ -597,6 +711,12 @@ impl Registry {
 
     pub fn builder_try_from_url(url: &Url) -> Result<Builder> {
         Builder::try_from(url)
+    }
+
+    /// Returns the registry, sharing its cache, that checks each batch against the columns of
+    /// `lake` in [`Registry::validate_for_lake`].
+    pub fn with_lake(self, lake: lake::LakeHouseType) -> Self {
+        Self { lake, ..self }
     }
 
     #[instrument(skip(self))]
@@ -714,20 +834,119 @@ impl Registry {
     /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, a retriable error.
     #[instrument(skip(self, batch))]
     pub async fn validate(&self, topic: &str, batch: &Batch) -> Result<()> {
-        let validation_start = SystemTime::now();
+        let Some(schema) = self
+            .schema(topic)
+            .await
+            .map_err(|error| Self::produce_lookup_error(topic, error))?
+        else {
+            debug!(no_schema_for_topic = %topic);
+            return Ok(());
+        };
 
-        let schema = self.schema(topic).await.map_err(|error| match error {
+        Self::validate_with(topic, &schema, batch)
+    }
+
+    /// Validates the batch as [`Registry::validate`] does, and then checks that the lake of
+    /// [`Registry::with_lake`] can store it, before storage reserves the batch's offsets. The
+    /// lake writes the batch after storage has reserved them, so a batch that it refused there
+    /// would leave them empty, and, merged with other producers' batches, would fail theirs too.
+    ///
+    /// The check converts a JSON Schema topic's batch to the lake's columns. It returns
+    /// [`Error::Api`] with:
+    ///
+    /// - `INVALID_RECORD` for a value that its column can't store, such as an integer outside the
+    ///   range of `i64`, and, on a topic whose lake holds the only copy of its records (`sink`),
+    ///   for a key, value or property that no column holds;
+    /// - `INVALID_RECORD` for a batch whose columns would hold too many values, as
+    ///   [`Error::Rejected`] with a message that says to send fewer records in each batch, or, for
+    ///   a batch of one record, that the record or the topic's schema has to change. The Java
+    ///   producer splits a batch that fails with `MESSAGE_TOO_LARGE` only to fit its
+    ///   `batch.size`, so a batch within it would come back whole until the producer's delivery
+    ///   timeout, and Kafka's producers do not retry `INVALID_RECORD`.
+    ///
+    /// A sink topic without a schema, on a broker with a lake, is `INVALID_RECORD` too, as
+    /// [`Error::Rejected`] with a message that names the topic. A broker
+    /// without a lake, and a topic of another schema type, only validate.
+    #[instrument(skip(self, batch))]
+    pub async fn validate_for_lake(&self, topic: &str, batch: &Batch, sink: bool) -> Result<()> {
+        let Some(schema) = self
+            .schema(topic)
+            .await
+            .map_err(|error| Self::produce_lookup_error(topic, error))?
+        else {
+            debug!(no_schema_for_topic = %topic);
+
+            // The lake converts a sink topic's batch through its schema, so the registry
+            // refuses the batch here instead of after storage has reserved its offsets.
+            return if sink && self.lake != lake::LakeHouseType::None {
+                warn!(%topic, "a lake sink topic has no schema");
+                Err(Error::Rejected {
+                    error_code: ErrorCode::InvalidRecord,
+                    message: format!(
+                        "The topic {topic} keeps its records only in the lake, which converts \
+                         them through the topic's schema, and the registry has no schema for it."
+                    ),
+                })
+            } else {
+                Ok(())
+            };
+        };
+
+        Self::validate_with(topic, &schema, batch)?;
+
+        #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+        if let Schema::Json(schema) = &schema
+            && self.lake != lake::LakeHouseType::None
+        {
+            schema
+                .check_lake(batch, self.lake, sink)
+                .await
+                .inspect_err(|err| warn!(%topic, ?err))
+                .map_err(|err| match err {
+                    Error::UnstorableValue { .. } => Error::Api(ErrorCode::InvalidRecord),
+                    Error::TooManyArrowValues { limit } if batch.records.len() == 1 => {
+                        Error::Rejected {
+                            error_code: ErrorCode::InvalidRecord,
+                            message: format!(
+                                "The record's columns in the lake would hold more than {limit} \
+                                 values, so no batch can hold the record. Change the record, or \
+                                 the topic's schema, so that its columns hold fewer values."
+                            ),
+                        }
+                    }
+                    Error::TooManyArrowValues { limit } => Error::Rejected {
+                        error_code: ErrorCode::InvalidRecord,
+                        message: format!(
+                            "The batch's columns in the lake would hold more than {limit} values. \
+                             Send fewer records in each batch, with a smaller batch.size."
+                        ),
+                    },
+                    other => other,
+                })?;
+        }
+
+        #[cfg(not(any(feature = "parquet", feature = "iceberg", feature = "delta")))]
+        let _ = (sink, self.lake);
+
+        Ok(())
+    }
+
+    /// Returns the error that the validation of a produced batch for `topic` answers when the
+    /// lookup of the topic's schema fails with `error`. A failed read is
+    /// [`Error::Api`]`(`[`ErrorCode::KafkaStorageError`]`)`, which a producer retries, instead of
+    /// [`Error::SchemaRead`], which it would not.
+    fn produce_lookup_error(topic: &str, error: Error) -> Error {
+        match error {
             Error::SchemaRead(read_error) => {
                 warn!(topic, ?read_error, "schema read failed");
                 Error::Api(ErrorCode::KafkaStorageError)
             }
             error => error,
-        })?;
+        }
+    }
 
-        let Some(schema) = schema else {
-            debug!(no_schema_for_topic = %topic);
-            return Ok(());
-        };
+    fn validate_with(topic: &str, schema: &Schema, batch: &Batch) -> Result<()> {
+        let validation_start = SystemTime::now();
 
         schema
             .validate(batch)
@@ -752,14 +971,23 @@ impl Registry {
 }
 
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-impl AsArrow for Registry {
+impl Registry {
+    /// Returns the batch in the columns of the lake of `lake_type`, converted through the topic's
+    /// schema.
+    ///
+    /// With `sink`, the lake holds the only copy of the records. So a JSON Schema topic's
+    /// conversion refuses a record with a key, a value or a property that the schema has no
+    /// column for, as [`Registry::validate_for_lake`] does, instead of leaving it out. The lake
+    /// writes a batch some time after its validation, and the topic's schema can change in
+    /// between.
     #[instrument(skip(self, batch))]
-    async fn as_arrow(
+    async fn as_arrow_for_lake(
         &self,
         topic: &str,
         partition: i32,
         batch: &Batch,
         lake_type: lake::LakeHouseType,
+        sink: bool,
     ) -> Result<RecordBatch> {
         let start = SystemTime::now();
 
@@ -769,7 +997,7 @@ impl AsArrow for Registry {
             .and_then(|schema| schema.ok_or(Error::TopicWithoutSchema(topic.to_owned())))?;
 
         schema
-            .as_arrow(topic, partition, batch, lake_type)
+            .as_arrow_for_lake(topic, partition, batch, lake_type, sink)
             .await
             .inspect(|_| {
                 lake::AS_ARROW_DURATION.record(

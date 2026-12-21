@@ -1078,21 +1078,14 @@ impl Delegate {
                     .await
                     .inspect(|resources| debug!(?resources))
                     .map(|resources| {
-                        resources
-                            .configs
-                            .as_ref()
-                            .and_then(|configs| {
-                                topic_config::lookup(
-                                    configs.iter().inspect(|config| debug!(?config)).filter_map(
-                                        |config| {
-                                            Some((config.name.as_str(), config.value.as_deref()?))
-                                        },
-                                    ),
-                                    topic_config::LAKE_SINK,
-                                )
-                                .and_then(|value| bool::from_str(value).ok())
-                            })
-                            .unwrap_or_default()
+                        topic_config::is_lake_sink(resources.configs.as_ref().and_then(|configs| {
+                            topic_config::lookup(
+                                configs.iter().inspect(|config| debug!(?config)).filter_map(
+                                    |config| Some((config.name.as_str(), config.value.as_deref()?)),
+                                ),
+                                topic_config::LAKE_SINK,
+                            )
+                        }))
                     })
                     .inspect(|nisshi_lake_sink| debug!(nisshi_lake_sink))?)
         {
@@ -2984,6 +2977,7 @@ impl Delegate {
                 // A rejection the client caused: ProduceService logs it once,
                 // at warn, with the topic and partition.
                 Error::Api(_)
+                | Error::Rejected { .. }
                 | Error::MessageTooLarge { .. }
                 | Error::SansIo(nisshi_sans_io::Error::MessageMaxSizeExceeded(_)) => {
                     debug!(?err)
@@ -8826,6 +8820,21 @@ mod tests {
         Ok(())
     }
 
+    /// A record that the person schema accepts.
+    fn valid_person() -> Result<deflated::Batch> {
+        inflated::Batch::builder()
+            .record(
+                Record::builder()
+                    .key(Some(Bytes::from_static(b"\"345-67-6543\"")))
+                    .value(Some(Bytes::from_static(
+                        br#"{"firstName": "John", "lastName": "Smith", "age": 42}"#,
+                    ))),
+            )
+            .build()
+            .and_then(deflated::Batch::try_from)
+            .map_err(Into::into)
+    }
+
     /// A record that the person schema cannot convert, because its value is not JSON.
     fn unconvertible_person() -> Result<deflated::Batch> {
         inflated::Batch::builder()
@@ -8840,19 +8849,27 @@ mod tests {
     }
 
     /// Returns a store with a Parquet lake that knows the person schema, and the topic `person`
-    /// with one partition and the given configs.
+    /// with one partition and the given configs, with the directory that holds the store's
+    /// database file and the lake's files.
     async fn person_storage_with_lake(
-        directory: &std::path::Path,
         configs: Vec<CreatableTopicConfig>,
-    ) -> Result<ArcDynStorage> {
+    ) -> Result<(tempfile::TempDir, ArcDynStorage)> {
         let registry = Registry::builder_try_from_url(&Url::parse("file://../etc/schema")?)
             .map(|builder| builder.build())?;
 
-        // The lake writes nothing in these tests, because the record in them fails to convert. Its
-        // location is the build directory, so that a write that a test did not expect stays out of
-        // the source tree.
+        // A Parquet lake reads a `file` URL relative to the working directory, the crate's own, so
+        // the directory is in the build directory, where the URL can name it. A Parquet lake does
+        // not replace a file, so each test needs a directory of its own.
+        let directory = tempdir_in("../target")?;
+        let name = directory
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::Message(String::from("the directory has no name")))?;
+        std::fs::create_dir(directory.path().join("lake"))?;
+
         let lake = House::parquet()
-            .location(Url::parse("file://../target")?)
+            .location(Url::parse(&format!("file://../target/{name}/lake"))?)
             .schema_registry(registry.clone())
             .build()?;
 
@@ -8863,7 +8880,7 @@ mod tests {
                 advertised_listener: Url::parse("tcp://127.0.0.1:9092")?,
                 storage: Url::parse(&format!(
                     "sqlite:///{}",
-                    directory.join("nisshi.db").display()
+                    directory.path().join("nisshi.db").display()
                 ))?,
                 schema_registry: Some(registry),
                 lake_house: Some(lake),
@@ -8893,7 +8910,7 @@ mod tests {
             )
             .await?;
 
-        Ok(storage)
+        Ok((directory, storage))
     }
 
     /// Shows that the lake fails on the record, so that the test below passes because the engine
@@ -8901,8 +8918,7 @@ mod tests {
     #[tokio::test]
     async fn a_record_that_breaks_the_schema_fails_in_the_lake_when_validation_is_on() -> Result<()>
     {
-        let directory = tempdir()?;
-        let storage = person_storage_with_lake(directory.path(), vec![]).await?;
+        let (_directory, storage) = person_storage_with_lake(vec![]).await?;
 
         assert!(
             storage
@@ -8916,15 +8932,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_topic_with_validation_off_is_not_written_to_the_lake() -> Result<()> {
-        let directory = tempdir()?;
-        let storage = person_storage_with_lake(
-            directory.path(),
-            vec![
-                CreatableTopicConfig::default()
-                    .name(topic_config::SCHEMA_VALIDATION.into())
-                    .value(Some("false".into())),
-            ],
-        )
+        let (_directory, storage) = person_storage_with_lake(vec![
+            CreatableTopicConfig::default()
+                .name(topic_config::SCHEMA_VALIDATION.into())
+                .value(Some("false".into())),
+        ])
         .await?;
 
         assert_eq!(
@@ -8934,6 +8946,40 @@ mod tests {
                 .await?
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lake_sink_stores_its_records_only_in_the_lake() -> Result<()> {
+        let (directory, storage) = person_storage_with_lake(vec![
+            CreatableTopicConfig::default()
+                .name(topic_config::LAKE_SINK.into())
+                .value(Some("true".into())),
+        ])
+        .await?;
+
+        _ = storage
+            .produce(None, &Topition::new("person", 0), valid_person()?)
+            .await?;
+
+        let mut rows = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from record", ())
+            .await?;
+        let stored = rows
+            .next()
+            .await?
+            .ok_or_else(|| Error::Message(String::from("no count row")))?
+            .get::<i64>(0)?;
+
+        assert_eq!(0, stored);
+
+        // The lake holds the batch, so the topic is a sink, and not a topic that lost the record.
+        let lake_files =
+            std::fs::read_dir(directory.path().join("lake/person/0000000000"))?.count();
+        assert_eq!(1, lake_files);
         Ok(())
     }
 }

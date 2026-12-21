@@ -150,6 +150,30 @@ pub trait LakeHouse: Clone + Debug + Send + Sync + 'static {
     async fn lake_type(&self) -> Result<LakeHouseType>;
 }
 
+/// Returns whether the topic is a lake sink, as [`nisshi_sans_io::topic_config::is_lake_sink`]
+/// reads its `nisshi.lake.sink`.
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+fn is_sink(config: &DescribeConfigsResult) -> bool {
+    nisshi_sans_io::topic_config::is_lake_sink(config.configs.as_deref().and_then(|configs| {
+        nisshi_sans_io::topic_config::lookup(
+            configs.iter().filter_map(|config| {
+                config
+                    .value
+                    .as_deref()
+                    .map(|value| (config.name.as_str(), value))
+            }),
+            nisshi_sans_io::topic_config::LAKE_SINK,
+        )
+    }))
+}
+
+/// Returns the path of the field `name` of the column at `column`, as a
+/// [`crate::Error::ColumnTypeMismatch`] names it.
+#[cfg(any(feature = "iceberg", feature = "delta"))]
+fn nested_column(column: &str, name: &str) -> String {
+    format!("{column}.{name}")
+}
+
 #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
 pub(crate) static AS_ARROW_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     METER

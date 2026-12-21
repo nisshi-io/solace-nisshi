@@ -318,6 +318,13 @@ pub fn names(key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Returns whether a topic whose [`LAKE_SINK`] has `value`, as [`lookup`] reads it, is a lake
+/// sink: its lake then holds the only copy of its records. Only `true` makes one. A topic that
+/// does not set the key, or sets a value that is not a boolean, keeps its log.
+pub fn is_lake_sink(value: Option<&str>) -> bool {
+    value.and_then(|value| value.parse().ok()).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +358,15 @@ mod tests {
                     .map(|rest| format!("tansu.{rest}"))
                     .as_deref()
             );
+        }
+    }
+
+    #[test]
+    fn only_true_makes_a_lake_sink() {
+        assert!(is_lake_sink(Some("true")));
+
+        for value in [None, Some("false"), Some("yes"), Some("")] {
+            assert!(!is_lake_sink(value), "{value:?}");
         }
     }
 }

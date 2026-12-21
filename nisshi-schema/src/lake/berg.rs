@@ -23,18 +23,19 @@ use std::{
 };
 
 use crate::{
-    AsArrow as _, Error, Registry, Result,
+    ARROW_LIST_FIELD_NAME, Error, Registry, Result,
     lake::{LakeHouse, LakeHouseType},
 };
 use async_trait::async_trait;
 use iceberg::memory::MemoryCatalogBuilder;
 use iceberg::{
     Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent,
+    arrow::FieldMatchMode,
     io::{
         S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
         S3_SESSION_TOKEN,
     },
-    spec::{DataFileFormat, Schema, TableMetadataBuilder},
+    spec::{DataFileFormat, NestedFieldRef, Schema, StructType, Type},
     table::Table,
     transaction::{ApplyTransactionAction, Transaction},
     writer::{
@@ -57,7 +58,7 @@ use tracing::{debug, error};
 use url::Url;
 use uuid::Uuid;
 
-use super::House;
+use super::{House, is_sink, nested_column};
 
 fn env_mapping(k: &str) -> Option<&str> {
     match k {
@@ -271,40 +272,34 @@ impl Iceberg {
     }
 
     async fn load_or_create_table(&self, name: &str, schema: Schema) -> Result<Table> {
-        if let Some(table) = self.tables.lock().map(|guard| guard.get(name).cloned())? {
-            return Ok(table);
+        // The function loads a cached table from the catalog again, instead of using the cached
+        // copy, because an operator can replace or alter the table, and a commit then adds the
+        // files written with the cached copy's schema to the new table without an error. The
+        // cache saves only the checks that the namespace and the table exist.
+        let cached = self.tables.lock().map(|guard| guard.get(name).cloned())?;
+        if let Some(cached) = cached {
+            match self.catalog.load_table(cached.identifier()).await {
+                Ok(table) => {
+                    _ = self
+                        .tables
+                        .lock()
+                        .map(|mut guard| guard.insert(name.to_owned(), table.clone()))?;
+                    return Ok(table);
+                }
+                // A failed load takes the path of an uncached table, which creates a dropped
+                // table again.
+                Err(err) => debug!(?err),
+            }
         }
 
         let namespace_ident = self.create_namespace().await?;
         let table_ident = TableIdent::new(namespace_ident.clone(), name.into());
 
         let table = if self.catalog.table_exists(&table_ident).await? {
-            let table = self
-                .catalog
+            self.catalog
                 .load_table(&table_ident)
                 .await
-                .inspect_err(|err| debug!(?err))?;
-
-            if table.metadata().current_schema().as_ref() != &schema {
-                debug!(current = ?table.metadata(), ?schema);
-
-                _ = TableMetadataBuilder::new_from_metadata(
-                    table.metadata().to_owned(),
-                    table
-                        .metadata_location()
-                        .map(|location| location.to_owned()),
-                )
-                .add_schema(schema.clone())?
-                .set_current_schema(-1)?
-                .build()
-                .inspect(|update| {
-                    debug!(?update.metadata);
-                    debug!(?update.changes);
-                    debug!(?update.expired_metadata_logs);
-                })?;
-            }
-
-            table
+                .inspect_err(|err| debug!(?err))?
         } else {
             match self
                 .catalog
@@ -352,6 +347,101 @@ impl Iceberg {
     }
 }
 
+/// Returns [`Error::ColumnTypeMismatch`] unless the table and the batch hold the same columns, in
+/// the same order, each of the same type.
+///
+/// Iceberg's writer takes the table's schema, and pairs the batch's fields with the table's by
+/// their position, not by their name. So the table refuses a batch whose fields differ from its
+/// own in name or in order, at any level, as well as in type: a renamed field would otherwise
+/// store its values in the column of the field that the table holds at that position. The broker
+/// does not evolve an Iceberg table's schema. Field ids and whether a field is required take no
+/// part in the comparison.
+fn check_column_types(table: &StructType, batch: &StructType) -> Result<()> {
+    check_fields(None, table, batch)
+}
+
+/// Returns [`Error::ColumnTypeMismatch`] for the first position at which the structs of the
+/// table and of the batch hold fields of different names or types. `parent` is the path of the
+/// struct, or `None` for the table's top level.
+fn check_fields(parent: Option<&str>, table: &StructType, batch: &StructType) -> Result<()> {
+    let (table_fields, batch_fields) = (table.fields(), batch.fields());
+    for position in 0..table_fields.len().max(batch_fields.len()) {
+        match (table_fields.get(position), batch_fields.get(position)) {
+            (Some(existing), Some(field)) if existing.name == field.name => check_column_type(
+                &field_path(parent, &field.name),
+                &existing.field_type,
+                &field.field_type,
+            )?,
+
+            (existing, field) => {
+                return Err(Error::ColumnTypeMismatch {
+                    column: field
+                        .or(existing)
+                        .map_or_else(String::new, |field| field_path(parent, &field.name)),
+                    table: described_field(existing),
+                    batch: described_field(field),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the path of the field `name` of the struct at `parent`, or `name` alone for a field of
+/// the table's top level.
+fn field_path(parent: Option<&str>, name: &str) -> String {
+    parent.map_or_else(|| name.to_owned(), |parent| nested_column(parent, name))
+}
+
+/// Returns the field's name and type, as a [`Error::ColumnTypeMismatch`] describes it, or
+/// "no field" for a position that the struct does not reach.
+fn described_field(field: Option<&NestedFieldRef>) -> String {
+    field.map_or_else(
+        || String::from("no field"),
+        |field| format!("{}: {}", field.name, field.field_type),
+    )
+}
+
+/// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` differs
+/// from the batch's type, comparing each nested field that both types hold.
+///
+/// Primitive types must be equal: a `long` column refuses an `int` batch, although it could hold
+/// its values.
+fn check_column_type(column: &str, table: &Type, batch: &Type) -> Result<()> {
+    match (table, batch) {
+        (Type::Struct(table), Type::Struct(batch)) => check_fields(Some(column), table, batch),
+
+        (Type::List(table), Type::List(batch)) => check_column_type(
+            &nested_column(column, ARROW_LIST_FIELD_NAME),
+            &table.element_field.field_type,
+            &batch.element_field.field_type,
+        ),
+
+        (Type::Map(table), Type::Map(batch)) => {
+            check_column_type(
+                &nested_column(column, "key"),
+                &table.key_field.field_type,
+                &batch.key_field.field_type,
+            )?;
+            check_column_type(
+                &nested_column(column, "value"),
+                &table.value_field.field_type,
+                &batch.value_field.field_type,
+            )
+        }
+
+        (Type::Primitive(table_type), Type::Primitive(batch_type)) if table_type == batch_type => {
+            Ok(())
+        }
+
+        (table, batch) => Err(Error::ColumnTypeMismatch {
+            column: column.to_owned(),
+            table: table.to_string(),
+            batch: batch.to_string(),
+        }),
+    }
+}
+
 #[async_trait]
 impl LakeHouse for Iceberg {
     async fn store(
@@ -362,11 +452,15 @@ impl LakeHouse for Iceberg {
         inflated: &Batch,
         config: DescribeConfigsResult,
     ) -> Result<()> {
-        let _ = config;
-
         let record_batch = self
             .schema_registry
-            .as_arrow(topic, partition, inflated, LakeHouseType::Iceberg)
+            .as_arrow_for_lake(
+                topic,
+                partition,
+                inflated,
+                LakeHouseType::Iceberg,
+                is_sink(&config),
+            )
             .await?;
 
         debug!(num_rows = record_batch.num_rows());
@@ -391,9 +485,21 @@ impl LakeHouse for Iceberg {
             })
             .inspect_err(|err| debug!(?err))?;
 
-        let parquet_writer_builder = ParquetWriterBuilder::new(
+        check_column_types(
+            table.metadata().current_schema().as_struct(),
+            schema.as_struct(),
+        )?;
+
+        // The check has matched each of the batch's fields with the table's field of the same
+        // name, so the writer matches them by name too. The writer matches fields only to count
+        // each column's NaN values for the data file's statistics. If the writer matches by field
+        // id, its default, that count fails with `Field id {} not found in struct array` when
+        // the table's ids differ from the batch's, as they do after a column is dropped and added
+        // again.
+        let parquet_writer_builder = ParquetWriterBuilder::new_with_match_mode(
             WriterProperties::default(),
             table.metadata().current_schema().clone(),
+            FieldMatchMode::Name,
         );
 
         let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
@@ -452,510 +558,4 @@ impl LakeHouse for Iceberg {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use dotenv::dotenv;
-    use iceberg::spec::{NestedField, PrimitiveType, Type};
-    use iceberg::{
-        ErrorKind, Namespace, TableCommit,
-        memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog},
-    };
-    use rand::{distr::Alphanumeric, prelude::*, rng};
-    use std::{
-        assert_matches,
-        env::var,
-        fs::File,
-        marker::PhantomData,
-        str::FromStr as _,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        thread,
-    };
-    use tracing::subscriber::DefaultGuard;
-    use tracing_subscriber::EnvFilter;
-
-    pub(crate) fn alphanumeric_string(length: usize) -> String {
-        rng()
-            .sample_iter(&Alphanumeric)
-            .take(length)
-            .map(char::from)
-            .collect()
-    }
-
-    fn init_tracing() -> Result<DefaultGuard> {
-        Ok(tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_level(true)
-                .with_line_number(true)
-                .with_thread_names(false)
-                .with_env_filter(
-                    EnvFilter::from_default_env()
-                        .add_directive(format!("{}=debug", env!("CARGO_CRATE_NAME")).parse()?),
-                )
-                .with_writer(
-                    thread::current()
-                        .name()
-                        .ok_or(Error::Message(String::from("unnamed thread")))
-                        .and_then(|name| {
-                            File::create(format!("../logs/{}/{name}.log", env!("CARGO_PKG_NAME"),))
-                                .map_err(Into::into)
-                        })
-                        .map(Arc::new)?,
-                )
-                .finish(),
-        ))
-    }
-
-    impl Iceberg {
-        /// Removes the lake's namespace and purges each of its tables, so that
-        /// a test leaves no namespace in the catalog.
-        async fn drop_namespace(&self) -> Result<()> {
-            let namespace = NamespaceIdent::new(self.namespace.clone());
-            for table in self.catalog.list_tables(&namespace).await? {
-                self.catalog.purge_table(&table).await?;
-            }
-            self.catalog
-                .drop_namespace(&namespace)
-                .await
-                .map_err(Into::into)
-        }
-    }
-
-    #[tokio::test]
-    async fn create_namespace() -> Result<()> {
-        _ = dotenv().ok();
-        let _guard = init_tracing()?;
-
-        let catalog_uri = &var("ICEBERG_CATALOG").unwrap_or("http://localhost:8181".into())[..];
-        let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
-        let warehouse = var("ICEBERG_WAREHOUSE").ok();
-        let namespace = alphanumeric_string(5);
-        debug!(catalog_uri, location_uri, ?warehouse, namespace);
-
-        let schema_registry = Registry::from_str("memory://")?;
-
-        let lake = Iceberg::new(
-            Builder::<PhantomData<Url>, PhantomData<Url>, PhantomData<Registry>>::default()
-                .location(Url::parse(location_uri)?)
-                .catalog(Url::parse(catalog_uri)?)
-                .warehouse(warehouse.clone())
-                .schema_registry(schema_registry)
-                .namespace(Some(namespace.clone())),
-        )
-        .await?;
-
-        let ident = lake.create_namespace().await?;
-        lake.drop_namespace().await?;
-        assert_eq!(namespace, ident.to_url_string());
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn create_duplicate_namespace() -> Result<()> {
-        _ = dotenv().ok();
-        let _guard = init_tracing()?;
-
-        let catalog_uri = &var("ICEBERG_CATALOG").unwrap_or("http://localhost:8181".into())[..];
-        let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
-        let warehouse = var("ICEBERG_WAREHOUSE").ok();
-        let namespace = alphanumeric_string(5);
-        debug!(catalog_uri, location_uri, ?warehouse, namespace);
-
-        let schema_registry = Registry::from_str("memory://")?;
-
-        {
-            let lake = Iceberg::new(
-                Builder::<PhantomData<Url>, PhantomData<Url>, PhantomData<Registry>>::default()
-                    .location(Url::parse(location_uri)?)
-                    .catalog(Url::parse(catalog_uri)?)
-                    .warehouse(warehouse.clone())
-                    .schema_registry(schema_registry.clone())
-                    .namespace(Some(namespace.clone())),
-            )
-            .await?;
-
-            let ident = lake.create_namespace().await?;
-            assert_eq!(namespace, ident.to_url_string());
-        }
-
-        {
-            let lake = Iceberg::new(
-                Builder::<PhantomData<Url>, PhantomData<Url>, PhantomData<Registry>>::default()
-                    .location(Url::parse(location_uri)?)
-                    .catalog(Url::parse(catalog_uri)?)
-                    .warehouse(warehouse)
-                    .schema_registry(schema_registry)
-                    .namespace(Some(namespace.clone())),
-            )
-            .await?;
-
-            let ident = lake.create_namespace().await?;
-            lake.drop_namespace().await?;
-            assert_eq!(namespace, ident.to_url_string());
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn create_table() -> Result<()> {
-        _ = dotenv().ok();
-        let _guard = init_tracing()?;
-
-        let catalog_uri = &var("ICEBERG_CATALOG").unwrap_or("http://localhost:8181".into())[..];
-        let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
-        let warehouse = var("ICEBERG_WAREHOUSE").ok();
-        let namespace = alphanumeric_string(5);
-
-        debug!(catalog_uri, location_uri, ?warehouse, namespace);
-
-        let schema_registry = Registry::from_str("memory://")?;
-
-        let lake_house = Iceberg::new(
-            Builder::<PhantomData<Url>, PhantomData<Url>, PhantomData<Registry>>::default()
-                .location(Url::parse(location_uri)?)
-                .catalog(Url::parse(catalog_uri)?)
-                .namespace(Some(namespace.clone()))
-                .schema_registry(schema_registry)
-                .warehouse(warehouse.clone()),
-        )
-        .await?;
-
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(1, "foo", Type::Primitive(PrimitiveType::String)).into(),
-                NestedField::required(2, "bar", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(3, "baz", Type::Primitive(PrimitiveType::Boolean)).into(),
-            ])
-            .with_schema_id(1)
-            .with_identifier_field_ids(vec![2])
-            .build()?;
-
-        let table_name = alphanumeric_string(5);
-
-        let table = lake_house.load_or_create_table(&table_name, schema).await?;
-        lake_house.drop_namespace().await?;
-        assert_eq!(table_name, table.identifier().name());
-        assert_eq!(namespace, table.identifier().namespace().to_url_string());
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn create_duplicate_table() -> Result<()> {
-        _ = dotenv().ok();
-        let _guard = init_tracing()?;
-
-        let catalog_uri = &var("ICEBERG_CATALOG").unwrap_or("http://localhost:8181".into())[..];
-        let location_uri = &var("DATA_LAKE").unwrap_or("s3://lake".into())[..];
-        let warehouse = var("ICEBERG_WAREHOUSE").ok();
-        let namespace = alphanumeric_string(5);
-        let table_name = alphanumeric_string(5);
-
-        debug!(catalog_uri, location_uri, ?warehouse, namespace, table_name);
-
-        let schema_registry = Registry::from_str("memory://")?;
-
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(1, "foo", Type::Primitive(PrimitiveType::String)).into(),
-                NestedField::required(2, "bar", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(3, "baz", Type::Primitive(PrimitiveType::Boolean)).into(),
-            ])
-            .with_schema_id(1)
-            .with_identifier_field_ids(vec![2])
-            .build()?;
-
-        {
-            let lake_house = Iceberg::new(
-                Builder::<PhantomData<Url>, PhantomData<Url>, PhantomData<Registry>>::default()
-                    .location(Url::parse(location_uri)?)
-                    .catalog(Url::parse(catalog_uri)?)
-                    .warehouse(warehouse.clone())
-                    .schema_registry(schema_registry.clone())
-                    .namespace(Some(namespace.clone())),
-            )
-            .await?;
-
-            let table = lake_house
-                .load_or_create_table(&table_name, schema.clone())
-                .await?;
-            assert_eq!(table_name, table.identifier().name());
-            assert_eq!(namespace, table.identifier().namespace().to_url_string());
-        }
-
-        {
-            let lake_house = Iceberg::new(
-                Builder::<PhantomData<Url>, PhantomData<Url>, PhantomData<Registry>>::default()
-                    .location(Url::parse(location_uri)?)
-                    .catalog(Url::parse(catalog_uri)?)
-                    .namespace(Some(namespace.clone()))
-                    .schema_registry(schema_registry)
-                    .warehouse(warehouse),
-            )
-            .await?;
-
-            let table = lake_house.load_or_create_table(&table_name, schema).await?;
-            lake_house.drop_namespace().await?;
-            assert_eq!(table_name, table.identifier().name());
-            assert_eq!(namespace, table.identifier().namespace().to_url_string());
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn url_parse() -> Result<()> {
-        let uri = Url::parse("http://localhost:8181")?;
-        assert_eq!("http://localhost:8181/", uri.as_str());
-        assert_eq!("http", uri.scheme());
-        assert!(uri.has_host());
-        assert_eq!(Some("localhost"), uri.host_str());
-        assert_eq!(Some(8181), uri.port());
-        assert_eq!("/", uri.path());
-
-        let uri = Url::parse("http://localhost:8181/catalog")?;
-        assert_eq!("http://localhost:8181/catalog", uri.as_str());
-        assert_eq!("http", uri.scheme());
-        assert!(uri.has_host());
-        assert_eq!(Some("localhost"), uri.host_str());
-        assert_eq!(Some(8181), uri.port());
-        assert_eq!("/catalog", uri.path());
-
-        Ok(())
-    }
-
-    /// A catalog whose existence checks answer `false` for a set number of calls, and then ask
-    /// its memory catalog. A missed check acts as a check that runs just before another produce
-    /// creates the namespace or the table, so a test can lose a create race on demand.
-    #[derive(Debug)]
-    struct CatalogWithMissedChecks {
-        memory: MemoryCatalog,
-        namespace_checks_to_miss: AtomicUsize,
-        table_checks_to_miss: AtomicUsize,
-    }
-
-    impl CatalogWithMissedChecks {
-        async fn new(namespace_checks_to_miss: usize, table_checks_to_miss: usize) -> Result<Self> {
-            let memory = MemoryCatalogBuilder::default()
-                .load(
-                    "memory",
-                    HashMap::from([(
-                        MEMORY_CATALOG_WAREHOUSE.to_owned(),
-                        String::from("memory://warehouse"),
-                    )]),
-                )
-                .await?;
-
-            Ok(Self {
-                memory,
-                namespace_checks_to_miss: AtomicUsize::new(namespace_checks_to_miss),
-                table_checks_to_miss: AtomicUsize::new(table_checks_to_miss),
-            })
-        }
-    }
-
-    /// Returns whether the next check misses, and counts it against `checks_to_miss`.
-    fn check_misses(checks_to_miss: &AtomicUsize) -> bool {
-        checks_to_miss
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                count.checked_sub(1)
-            })
-            .is_ok()
-    }
-
-    #[async_trait]
-    impl Catalog for CatalogWithMissedChecks {
-        async fn list_namespaces(
-            &self,
-            parent: Option<&NamespaceIdent>,
-        ) -> iceberg::Result<Vec<NamespaceIdent>> {
-            self.memory.list_namespaces(parent).await
-        }
-
-        async fn create_namespace(
-            &self,
-            namespace: &NamespaceIdent,
-            properties: HashMap<String, String>,
-        ) -> iceberg::Result<Namespace> {
-            self.memory.create_namespace(namespace, properties).await
-        }
-
-        async fn get_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<Namespace> {
-            self.memory.get_namespace(namespace).await
-        }
-
-        async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
-            if check_misses(&self.namespace_checks_to_miss) {
-                Ok(false)
-            } else {
-                self.memory.namespace_exists(namespace).await
-            }
-        }
-
-        async fn update_namespace(
-            &self,
-            namespace: &NamespaceIdent,
-            properties: HashMap<String, String>,
-        ) -> iceberg::Result<()> {
-            self.memory.update_namespace(namespace, properties).await
-        }
-
-        async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
-            self.memory.drop_namespace(namespace).await
-        }
-
-        async fn list_tables(
-            &self,
-            namespace: &NamespaceIdent,
-        ) -> iceberg::Result<Vec<TableIdent>> {
-            self.memory.list_tables(namespace).await
-        }
-
-        async fn create_table(
-            &self,
-            namespace: &NamespaceIdent,
-            creation: TableCreation,
-        ) -> iceberg::Result<Table> {
-            self.memory.create_table(namespace, creation).await
-        }
-
-        async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
-            self.memory.load_table(table).await
-        }
-
-        async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-            self.memory.drop_table(table).await
-        }
-
-        async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-            self.memory.purge_table(table).await
-        }
-
-        async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
-            if check_misses(&self.table_checks_to_miss) {
-                Ok(false)
-            } else {
-                self.memory.table_exists(table).await
-            }
-        }
-
-        async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
-            self.memory.rename_table(src, dest).await
-        }
-
-        async fn register_table(
-            &self,
-            table: &TableIdent,
-            metadata_location: String,
-        ) -> iceberg::Result<Table> {
-            self.memory.register_table(table, metadata_location).await
-        }
-
-        async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
-            self.memory.update_table(commit).await
-        }
-    }
-
-    fn race_lake(catalog: CatalogWithMissedChecks, namespace: &str) -> Result<Iceberg> {
-        Ok(Iceberg {
-            catalog: Arc::new(catalog),
-            namespace: namespace.to_owned(),
-            tables: Arc::default(),
-            schema_registry: Registry::from_str("memory://")?,
-        })
-    }
-
-    fn race_table_creation(name: &str) -> Result<TableCreation> {
-        Ok(TableCreation::builder()
-            .name(name.to_owned())
-            .schema(race_schema()?)
-            .build())
-    }
-
-    fn race_schema() -> Result<Schema> {
-        Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "bar", Type::Primitive(PrimitiveType::Int)).into(),
-            ])
-            .with_schema_id(1)
-            .build()
-            .map_err(Into::into)
-    }
-
-    #[tokio::test]
-    async fn create_namespace_uses_the_namespace_that_won_a_create_race() -> Result<()> {
-        let namespace = alphanumeric_string(5);
-        let namespace_ident = NamespaceIdent::new(namespace.clone());
-
-        let catalog = CatalogWithMissedChecks::new(1, 0).await?;
-        _ = catalog
-            .memory
-            .create_namespace(&namespace_ident, HashMap::new())
-            .await?;
-
-        let lake = race_lake(catalog, &namespace)?;
-
-        assert_eq!(namespace_ident, lake.create_namespace().await?);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn load_or_create_table_loads_the_table_that_won_a_create_race() -> Result<()> {
-        let namespace = alphanumeric_string(5);
-        let namespace_ident = NamespaceIdent::new(namespace.clone());
-        let table_name = alphanumeric_string(5);
-
-        let catalog = CatalogWithMissedChecks::new(0, 1).await?;
-        _ = catalog
-            .memory
-            .create_namespace(&namespace_ident, HashMap::new())
-            .await?;
-        let winner = catalog
-            .memory
-            .create_table(&namespace_ident, race_table_creation(&table_name)?)
-            .await?;
-
-        let lake = race_lake(catalog, &namespace)?;
-
-        let table = lake
-            .load_or_create_table(&table_name, race_schema()?)
-            .await?;
-        assert_eq!(winner.identifier(), table.identifier());
-        assert_eq!(winner.metadata_location(), table.metadata_location());
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn load_or_create_table_returns_the_create_error_when_the_table_is_missing() -> Result<()>
-    {
-        let namespace = alphanumeric_string(5);
-        let namespace_ident = NamespaceIdent::new(namespace.clone());
-        let table_name = alphanumeric_string(5);
-
-        // Both table checks miss, so the table that makes the create fail stays hidden.
-        let catalog = CatalogWithMissedChecks::new(0, 2).await?;
-        _ = catalog
-            .memory
-            .create_namespace(&namespace_ident, HashMap::new())
-            .await?;
-        _ = catalog
-            .memory
-            .create_table(&namespace_ident, race_table_creation(&table_name)?)
-            .await?;
-
-        let lake = race_lake(catalog, &namespace)?;
-
-        assert_matches!(
-            lake.load_or_create_table(&table_name, race_schema()?).await,
-            Err(Error::Iceberg(err)) if err.kind() == ErrorKind::TableAlreadyExists
-        );
-
-        Ok(())
-    }
-}
+mod tests;

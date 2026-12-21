@@ -15,1261 +15,654 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{any::type_name_of_val, sync::Arc};
+//! Converts the records of a JSON schema topic into an Arrow record batch, in the columns that the
+//! schema declares.
+
+use std::sync::Arc;
 
 use crate::{
-    ARROW_LIST_FIELD_NAME, AsArrow, Error, Result,
-    json::{MessageKind, Schema},
+    Error, Result, Unstorable,
+    json::{
+        MessageKind, Schema,
+        declared::{Column, ColumnKind, Columns, LakeColumns, MAP_ENTRIES},
+    },
     lake::LakeHouseType,
 };
 
 use arrow::{
     array::{
-        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, NullBuilder,
-        StringBuilder, StructBuilder,
+        ArrayBuilder, BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, ListBuilder,
+        MapBuilder, MapFieldNames, StringBuilder, StructBuilder, TimestampMicrosecondBuilder,
     },
-    datatypes::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema},
+    datatypes::{DataType, Fields, Schema as ArrowSchema},
     record_batch::RecordBatch,
 };
 
-use chrono::{DateTime, Datelike};
+use chrono::{DateTime, Datelike, NaiveDate};
 
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use serde_json::Value;
 
-use serde_json::{Map, Value, json};
+use nisshi_sans_io::record::{MAX_DECODED_BATCH_BYTES, inflated::Batch};
+use tracing::instrument;
 
-use nisshi_sans_io::record::inflated::Batch;
-use tracing::{debug, error, instrument};
+type JsonMapBuilder = MapBuilder<StringBuilder, Box<dyn ArrayBuilder>>;
 
-const NULLABLE: bool = true;
+/// The most values that the Arrow arrays of one batch hold, null slots included.
+///
+/// A record takes a slot for each column that the schema declares, also for a property that it
+/// leaves out, and for each property nested in that one. So a batch of small records, with a
+/// schema of many properties, would build arrays many times larger than the batch. A value takes
+/// at most 8 bytes in a fixed-width array, so this limit keeps the values in those arrays within
+/// [`MAX_DECODED_BATCH_BYTES`], the most that a decoded batch may take. An array can reserve up
+/// to twice the space of its values as it grows. The bytes of a string come from the record, so
+/// the batch's own limit already bounds them.
+const MAX_VALUES: usize = MAX_DECODED_BATCH_BYTES / size_of::<i64>();
 
-struct Record {
-    meta: Value,
-    key: Option<Value>,
-    value: Option<Value>,
+/// The number of values that the conversion of a batch may still append, out of [`MAX_VALUES`].
+struct Budget(usize);
+
+impl Budget {
+    /// Takes one value from the budget, or returns [`Error::TooManyArrowValues`] if none is left,
+    /// so that the conversion stops before its arrays grow past the limit.
+    fn take(&mut self) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or(Error::TooManyArrowValues { limit: MAX_VALUES })?;
+        Ok(())
+    }
 }
 
-fn sort_dedup(mut input: Vec<DataType>) -> Vec<DataType> {
-    input.sort();
-    input.dedup();
-    input
+/// Returns an empty builder for the column's values.
+///
+/// Each builder starts with a capacity of 0, because a schema of many columns would otherwise
+/// reserve space for 1,024 values in each, before the batch has any. A list, map or string
+/// builder still reserves its first offset.
+fn builder(column: &Column) -> Box<dyn ArrayBuilder> {
+    match &column.kind {
+        ColumnKind::Boolean => Box::new(BooleanBuilder::with_capacity(0)),
+        ColumnKind::Integer => Box::new(Int64Builder::with_capacity(0)),
+        ColumnKind::Number => Box::new(Float64Builder::with_capacity(0)),
+        ColumnKind::String | ColumnKind::Json => Box::new(StringBuilder::with_capacity(0, 0)),
+        ColumnKind::Timestamp => Box::new(
+            TimestampMicrosecondBuilder::with_capacity(0)
+                .with_data_type(column.field.data_type().to_owned()),
+        ),
+        ColumnKind::Date => Box::new(Date32Builder::with_capacity(0)),
+
+        ColumnKind::List(element) => Box::new(
+            ListBuilder::with_capacity(builder(element), 0).with_field(element.field.clone()),
+        ),
+
+        ColumnKind::Struct(fields) => Box::new(StructBuilder::new(
+            fields
+                .iter()
+                .map(|field| field.field.clone())
+                .collect::<Fields>(),
+            fields.iter().map(builder).collect::<Vec<_>>(),
+        )),
+
+        ColumnKind::Map { key, value } => Box::new(
+            MapBuilder::with_capacity(
+                Some(MapFieldNames {
+                    entry: MAP_ENTRIES.to_owned(),
+                    key: key.name().to_owned(),
+                    value: value.field.name().to_owned(),
+                }),
+                StringBuilder::with_capacity(0, 0),
+                builder(value),
+                0,
+            )
+            .with_keys_field(key.clone())
+            .with_values_field(value.field.clone()),
+        ),
+    }
+}
+
+/// Appends a JSON value to the builder of the column.
+///
+/// The function appends a null for a null value, and for a property that an object leaves out.
+/// With `sink`, it refuses an object that holds a property that its struct column does not
+/// declare, with [`Unstorable::Undeclared`], because the column would leave that property out. An
+/// [`Error::UnstorableValue`] names the path of the column that refused the value.
+fn append(
+    column: &Column,
+    value: Value,
+    builder: &mut dyn ArrayBuilder,
+    budget: &mut Budget,
+    sink: bool,
+) -> Result<()> {
+    append_to_column(column, value, builder, budget, sink)
+        .map_err(|err| err.within(column.field.name()))
+}
+
+fn append_to_column(
+    column: &Column,
+    value: Value,
+    builder: &mut dyn ArrayBuilder,
+    budget: &mut Budget,
+    sink: bool,
+) -> Result<()> {
+    if !value.is_null() {
+        budget.take()?;
+    }
+
+    match (&column.kind, value) {
+        (_, Value::Null) => append_null(column, builder, budget),
+
+        (ColumnKind::Boolean, Value::Bool(value)) => {
+            downcast::<BooleanBuilder>(builder).map(|builder| builder.append_value(value))
+        }
+
+        (ColumnKind::Integer, Value::Number(value)) => {
+            let value = integer(&value)?;
+            downcast::<Int64Builder>(builder).map(|builder| builder.append_value(value))
+        }
+
+        (ColumnKind::Number, Value::Number(value)) => {
+            let value = number(&value)?;
+            downcast::<Float64Builder>(builder).map(|builder| builder.append_value(value))
+        }
+
+        (ColumnKind::String, Value::String(value)) => {
+            downcast::<StringBuilder>(builder).map(|builder| builder.append_value(value))
+        }
+
+        (ColumnKind::Timestamp, Value::String(value)) => {
+            let micros = timestamp_micros(&value).ok_or(Error::unstorable(Unstorable::DateTime))?;
+            downcast::<TimestampMicrosecondBuilder>(builder)
+                .map(|builder| builder.append_value(micros))
+        }
+
+        (ColumnKind::Date, Value::String(value)) => {
+            let days = days_since_epoch(&value)?;
+            downcast::<Date32Builder>(builder).map(|builder| builder.append_value(days))
+        }
+
+        (ColumnKind::Json, value) => downcast::<StringBuilder>(builder)
+            .map(|builder| builder.append_value(value.to_string())),
+
+        (ColumnKind::List(element), Value::Array(items)) => {
+            let builder = downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
+            for item in items {
+                append(element, item, builder.values().as_mut(), budget, sink)?;
+            }
+            builder.append(true);
+            Ok(())
+        }
+
+        (ColumnKind::Struct(fields), Value::Object(mut object)) => {
+            let builder = downcast::<StructBuilder>(builder)?;
+            for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
+                append(
+                    field,
+                    object.remove(field.field.name()).unwrap_or(Value::Null),
+                    field_builder.as_mut(),
+                    budget,
+                    sink,
+                )?;
+            }
+
+            // Each declared property has left the object, so what remains has no column.
+            if sink && !object.is_empty() {
+                return Err(Error::unstorable(Unstorable::Undeclared));
+            }
+
+            builder.append(true);
+            Ok(())
+        }
+
+        (
+            ColumnKind::Map {
+                value: value_column,
+                ..
+            },
+            Value::Object(object),
+        ) => {
+            let builder = downcast::<JsonMapBuilder>(builder)?;
+            for (key, value) in object {
+                budget.take()?;
+                builder.keys().append_value(key);
+                append(value_column, value, builder.values().as_mut(), budget, sink)?;
+            }
+            builder.append(true).map_err(Into::into)
+        }
+
+        (_, value) => Err(Error::unstorable(Unstorable::Kind {
+            column: column.field.data_type().to_owned(),
+            value: crate::json_kind(&value),
+        })),
+    }
+}
+
+/// 2^63, the first integer above the range of `i64`. A float holds it, and -2^63, exactly.
+const TWO_TO_THE_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// Returns a JSON number of an `integer` column as an `i64`.
+///
+/// The function rejects an integer outside the range of `i64`, instead of storing it as a float or
+/// in an unsigned column, because a float loses precision, and Delta and Iceberg have no unsigned
+/// 64-bit type.
+///
+/// JSON Schema counts a number with a zero fraction, such as `1.0` or `1e18`, as an integer, and
+/// serde_json parses it as a float. [`parse`] has already refused a float that differs from the
+/// number that the record wrote, so the function stores the float's integer.
+fn integer(value: &serde_json::Number) -> Result<i64> {
+    if let Some(value) = value.as_i64() {
+        Ok(value)
+    } else if value.is_u64() {
+        Err(Error::unstorable(Unstorable::IntegerOutOfRange))
+    } else {
+        match value.as_f64() {
+            Some(float)
+                if float.fract() == 0.0 && (-TWO_TO_THE_63..TWO_TO_THE_63).contains(&float) =>
+            {
+                Ok(float as i64)
+            }
+            Some(float) if float.fract() == 0.0 => {
+                Err(Error::unstorable(Unstorable::IntegerOutOfRange))
+            }
+            _ => Err(Error::unstorable(Unstorable::Kind {
+                column: DataType::Int64,
+                value: "number",
+            })),
+        }
+    }
+}
+
+/// Returns a JSON number of a `number` column as an `f64`.
+///
+/// A float holds every integer up to 2^53 exactly, but rounds some larger ones, such as
+/// 2^53 + 1 to 2^53. The function rejects an integer written without a fraction or an exponent,
+/// in the range of `i64` or `u64`, that the float would round. serde_json parses any other number
+/// as the nearest float, as it parses `0.1`, and [`parse`] has already refused a float that
+/// differs from an integer that the record wrote, so the function stores that float.
+fn number(value: &serde_json::Number) -> Result<f64> {
+    let integer = value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from));
+
+    value
+        .as_f64()
+        .filter(|float| integer.is_none_or(|integer| *float as i128 == integer))
+        .ok_or(Error::unstorable(Unstorable::RoundedInteger))
+}
+
+/// Returns an RFC 3339 `date-time` as microseconds since the epoch, in UTC.
+///
+/// The lakes store a timestamp in microseconds, so the function drops any digits after them. A
+/// leap second carries into the next minute: `23:59:60.5Z` is `00:00:00.5Z` of the next day.
+fn timestamp_micros(value: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date_time| date_time.timestamp_micros())
+}
+
+/// Returns an RFC 3339 full `date` as days since the epoch.
+fn days_since_epoch(value: &str) -> Result<i32> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| {
+            i32::try_from(date.signed_duration_since(NaiveDate::default()).num_days()).ok()
+        })
+        .ok_or(Error::unstorable(Unstorable::DateTime))
+}
+
+fn append_null(column: &Column, builder: &mut dyn ArrayBuilder, budget: &mut Budget) -> Result<()> {
+    budget.take()?;
+
+    match &column.kind {
+        ColumnKind::Boolean => downcast::<BooleanBuilder>(builder).map(BooleanBuilder::append_null),
+        ColumnKind::Integer => downcast::<Int64Builder>(builder).map(Int64Builder::append_null),
+        ColumnKind::Number => downcast::<Float64Builder>(builder).map(Float64Builder::append_null),
+        ColumnKind::String | ColumnKind::Json => {
+            downcast::<StringBuilder>(builder).map(StringBuilder::append_null)
+        }
+        ColumnKind::Timestamp => downcast::<TimestampMicrosecondBuilder>(builder)
+            .map(TimestampMicrosecondBuilder::append_null),
+        ColumnKind::Date => downcast::<Date32Builder>(builder).map(Date32Builder::append_null),
+
+        ColumnKind::List(_) => {
+            downcast::<ListBuilder<Box<dyn ArrayBuilder>>>(builder).map(ListBuilder::append_null)
+        }
+
+        // Arrow requires each child of a struct array to hold one slot for each row of the
+        // struct, also for a null row.
+        ColumnKind::Struct(fields) => {
+            let builder = downcast::<StructBuilder>(builder)?;
+            for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
+                append_null(field, field_builder.as_mut(), budget)?;
+            }
+            builder.append_null();
+            Ok(())
+        }
+
+        ColumnKind::Map { .. } => downcast::<JsonMapBuilder>(builder)?
+            .append(false)
+            .map_err(Into::into),
+    }
+}
+
+fn downcast<T: ArrayBuilder>(builder: &mut dyn ArrayBuilder) -> Result<&mut T> {
+    builder
+        .as_any_mut()
+        .downcast_mut::<T>()
+        .ok_or(Error::Downcast)
+}
+
+/// Parses the encoded key or value of the column as JSON. A record without one has a null.
+///
+/// Returns [`Unstorable::InexactNumber`] for a document with a number that the parser's 64-bit
+/// float changes, so that no column stores a number that the record does not hold. The function
+/// checks every number of the document, also one in a property that no column stores, because
+/// serde_json keeps no number's text to tell which column holds the number.
+fn parse(column: &Column, encoded: Option<&bytes::Bytes>) -> Result<Value> {
+    encoded.map_or(Ok(Value::Null), |encoded| {
+        let value = serde_json::from_slice(&encoded[..])?;
+
+        if numbers(encoded).all(is_exact) {
+            Ok(value)
+        } else {
+            Err(Error::unstorable(Unstorable::InexactNumber).within(column.field.name()))
+        }
+    })
+}
+
+/// Returns the text of each number in a JSON document that has parsed, leaving out the text of
+/// its strings.
+fn numbers(json: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut position = 0;
+
+    std::iter::from_fn(move || {
+        while let Some(&byte) = json.get(position) {
+            match byte {
+                b'"' => position = string_end(json, position + 1),
+
+                b'-' | b'0'..=b'9' => {
+                    let start = position;
+                    while json.get(position).is_some_and(|byte| {
+                        matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    }) {
+                        position += 1;
+                    }
+                    return Some(&json[start..position]);
+                }
+
+                _ => position += 1,
+            }
+        }
+
+        None
+    })
+}
+
+/// Returns the position after the quote that closes the string whose text starts at `position`.
+fn string_end(json: &[u8], mut position: usize) -> usize {
+    while let Some(&byte) = json.get(position) {
+        position += 1;
+        match byte {
+            // An escape takes the next byte, which can be a quote.
+            b'\\' => position += 1,
+            b'"' => break,
+            _ => (),
+        }
+    }
+
+    position
+}
+
+/// Returns whether serde_json parses the JSON number `text` to the number that it writes, or to a
+/// float that is an integer only when `text` writes an integer.
+///
+/// serde_json holds an integer written without a fraction or an exponent in an `i64` or a `u64`
+/// when it fits, so only a float can differ. The function compares an integer with the float's
+/// exact decimal digits, which `{:.0}` formats. It can't compare a fraction exactly, so it only
+/// checks that the float kept a fraction, as it does for `0.1`.
+///
+/// An integer written with an exponent, such as `6.02e23`, passes as the nearest float, as `0.1`
+/// does, if its written magnitude is at least 2^63 and the float is outside the range of an `i64`.
+/// An `integer` column refuses that float as out of range, so only a column that holds a float, or
+/// JSON text, stores it. The function decides from the written digits, not the float, because a
+/// float of -2^63 or 2^63 also comes from an integer that is in range, such as 2^63 - 1.
+fn is_exact(text: &[u8]) -> bool {
+    let Ok(number) = serde_json::from_slice::<serde_json::Number>(text) else {
+        return false;
+    };
+
+    let Some(float) = number.as_f64().filter(|_| number.is_f64()) else {
+        return true;
+    };
+
+    match integer_digits(text) {
+        Some(digits) => {
+            format!("{:.0}", float.abs()) == digits
+                || (text.iter().any(|byte| matches!(byte, b'e' | b'E'))
+                    && is_at_least_two_to_the_63(&digits)
+                    && !(-TWO_TO_THE_63..TWO_TO_THE_63).contains(&float))
+        }
+        None => float.fract() != 0.0,
+    }
+}
+
+/// Returns whether the decimal digits `digits`, without leading zeros, write a number of at least
+/// 2^63.
+fn is_at_least_two_to_the_63(digits: &str) -> bool {
+    const DIGITS_OF_TWO_TO_THE_63: &str = "9223372036854775808";
+
+    digits.len() > DIGITS_OF_TWO_TO_THE_63.len()
+        || (digits.len() == DIGITS_OF_TWO_TO_THE_63.len() && digits >= DIGITS_OF_TWO_TO_THE_63)
+}
+
+/// Returns the decimal digits of the magnitude of the JSON number `text` when it writes an
+/// integer, whatever its spelling, as `100e-2` writes 1, or `None` when it writes a fraction.
+///
+/// `text` must be a number that a float holds without overflow, so that the digits number at most
+/// 309: the function writes each zero that the exponent adds.
+fn integer_digits(text: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(text).ok()?;
+    let text = text.strip_prefix('-').unwrap_or(text);
+
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+
+    // An exponent beyond the range of an `i64` saturates, which keeps the result: serde_json
+    // parses a large positive one only with a mantissa of zero, and a large negative one makes any
+    // other mantissa a fraction.
+    let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    });
+
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(String::from("0"));
+    }
+
+    let trailing_zeros = significant.len() - significant.trim_end_matches('0').len();
+    let shift = exponent.saturating_sub(i64::try_from(fraction.len()).ok()?);
+
+    if shift.saturating_add(i64::try_from(trailing_zeros).ok()?) < 0 {
+        None
+    } else if let Ok(zeros) = usize::try_from(shift) {
+        Some(format!("{significant}{}", "0".repeat(zeros)))
+    } else {
+        let dropped = usize::try_from(shift.unsigned_abs()).ok()?;
+        Some(significant[..significant.len() - dropped].to_owned())
+    }
+}
+
+/// Appends the metadata of a record to the builder of the `meta` column: its partition, and the
+/// date and time of its timestamp, in milliseconds since the epoch.
+///
+/// The function converts the timestamp to microseconds directly, not through RFC 3339 text, which
+/// has no year before 0 or after 9999. A timestamp outside the range of a date has a null date and
+/// time. Every timestamp in that range fits an `i64` of microseconds, so the checked multiplication
+/// only guards a change in that range.
+fn append_meta(
+    column: &Column,
+    builder: &mut dyn ArrayBuilder,
+    partition: i32,
+    timestamp: i64,
+    budget: &mut Budget,
+) -> Result<()> {
+    let ColumnKind::Struct(fields) = &column.kind else {
+        return Err(Error::Downcast);
+    };
+
+    let date_time = DateTime::from_timestamp_millis(timestamp);
+    let micros = date_time.and(timestamp.checked_mul(1_000));
+    let date = micros
+        .and(date_time)
+        .map(|date_time| date_time.date_naive());
+
+    budget.take()?;
+    let builder = downcast::<StructBuilder>(builder)?;
+    for (field, field_builder) in fields.iter().zip(builder.field_builders_mut()) {
+        budget.take()?;
+        let field_builder = field_builder.as_mut();
+
+        match field.field.name().as_str() {
+            "partition" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_value(i64::from(partition))),
+            "timestamp" => downcast::<TimestampMicrosecondBuilder>(field_builder)
+                .map(|builder| builder.append_option(micros)),
+            "year" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_option(date.map(|date| i64::from(date.year())))),
+            "month" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_option(date.map(|date| i64::from(date.month())))),
+            "day" => downcast::<Int64Builder>(field_builder)
+                .map(|builder| builder.append_option(date.map(|date| i64::from(date.day())))),
+            _ => Err(Error::Downcast),
+        }?;
+    }
+    builder.append(true);
+    Ok(())
 }
 
 impl Schema {
-    fn new_list_field(&self, path: &[&str], data_type: DataType) -> Field {
-        self.new_field(path, ARROW_LIST_FIELD_NAME, data_type)
-    }
+    /// Returns the columns of the topic's table in the lake of `lake_type`, which the first call
+    /// declares for every lake.
+    ///
+    /// Returns [`Error::InvalidJsonSchema`] for a schema whose columns would take the resolver
+    /// past its limits, on this call and on every later one.
+    fn columns(&self, lake_type: LakeHouseType) -> Result<&Columns> {
+        let lake_columns = match self.lake_columns.get_or_init(|| {
+            LakeColumns::declared(self.key_schema.as_ref(), self.value_schema.as_ref())
+        }) {
+            Ok(lake_columns) => lake_columns,
 
-    #[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
-    fn new_field(&self, path: &[&str], name: &str, data_type: DataType) -> Field {
-        debug!(?path, name, ?data_type, ids = ?self.ids);
-
-        let path = {
-            let mut path = Vec::from(path);
-            path.push(name);
-            path.join(".")
+            // The cell keeps the first error, which `Error` can't clone, so each call builds its
+            // own copy.
+            Err(Error::InvalidJsonSchema {
+                message_kind,
+                reason,
+            }) => {
+                return Err(Error::InvalidJsonSchema {
+                    message_kind: message_kind.to_owned(),
+                    reason: reason.to_owned(),
+                });
+            }
+            Err(other) => return Err(Error::Message(other.to_string())),
         };
 
-        Field::new(name.to_owned(), data_type, NULLABLE).with_metadata(
-            self.ids
-                .get(path.as_str())
-                .inspect(|field_id| debug!(?path, field_id))
-                .map(|field_id| (PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string()))
-                .into_iter()
-                .collect(),
-        )
-    }
-
-    #[cfg(not(any(feature = "parquet", feature = "iceberg", feature = "delta")))]
-    fn new_field(&self, path: &[&str], name: &str, data_type: DataType) -> Field {
-        debug!(?path, name, ?data_type, ids = ?self.ids);
-
-        Field::new(name.to_owned(), data_type, NULLABLE)
-    }
-
-    fn data_type(&self, path: &[&str], value: &Value) -> Result<DataType> {
-        match value {
-            Value::Null => Ok(DataType::Null),
-
-            Value::Bool(_) => Ok(DataType::Boolean),
-
-            Value::Number(value) => {
-                if value.is_i64() | value.is_u64() {
-                    Ok(DataType::Int64)
-                } else {
-                    Ok(DataType::Float64)
-                }
-            }
-
-            Value::String(_) => Ok(DataType::Utf8),
-
-            Value::Array(values) => self.common_data_type(path, values).map(|data_type| {
-                DataType::List(FieldRef::new(self.new_list_field(path, data_type)))
-            }),
-
-            Value::Object(object) => object
-                .iter()
-                .map(|(k, v)| {
-                    let child_path = {
-                        let mut path = Vec::from(path);
-                        path.push(k.as_str());
-                        path
-                    };
-
-                    self.data_type(&child_path[..], v)
-                        .map(|data_type| self.new_field(path, k, data_type))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Fields::from)
-                .map(DataType::Struct),
+        #[cfg(feature = "iceberg")]
+        if lake_type.is_iceberg() {
+            return Ok(&lake_columns.iceberg_columns);
         }
-        .inspect(|data_type| debug!(?path, ?data_type))
-        .inspect_err(|err| error!(?err, ?path))
+
+        let _ = lake_type;
+        Ok(&lake_columns.columns)
     }
 
-    fn common_data_type(&self, path: &[&str], values: &[Value]) -> Result<DataType> {
-        debug!(?path, values = values.len());
-
-        values
-            .iter()
-            .map(|value| self.data_type(path, value))
-            .inspect(|data_type| debug!(?data_type))
-            .collect::<Result<Vec<_>>>()
-            .map(sort_dedup)
-            .inspect(|data_types| debug!(?data_types))
-            .and_then(|mut data_types| {
-                if data_types.len() > 1 {
-                    Err(Error::NoCommonType(data_types))
-                } else if let Some(data_type) = data_types.pop() {
-                    Ok(data_type)
-                } else {
-                    Ok(DataType::Null)
-                }
-            })
-            .inspect(|data_type| debug!(?path, ?data_type))
-            .inspect_err(|err| error!(?err, ?path))
+    /// Checks that the lake of `lake_type` can store the batch, as
+    /// [`Registry::validate_for_lake`](crate::Registry::validate_for_lake) describes, by
+    /// converting it to the lake's columns as [`Schema::as_arrow_for_lake`] does.
+    pub(crate) async fn check_lake(
+        &self,
+        batch: &Batch,
+        lake_type: LakeHouseType,
+        sink: bool,
+    ) -> Result<()> {
+        self.as_arrow_for_lake("", 0, batch, lake_type, sink)
+            .await
+            .map(|_| ())
     }
 
-    fn data_type_builder(&self, path: &[&str], data_type: &DataType) -> Box<dyn ArrayBuilder> {
-        debug!(path = path.join("."), ?data_type);
-
-        match data_type {
-            DataType::Null => Box::new(NullBuilder::new()),
-            DataType::Boolean => Box::new(BooleanBuilder::new()),
-            DataType::UInt64 => Box::new(Int64Builder::new()),
-            DataType::Int64 => Box::new(Int64Builder::new()),
-            DataType::Float64 => Box::new(Float64Builder::new()),
-            DataType::Utf8 => Box::new(StringBuilder::new()),
-
-            DataType::List(element) => {
-                debug!(?element);
-
-                Box::new(
-                    ListBuilder::new(self.data_type_builder(
-                        &append_path(path, ARROW_LIST_FIELD_NAME)[..],
-                        element.data_type(),
-                    ))
-                    .with_field(self.new_list_field(path, element.data_type().to_owned())),
-                ) as Box<dyn ArrayBuilder>
-            }
-
-            DataType::Struct(fields) => {
-                debug!(?fields);
-
-                Box::new(StructBuilder::new(
-                    fields.to_owned(),
-                    fields
-                        .iter()
-                        .map(|field| {
-                            self.data_type_builder(
-                                &append_path(path, field.name())[..],
-                                field.data_type(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                ))
-            }
-
-            _ => unimplemented!("unexpected: {}", type_name_of_val(data_type)),
-        }
-    }
-}
-
-fn append_path<'a>(path: &[&'a str], name: &'a str) -> Vec<&'a str> {
-    let mut path = Vec::from(path);
-    path.push(name);
-    path
-}
-
-fn append_list_builder(
-    element: Arc<Field>,
-    items: Vec<Value>,
-    builder: &mut ListBuilder<Box<dyn ArrayBuilder>>,
-) -> Result<()> {
-    let values = builder.values().as_any_mut();
-
-    for item in items {
-        match (element.data_type(), item) {
-            (_, Value::Null) => values
-                .downcast_mut::<NullBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_null())?,
-
-            (_, Value::Bool(value)) => values
-                .downcast_mut::<BooleanBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_value(value))?,
-
-            (DataType::Int64, Value::Number(value)) if value.is_u64() => values
-                .downcast_mut::<Int64Builder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| {
-                    if let Some(value) = value.as_u64() {
-                        builder.append_value(value as i64)
-                    } else {
-                        builder.append_null()
-                    }
-                })
-                .inspect_err(|err| error!(?err))?,
-
-            (DataType::Int64, Value::Number(value)) if value.is_i64() => values
-                .downcast_mut::<Int64Builder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| {
-                    if let Some(value) = value.as_i64() {
-                        builder.append_value(value)
-                    } else {
-                        builder.append_null()
-                    }
-                })
-                .inspect_err(|err| error!(?err))?,
-
-            (DataType::Float64, Value::Number(value)) if value.is_f64() => values
-                .downcast_mut::<Float64Builder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| {
-                    if let Some(value) = value.as_f64() {
-                        builder.append_value(value)
-                    } else {
-                        builder.append_null()
-                    }
-                })
-                .inspect_err(|err| error!(?err))?,
-
-            (_, Value::String(value)) => values
-                .downcast_mut::<StringBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_value(value))?,
-
-            (DataType::List(element), Value::Array(items)) => values
-                .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
-                .ok_or(Error::Downcast)
-                .inspect_err(|err| error!(?err, ?element, items = items.len()))
-                .and_then(|builder| append_list_builder(element.to_owned(), items, builder))?,
-
-            (DataType::Struct(fields), Value::Object(object)) => values
-                .downcast_mut::<StructBuilder>()
-                .ok_or(Error::Downcast)
-                .inspect_err(|err| error!(?err, ?fields, object = object.len()))
-                .and_then(|builder| append_struct_builder(fields, object, builder))?,
-
-            (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-                data_type.to_owned(),
-                crate::json_kind(&value),
-            ))?,
-        }
-    }
-
-    builder.append(true);
-
-    Ok(())
-}
-
-fn append_struct_builder(
-    fields: &Fields,
-    mut object: Map<String, Value>,
-    builder: &mut StructBuilder,
-) -> Result<()> {
-    debug!(?fields, object = object.len());
-
-    for (index, field) in fields.iter().enumerate() {
-        if let Some(value) = object.remove(field.name()) {
-            match (field.data_type(), value) {
-                (_, Value::Null) => builder
-                    .field_builder::<NullBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_null())
-                    .inspect_err(|err| error!(?err))?,
-
-                (_, Value::Bool(value)) => builder
-                    .field_builder::<BooleanBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_value(value))
-                    .inspect_err(|err| error!(?err))?,
-
-                (DataType::Int64, Value::Number(value)) if value.is_u64() => builder
-                    .field_builder::<Int64Builder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| {
-                        if let Some(value) = value.as_u64() {
-                            builder.append_value(value as i64)
-                        } else {
-                            builder.append_null()
-                        }
-                    })
-                    .inspect_err(|err| error!(?field, ?err))?,
-
-                (DataType::Int64, Value::Number(value)) if value.is_i64() => builder
-                    .field_builder::<Int64Builder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| {
-                        if let Some(value) = value.as_i64() {
-                            builder.append_value(value)
-                        } else {
-                            builder.append_null()
-                        }
-                    })?,
-
-                (DataType::Float64, Value::Number(value)) if value.is_f64() => builder
-                    .field_builder::<Float64Builder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| {
-                        if let Some(value) = value.as_f64() {
-                            builder.append_value(value)
-                        } else {
-                            builder.append_null()
-                        }
-                    })?,
-
-                (DataType::Utf8, Value::String(value)) => builder
-                    .field_builder::<StringBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_value(value))
-                    .inspect_err(|err| error!(?err))?,
-
-                (DataType::List(element), Value::Array(items)) => builder
-                    .field_builder::<ListBuilder<Box<dyn ArrayBuilder>>>(index)
-                    .ok_or(Error::Downcast)
-                    .and_then(|builder| append_list_builder(element.to_owned(), items, builder))
-                    .inspect_err(|err| error!(?err))?,
-
-                (DataType::Struct(fields), Value::Object(object)) => builder
-                    .field_builder::<StructBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .and_then(|builder| append_struct_builder(fields, object, builder))
-                    .inspect_err(|err| error!(?err))?,
-
-                (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-                    data_type.to_owned(),
-                    crate::json_kind(&value),
-                ))?,
-            }
-        }
-    }
-
-    builder.append(true);
-
-    Ok(())
-}
-
-fn append(field: &Field, value: Value, builder: &mut dyn ArrayBuilder) -> Result<()> {
-    debug!(?field, builder = type_name_of_val(builder));
-
-    match (field.data_type(), value) {
-        (DataType::Null, _) => builder
-            .as_any_mut()
-            .downcast_mut::<NullBuilder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| builder.append_null()),
-
-        (DataType::Boolean, Value::Bool(value)) => builder
-            .as_any_mut()
-            .downcast_mut::<BooleanBuilder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| builder.append_value(value)),
-
-        (DataType::Int64, Value::Number(value)) if value.is_u64() => builder
-            .as_any_mut()
-            .downcast_mut::<Int64Builder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| {
-                if let Some(value) = value.as_u64() {
-                    builder.append_value(value as i64)
-                } else {
-                    builder.append_null()
-                }
-            })
-            .inspect_err(|err| error!(?field, ?err)),
-
-        (DataType::Int64, Value::Number(value)) if value.is_i64() => builder
-            .as_any_mut()
-            .downcast_mut::<Int64Builder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| {
-                if let Some(value) = value.as_i64() {
-                    builder.append_value(value)
-                } else {
-                    builder.append_null()
-                }
-            }),
-
-        (DataType::Float64, Value::Number(value)) if value.is_f64() => builder
-            .as_any_mut()
-            .downcast_mut::<Float64Builder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| {
-                if let Some(value) = value.as_f64() {
-                    builder.append_value(value)
-                } else {
-                    builder.append_null()
-                }
-            }),
-
-        (DataType::Utf8, Value::String(value)) => builder
-            .as_any_mut()
-            .downcast_mut::<StringBuilder>()
-            .ok_or(Error::Downcast)
-            .map(|builder| builder.append_value(value)),
-
-        (DataType::List(element), Value::Array(items)) => builder
-            .as_any_mut()
-            .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
-            .ok_or(Error::Downcast)
-            .inspect_err(|err| error!(?err, ?element, items = items.len()))
-            .and_then(|builder| append_list_builder(element.to_owned(), items, builder)),
-
-        (DataType::Struct(fields), Value::Object(object)) => builder
-            .as_any_mut()
-            .downcast_mut::<StructBuilder>()
-            .ok_or(Error::Downcast)
-            .inspect_err(|err| error!(?err, ?fields, object = object.len()))
-            .and_then(|builder| append_struct_builder(fields, object, builder)),
-
-        (data_type, value) => Err(Error::UnsupportedSchemaRuntimeValue(
-            data_type.to_owned(),
-            crate::json_kind(&value),
-        ))?,
-    }
-}
-
-impl AsArrow for Schema {
+    /// Converts the batch to the columns of the topic's table in the lake of `lake_type`.
+    ///
+    /// With `sink`, the lake holds the only copy of the records, so the function refuses, with
+    /// [`Unstorable::Undeclared`], a record with a key or a value that the schema has no column
+    /// for, or with a property that its struct column does not declare, because the table would
+    /// leave it out.
     #[instrument(skip(self, batch))]
-    async fn as_arrow(
+    pub(crate) async fn as_arrow_for_lake(
         &self,
         topic: &str,
         partition: i32,
         batch: &Batch,
-        _lake_type: LakeHouseType,
+        lake_type: LakeHouseType,
+        sink: bool,
     ) -> Result<RecordBatch> {
-        let mut builders = vec![];
-        let mut fields = vec![];
+        let columns = self.columns(lake_type)?;
 
-        {
-            let meta = DateTime::from_timestamp_millis(batch.base_timestamp)
-                .as_ref()
-                .map(|date_time| {
-                    json!({
-                    "partition": partition,
-                    "timestamp": date_time.to_rfc3339(),
-                    "year": date_time.date_naive().year(),
-                    "month": date_time.date_naive().month(),
-                    "day": date_time.date_naive().day()})
-                })
-                .unwrap_or(json!({"partition": partition}));
+        let meta_column = &columns.meta;
+        let mut meta_builder = builder(meta_column);
 
-            let data_type = self.common_data_type(&[MessageKind::Meta.as_ref()], &[meta][..])?;
+        // A key or a value that the schema has no schema for has no column, so the record does
+        // not need to hold JSON there.
+        let mut key = columns.key.as_ref().map(|column| (column, builder(column)));
+        let mut value = columns
+            .value
+            .as_ref()
+            .map(|column| (column, builder(column)));
 
-            debug!(?data_type);
-            builders.push(self.data_type_builder(&[MessageKind::Meta.as_ref()], &data_type));
-            fields.push(self.new_field(&[], MessageKind::Meta.as_ref(), data_type))
-        }
+        let mut budget = Budget(MAX_VALUES);
+        for record in &batch.records {
+            append_meta(
+                meta_column,
+                meta_builder.as_mut(),
+                partition,
+                batch.record_timestamp(record),
+                &mut budget,
+            )?;
 
-        if let Some(data_type) = batch
-            .records
-            .iter()
-            .map(|record| {
-                record.key.clone().map_or(Ok(None), |encoded| {
-                    serde_json::from_slice::<Value>(&encoded[..])
-                        .map(Some)
-                        .map_err(Into::into)
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|values| values.into_iter().flatten().collect::<Vec<_>>())
-            .and_then(|values| {
-                if values.is_empty() {
-                    Ok(None)
-                } else {
-                    self.common_data_type(&[MessageKind::Key.as_ref()], values.as_slice())
-                        .map(Some)
+            for (side, column_builder, encoded) in [
+                (MessageKind::Key, &mut key, record.key.as_ref()),
+                (MessageKind::Value, &mut value, record.value.as_ref()),
+            ] {
+                match (column_builder, encoded) {
+                    (Some((column, builder)), encoded) => append(
+                        column,
+                        parse(column, encoded)?,
+                        builder.as_mut(),
+                        &mut budget,
+                        sink,
+                    )?,
+
+                    (None, Some(_)) if sink => {
+                        return Err(Error::unstorable(Unstorable::Undeclared).within(side.as_ref()));
+                    }
+
+                    (None, _) => (),
                 }
-            })
-            .inspect(|data_type| debug!(?data_type))?
-        {
-            builders.push(self.data_type_builder(&[MessageKind::Key.as_ref()], &data_type));
-            fields.push(self.new_field(&[], MessageKind::Key.as_ref(), data_type))
-        };
-
-        if let Some(data_type) = batch
-            .records
-            .iter()
-            .map(|record| {
-                record.value.clone().map_or(Ok(None), |encoded| {
-                    serde_json::from_slice::<Value>(&encoded[..])
-                        .map(Some)
-                        .map_err(Into::into)
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|values| values.into_iter().flatten().collect::<Vec<_>>())
-            .and_then(|values| {
-                if values.is_empty() {
-                    Ok(None)
-                } else {
-                    self.common_data_type(&[MessageKind::Value.as_ref()], values.as_slice())
-                        .map(Some)
-                }
-            })
-            .inspect(|data_type| debug!(?data_type))?
-        {
-            builders.push(self.data_type_builder(&[MessageKind::Value.as_ref()], &data_type));
-            fields.push(self.new_field(&[], MessageKind::Value.as_ref(), data_type))
-        };
-
-        for kv in batch
-            .records
-            .iter()
-            .map(|record| {
-                record
-                    .key
-                    .as_ref()
-                    .map(|encoded| serde_json::from_slice::<Value>(&encoded[..]))
-                    .transpose()
-                    .map_err(Into::into)
-                    .and_then(|key| {
-                        let meta = DateTime::from_timestamp_millis(batch.record_timestamp(record))
-                            .as_ref()
-                            .map(|date_time| {
-                                json!({
-                            "partition": partition,
-                            "timestamp": date_time.to_rfc3339(),
-                            "year": date_time.date_naive().year(),
-                            "month": date_time.date_naive().month(),
-                            "day": date_time.date_naive().day()})
-                            })
-                            .unwrap_or(json!({"partition": partition}));
-
-                        record
-                            .value
-                            .as_ref()
-                            .map(|encoded| serde_json::from_slice::<Value>(&encoded[..]))
-                            .transpose()
-                            .map_err(Into::into)
-                            .map(|value| Record { meta, key, value })
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?
-        {
-            let mut i = fields.iter().zip(builders.iter_mut());
-
-            let (field, builder) = i
-                .next()
-                .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
-            debug!(meta = %kv.meta, ?field);
-            append(field, kv.meta, builder)?;
-
-            if let Some(key) = kv.key {
-                let (field, builder) = i
-                    .next()
-                    .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
-                debug!(?field);
-                append(field, key, builder)?;
-            }
-
-            if let Some(value) = kv.value {
-                let (field, builder) = i
-                    .next()
-                    .ok_or_else(|| Error::Message("fields/builders out of sync".into()))?;
-                debug!(?field);
-                append(field, value, builder)?;
             }
         }
 
-        debug!(len = ?builders.iter().map(|builder|builder.len()).collect::<Vec<_>>());
+        let (fields, arrays): (Vec<_>, Vec<_>) = [Some((meta_column, meta_builder)), key, value]
+            .into_iter()
+            .flatten()
+            .map(|(column, mut builder)| (column.field.clone(), builder.finish()))
+            .unzip();
 
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(Fields::from(fields))),
-            builders
-                .iter_mut()
-                .map(|builder| builder.finish())
-                .collect(),
-        )
-        .map_err(Into::into)
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), arrays)
+            .map_err(Into::into)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "iceberg")]
-    use arrow::util::pretty::pretty_format_batches;
-
-    #[cfg(feature = "iceberg")]
-    use datafusion::prelude::*;
-
-    #[cfg(feature = "iceberg")]
-    use iceberg::{
-        io::FileIO,
-        spec::{
-            DataFile, DataFileFormat::Parquet, Schema as IcebergSchema,
-            SchemaRef as IcebergSchemaRef,
-        },
-        writer::{
-            IcebergWriter, IcebergWriterBuilder,
-            base_writer::data_file_writer::DataFileWriterBuilder,
-            file_writer::{
-                ParquetWriterBuilder,
-                location_generator::{DefaultFileNameGenerator, LocationGenerator},
-                rolling_writer::RollingFileWriterBuilder,
-            },
-        },
-    };
-
-    #[cfg(feature = "iceberg")]
-    use parquet::file::properties::WriterProperties;
-
-    use bytes::Bytes;
-    use nisshi_sans_io::record::Record;
-    use serde_json::json;
-    use std::{fs::File, sync::Arc, thread};
-    use tracing::subscriber::DefaultGuard;
-    use tracing_subscriber::EnvFilter;
-
-    fn init_tracing() -> Result<DefaultGuard> {
-        Ok(tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_level(true)
-                .with_line_number(true)
-                .with_thread_names(false)
-                .with_env_filter(
-                    EnvFilter::from_default_env()
-                        .add_directive(format!("{}=debug", env!("CARGO_CRATE_NAME")).parse()?),
-                )
-                .with_writer(
-                    thread::current()
-                        .name()
-                        .ok_or(Error::Message(String::from("unnamed thread")))
-                        .and_then(|name| {
-                            File::create(format!("../logs/{}/{name}.log", env!("CARGO_PKG_NAME"),))
-                                .map_err(Into::into)
-                        })
-                        .map(Arc::new)?,
-                )
-                .finish(),
-        ))
-    }
-
-    #[cfg(feature = "iceberg")]
-    async fn iceberg_write(record_batch: RecordBatch) -> Result<Vec<DataFile>> {
-        let iceberg_schema = IcebergSchema::try_from(record_batch.schema().as_ref())
-            .map(IcebergSchemaRef::new)
-            .inspect(|schema| debug!(?schema))
-            .inspect_err(|err| debug!(?err))?;
-
-        let memory = FileIO::new_with_memory();
-
-        #[derive(Clone)]
-        struct Location;
-
-        impl LocationGenerator for Location {
-            fn generate_location(
-                &self,
-                _partition_key: Option<&iceberg::spec::PartitionKey>,
-                file_name: &str,
-            ) -> String {
-                format!("abc/{file_name}")
-            }
-        }
-
-        let parquet_writer_builder =
-            ParquetWriterBuilder::new(WriterProperties::default(), iceberg_schema);
-
-        let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
-            parquet_writer_builder,
-            memory,
-            Location,
-            DefaultFileNameGenerator::new("pqr".into(), None, Parquet),
-        );
-
-        let mut data_file_writer = DataFileWriterBuilder::new(rolling_writer_builder)
-            .build(None)
-            .await
-            .inspect_err(|err| error!(?err))?;
-
-        data_file_writer
-            .write(record_batch)
-            .await
-            .inspect_err(|err| debug!(?err))?;
-
-        data_file_writer
-            .close()
-            .await
-            .inspect(|data_files| debug!(?data_files))
-            .inspect_err(|err| debug!(?err))
-            .map_err(Into::into)
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn key_and_value_as_arrow() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number"
-                },
-                "value": {
-                    "type": "object",
-                    "properties": {
-                        "name": {
-                            "type": "string",
-                        },
-                        "email": {
-                            "type": "string",
-                            "format": "email"
-                        }
-                    }
-                }
-            }
-        }))
-        .map_err(Into::into)
-        .map(Bytes::from)
-        .and_then(Schema::try_from)?;
-
-        let kv = [
-            (
-                json!(12321),
-                json!({"name": "alice", "email": "alice@example.com"}),
-            ),
-            (
-                json!(32123),
-                json!({"name": "bob", "email": "bob@example.com"}),
-            ),
-        ];
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for (ref key, ref value) in kv {
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                        .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(2, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| meta                                                                                | key   | value                                   |",
-            "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | {email: alice@example.com, name: alice} |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | {email: bob@example.com, name: bob}     |",
-            "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn grade() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-            "../../../etc/schema/grade.json"
-        )))?;
-
-        let kv = if let Value::Array(values) =
-            serde_json::from_slice::<Value>(include_bytes!("../../../etc/data/grades.json"))?
-        {
-            values
-                .into_iter()
-                .map(|value| {
-                    (
-                        value.get("key").cloned().unwrap(),
-                        value.get("value").cloned().unwrap(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        } else {
-            vec![]
-        };
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for (ref key, ref value) in kv {
-                debug!(?key, ?value);
-
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                        .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(16, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-            "| meta                                                                                | key         | value                                                                                                         |",
-            "+-------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 123-45-6789 | {final: 49.0, first: Aloysius, grade: D-, last: Alfalfa, test1: 40.0, test2: 90.0, test3: 100.0, test4: 83.0} |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 123-12-1234 | {final: 48.0, first: University, grade: D+, last: Alfred, test1: 41.0, test2: 97.0, test3: 96.0, test4: 97.0} |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 567-89-0123 | {final: 44.0, first: Gramma, grade: C, last: Gerty, test1: 41.0, test2: 80.0, test3: 60.0, test4: 40.0}       |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 087-65-4321 | {final: 47.0, first: Electric, grade: B-, last: Android, test1: 42.0, test2: 23.0, test3: 36.0, test4: 45.0}  |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 456-78-9012 | {final: 45.0, first: Fred, grade: A-, last: Bumpkin, test1: 43.0, test2: 78.0, test3: 88.0, test4: 77.0}      |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 234-56-7890 | {final: 46.0, first: Betty, grade: C-, last: Rubble, test1: 44.0, test2: 90.0, test3: 80.0, test4: 90.0}      |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 345-67-8901 | {final: 43.0, first: Cecil, grade: F, last: Noshow, test1: 45.0, test2: 11.0, test3: -1.0, test4: 4.0}        |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 632-79-9939 | {final: 50.0, first: Bif, grade: B+, last: Buff, test1: 46.0, test2: 20.0, test3: 30.0, test4: 40.0}          |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 223-45-6789 | {final: 83.0, first: Andrew, grade: A, last: Airpump, test1: 49.0, test2: 1.0, test3: 90.0, test4: 100.0}     |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 143-12-1234 | {final: 97.0, first: Jim, grade: A+, last: Backus, test1: 48.0, test2: 1.0, test3: 97.0, test4: 96.0}         |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 565-89-0123 | {final: 40.0, first: Art, grade: D+, last: Carnivore, test1: 44.0, test2: 1.0, test3: 80.0, test4: 60.0}      |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 087-75-4321 | {final: 45.0, first: Jim, grade: C+, last: Dandy, test1: 47.0, test2: 1.0, test3: 23.0, test4: 36.0}          |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 456-71-9012 | {final: 77.0, first: Ima, grade: B-, last: Elephant, test1: 45.0, test2: 1.0, test3: 78.0, test4: 88.0}       |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 234-56-2890 | {final: 90.0, first: Benny, grade: B-, last: Franklin, test1: 50.0, test2: 1.0, test3: 90.0, test4: 80.0}     |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 345-67-3901 | {final: 4.0, first: Boy, grade: B, last: George, test1: 40.0, test2: 1.0, test3: 11.0, test4: -1.0}           |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 632-79-9439 | {final: 40.0, first: Harvey, grade: C, last: Heffalump, test1: 30.0, test2: 1.0, test3: 20.0, test4: 30.0}    |",
-            "+-------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn key_as_arrow() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number"
-                }
-            }
-        }))
-        .map_err(Into::into)
-        .map(Bytes::from)
-        .and_then(Schema::try_from)?;
-
-        let keys = [json!(12321), json!(23432), json!(34543)];
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for ref key in keys {
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(3, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+",
-            "| meta                                                                                | key   |",
-            "+-------------------------------------------------------------------------------------+-------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432 |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543 |",
-            "+-------------------------------------------------------------------------------------+-------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn primitive_key_and_value_as_arrow() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number"
-                },
-                "value": {
-                    "type": "string",
-                }
-            }
-        }))
-        .map_err(Into::into)
-        .map(Bytes::from)
-        .and_then(Schema::try_from)?;
-
-        let kv = [
-            (json!(12321), json!("alice@example.com")),
-            (json!(32123), json!("bob@example.com")),
-        ];
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for (ref key, ref value) in kv {
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                        .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(2, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+-------------------+",
-            "| meta                                                                                | key   | value             |",
-            "+-------------------------------------------------------------------------------------+-------+-------------------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | alice@example.com |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | bob@example.com   |",
-            "+-------------------------------------------------------------------------------------+-------+-------------------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn primitive_key_and_array_value_as_arrow() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number"
-                },
-                "value": {
-                    "type": "array",
-                    "items": {
-                        "type": "string"
-                    }
-                }
-            }
-        }))
-        .map_err(Into::into)
-        .map(Bytes::from)
-        .and_then(Schema::try_from)?;
-
-        let kv = [
-            (json!(12321), json!(["a", "b", "c"])),
-            (json!(32123), json!(["p", "q", "r"])),
-        ];
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for (ref key, ref value) in kv {
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                        .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(2, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+-----------+",
-            "| meta                                                                                | key   | value     |",
-            "+-------------------------------------------------------------------------------------+-------+-----------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | [a, b, c] |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | [p, q, r] |",
-            "+-------------------------------------------------------------------------------------+-------+-----------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-
-    #[ignore]
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn primitive_key_and_array_object_value_as_arrow() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number"
-                },
-                "value": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "quantity": {
-                                "type": "integer",
-                            },
-                            "location": {
-                                "type": "string",
-                            }
-                        }
-                    }
-                }
-            }
-        }))
-        .map_err(Into::into)
-        .map(Bytes::from)
-        .and_then(Schema::try_from)?;
-
-        let kv = [
-            (
-                json!(12321),
-                json!([{"quantity": 6, "location": "abc"}, {"quantity": 11, "location": "pqr"}]),
-            ),
-            (
-                json!(32123),
-                json!([{"quantity": 3, "location": "abc"},
-                       {"quantity": 33, "location": "def"},
-                       {"quantity": 21, "location": "xyz"}]),
-            ),
-        ];
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for (ref key, ref value) in kv {
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                        .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(3, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------+----------------------------------------------------------------------------------------------+",
-            "| key   | value                                                                                        |",
-            "+-------+----------------------------------------------------------------------------------------------+",
-            "| 12321 | [{location: abc, quantity: 6}, {location: pqr, quantity: 11}]                                |",
-            "| 32123 | [{location: abc, quantity: 3}, {location: def, quantity: 33}, {location: xyz, quantity: 21}] |",
-            "+-------+----------------------------------------------------------------------------------------------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-
-    #[ignore]
-    #[tokio::test]
-    #[cfg(feature = "iceberg")]
-    async fn primitive_key_and_struct_with_array_field_value_as_arrow() -> Result<()> {
-        let _guard = init_tracing()?;
-
-        let topic = "def";
-
-        let schema = serde_json::to_vec(&json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "number"
-                },
-                "value": {
-                    "type": "object",
-                    "properties": {
-                        "zone": {
-                            "type": "number",
-                        },
-                        "locations": {
-                            "type": "array",
-                            "items": {
-                                "type": "string"
-                            }
-                        }
-                    }
-                }
-            }
-        }))
-        .map_err(Into::into)
-        .map(Bytes::from)
-        .and_then(Schema::try_from)?;
-
-        let kv = [
-            (
-                json!(12321),
-                json!({"zone": 6, "locations": ["abc", "def"]}),
-            ),
-            (json!(32123), json!({"zone": 11, "locations": ["pqr"]})),
-        ];
-
-        let batch = {
-            let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-            for (ref key, ref value) in kv {
-                batch = batch.record(
-                    Record::builder()
-                        .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                        .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                );
-            }
-
-            batch.build()?
-        };
-
-        let record_batch = schema
-            .as_arrow(topic, 0, &batch, LakeHouseType::Parquet)
-            .await?;
-        let data_files = iceberg_write(record_batch.clone()).await?;
-        assert_eq!(1, data_files.len());
-        assert_eq!(2, data_files[0].record_count());
-
-        let ctx = SessionContext::new();
-
-        _ = ctx.register_batch(topic, record_batch)?;
-        let df = ctx.sql(format!("select * from {topic}").as_str()).await?;
-        let results = df.collect().await?;
-
-        let pretty_results = pretty_format_batches(&results)?.to_string();
-
-        let expected = vec![
-            "+-------+----------------------------------+",
-            "| key   | value                            |",
-            "+-------+----------------------------------+",
-            "| 12321 | {locations: [abc, def], zone: 6} |",
-            "| 32123 | {locations: [pqr], zone: 11}     |",
-            "+-------+----------------------------------+",
-        ];
-
-        assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-        Ok(())
-    }
-}
+mod tests;

@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    AsArrow as _, Error, METER, Registry, Result,
+    ARROW_LIST_FIELD_NAME, Error, METER, Registry, Result,
     lake::LakeHouseType,
     sql::{GeneratedExpr, parse_generated_expr, validate_generated_column_name},
 };
@@ -38,8 +38,9 @@ use datafusion::{
     prelude::{Expr, SessionContext, cast, ident},
 };
 use deltalake::{
-    DeltaTable, DeltaTableBuilder, aws,
-    kernel::{StructField, engine::arrow_conversion::TryFromArrow},
+    DeltaTable, DeltaTableBuilder, ObjectStoreError, aws,
+    kernel::{DataType as DeltaDataType, StructField, engine::arrow_conversion::TryFromArrow},
+    logstore::{commit_uri_from_version, object_store::ObjectStoreExt as _},
     operations::{create::CreateBuilder, optimize::OptimizeType, write::WriteBuilder},
     protocol::SaveMode,
     writer::{DeltaWriter, RecordBatchWriter},
@@ -59,7 +60,7 @@ use parquet::file::properties::WriterProperties;
 use tracing::{debug, instrument, warn};
 use url::Url;
 
-use super::{House, LakeHouse};
+use super::{House, LakeHouse, is_sink, nested_column};
 
 #[derive(Clone, Debug, Default)]
 pub struct Builder<L = PhantomData<Url>, R = PhantomData<Registry>> {
@@ -200,6 +201,9 @@ pub struct Delta {
 struct Table {
     config: Config,
     delta_table: DeltaTable,
+    /// The ETag of the commit file of `delta_table`'s version, read when this broker wrote or
+    /// loaded that version. A replaced table has a different file at that version, or none.
+    commit_tag: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +407,7 @@ impl Delta {
                 .or_insert(Table {
                     delta_table: table.clone(),
                     config,
+                    commit_tag: None,
                 });
         })?;
 
@@ -412,14 +417,11 @@ impl Delta {
     async fn write_with_datafusion(
         &self,
         name: &str,
+        table: DeltaTable,
         batches: impl Iterator<Item = RecordBatch>,
         config: &Config,
     ) -> Result<()> {
         let start = SystemTime::now();
-
-        let table_url = Url::parse(&self.table_uri(name))?;
-        let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
-        table.load().await.inspect_err(|err| debug!(?err))?;
 
         // Compute generated columns using DataFusion's programmatic
         // expression builder rather than building and executing SQL
@@ -578,10 +580,16 @@ impl Delta {
                 })?;
         }
 
+        let commit_tag = Self::commit_tag(&table)
+            .await
+            .inspect_err(|error| warn!(?error, name))
+            .unwrap_or_default();
+
         self.tables.lock().map(|mut guard| {
             _ = guard.entry(name.to_string()).and_modify(|existing| {
                 if table.version() > existing.delta_table.version() {
                     existing.delta_table = table;
+                    existing.commit_tag = commit_tag;
                 } else {
                     warn!(
                         name,
@@ -621,11 +629,12 @@ impl Delta {
             },
         );
 
-        let table_url = Url::parse(&self.table_uri(name))?;
-        let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
-        table.load().await?;
-
-        let (table, metrics) = table.optimize().with_type(optimize_type).await?;
+        let (table, metrics) = self
+            .load_table(name)
+            .await?
+            .optimize()
+            .with_type(optimize_type)
+            .await?;
 
         let properties = [
             KeyValue::new("table_uri", table.table_url().to_string()),
@@ -642,39 +651,31 @@ impl Delta {
         Ok(())
     }
 
-    async fn migrate_schema(&self, table: DeltaTable, schema: &ArrowSchema) -> Result<DeltaTable> {
-        let expected = schema
-            .fields()
-            .iter()
-            .inspect(|field| debug!(?field))
-            .map(|field| StructField::try_from_arrow(field.as_ref()).map_err(Into::into))
-            .inspect(|struct_field| debug!(?struct_field))
-            .collect::<Result<Vec<_>>>()
-            .inspect(|columns| debug!(?columns))
-            .inspect_err(|err| debug!(?err))?;
+    /// Returns the table with a column added for each field of `expected` that it lacks, after
+    /// checking that each column that both hold has the same type in each.
+    ///
+    /// Returns [`Error::ColumnTypeMismatch`] for the first column or nested field whose types
+    /// differ. A field that only the table holds is not a mismatch.
+    async fn migrate_schema(
+        &self,
+        table: DeltaTable,
+        expected: &ArrowSchema,
+    ) -> Result<DeltaTable> {
+        let existing = table.snapshot()?.schema();
 
-        // Build a set of existing column names (order-independent comparison)
-        let actual_names: std::collections::HashSet<_> = table
-            .snapshot()?
-            .schema()
-            .fields()
-            .map(|field| field.name().clone())
-            .collect();
-        debug!(?actual_names);
-
-        // Find columns in expected that don't exist in actual
-        let additional: Vec<_> = expected
-            .into_iter()
-            .filter(|field| {
-                if actual_names.contains(&field.name) {
-                    debug!(unchanged = field.name);
-                    false
-                } else {
-                    debug!(additional = field.name);
-                    true
+        let mut additional = Vec::new();
+        for field in expected.fields() {
+            let field = StructField::try_from_arrow(field.as_ref())?;
+            match existing.field(field.name()) {
+                Some(column) => {
+                    check_column_type(field.name(), column.data_type(), field.data_type())?
                 }
-            })
-            .collect();
+                None => {
+                    debug!(additional = field.name);
+                    additional.push(field);
+                }
+            }
+        }
 
         if additional.is_empty() {
             Ok(table)
@@ -685,6 +686,78 @@ impl Delta {
                 .await
                 .map_err(Into::into)
         }
+    }
+
+    /// Loads the latest version of the table at the topic's location, without the cache.
+    async fn load_table(&self, name: &str) -> Result<DeltaTable> {
+        let table_url = Url::parse(&self.table_uri(name))?;
+        let mut table = DeltaTableBuilder::from_url(table_url)?.build()?;
+        table.load().await.inspect_err(|err| debug!(?err))?;
+        Ok(table)
+    }
+
+    /// Returns the cached table brought up to date, so that the check sees a schema that another
+    /// writer changed, and sees a table that an operator replaced.
+    ///
+    /// A replaced table's versions start again from 0, so its log may hold a commit at the cached
+    /// version that the cached table never read. The commit file at the cached version then has a
+    /// different ETag, or is missing, and the table is loaded again from its location. Otherwise
+    /// the cached table reads only the commits made since its version. A store then makes two
+    /// HEAD requests, this one and the one that records its own commit's ETag, and one LIST of the
+    /// log, more than the write itself, where a load would read every commit since the table's
+    /// last checkpoint.
+    async fn refresh(&self, name: &str, cached: Table) -> Result<DeltaTable> {
+        let current = Self::commit_tag(&cached.delta_table).await?;
+
+        if cached.commit_tag.is_some() && cached.commit_tag == current {
+            let mut table = cached.delta_table;
+
+            match table.update_incremental(None).await {
+                Ok(()) => return Ok(table),
+                Err(error) => debug!(?error, name, "the cached table is loaded again"),
+            }
+        } else {
+            debug!(name, recorded = ?cached.commit_tag, ?current, "the cached table is loaded again");
+        }
+
+        let table = self.load_table(name).await?;
+        let commit_tag = Self::commit_tag(&table).await?;
+
+        self.tables.lock().map(|mut guard| {
+            if let Some(existing) = guard.get_mut(name) {
+                existing.delta_table = table.clone();
+                existing.commit_tag = commit_tag;
+            }
+        })?;
+
+        Ok(table)
+    }
+
+    /// Returns the ETag of the commit file of `table`'s version, or `None` when the table has no
+    /// version, the file is missing, or the store gives no ETag.
+    async fn commit_tag(table: &DeltaTable) -> Result<Option<String>> {
+        let Some(version) = table.version() else {
+            return Ok(None);
+        };
+
+        match table
+            .log_store()
+            .object_store(None)
+            .head(&commit_uri_from_version(Some(version)))
+            .await
+        {
+            Ok(meta) => Ok(meta.e_tag),
+            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(deltalake::DeltaTableError::from(error).into()),
+        }
+    }
+
+    /// Drops the cached table of the topic, so that the next store loads the table again.
+    fn forget(&self, name: &str) -> Result<()> {
+        self.tables
+            .lock()
+            .map(|mut guard| _ = guard.remove(name))
+            .map_err(Into::into)
     }
 }
 
@@ -699,12 +772,13 @@ impl LakeHouse for Delta {
         inflated: &Batch,
         config: DescribeConfigsResult,
     ) -> Result<()> {
+        let sink = is_sink(&config);
         let config = Config::from(config);
         debug!(?config);
 
         let record_batch = self
             .schema_registry
-            .as_arrow(topic, partition, inflated, LakeHouseType::Delta)
+            .as_arrow_for_lake(topic, partition, inflated, LakeHouseType::Delta, sink)
             .await?;
 
         let record_batch = if config.is_normalized() {
@@ -715,29 +789,74 @@ impl LakeHouse for Delta {
 
         debug!(%topic, partition, offset, rows = record_batch.num_rows(), columns = record_batch.num_columns(), ?config);
 
-        let table =
-            if let Some(table) = self.tables.lock().map(|guard| guard.get(topic).cloned())? {
-                table.delta_table
-            } else {
-                self.create_initialized_table(topic, record_batch.schema().as_ref(), config.clone())
-                    .await?
-            };
+        let cached = self.tables.lock().map(|guard| guard.get(topic).cloned())?;
 
-        let table = self
-            .migrate_schema(table, record_batch.schema().as_ref())
-            .await?;
+        // The write with generated columns commits on the table at its location now, so the
+        // check runs on that table, and the write then uses the table that the check passed.
+        // Updating the cached table would keep its schema if an operator replaced the table,
+        // because the new table's versions start again from 0. A plain write uses the cached
+        // table, brought up to date by `refresh`.
+        let table = match cached {
+            Some(cached) if config.generated_fields().is_empty() => {
+                self.refresh(topic, cached).await?
+            }
+            Some(_) => self.load_table(topic).await?,
+            None => {
+                let table = self
+                    .create_initialized_table(topic, record_batch.schema().as_ref(), config.clone())
+                    .await?;
 
-        if config.generated_fields().is_empty() {
-            _ = self.write(topic, table, record_batch).await?;
+                if config.generated_fields().is_empty() {
+                    table
+                } else {
+                    self.load_table(topic).await?
+                }
+            }
+        };
+
+        // The table also holds the generated columns, which the write computes from the batch,
+        // so their types take part in the check.
+        let expected = ArrowSchema::new(
+            record_batch
+                .schema()
+                .fields()
+                .iter()
+                .cloned()
+                .chain(config.generated_fields())
+                .collect::<Vec<_>>(),
+        );
+
+        // A mismatch drops the cached table, so that a table that an operator replaces after the
+        // mismatch takes the next batch.
+        let table = match self.migrate_schema(table, &expected).await {
+            Err(err @ Error::ColumnTypeMismatch { .. }) => {
+                // The mismatch explains the failure, so a failure to drop the table is only logged.
+                if let Err(forget) = self.forget(topic) {
+                    warn!(?forget, topic);
+                }
+                return Err(err);
+            }
+            otherwise => otherwise?,
+        };
+
+        let written = if config.generated_fields().is_empty() {
+            self.write(topic, table, record_batch).await
         } else {
-            _ = self
-                .write_with_datafusion(topic, [record_batch].into_iter(), &config)
+            self.write_with_datafusion(topic, table, [record_batch].into_iter(), &config)
                 .await
-                .inspect(|delta_table| debug!(?delta_table))
-                .inspect_err(|err| debug!(?err))?;
+                .inspect_err(|err| debug!(?err))
+        };
+
+        // A failed write drops the cached table, because Delta refuses a commit on the cached
+        // version when another writer changed the table's schema after `refresh`. The next store
+        // then loads the table from its location and checks the batch against its schema.
+        if written.is_err()
+            && let Err(forget) = self.forget(topic)
+        {
+            warn!(?forget, topic);
         }
 
-        Ok(())
+        written
     }
 
     #[instrument(skip(self), ret)]
@@ -767,6 +886,55 @@ impl LakeHouse for Delta {
     }
 }
 
+/// Returns [`Error::ColumnTypeMismatch`] if the table's type for the column at `column` differs
+/// from the batch's type, comparing each nested field that both types hold.
+///
+/// Primitive types must be equal: a `long` column refuses an `integer` batch, although it could
+/// hold its values.
+fn check_column_type(column: &str, table: &DeltaDataType, batch: &DeltaDataType) -> Result<()> {
+    match (table, batch) {
+        (DeltaDataType::Struct(table), DeltaDataType::Struct(batch)) => {
+            for field in batch.fields() {
+                if let Some(existing) = table.field(field.name()) {
+                    check_column_type(
+                        &nested_column(column, field.name()),
+                        existing.data_type(),
+                        field.data_type(),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        (DeltaDataType::Array(table), DeltaDataType::Array(batch)) => check_column_type(
+            &nested_column(column, ARROW_LIST_FIELD_NAME),
+            table.element_type(),
+            batch.element_type(),
+        ),
+
+        (DeltaDataType::Map(table), DeltaDataType::Map(batch)) => {
+            check_column_type(
+                &nested_column(column, "key"),
+                table.key_type(),
+                batch.key_type(),
+            )?;
+            check_column_type(
+                &nested_column(column, "value"),
+                table.value_type(),
+                batch.value_type(),
+            )
+        }
+
+        (table, batch) if table == batch => Ok(()),
+
+        (table, batch) => Err(Error::ColumnTypeMismatch {
+            column: column.to_owned(),
+            table: table.to_string(),
+            batch: batch.to_string(),
+        }),
+    }
+}
+
 impl TryFrom<Builder<Url, Registry>> for Delta {
     type Error = Error;
 
@@ -790,1950 +958,4 @@ impl TryFrom<Builder<Url, Registry>> for Delta {
 }
 
 #[cfg(test)]
-mod tests {
-    use arrow::util::pretty::pretty_format_batches;
-    use bytes::Bytes;
-    use datafusion::execution::context::SessionContext;
-    use deltalake::DeltaTableBuilder;
-    use nisshi_sans_io::{
-        ConfigResource, ErrorCode,
-        describe_configs_response::DescribeConfigsResourceResult,
-        record::{Record, inflated::Batch},
-    };
-    use object_store::{ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path};
-    use serde_json::json;
-    use std::{fs::File, marker::PhantomData, str::FromStr as _, sync::Arc, thread};
-    use tempfile::tempdir;
-    use tracing::subscriber::DefaultGuard;
-    use tracing_subscriber::EnvFilter;
-
-    use crate::Error;
-
-    use super::*;
-
-    fn init_tracing() -> Result<DefaultGuard> {
-        Ok(tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_level(true)
-                .with_line_number(true)
-                .with_thread_names(false)
-                .with_env_filter(
-                    EnvFilter::from_default_env()
-                        .add_directive(format!("{}=debug", env!("CARGO_CRATE_NAME")).parse()?),
-                )
-                .with_writer(
-                    thread::current()
-                        .name()
-                        .ok_or(Error::Message(String::from("unnamed thread")))
-                        .and_then(|name| {
-                            File::create(format!("../logs/{}/{name}.log", env!("CARGO_PKG_NAME"),))
-                                .map_err(Into::into)
-                        })
-                        .map(Arc::new)?,
-                )
-                .finish(),
-        ))
-    }
-
-    mod sql {
-        use datafusion::{
-            logical_expr::sqlparser::ast::Expr,
-            sql::sqlparser::{
-                ast::{CastKind, DataType as SqlDataType},
-                dialect::GenericDialect,
-                parser::Parser,
-            },
-        };
-
-        use super::*;
-
-        #[test]
-        fn sql_parser_cast() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let dialect = GenericDialect {};
-
-            let sql = "cast(meta.timestamp as date)";
-
-            let expr = Parser::new(&dialect)
-                .try_with_sql(sql)?
-                .parse_expr()
-                .inspect(|ast| debug!(?ast))?;
-
-            assert!(matches!(
-                expr,
-                Expr::Cast {
-                    kind: CastKind::Cast,
-                    data_type: SqlDataType::Date,
-                    format: None,
-                    ..
-                }
-            ));
-
-            Ok(())
-        }
-    }
-
-    mod proto {
-
-        use super::*;
-        use crate::{
-            Generator,
-            proto::{MessageKind, Schema},
-        };
-
-        #[tokio::test]
-        async fn message_descriptor_singular_to_field() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "abc";
-
-            let proto = Bytes::from_static(
-                br#"
-                syntax = 'proto3';
-
-                message Key {
-                    int32 id = 1;
-                }
-
-                message Value {
-                    double a = 1;
-                    float b = 2;
-                    int32 c = 3;
-                    int64 d = 4;
-                    uint32 e = 5;
-                    uint64 f = 6;
-                    sint32 g = 7;
-                    sint64 h = 8;
-                    fixed32 i = 9;
-                    fixed64 j = 10;
-                    sfixed32 k = 11;
-                    sfixed64 l = 12;
-                    bool m = 13;
-                    string n = 14;
-                }
-                "#,
-            );
-
-            let object_store = InMemory::new();
-
-            let location = Path::from(format!("{topic}.proto"));
-            _ = object_store
-                .put(&location, PutPayload::from(proto.clone()))
-                .await?;
-            let schema_registry = Registry::new(object_store);
-
-            let kv = [(
-                json!({"id": 32123}),
-                json!({"a": 567.65,
-                        "b": 45.654,
-                        "c": -6,
-                        "d": -66,
-                        "e": 23432,
-                        "f": 34543,
-                        "g": 45654,
-                        "h": 67876,
-                        "i": 78987,
-                        "j": 89098,
-                        "k": 90109,
-                        "l": 12321,
-                        "m": true,
-                        "n": "Hello World!"}),
-            )];
-
-            let partition = 32123;
-
-            let schema = Schema::try_from(proto)?;
-
-            let record_batch = {
-                let mut batch = Batch::builder().base_timestamp(119_731_017_000);
-
-                for (delta, (key, value)) in kv.iter().enumerate() {
-                    batch = batch.record(
-                        Record::builder()
-                            .key(schema.encode_from_value(MessageKind::Key, key)?.into())
-                            .value(schema.encode_from_value(MessageKind::Value, value)?.into())
-                            .timestamp_delta(delta as i64)
-                            .offset_delta(delta as i32),
-                    );
-                }
-
-                batch.build()
-            }?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.date"))
-                        .value(Some(String::from("cast(meta.timestamp as date)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+-------------+-------------------------------------------------------------------------------------------------------------------------------------------------+------------+",
-                "| meta                                                                               | key         | value                                                                                                                                           | date       |",
-                "+------------------------------------------------------------------------------------+-------------+-------------------------------------------------------------------------------------------------------------------------------------------------+------------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {id: 32123} | {a: 567.65, b: 45.654, c: -6, d: -66, e: 23432, f: 34543, g: 45654, h: 67876, i: 78987, j: 89098, k: 90109, l: 12321, m: true, n: Hello World!} | 1973-10-17 |",
-                "+------------------------------------------------------------------------------------+-------------+-------------------------------------------------------------------------------------------------------------------------------------------------+------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_plain() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+",
-                "| meta                                                                               | value                                                                                      |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {vendor_id: 1, trip_id: 1000371, trip_distance: 1.8, fare_amount: 15.32, store_and_fwd: 0} |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_normalized() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.normalize"))
-                        .value(Some(String::from("true")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-                "| meta.partition | meta.timestamp      | meta.year | meta.month | meta.day | value.vendor_id | value.trip_id | value.trip_distance | value.fare_amount | value.store_and_fwd |",
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | 1               | 1000371       | 1.8                 | 15.32             | 0                   |",
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_normalized_with_separator() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.normalize"))
-                        .value(Some(String::from("true")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.normalize.separator"))
-                        .value(Some(String::from("_")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-                "| meta_partition | meta_timestamp      | meta_year | meta_month | meta_day | value_vendor_id | value_trip_id | value_trip_distance | value_fare_amount | value_store_and_fwd |",
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | 1               | 1000371       | 1.8                 | 15.32             | 0                   |",
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_normalized_partition_on_value_dot_vendor_id() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.normalize"))
-                        .value(Some(String::from("true")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.partition"))
-                        .value(Some(String::from("value.vendor_id")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            // deltalake 0.32's table provider returns columns in table schema
-            // order. Earlier versions moved partition columns to the end, so
-            // value.vendor_id used to come last here. The data is unchanged.
-            let expected = vec![
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-                "| meta.partition | meta.timestamp      | meta.year | meta.month | meta.day | value.vendor_id | value.trip_id | value.trip_distance | value.fare_amount | value.store_and_fwd |",
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | 1               | 1000371       | 1.8                 | 15.32             | 0                   |",
-                "+----------------+---------------------+-----------+------------+----------+-----------------+---------------+---------------------+-------------------+---------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_date_generated_field() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.date"))
-                        .value(Some(String::from("cast(meta.timestamp as date)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-                "| meta                                                                               | value                                                                                      | date       |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {vendor_id: 1, trip_id: 1000371, trip_distance: 1.8, fare_amount: 15.32, store_and_fwd: 0} | 1973-10-17 |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_partition_on_date_generated_field() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.date"))
-                        .value(Some(String::from("cast(meta.timestamp as date)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.partition"))
-                        .value(Some(String::from("date")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-                "| meta                                                                               | value                                                                                      | date       |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {vendor_id: 1, trip_id: 1000371, trip_distance: 1.8, fare_amount: 15.32, store_and_fwd: 0} | 1973-10-17 |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_partition_on_value_vendor_id_is_an_error() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.partition"))
-                        .value(Some(String::from("value.vendor_id")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            let not_found_in_schema = "Partition column value.vendor_id not found in schema";
-
-            assert!(matches!(
-                lake_house
-                    .store(topic, partition, offset, &record_batch, config)
-                    .await
-                    .inspect(|result| debug!(?result))
-                    .inspect_err(|err| debug!(?err)),
-                Err(Error::DeltaTable(ref boxed)) if matches!(&**boxed, deltalake::errors::DeltaTableError::Generic(error) if error == not_found_in_schema)
-            ));
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_partition_on_vendor_id_generated_field() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.year"))
-                        .value(Some(String::from("cast(meta.year as integer)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.month"))
-                        .value(Some(String::from("cast(meta.month as integer)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.day"))
-                        .value(Some(String::from("cast(meta.day as integer)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.vendor_id"))
-                        .value(Some(String::from("cast(value.vendor_id as integer)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.partition"))
-                        .value(Some(String::from("year,month,day,vendor_id")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------+-------+-----+-----------+",
-                "| meta                                                                               | value                                                                                      | year | month | day | vendor_id |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------+-------+-----+-----------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {vendor_id: 1, trip_id: 1000371, trip_distance: 1.8, fare_amount: 15.32, store_and_fwd: 0} | 1973 | 10    | 17  | 1         |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------+-------+-----+-----------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn taxi_generated_field_expression_injection_is_rejected() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "taxi";
-
-            let schema = Schema::try_from(Bytes::from_static(include_bytes!(
-                "../../../etc/schema/taxi.proto"
-            )))?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "vendor_id": 1,
-                  "trip_id": 1000371,
-                  "trip_distance": 1.8,
-                  "fare_amount": 15.32,
-                  "store_and_fwd": "N"
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let schema_registry = Registry::from_str("file://../../../etc/schema")?;
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            // "date" is a legitimate generated column. "evil" is an
-            // attacker-controlled topic-config value (topic config can
-            // currently be set by any connected client) that is
-            // syntactically a valid `CAST(... AS INTEGER)` expression, so
-            // it is not rejected by the schema-building validation, but
-            // its inner expression is not a plain column reference.
-            // Pre-fix, this raw string is spliced verbatim into the SQL
-            // text executed by `write_with_datafusion`'s DataFusion
-            // `ctx.sql()` call, so `1/0` is actually evaluated and the
-            // write fails with a runtime divide-by-zero error, proving
-            // the injected expression executes. Post-fix, the expression
-            // grammar validator requires the CAST's inner expression to
-            // be a plain (optionally dotted) column reference, so the
-            // malicious entry is dropped before it ever reaches SQL
-            // text, and the write proceeds using only the legitimate
-            // "date" column.
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.date"))
-                        .value(Some(String::from("cast(meta.timestamp as date)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.evil"))
-                        .value(Some(String::from("cast(1/0 as integer)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            // Only the legitimate "date" column is present: the
-            // malicious "evil" expression was rejected outright, never
-            // reached SQL execution, and never appears as a column.
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-                "| meta                                                                               | value                                                                                      | date       |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {vendor_id: 1, trip_id: 1000371, trip_distance: 1.8, fare_amount: 15.32, store_and_fwd: 0} | 1973-10-17 |",
-                "+------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn repeated_string() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "t";
-
-            let proto = Bytes::from_static(include_bytes!("../../tests/repeated-string.proto"));
-            let object_store = InMemory::new();
-
-            let location = Path::from(format!("{topic}.proto"));
-            _ = object_store
-                .put(&location, PutPayload::from(proto.clone()))
-                .await?;
-            let schema_registry = Registry::new(object_store);
-
-            let schema = Schema::try_from(proto)?;
-
-            let value = schema.encode_from_value(
-                MessageKind::Value,
-                &json!({
-                  "id": 12321,
-                  "industry": ["abc", "def", "pqr"],
-                }),
-            )?;
-
-            let partition = 32123;
-
-            let record_batch = Batch::builder()
-                .record(Record::builder().value(value.into()))
-                .base_timestamp(119_731_017_000)
-                .build()?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+------------------------------------------------------------------------------------+----------------------------------------+",
-                "| meta                                                                               | value                                  |",
-                "+------------------------------------------------------------------------------------+----------------------------------------+",
-                "| {partition: 32123, timestamp: 1973-10-17T18:36:57, year: 1973, month: 10, day: 17} | {id: 12321, industry: [abc, def, pqr]} |",
-                "+------------------------------------------------------------------------------------+----------------------------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-
-        #[tokio::test]
-        async fn customer_schema_migration() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let topic = "t";
-            let partition = 32123;
-
-            let (schema_registry, record_batch_001) = {
-                let proto = Bytes::from_static(include_bytes!("../../tests/migrate-001.proto"));
-                let schema = Schema::try_from(proto.clone())?;
-
-                let object_store = InMemory::new();
-
-                let location = Path::from(format!("{topic}.proto"));
-                _ = object_store.put(&location, PutPayload::from(proto)).await?;
-
-                (
-                    Registry::new(object_store),
-                    Batch::builder()
-                        .record(schema.generate()?)
-                        .base_timestamp(119_731_017_000)
-                        .build()?,
-                )
-            };
-
-            schema_registry.validate(topic, &record_batch_001).await?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.normalize"))
-                        .value(Some(String::from("true")))
-                        .read_only(true),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch_001, config.clone())
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+----------------+---------------------+-----------+------------+----------+---------------------+",
-                "| meta.partition | meta.timestamp      | meta.year | meta.month | meta.day | value.email_address |",
-                "+----------------+---------------------+-----------+------------+----------+---------------------+",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | lorem               |",
-                "+----------------+---------------------+-----------+------------+----------+---------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            let (schema_registry, record_batch_002) = {
-                let proto = Bytes::from_static(include_bytes!("../../tests/migrate-002.proto"));
-                let schema = Schema::try_from(proto.clone())?;
-
-                let object_store = InMemory::new();
-
-                let location = Path::from(format!("{topic}.proto"));
-                _ = object_store.put(&location, PutPayload::from(proto)).await?;
-
-                (
-                    Registry::new(object_store),
-                    Batch::builder()
-                        .record(schema.generate()?)
-                        .base_timestamp(119_731_017_000)
-                        .build()?,
-                )
-            };
-
-            schema_registry.validate(topic, &record_batch_002).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let offset = 654323456;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch_002, config.clone())
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+----------------+---------------------+-----------+------------+----------+---------------------+-----------------+",
-                "| meta.partition | meta.timestamp      | meta.year | meta.month | meta.day | value.email_address | value.full_name |",
-                "+----------------+---------------------+-----------+------------+----------+---------------------+-----------------+",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | lorem               | ipsum           |",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | lorem               |                 |",
-                "+----------------+---------------------+-----------+------------+----------+---------------------+-----------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            let (schema_registry, record_batch_003) = {
-                let proto = Bytes::from_static(include_bytes!("../../tests/migrate-003.proto"));
-                let schema = Schema::try_from(proto.clone())?;
-
-                let object_store = InMemory::new();
-
-                let location = Path::from(format!("{topic}.proto"));
-                _ = object_store.put(&location, PutPayload::from(proto)).await?;
-
-                (
-                    Registry::new(object_store),
-                    Batch::builder()
-                        .record(schema.generate()?)
-                        .base_timestamp(119_731_017_000)
-                        .build()?,
-                )
-            };
-
-            schema_registry.validate(topic, &record_batch_003).await?;
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let offset = 765434567;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch_003, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+----------------+---------------------+-----------+------------+----------+---------------------+-----------------+----------------------------+------------------------+-----------------+----------------------+-------------------------+--------------------+",
-                "| meta.partition | meta.timestamp      | meta.year | meta.month | meta.day | value.email_address | value.full_name | value.home.building_number | value.home.street_name | value.home.city | value.home.post_code | value.home.country_name | value.industry     |",
-                "+----------------+---------------------+-----------+------------+----------+---------------------+-----------------+----------------------------+------------------------+-----------------+----------------------+-------------------------+--------------------+",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | lorem               | ipsum           | dolor                      | sit                    | amet            | consectetur          | adipiscing              | [elit, elit, elit] |",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | lorem               | ipsum           |                            |                        |                 |                      |                         |                    |",
-                "| 32123          | 1973-10-17T18:36:57 | 1973      | 10         | 17       | lorem               |                 |                            |                        |                 |                      |                         |                    |",
-                "+----------------+---------------------+-----------+------------+----------+---------------------+-----------------+----------------------------+------------------------+-----------------+----------------------+-------------------------+--------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-    }
-
-    mod avro {
-        use super::*;
-        use crate::avro::{Schema, r, schema_write};
-
-        #[tokio::test]
-        async fn record_of_primitive_data_types() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let definition = json!({
-                          "type": "record",
-                          "name": "Message",
-                          "fields": [
-                            {
-                              "name": "value",
-                              "type": {
-                                "name": "sub",
-                                "type": "record",
-                                "fields": [
-                                  { "name": "b", "type": "boolean" },
-                                  { "name": "c", "type": "int" },
-                                  { "name": "d", "type": "long" },
-                                  { "name": "e", "type": "float" },
-                                  { "name": "f", "type": "double" },
-                                  { "name": "h", "type": "string" }
-                                ]
-                              }
-                            }
-                          ]
-                        }
-            );
-
-            let topic = "abc";
-            let partition = 32123;
-
-            let (schema_registry, record_batch) = {
-                let schema = Schema::try_from(definition.clone())?;
-                let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-                let values = [r(
-                    schema.value.as_ref().unwrap(),
-                    [
-                        ("b", false.into()),
-                        ("c", i32::MAX.into()),
-                        ("d", i64::MAX.into()),
-                        ("e", f32::MAX.into()),
-                        ("f", f64::MAX.into()),
-                        ("h", "pqr".into()),
-                    ],
-                )?];
-
-                for value in values {
-                    batch =
-                        batch.record(Record::builder().value(
-                            schema_write(schema.value.as_ref().unwrap(), value.into())?.into(),
-                        ))
-                }
-
-                let object_store = InMemory::new();
-                {
-                    let location = Path::from(format!("{topic}.avsc"));
-                    _ = object_store
-                        .put(
-                            &location,
-                            serde_json::to_vec(&definition)
-                                .map(Bytes::from)
-                                .map(PutPayload::from)?,
-                        )
-                        .await?;
-                }
-
-                let registry = Registry::new(object_store);
-
-                (registry, batch.build()?)
-            };
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![
-                    DescribeConfigsResourceResult::default()
-                        .name(String::from("tansu.lake.generate.date"))
-                        .value(Some(String::from("cast(meta.timestamp as date)")))
-                        .read_only(true)
-                        .is_default(None)
-                        .config_source(None)
-                        .is_sensitive(false)
-                        .synonyms(None)
-                        .config_type(None)
-                        .documentation(None),
-                ]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+-------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------+------------+",
-                "| value                                                                                                 | meta                                                                              | date       |",
-                "+-------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------+------------+",
-                "| {b: false, c: 2147483647, d: 9223372036854775807, e: 3.4028235e38, f: 1.7976931348623157e308, h: pqr} | {partition: 32123, timestamp: 2009-02-13T23:31:30, year: 2009, month: 2, day: 13} | 2009-02-13 |",
-                "+-------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------+------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-    }
-
-    mod json {
-        use serde_json::Value;
-
-        use super::*;
-
-        #[tokio::test]
-        async fn grade() -> Result<()> {
-            let _guard = init_tracing()?;
-
-            let definition = Bytes::from_static(include_bytes!("../../../etc/schema/grade.json"));
-
-            let kv = if let Value::Array(values) =
-                serde_json::from_slice::<Value>(include_bytes!("../../../etc/data/grades.json"))?
-            {
-                values
-                    .into_iter()
-                    .map(|value| {
-                        (
-                            value.get("key").cloned().unwrap(),
-                            value.get("value").cloned().unwrap(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                vec![]
-            };
-
-            let topic = "abc";
-            let partition = 32123;
-
-            let (schema_registry, record_batch) = {
-                let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
-
-                for (ref key, ref value) in kv {
-                    debug!(?key, ?value);
-
-                    batch = batch.record(
-                        Record::builder()
-                            .key(serde_json::to_vec(key).map(Bytes::from).map(Into::into)?)
-                            .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
-                    );
-                }
-
-                let object_store = InMemory::new();
-                {
-                    let location = Path::from(format!("{topic}.json"));
-                    _ = object_store
-                        .put(
-                            &location,
-                            serde_json::to_vec(&definition)
-                                .map(Bytes::from)
-                                .map(PutPayload::from)?,
-                        )
-                        .await?;
-                }
-
-                let registry = Registry::new(object_store);
-
-                (registry, batch.build()?)
-            };
-
-            schema_registry.validate(topic, &record_batch).await?;
-
-            let temp_dir = tempdir().inspect(|temporary| debug!(?temporary))?;
-            let location = format!("file://{}", temp_dir.path().to_str().unwrap());
-            let database = "pqr";
-
-            let lake_house =
-                Url::parse(location.as_ref())
-                    .map_err(Into::into)
-                    .and_then(|location| {
-                        Builder::<PhantomData<Url>, PhantomData<Registry>>::default()
-                            .location(location)
-                            .database(Some(database.into()))
-                            .schema_registry(schema_registry)
-                            .build()
-                    })?;
-
-            let config = DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .error_message(None)
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name(topic.into())
-                .configs(Some(vec![]));
-
-            let offset = 543212345;
-
-            lake_house
-                .store(topic, partition, offset, &record_batch, config)
-                .await
-                .inspect(|result| debug!(?result))
-                .inspect_err(|err| debug!(?err))?;
-
-            let table = {
-                let mut table = DeltaTableBuilder::from_url(Url::parse(&format!(
-                    "{location}/{database}.{topic}"
-                ))?)?
-                .build()?;
-                table.load().await?;
-                table
-            };
-
-            let ctx = SessionContext::new();
-
-            _ = ctx.register_table("t", table.table_provider().await?)?;
-
-            let df = ctx.sql("select * from t").await?;
-            let results = df.collect().await?;
-
-            let pretty_results = pretty_format_batches(&results)?.to_string();
-
-            let expected = vec![
-                "+-----------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-                "| meta                                                                                    | key         | value                                                                                                         |",
-                "+-----------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 123-45-6789 | {final: 49.0, first: Aloysius, grade: D-, last: Alfalfa, test1: 40.0, test2: 90.0, test3: 100.0, test4: 83.0} |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 123-12-1234 | {final: 48.0, first: University, grade: D+, last: Alfred, test1: 41.0, test2: 97.0, test3: 96.0, test4: 97.0} |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 567-89-0123 | {final: 44.0, first: Gramma, grade: C, last: Gerty, test1: 41.0, test2: 80.0, test3: 60.0, test4: 40.0}       |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 087-65-4321 | {final: 47.0, first: Electric, grade: B-, last: Android, test1: 42.0, test2: 23.0, test3: 36.0, test4: 45.0}  |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 456-78-9012 | {final: 45.0, first: Fred, grade: A-, last: Bumpkin, test1: 43.0, test2: 78.0, test3: 88.0, test4: 77.0}      |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 234-56-7890 | {final: 46.0, first: Betty, grade: C-, last: Rubble, test1: 44.0, test2: 90.0, test3: 80.0, test4: 90.0}      |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 345-67-8901 | {final: 43.0, first: Cecil, grade: F, last: Noshow, test1: 45.0, test2: 11.0, test3: -1.0, test4: 4.0}        |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 632-79-9939 | {final: 50.0, first: Bif, grade: B+, last: Buff, test1: 46.0, test2: 20.0, test3: 30.0, test4: 40.0}          |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 223-45-6789 | {final: 83.0, first: Andrew, grade: A, last: Airpump, test1: 49.0, test2: 1.0, test3: 90.0, test4: 100.0}     |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 143-12-1234 | {final: 97.0, first: Jim, grade: A+, last: Backus, test1: 48.0, test2: 1.0, test3: 97.0, test4: 96.0}         |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 565-89-0123 | {final: 40.0, first: Art, grade: D+, last: Carnivore, test1: 44.0, test2: 1.0, test3: 80.0, test4: 60.0}      |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 087-75-4321 | {final: 45.0, first: Jim, grade: C+, last: Dandy, test1: 47.0, test2: 1.0, test3: 23.0, test4: 36.0}          |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 456-71-9012 | {final: 77.0, first: Ima, grade: B-, last: Elephant, test1: 45.0, test2: 1.0, test3: 78.0, test4: 88.0}       |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 234-56-2890 | {final: 90.0, first: Benny, grade: B-, last: Franklin, test1: 50.0, test2: 1.0, test3: 90.0, test4: 80.0}     |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 345-67-3901 | {final: 4.0, first: Boy, grade: B, last: George, test1: 40.0, test2: 1.0, test3: 11.0, test4: -1.0}           |",
-                "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 632-79-9439 | {final: 40.0, first: Harvey, grade: C, last: Heffalump, test1: 30.0, test2: 1.0, test3: 20.0, test4: 30.0}    |",
-                "+-----------------------------------------------------------------------------------------+-------------+---------------------------------------------------------------------------------------------------------------+",
-            ];
-
-            assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
-
-            Ok(())
-        }
-    }
-}
-
-#[cfg(test)]
-mod config_aliases {
-    use std::assert_matches;
-
-    use nisshi_sans_io::{
-        ConfigResource, ErrorCode, describe_configs_response::DescribeConfigsResourceResult,
-    };
-
-    use super::*;
-
-    fn config(entries: &[(&str, &str)]) -> Config {
-        Config::from(
-            DescribeConfigsResult::default()
-                .error_code(ErrorCode::None.into())
-                .resource_type(ConfigResource::Topic.into())
-                .resource_name("t".into())
-                .configs(Some(
-                    entries
-                        .iter()
-                        .map(|(name, value)| {
-                            DescribeConfigsResourceResult::default()
-                                .name((*name).into())
-                                .value(Some((*value).into()))
-                        })
-                        .collect(),
-                )),
-        )
-    }
-
-    #[test]
-    fn partition_columns_follow_the_alias_like_the_key() {
-        let from_key = config(&[("nisshi.lake.partition", "a, b")]);
-        let from_alias = config(&[("tansu.lake.partition", "a, b")]);
-
-        assert_eq!(vec!["a", "b"], from_key.partition());
-        assert_eq!(from_key.partition(), from_alias.partition());
-    }
-
-    #[test]
-    fn z_order_columns_follow_the_alias_like_the_key() {
-        let from_key = config(&[("nisshi.lake.z_order", "a, b")]);
-        let from_alias = config(&[("tansu.lake.z_order", "a, b")]);
-
-        assert_eq!(vec!["a", "b"], from_key.z_order());
-        assert_eq!(from_key.z_order(), from_alias.z_order());
-    }
-
-    #[test]
-    fn normalization_follows_the_alias_like_the_key() {
-        for (normalize, separator) in [
-            ("tansu.lake.normalize", "tansu.lake.normalize.separator"),
-            ("nisshi.lake.normalize", "nisshi.lake.normalize.separator"),
-        ] {
-            let config = config(&[(normalize, "true"), (separator, "_")]);
-
-            assert!(config.is_normalized(), "{normalize}");
-            assert_eq!("_", config.normalize_separator(), "{separator}");
-        }
-    }
-
-    #[test]
-    fn generated_columns_follow_the_alias_like_the_key() {
-        for prefix in ["tansu.lake.generate.", "nisshi.lake.generate."] {
-            let config = config(&[(&format!("{prefix}day"), "CAST(meta.day AS DATE)")]);
-
-            assert_matches!(config.generated_entries().as_slice(), [(name, _)] if name == "day");
-        }
-    }
-
-    #[test]
-    fn key_wins_over_alias_in_either_order() {
-        for entries in [
-            [
-                ("tansu.lake.normalize", "false"),
-                ("nisshi.lake.normalize", "true"),
-            ],
-            [
-                ("nisshi.lake.normalize", "true"),
-                ("tansu.lake.normalize", "false"),
-            ],
-        ] {
-            assert!(config(&entries).is_normalized());
-        }
-    }
-}
+mod tests;
