@@ -22,6 +22,7 @@
 0022 # consume_batch
 0025 # timers
 0026 # consume_pause
+0030 # offset_commit
 0033 # regex_subscribe
 0035 # api_version
 0036 # partial_fetch
