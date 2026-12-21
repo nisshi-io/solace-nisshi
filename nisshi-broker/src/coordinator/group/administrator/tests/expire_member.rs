@@ -1,0 +1,248 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The expire-member step of the group state machine, and the coordinator's expiry of members
+//! whose stored last contact is older than the session timeout.
+
+use pretty_assertions::assert_eq;
+
+use super::super::*;
+
+const GROUP: &str = "group";
+const SESSION_TIMEOUT_MS: i32 = 10_000;
+const REBALANCE_TIMEOUT_MS: i32 = 60_000;
+
+/// Returns the time `millis` after the start of a test.
+fn at(millis: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis)
+}
+
+/// Returns members with the given ids, each last in contact at the given time.
+fn members(last_contacts: &[(&str, u64)]) -> BTreeMap<String, Member> {
+    last_contacts
+        .iter()
+        .map(|(member_id, millis)| {
+            (
+                (*member_id).to_owned(),
+                Member {
+                    join_response: JoinGroupResponseMember::default()
+                        .member_id((*member_id).to_owned())
+                        .metadata(Bytes::from_static(b"m")),
+                    last_contact: Some(at(*millis)),
+                    ..Member::default()
+                },
+            )
+        })
+        .collect()
+}
+
+/// Returns a forming group at generation 1, led by `leader`, with the session timeout below the
+/// rebalance timeout, as with clients' defaults.
+fn forming(
+    leader: &str,
+    last_contacts: &[(&str, u64)],
+    join_phase: Option<JoinPhase>,
+    pending_sync: Option<PendingSync>,
+) -> Inner<Forming> {
+    Inner {
+        session_timeout_ms: SESSION_TIMEOUT_MS,
+        rebalance_timeout_ms: Some(REBALANCE_TIMEOUT_MS),
+        members: members(last_contacts),
+        generation_id: 1,
+        state: Forming {
+            protocol: Some(Protocol {
+                protocol_type: "consumer".to_owned(),
+                protocol_name: "range".to_owned(),
+                leader: Some(leader.to_owned()),
+            }),
+            join_phase,
+        },
+        skip_assignment: Some(false),
+        inception: at(0),
+        pending_members: BTreeMap::new(),
+        pending_sync,
+    }
+}
+
+/// Returns a stable group at generation 1, led by `leader`.
+fn formed(
+    leader: &str,
+    last_contacts: &[(&str, u64)],
+    pending_sync: Option<PendingSync>,
+) -> Inner<Formed> {
+    Inner {
+        session_timeout_ms: SESSION_TIMEOUT_MS,
+        rebalance_timeout_ms: Some(REBALANCE_TIMEOUT_MS),
+        members: members(last_contacts),
+        generation_id: 1,
+        state: Formed {
+            protocol_type: "consumer".to_owned(),
+            protocol_name: "range".to_owned(),
+            leader: leader.to_owned(),
+            assignments: BTreeMap::new(),
+        },
+        skip_assignment: Some(false),
+        inception: at(0),
+        pending_members: BTreeMap::new(),
+        pending_sync,
+    }
+}
+
+fn join_phase(deadline: SystemTime, joined: &[&str]) -> Option<JoinPhase> {
+    Some(JoinPhase {
+        deadline,
+        joined: joined
+            .iter()
+            .map(|member_id| (*member_id).to_owned())
+            .collect(),
+        initial_delay: None,
+    })
+}
+
+fn pending_sync(deadline: SystemTime, members: &[&str]) -> Option<PendingSync> {
+    Some(PendingSync {
+        deadline,
+        members: members
+            .iter()
+            .map(|member_id| (*member_id).to_owned())
+            .collect(),
+    })
+}
+
+fn removed(member_ids: &[&str]) -> Expiry {
+    Expiry::Removed {
+        removed: member_ids
+            .iter()
+            .map(|member_id| (*member_id).to_owned())
+            .collect(),
+    }
+}
+
+#[test]
+fn member_whose_join_is_parked_is_not_expired() {
+    let group = Wrapper::Forming(forming(
+        "joined",
+        &[("joined", 0), ("absent", 0)],
+        join_phase(at(60_000), &["joined"]),
+        None,
+    ));
+
+    let (expired, expiry) = group.clone().expire_member(at(20_000), "joined");
+
+    assert_eq!(Expiry::Parked, expiry);
+    assert_eq!(group, expired);
+}
+
+#[test]
+fn member_whose_sync_is_parked_is_not_expired() {
+    // The leader hasn't sent its assignment, and "synced" waits for it.
+    let group = Wrapper::Forming(forming(
+        "leader",
+        &[("leader", 0), ("synced", 0)],
+        None,
+        pending_sync(at(60_000), &["leader"]),
+    ));
+
+    let (expired, expiry) = group.clone().expire_member(at(20_000), "synced");
+
+    assert_eq!(Expiry::Parked, expiry);
+    assert_eq!(group, expired);
+}
+
+#[test]
+fn unknown_member_is_not_expired() {
+    let group = Wrapper::Formed(formed("leader", &[("leader", 0)], None));
+
+    let (expired, expiry) = group.clone().expire_member(at(20_000), "unknown");
+
+    assert_eq!(Expiry::NotAMember, expiry);
+    assert_eq!(group, expired);
+}
+
+#[test]
+fn expiring_a_member_of_a_stable_group_starts_a_rebalance() {
+    let group = Wrapper::Formed(formed("leader", &[("leader", 0), ("follower", 0)], None));
+
+    let (expired, expiry) = group.expire_member(at(20_000), "follower");
+
+    assert_eq!(removed(&["follower"]), expiry);
+    assert_eq!(vec!["leader".to_owned()], expired.member_ids());
+    assert_eq!(
+        Some(at(20_000) + Duration::from_millis(60_000)),
+        expired.join_phase().map(|join_phase| join_phase.deadline)
+    );
+}
+
+#[test]
+fn expiring_a_member_of_a_stable_group_also_removes_those_past_the_sync_deadline() {
+    let group = Wrapper::Formed(formed(
+        "leader",
+        &[("leader", 15_000), ("lapsed", 0), ("unsynced", 15_000)],
+        pending_sync(at(19_000), &["unsynced"]),
+    ));
+
+    let (expired, expiry) = group.expire_member(at(20_000), "lapsed");
+
+    assert_eq!(removed(&["lapsed", "unsynced"]), expiry);
+    assert_eq!(vec!["leader".to_owned()], expired.member_ids());
+}
+
+#[test]
+fn settle_leaves_sessions_to_the_expire_member_step() {
+    let group = Wrapper::Formed(formed("leader", &[("leader", 0), ("follower", 0)], None));
+
+    let settled = group.clone().settle(GROUP, at(20_000));
+    assert_eq!(group, settled);
+
+    let settled = settle_with_sessions(group, GROUP, at(20_000));
+    assert!(settled.member_ids().is_empty());
+}
+
+#[test]
+fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
+    // Both sessions have lapsed. "joined" is parked until "absent" goes, and the join phase that
+    // then ends restarts its session.
+    let group = Wrapper::Forming(forming(
+        "joined",
+        &[("absent", 0), ("joined", 0)],
+        join_phase(at(60_000), &["joined"]),
+        None,
+    ));
+
+    let settled = settle_with_sessions(group, GROUP, at(20_000));
+
+    assert_eq!(vec!["joined".to_owned()], settled.member_ids());
+    assert_eq!(2, settled.generation_id());
+    assert_eq!(None, settled.join_phase());
+}
+
+#[test]
+fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
+    // Both sessions have lapsed. "synced" is parked until "late" goes, and the rebalance that then
+    // starts restarts its session.
+    let group = Wrapper::Forming(forming(
+        "late",
+        &[("late", 0), ("synced", 0)],
+        None,
+        pending_sync(at(60_000), &["late"]),
+    ));
+
+    let settled = settle_with_sessions(group, GROUP, at(20_000));
+
+    assert_eq!(vec!["synced".to_owned()], settled.member_ids());
+    assert_eq!(
+        Some(at(20_000) + Duration::from_millis(60_000)),
+        settled.join_phase().map(|join_phase| join_phase.deadline)
+    );
+}

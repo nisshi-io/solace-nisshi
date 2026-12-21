@@ -86,7 +86,7 @@ impl Harness {
     }
 
     fn settled(&mut self, now: SystemTime) -> Wrapper {
-        self.group.take().expect("a group").settle(GROUP, now)
+        settle_with_sessions(self.group.take().expect("a group"), GROUP, now)
     }
 
     fn settle(&mut self, now: SystemTime) {
@@ -116,9 +116,12 @@ impl Harness {
             reason: None,
         };
 
-        let (group, reply) = self
-            .settled(now)
-            .join(now, &request, INITIAL_REBALANCE_DELAY);
+        let config = GroupCoordinatorConfig {
+            initial_rebalance_delay: INITIAL_REBALANCE_DELAY,
+            ..GroupCoordinatorConfig::default()
+        };
+
+        let (group, reply) = self.settled(now).join(now, &request, &config);
         self.group = Some(group);
         reply
     }

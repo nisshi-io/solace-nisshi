@@ -75,7 +75,9 @@ use crate::common::{CLIENT_ID, PROTOCOL_TYPE, RANGE, alphanumeric_string, memory
 use bytes::Bytes;
 use nisshi_broker::coordinator::group::{
     Coordinator,
-    administrator::{Controller, Group, Inner, JoinRequest, Reply, SyncRequest, Wrapper},
+    administrator::{
+        Controller, Group, GroupCoordinatorConfig, Inner, JoinRequest, Reply, SyncRequest, Wrapper,
+    },
 };
 use nisshi_sans_io::{
     Body, ErrorCode, HeartbeatResponse, LeaveGroupResponse,
@@ -128,7 +130,11 @@ fn join_member(
             reason: None,
         };
 
-        let (updated, _reply) = original.join(SystemTime::now(), &request, Duration::from_secs(3));
+        let (updated, _reply) = original.join(
+            SystemTime::now(),
+            &request,
+            &GroupCoordinatorConfig::default(),
+        );
 
         let detail = GroupDetail::from(&updated);
         let result = future::block_on(storage.update_group(group_id, detail, version));
