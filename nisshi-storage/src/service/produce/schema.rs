@@ -103,8 +103,9 @@ where
         //
         // A topic with a lake sink validates whatever its `schema.validation` is. The lake
         // converts the records through the schema after storage has reserved the batch's
-        // offsets, so the registry also checks here that the lake can store the batch, before
-        // the batcher merges it with other producers' batches.
+        // offsets, so the registry also checks here that the lake can store the batch. This check
+        // covers the batch as its producer sent it, so it requires that the batcher does not
+        // merge the batch with other producers' batches when a lake is configured.
         //
         // Validation can wait for the registry to read the topic's schema, so it stops at the
         // request's deadline. A request without acks has no deadline, and waits.

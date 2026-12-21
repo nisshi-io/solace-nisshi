@@ -100,27 +100,24 @@ A produce to the topic fails, although the batch is valid for the schema, when t
   as does each field nested in it. A batch of small records, with a schema of many properties,
   would otherwise take far more memory than the batch.
 
-The broker checks each batch on its own, before it reserves the batch's offsets and before it
-merges the batch with other producers' batches, so a batch that it refuses takes no offsets and
-fails no other producer. It answers each of these with `INVALID_RECORD`, which a producer does
-not retry. For a batch with too many values, the response's error message says to send fewer
-records in each batch: lower the producer's `batch.size`. If the batch holds one record, the
-message says instead that no batch can hold the record, and that the record or the topic's
-schema has to change. The broker does not answer `MESSAGE_TOO_LARGE`, because the Java producer
-splits a batch that fails with it only to fit `batch.size`, so it sends a batch that already fits
-again unchanged until its delivery timeout. The broker's log names the column of a refused value,
-such as `value.order.amount`, and the reason. For a number that the float changes, the log names
-only `key` or `value`, not the property, because the broker checks the numbers in the record's
-text before it reads any column, and the error that it logs holds no part of the record.
+The broker checks each batch on its own, before it reserves the batch's offsets, so a batch that
+it refuses takes no offsets and fails no other producer. It answers each of these with
+`INVALID_RECORD`, which a producer does not retry. For a batch with too many values, the
+response's error message says to send fewer records in each batch: lower the producer's
+`batch.size`. If the batch holds one record, the message says instead that no batch can hold the
+record, and that the record or the topic's schema has to change. The broker does not answer
+`MESSAGE_TOO_LARGE`, because the Java producer splits a batch that fails with it only to fit
+`batch.size`, so it sends a batch that already fits again unchanged until its delivery timeout.
+The broker's log names the column of a refused value, such as `value.order.amount`, and the
+reason. For a number that the float changes, the log names only `key` or `value`, not the
+property, because the broker checks the numbers in the record's text before it reads any column,
+and the error that it logs holds no part of the record.
 
-On S3, Google Cloud Storage and memory, the broker can merge the batches that producers without
-idempotence, such as a producer with `enable.idempotence=false`, send to one partition at the
-same time. The lake then converts the merged batch at once, and two batches that each fit can
-together hold more than 13,107,200 values. The lake write of the merged batch then fails after the
-broker has reserved its offsets. Each producer in the merged batch gets `UNKNOWN_SERVER_ERROR`,
-which a producer does not retry, the broker stores none of the records, in the topic or in the
-lake, and the reserved offsets stay empty. A smaller `batch.size` makes this less likely. The
-PostgreSQL and libSQL engines do not merge batches.
+On S3 and Google Cloud Storage with produce batching (`batch_max_delay`), a broker without a lake
+merges the batches that producers without idempotence, such as a producer with
+`enable.idempotence=false`, send to one partition at the same time. A broker with a lake does not
+merge them, because two batches that each fit could together hold more than 13,107,200 values. The
+lake converts each batch as its producer sent it. The other engines do not merge batches.
 
 A `number` column stores any other number as the nearest 64-bit float, as it stores `0.1` or
 `6.02e23`, and an `integer` column stores an integer written with a fraction or an exponent,

@@ -139,6 +139,13 @@ impl StorageFactory for S3OptimisticConcurrencyEngineFactory {
         let reads_decoded =
             configuration.schema_registry.is_some() || configuration.lake_house.is_some();
 
+        // We turn merging off when a lake is configured. The produce path checks that the lake can
+        // store each batch as its producer sent it, but two batches that each pass can together
+        // hold more values than one lake write converts. DynoStore reserves a batch's offsets
+        // before it writes the lake, so a merged batch that the lake refuses would fail every
+        // producer in it.
+        let merges = configuration.lake_house.is_none();
+
         let storage = DynoStore::new(
             configuration.cluster.as_str(),
             configuration.node_id,
@@ -152,7 +159,8 @@ impl StorageFactory for S3OptimisticConcurrencyEngineFactory {
         let storage = ProduceRequestBatcher::new(storage)
             .with_minimum_size(minimum_size)
             .with_maximum_delay(maximum_delay)
-            .with_hold_decoded(reads_decoded);
+            .with_hold_decoded(reads_decoded)
+            .with_merges(merges);
 
         Ok(Arc::new(Box::new(storage)) as ArcDynStorage)
     }
@@ -207,6 +215,13 @@ impl StorageFactory for GoogleCloudStorageEngineFactory {
         let reads_decoded =
             configuration.schema_registry.is_some() || configuration.lake_house.is_some();
 
+        // We turn merging off when a lake is configured. The produce path checks that the lake can
+        // store each batch as its producer sent it, but two batches that each pass can together
+        // hold more values than one lake write converts. DynoStore reserves a batch's offsets
+        // before it writes the lake, so a merged batch that the lake refuses would fail every
+        // producer in it.
+        let merges = configuration.lake_house.is_none();
+
         GoogleCloudStorageBuilder::from_env()
             .with_bucket_name(bucket_name)
             .build()
@@ -237,6 +252,7 @@ impl StorageFactory for GoogleCloudStorageEngineFactory {
                     .with_minimum_size(minimum_size)
                     .with_maximum_delay(maximum_delay)
                     .with_hold_decoded(reads_decoded)
+                    .with_merges(merges)
             })
             .map(Box::new)
             .map(|storage| Arc::new(storage) as ArcDynStorage)
