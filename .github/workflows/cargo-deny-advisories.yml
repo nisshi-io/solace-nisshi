@@ -44,7 +44,7 @@ jobs:
           cache: false
       # The same revision as dependencies.yml's `cargo-deny` job, so a release
       # checks with the cargo-deny that the pull requests warned with.
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-deny
       - run: .github/scripts/cargo-deny-advisories.sh strict Cargo.toml --warn unmaintained
