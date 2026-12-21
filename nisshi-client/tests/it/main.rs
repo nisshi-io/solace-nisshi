@@ -13,6 +13,8 @@
 // limitations under the License.
 
 // `pub` keeps each file's `pub` helpers reachable, as when every file was its own crate.
+// These tests cover `ConsumerGroupLayer`, which stays deprecated until it is removed.
+#[allow(deprecated)]
 pub mod consumer_group_layer;
 pub mod pool;
 pub mod security;

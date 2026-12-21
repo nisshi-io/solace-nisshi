@@ -18,10 +18,12 @@ use crate::common::init_tracing;
 use nisshi_broker::{
     Error, NODE_ID, coordinator::group::administrator::Controller, service::coordinator::services,
 };
+#[allow(deprecated)]
+use nisshi_sans_io::consumer::GroupConsumer;
 use nisshi_sans_io::{
     ErrorCode, HeartbeatRequest, JoinGroupRequest, MetadataResponse, RequestInput,
     SyncGroupRequest,
-    consumer::{GroupConsumer, MemberAssignment},
+    consumer::MemberAssignment,
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
 };
 use nisshi_service::{
@@ -33,6 +35,7 @@ use url::Url;
 
 use crate::common::{StorageType, storage_container};
 
+#[allow(deprecated)]
 #[tokio::test]
 async fn stack() -> Result<(), Error> {
     let _guard = init_tracing()?;

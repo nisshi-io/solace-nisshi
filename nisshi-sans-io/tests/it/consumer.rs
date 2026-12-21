@@ -21,12 +21,15 @@ use nisshi_sans_io::{
     MetadataResponse, Result, SyncGroupResponse,
     consumer::{
         Assignor, CONSUMER, ConsumerProtocolAssignment, ConsumerProtocolSubscription,
-        GroupConsumer, MemberAssignment, MemberMetadata, TopicPartition,
+        MemberAssignment, MemberMetadata, TopicPartition,
     },
     join_group_response::JoinGroupResponseMember,
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
 };
 use tracing::debug;
+
+#[allow(deprecated)]
+use nisshi_sans_io::consumer::GroupConsumer;
 
 #[test]
 fn decode_range_metadata_001() -> Result<()> {
@@ -373,6 +376,7 @@ fn member_meta(topics: &[&str]) -> Result<Bytes, Error> {
     )
 }
 
+#[allow(deprecated)]
 #[test]
 fn initial_state() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -394,6 +398,7 @@ fn initial_state() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_sends_join_request() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -430,6 +435,7 @@ fn outsider_sends_join_request() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_member_id_required_rejoins_with_assigned_id() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -456,6 +462,7 @@ fn outsider_member_id_required_rejoins_with_assigned_id() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_becomes_follower() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -489,6 +496,7 @@ fn outsider_becomes_follower() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn outsider_becomes_leader_range() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -565,6 +573,7 @@ fn outsider_becomes_leader_range() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn leader_uses_protocol_from_join_response() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -624,6 +633,7 @@ fn leader_uses_protocol_from_join_response() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn leader_sync_response_yields_heartbeat() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -679,6 +689,7 @@ fn leader_sync_response_yields_heartbeat() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn follower_heartbeat_ok_yields_heartbeat() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -714,6 +725,7 @@ fn follower_heartbeat_ok_yields_heartbeat() -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(deprecated)]
 #[test]
 fn follower_rebalance_in_progress_yields_join() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -807,6 +819,7 @@ const LEADER_IDS: [&str; 2] = [MEMBER_ID, OTHER_MEMBER_ID];
 
 /// Returns a consumer that joined generation [`GENERATION_ID`] as [`MEMBER_ID`], in a group
 /// that `leader_id` leads, and that waits for its SyncGroup response.
+#[allow(deprecated)]
 fn awaiting_sync(leader_id: &str) -> Result<GroupConsumer, Error> {
     let mut consumer = GroupConsumer::builder(GROUP_ID)
         .topics([TOPIC])
@@ -833,6 +846,7 @@ fn awaiting_sync(leader_id: &str) -> Result<GroupConsumer, Error> {
 
 /// Returns a consumer like [`awaiting_sync`] that also received partition 0 of [`TOPIC`] in its
 /// SyncGroup response, and that waits for its Heartbeat response.
+#[allow(deprecated)]
 fn assigned(leader_id: &str) -> Result<GroupConsumer, Error> {
     let mut consumer = awaiting_sync(leader_id)?;
 
@@ -1241,6 +1255,7 @@ fn sync_with_version(version: i16, partitions: &[i32]) -> Result<Body, Error> {
 /// A leader that gives up a partition in a `cooperative-sticky` rebalance rejoins at once, as
 /// Kafka's consumer does, so that the next rebalance assigns the partition to the member that
 /// joined. Without the rejoin, the partition stays unassigned until the group changes again.
+#[allow(deprecated)]
 #[test]
 fn cooperative_leader_rejoins_after_giving_up_a_partition() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -1366,6 +1381,7 @@ fn join_response(
 
 /// Returns a consumer that owns partitions 0 and 1 of [`TOPIC`] in generation 1 of a group
 /// that chose `protocol`, and the JoinGroup request that it sends when the group rebalances.
+#[allow(deprecated)]
 fn owning_both(protocol: &str) -> Result<(GroupConsumer, JoinGroupRequest), Error> {
     let mut consumer = GroupConsumer::builder(GROUP_ID)
         .topics([TOPIC])
@@ -1392,6 +1408,7 @@ fn owning_both(protocol: &str) -> Result<(GroupConsumer, JoinGroupRequest), Erro
 /// A member that an assignment takes partitions from rejoins at once only when the group chose a
 /// cooperative assignor, as a leader or as a follower. In an eager group it gave up every
 /// partition before it joined, as Kafka's consumer does, so it heartbeats.
+#[allow(deprecated)]
 #[test]
 fn losing_a_partition_rejoins_only_in_a_cooperative_group() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -1425,6 +1442,7 @@ fn losing_a_partition_rejoins_only_in_a_cooperative_group() -> Result<(), Error>
 /// assignment, so it rejoins with the partitions that it owned when it joined and the generation
 /// that it joined, as Kafka's consumer does. A cooperative leader then withholds them from the
 /// other members until this one gives them up.
+#[allow(deprecated)]
 #[test]
 fn a_failed_sync_rejoins_with_the_owned_partitions() -> Result<(), Error> {
     let _guard = init_tracing()?;
@@ -1469,6 +1487,7 @@ fn a_failed_sync_rejoins_with_the_owned_partitions() -> Result<(), Error> {
 /// A member assigned partition 1 in generation 2, by an assignment of version 0, 1 or 2,
 /// rejoins with a version 3 subscription that claims partition 1. After a heartbeat it claims
 /// it in generation 2, and after the SyncGroup of generation 3 fails, in generation 3.
+#[allow(deprecated)]
 #[test]
 fn rejoin_after_an_older_assignment_carries_ownership() -> Result<(), Error> {
     let _guard = init_tracing()?;

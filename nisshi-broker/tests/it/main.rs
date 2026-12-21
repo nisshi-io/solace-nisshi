@@ -26,6 +26,7 @@ pub mod builder;
 pub mod builder_coordinator;
 pub mod cg;
 pub mod cg_latency;
+pub mod classic_group_member;
 pub mod connection_drain;
 pub mod create_topics;
 pub mod create_topics_validate_only;
@@ -53,6 +54,8 @@ pub mod fetch_metadata_storage_error;
 pub mod fetch_storage_error;
 pub mod fetch_unknown_partition;
 pub mod fetch_wire;
+// Its members join through `ConsumerGroupLayer`, which is deprecated.
+#[allow(deprecated)]
 pub mod group_eviction_latency;
 pub mod group_storage_unavailable;
 pub mod incremental_alter_configs;

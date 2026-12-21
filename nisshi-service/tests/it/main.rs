@@ -18,6 +18,8 @@ mod common;
 // `pub` keeps each file's `pub` helpers reachable, as when every file was its own crate.
 pub mod ch;
 pub mod close_after_response;
+// These tests cover `ConsumerGroupLayer`, which stays deprecated until it is removed.
+#[allow(deprecated)]
 pub mod consumer_group_layer;
 pub mod drain;
 pub mod route;

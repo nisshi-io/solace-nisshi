@@ -32,9 +32,10 @@ use nisshi_sans_io::{
     metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
 };
 use nisshi_service::{
-    BytesFrameLayer, ConsumerGroupLayer, ConsumerGroupService, FrameBytesLayer, FrameRouteService,
-    LatencyIntroducingLayer,
+    BytesFrameLayer, FrameBytesLayer, FrameRouteService, LatencyIntroducingLayer,
 };
+#[allow(deprecated)]
+use nisshi_service::{ConsumerGroupLayer, ConsumerGroupService};
 use nisshi_storage::Storage;
 use rama::{Layer as _, Service};
 use rand::{RngExt, SeedableRng as _, rngs::SmallRng};
@@ -51,6 +52,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::random;
 
+#[allow(deprecated)]
 pub async fn one_consumer_session_delay_after_initial_join(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -175,6 +177,7 @@ pub async fn one_consumer_session_delay_after_initial_join(
     Ok(())
 }
 
+#[allow(deprecated)]
 pub async fn one_consumer_next_action(storage: impl Storage + Clone) -> Result<()> {
     let group: String = random::alphanumeric_string(15);
 
@@ -245,6 +248,7 @@ pub async fn one_consumer_next_action(storage: impl Storage + Clone) -> Result<(
     Ok(())
 }
 
+#[allow(deprecated)]
 pub async fn two_consumer_next_action(storage: impl Storage + Clone) -> Result<()> {
     let group: String = random::alphanumeric_string(15);
 
@@ -529,6 +533,7 @@ async fn group_consumer_next_action(
     Ok(())
 }
 
+#[allow(deprecated)]
 pub async fn two_consumer_interleave_join(storage: impl Storage + Clone) -> Result<()> {
     let group: String = random::alphanumeric_string(15);
 
@@ -800,6 +805,7 @@ where
     Ok(())
 }
 
+#[allow(deprecated)]
 #[instrument(skip_all)]
 async fn transient_wave_complete<S>(
     mut rx: Receiver<usize>,
@@ -855,6 +861,7 @@ where
     ))
 }
 
+#[allow(deprecated)]
 #[instrument(skip(topics, route, metadata, latency_ms))]
 fn consumer(
     group: &str,
@@ -879,6 +886,7 @@ fn consumer(
         .into_layer(route)
 }
 
+#[allow(deprecated)]
 #[instrument(skip_all)]
 fn topition_assignments<S>(
     consumers: Vec<ConsumerGroupService<S>>,
@@ -904,6 +912,7 @@ fn topition_assignments<S>(
         }))
 }
 
+#[allow(deprecated)]
 #[instrument(skip_all)]
 fn error_codes<S>(consumers: Vec<ConsumerGroupService<S>>) -> Result<BTreeMap<ErrorCode, u64>>
 where
@@ -928,6 +937,7 @@ where
     Ok(errors)
 }
 
+#[allow(deprecated)]
 #[instrument(skip_all)]
 async fn stability_check<S>(
     notification: Arc<Notify>,
