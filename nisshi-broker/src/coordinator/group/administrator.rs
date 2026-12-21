@@ -4121,9 +4121,11 @@ mod tests {
 
     mod expire_member;
     mod group;
+    mod join;
     pub(super) mod join_group;
     mod join_session_timeout;
     mod next_change;
+    mod session_expiry;
     mod session_timeout;
 
     #[test]
