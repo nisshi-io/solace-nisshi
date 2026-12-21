@@ -289,24 +289,30 @@ mod tests {
         let (expected, problems) =
             ExpectedDifference::read_all(&folder.join("expected-diffs.txt"), &findings).unwrap();
         assert_eq!(problems, Vec::<String>::new());
-        let accepted = |key: &str| {
-            expected
-                .iter()
-                .any(|line| line.matches("nisshi", "eager-takeover", key))
-        };
 
         assert!(accepted(
+            &expected,
             "confluent:outcome:m1:events:only-confluent:error:enforce-rebalance:Unsupported"
         ));
         // A poll of m2 that times out while m2 waits at a barrier.
         assert!(!accepted(
+            &expected,
             "confluent:outcome:m2:events:only-confluent:error:barrier:TimeoutException"
         ));
         assert!(!accepted(
+            &expected,
             "confluent:outcome:m1:events:only-confluent:error:enforce-rebalance:Unsupported:2"
         ));
         assert!(!accepted(
+            &expected,
             "confluent:outcome:m1:events:only-confluent:error:barrier:Unsupported"
         ));
+    }
+
+    /// Returns whether a line of `expected` accepts `key` in eager-takeover against Nisshi.
+    fn accepted(expected: &[ExpectedDifference], key: &str) -> bool {
+        expected
+            .iter()
+            .any(|line| line.matches("nisshi", "eager-takeover", key))
     }
 }

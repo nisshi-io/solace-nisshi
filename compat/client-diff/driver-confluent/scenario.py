@@ -551,7 +551,11 @@ class ConsumerActor:
                 break
             # A poll for records asks for no more than it still needs, as the librdkafka
             # driver's poll returns one record at a time, so that both stop at the same record.
-            limit = target - self.received if condition == "records" else MAX_POLL_RECORDS
+            limit = (
+                min(target - self.received, MAX_POLL_RECORDS)
+                if condition == "records"
+                else MAX_POLL_RECORDS
+            )
             self.poll_once(min(remaining, 0.1), limit)
 
         self.emit("poll", until=until, met=condition == "ms" or met)
