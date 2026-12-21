@@ -115,6 +115,10 @@ pub(super) struct Inner<C: ConsumerContext> {
     caller_gate: Gate,
     /// The commits whose `commit_callback` has not run yet.
     commits: Commits,
+    /// Held from handing a commit to `nisshi_client` until the commit takes its place in
+    /// [`Inner::commits`], so that the callbacks report the commits in the order that the
+    /// client sends them. No callback runs while a thread holds it.
+    submission: Mutex<()>,
     /// The threads whose callbacks asked to leave while the thread held [`Inner::step`] or ran
     /// commit callbacks, so that each leave runs on its thread once that call ends.
     leave_deferred: Mutex<HashSet<thread::ThreadId>>,
@@ -189,6 +193,7 @@ impl<C: ConsumerContext> FromClientConfigAndContext<C> for BaseConsumer<C> {
                 caller: Mutex::new(None),
                 caller_gate: Gate::default(),
                 commits: Commits::default(),
+                submission: Mutex::default(),
                 leave_deferred: Mutex::new(HashSet::new()),
             }),
             owner: true,
@@ -666,6 +671,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                 // The client queues the commit here, before any callback runs, so a commit that
                 // a callback makes meanwhile is sent after it, as its callback runs after it. A
                 // commit that the client refuses still reports, in its place.
+                let submission = lock(&self.inner.submission);
                 let commit = self.inner.consumer.queue_commit_sync(offsets, None);
                 let consumer = Arc::clone(&self.inner.consumer);
                 let outcome = self.inner.client.spawn(async move {
@@ -679,6 +685,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                 // run before its own, as in Kafka's `commitSync`. A commit that a callback
                 // makes meanwhile goes behind it.
                 let number = self.inner.commits.push(outcome, committed, true);
+                drop(submission);
                 self.serve_commits(Serve::Through(number));
                 self.inner
                     .commits
@@ -694,6 +701,7 @@ impl<C: ConsumerContext> BaseConsumer<C> {
                 {
                     self.serve_commits(Serve::Through(self.inner.commits.last_number()));
                 }
+                let _submission = lock(&self.inner.submission);
                 let commit = self
                     .inner
                     .consumer

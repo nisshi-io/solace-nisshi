@@ -1104,3 +1104,71 @@ async fn sync_commit_is_sent_before_a_commit_that_an_earlier_callback_makes() ->
     assert_eq!(Some(Offset::Offset(30)), committed);
     Ok(())
 }
+
+/// How many times two threads commit at once in
+/// `concurrent_commits_report_in_the_order_that_they_are_sent`.
+const CONCURRENT_COMMIT_ROUNDS: i64 = 50;
+
+/// Two threads that commit to one partition at once, one synchronously and one
+/// asynchronously, see their callbacks report in the order that the client sends the commits:
+/// after each round, the group keeps the offset whose callback reported last.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_commits_report_in_the_order_that_they_are_sent() -> Result<()> {
+    let _guard = init_tracing()?;
+    let topic = Topic::new().await?;
+    let partition = topic.all.first().cloned().unwrap();
+    let config = client_config(&topic.broker, Some(&topic.group));
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let consumer: Arc<BaseConsumer<Recorder>> =
+            Arc::new(config.create_with_context(Recorder::default())?);
+        consumer.assign(&assignment_of(&partition, Offset::Offset(0))?)?;
+
+        for round in 0..CONCURRENT_COMMIT_ROUNDS {
+            // Both threads wait here, so that their commits reach the consumer at once.
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let committers = [
+                (CommitMode::Sync, 2 * round + 1),
+                (CommitMode::Async, 2 * round + 2),
+            ]
+            .map(|(mode, offset)| {
+                let consumer = Arc::clone(&consumer);
+                let start = Arc::clone(&start);
+                let commit = assignment_of(&partition, Offset::Offset(offset));
+                std::thread::spawn(move || -> Result<()> {
+                    let commit = commit?;
+                    _ = start.wait();
+                    consumer.commit(&commit, mode)?;
+                    Ok(())
+                })
+            });
+            for committer in committers {
+                committer.join().unwrap()?;
+            }
+
+            // A poll runs the callback of the asynchronous commit once the commit ends.
+            let reported = 2 * usize::try_from(round + 1)?;
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while consumer.context().committed.lock().unwrap().len() < reported {
+                ensure!(
+                    Instant::now() < deadline,
+                    "round {round}: a callback did not run"
+                );
+                _ = consumer.poll(RECV);
+            }
+
+            let last_reported = consumer.context().committed.lock().unwrap().last().cloned();
+            let kept = consumer
+                .committed_offsets(assignment_of(&partition, Offset::Invalid)?, TEST_TIMEOUT)?
+                .find_partition(&partition.topic, partition.index)
+                .map(|entry| (partition.clone(), entry.offset()));
+            ensure!(
+                last_reported == kept.map(|kept| vec![kept]),
+                "round {round}: the group kept a commit that did not report last"
+            );
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}

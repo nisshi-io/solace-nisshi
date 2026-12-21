@@ -68,7 +68,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -596,13 +596,22 @@ impl Consumer {
                 .map(|handle| state.wait_for_commit(handle, sender))
         })??;
 
-        Ok(SyncCommit { receiver })
+        Ok(SyncCommit {
+            consumer: Arc::downgrade(&self.shared),
+            receiver,
+        })
     }
 
     /// Waits for the outcome of `commit`, which [`Consumer::queue_commit_sync`] queued, as
     /// [`Consumer::commit_sync`] does: the commit retries a retriable error until its timeout,
     /// and fails when the group fails or the driver stops.
+    ///
+    /// Returns [`Error::ForeignCommit`] for a commit that another consumer queued, because only
+    /// the consumer that queued a commit knows its outcome.
     pub async fn sync_commit_outcome(&self, commit: SyncCommit) -> Result<(), Error> {
+        if !Weak::ptr_eq(&commit.consumer, &Arc::downgrade(&self.shared)) {
+            return Err(Error::ForeignCommit);
+        }
         self.outcome(commit.receiver).await?
     }
 
@@ -1096,9 +1105,19 @@ fn closed() -> Error {
 
 /// A commit that [`Consumer::queue_commit_sync`] queued, whose outcome
 /// [`Consumer::sync_commit_outcome`] waits for.
-#[derive(Debug)]
 pub struct SyncCommit {
+    /// The state of the consumer that queued the commit. Only that consumer reports the
+    /// commit's outcome.
+    consumer: Weak<Shared>,
     receiver: oneshot::Receiver<Result<(), Error>>,
+}
+
+impl std::fmt::Debug for SyncCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(SyncCommit))
+            .field("receiver", &self.receiver)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The outcome of a commit of [`Consumer::commit_async`].
