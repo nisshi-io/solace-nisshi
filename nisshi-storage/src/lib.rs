@@ -279,7 +279,8 @@ pub use service::{
     Detached, FetchService, FetchValidationLayer, FetchValidationService, FindCoordinatorService,
     IncrementalAlterConfigsService, InitProducerIdService, KnownTopics, LIST_OFFSETS_CONCURRENCY,
     ListGroupsService, ListOffsetsService, ListPartitionReassignmentsService,
-    MalformedCreateTopicsRequest, MalformedFetchRequest, MetadataService, OutcomeSender,
+    MalformedCreateTopicsRequest, MalformedFetchRequest, MetadataService,
+    OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService, OutcomeSender,
     PRODUCE_CONCURRENCY, PartitionProduce, ProduceRequestValidationLayer,
     ProduceRequestValidationService, ProduceService, ProduceTopic, ProduceTopicService, Request,
     RequestChannelService, RequestLayer, RequestReceiver, RequestSender, RequestService,
@@ -1393,6 +1394,10 @@ impl OffsetStage {
         }
     }
 }
+
+/// The leader epoch of every partition. Nisshi has no leader elections, so a partition keeps the
+/// epoch that a Kafka partition gets at its first election.
+pub const LEADER_EPOCH: i32 = 0;
 
 /// The `low_watermark` of a `DeleteRecords` partition result that carries an
 /// error, as Kafka's `DeleteRecordsResponse.INVALID_LOW_WATERMARK`.

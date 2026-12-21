@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, instrument, warn};
 
 use crate::{
-    Error, ListOffsetResponse, Result, Storage, StorageOperation, Topition,
+    Error, LEADER_EPOCH, ListOffsetResponse, Result, Storage, StorageOperation, Topition,
     service::{
         read_deadline::{LIST_OFFSETS_READ_DEADLINE, ReadDeadline},
         read_share::{ClientIdentity, ListOffsetsReadShare},
@@ -324,7 +324,7 @@ where
                                                     .old_style_offsets(None)
                                                     .timestamp(Some(-1))
                                                     .offset(Some(0))
-                                                    .leader_epoch(Some(0))
+                                                    .leader_epoch(Some(LEADER_EPOCH))
                                             })
                                             .collect()
                                     }))
@@ -433,8 +433,9 @@ where
                                                     .offset(offset.offset().or(Some(-1)))
                                                     // Kafka sends -1 (the schema default) when
                                                     // the offset is unknown; nisshi always sends
-                                                    // 0. Clients ignore the epoch for offset -1.
-                                                    .leader_epoch(Some(0)),
+                                                    // its epoch. Clients ignore the epoch for
+                                                    // offset -1.
+                                                    .leader_epoch(Some(LEADER_EPOCH)),
                                             )
                                         } else {
                                             None
