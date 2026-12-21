@@ -109,13 +109,5 @@ kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: T
 
 # seek-after-assign: librdkafka's seek right after `assign` fails.
 * seek-after-assign librdkafka:outcome:*:events:only-librdkafka:error | librdkafka: A seek right after `assign` fails
-* seek-after-assign librdkafka:outcome:*:events:only-librdkafka:position | librdkafka: A seek right after `assign` fails
-* seek-after-assign librdkafka:outcome:*:events:only-java:position | librdkafka: A seek right after `assign` fails
-* seek-after-assign librdkafka:outcome:group:records:t-0 | librdkafka: A seek right after `assign` fails
-* seek-after-assign librdkafka:trace:*:fetch:partitions:only-java:* | librdkafka: A seek right after `assign` fails
-* seek-after-assign librdkafka:trace:*:fetch:partitions:only-librdkafka:* | librdkafka: A seek right after `assign` fails
-* seek-after-assign librdkafka:trace:*:apis:only-librdkafka:FindCoordinator | librdkafka: librdkafka looks up the committed offset of each partition
 * seek-after-assign librdkafka:trace:*:apis:only-librdkafka:OffsetFetch | librdkafka: librdkafka looks up the committed offset of each partition
-* seek-after-assign librdkafka:trace:*:apis:only-librdkafka:ListOffsets | librdkafka: librdkafka looks up the committed offset of each partition
 * seek-after-assign librdkafka:trace:*:counts:OffsetFetch:java=0:librdkafka=1 | librdkafka: librdkafka looks up the committed offset of each partition
-* seek-after-assign librdkafka:trace:*:counts:ListOffsets:java=0:librdkafka=1 | librdkafka: librdkafka looks up the committed offset of each partition

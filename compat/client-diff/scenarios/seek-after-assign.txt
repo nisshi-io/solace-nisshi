@@ -4,9 +4,15 @@
 # pauses it while new records arrive, resumes it and seeks again. librdkafka needs the group.id to
 # assign. nisshi_client's consumers look up the committed offset as soon as they are assigned, and
 # whether that lookup ends before the seek depends on timing, so their runs are skipped:
-# assign-seek-pause covers them without a group. The last poll waits for 9 records: the records
-# produced while the partition was paused arrive only after the resume, so a run without them stops
-# at 7.
+# assign-seek-pause covers them without a group.
+#
+# The consumer first commits offset 2, the offset that it later seeks to, and closes. librdkafka's
+# seek right after assign fails, and the consumer then starts at the committed offset, so every
+# client receives the same records, and the comparison with Java checks the offset of each record
+# that the consumer received. Before the pause only offsets 2 and 3 exist, so a run that receives
+# Java's offsets receives the records produced during the pause after the resume, before the seek
+# back. The consumer commits for itself, because a second member of the group would make the
+# comparison require that the group consume each record exactly once.
 producer p
 consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false
 
@@ -15,6 +21,10 @@ p produce t 0 4
 p barrier produced
 
 m1 barrier produced
+m1 start
+m1 assign t:0
+m1 commit-sync t:0=2
+m1 close
 m1 start
 m1 assign t:0
 m1 seek t:0 2
