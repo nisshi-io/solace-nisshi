@@ -151,11 +151,13 @@ use tracing::{Instrument, Level, debug, span};
 use tracing_subscriber::filter::ParseError;
 use url::Url;
 
-mod consumer;
+pub mod consumer;
+mod consumer_group_layer;
 mod security;
 
+pub use consumer::Consumer;
 #[allow(deprecated)]
-pub use consumer::{ConsumerGroupLayer, ConsumerGroupService};
+pub use consumer_group_layer::{ConsumerGroupLayer, ConsumerGroupService};
 pub use security::{Sasl, SaslMechanism, Security, Tls, TlsOptions, TlsRejection};
 use security::{Session, Stream};
 
@@ -165,6 +167,14 @@ use security::{Session, Stream};
 pub enum Error {
     /// The broker refused the SASL login, or does not offer the mechanism. The message says why.
     Authentication(String),
+    /// A [`Consumer`] refused its configuration. Nothing has connected yet.
+    Config(#[from] consumer::ConfigError),
+    /// The task that drives a [`Consumer`] stopped, after the consumer closed or because it
+    /// panicked. The message says why.
+    ConsumerStopped(String),
+    /// Another call polls the consumer, or runs its rebalance listener, at the same time:
+    /// Kafka's `ConcurrentModificationException`. One caller at a time polls a consumer.
+    ConcurrentPoll,
     DeadPoolBuild(#[from] BuildError),
     Io(Arc<io::Error>),
     Join(Arc<JoinError>),
@@ -191,11 +201,23 @@ pub enum Error {
     /// The TLS handshake with the broker failed: its certificate is not trusted or is not valid
     /// for its name, or its listener does not use TLS.
     Tls(String),
+    /// The broker announced a response frame of `size` bytes, more than the client reads at
+    /// this point of the connection, `max`. The client read none of it.
+    ResponseTooLarge {
+        size: usize,
+        max: usize,
+    },
     /// The broker sent a TLS alert that rejects the connection: it wants a client certificate, or
     /// does not accept the one that the client sent.
     TlsRejected(TlsRejection),
     UnknownApiKey(i16),
     UnknownHost(Url),
+    /// The broker supports no version of the API `api_key` that the client supports, at most
+    /// `max_version` when the request caps it: Kafka's `UnsupportedVersionException`.
+    UnsupportedVersion {
+        api_key: i16,
+        max_version: Option<i16>,
+    },
 }
 
 /// The kind of failure that an I/O error on the connection to the broker is.
@@ -251,7 +273,7 @@ impl Error {
     /// said which kind it is.
     pub fn failure_kind(&self) -> FailureKind {
         match self {
-            Self::TlsConfiguration(_) | Self::ParseUrl(_) => FailureKind::Options,
+            Self::TlsConfiguration(_) | Self::ParseUrl(_) | Self::Config(_) => FailureKind::Options,
             Self::UnknownHost(_) => FailureKind::Unreachable,
             Self::Authentication(_)
             | Self::SaslNotUsed
@@ -259,6 +281,7 @@ impl Error {
             | Self::Tls(_)
             | Self::TlsRejected(_) => FailureKind::Refused,
             Self::Timeout(_) => FailureKind::TimedOut,
+            Self::ResponseTooLarge { .. } | Self::UnsupportedVersion { .. } => FailureKind::Other,
             Self::Io(cause) => io_failure_kind(cause),
             // The pool wraps what its connection manager returned while it opened a connection.
             // Only a failed attempt to reach the broker, or a create timeout, is unreachable:
@@ -282,7 +305,9 @@ impl Error {
                 // A pool error of another type: only opening a connection raises one.
                 None => FailureKind::Unreachable,
             },
-            Self::DeadPoolBuild(_)
+            Self::ConsumerStopped(_)
+            | Self::ConcurrentPoll
+            | Self::DeadPoolBuild(_)
             | Self::Join(_)
             | Self::Message(_)
             | Self::ParseFilter(_)
@@ -394,7 +419,30 @@ impl<T> From<PoisonError<T>> for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Config(error) => write!(f, "{error}"),
+            Self::ConsumerStopped(reason) => write!(f, "the consumer stopped: {reason}"),
+            Self::ConcurrentPoll => write!(f, "another call polls the consumer at the same time"),
+            Self::ResponseTooLarge { size, max } => write!(
+                f,
+                "the broker announced a response of {size} bytes, more than the {max} bytes \
+                 that the client reads"
+            ),
+            Self::UnsupportedVersion {
+                api_key,
+                max_version,
+            } => write!(
+                f,
+                "the broker supports no version of {} (API key {api_key}) that the client \
+                 supports{}",
+                RootMessageMeta::messages()
+                    .requests()
+                    .get(api_key)
+                    .map_or("an API", |meta| meta.name),
+                max_version.map_or_else(String::new, |max| format!(" at {max} or below"))
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -458,6 +506,24 @@ pub struct Connection {
     in_flight: bool,
 }
 
+impl Connection {
+    /// Returns whether the broker's SASL session of the connection ends soon, so that the
+    /// client opens a new connection, which logs in, rather than send on this one.
+    pub(crate) fn session_expiring(&self) -> bool {
+        self.session_expires
+            .is_some_and(|expires| Instant::now() >= expires)
+    }
+}
+
+/// Returns `broker` without any user name or password that it holds. The client takes its
+/// credentials from its [`Security`], never from the URL, so the URL that the client keeps,
+/// and that its metrics and logs show, holds none.
+fn without_credentials(mut broker: Url) -> Url {
+    _ = broker.set_username("");
+    _ = broker.set_password(None);
+    broker
+}
+
 /// Manager of supported API versions for a broker
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConnectionManager {
@@ -466,6 +532,8 @@ pub struct ConnectionManager {
     security: Security,
     versions: BTreeMap<i16, i16>,
     connect_timeout: Duration,
+    /// How long one attempt to open the TCP connection may take.
+    attempt_timeout: Duration,
     max_idle: Duration,
     request_timeout: Duration,
     max_request_wait: Duration,
@@ -501,9 +569,10 @@ impl managed::Manager for ConnectionManager {
     type Error = Error;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
-        debug!(%self.broker);
+        let label = self.broker.to_string();
+        debug!(broker = label);
 
-        let attributes = [KeyValue::new("broker", self.broker.to_string())];
+        let attributes = [KeyValue::new("broker", label)];
         let start = SystemTime::now();
 
         let addr = host_port(self.broker.clone()).await?;
@@ -512,7 +581,7 @@ impl managed::Manager for ConnectionManager {
             .with_max_elapsed_time(Some(self.connect_timeout))
             .build();
         let stream = retry(backoff, || async {
-            Ok(timeout(CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(addr))
+            Ok(timeout(self.attempt_timeout, TcpStream::connect(addr))
                 .await
                 .unwrap_or_else(|_elapsed| Err(io::ErrorKind::TimedOut.into()))
                 .inspect(|_| {
@@ -585,10 +654,7 @@ impl ConnectionManager {
             return Err("idle");
         }
 
-        if obj
-            .session_expires
-            .is_some_and(|expires| Instant::now() >= expires)
-        {
+        if obj.session_expiring() {
             return Err("session expiring");
         }
 
@@ -679,10 +745,10 @@ const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Builder {
-    /// Broker URL
+    /// Broker URL. The builder drops any user name or password in it.
     pub fn broker(broker: Url) -> Self {
         Self {
-            broker,
+            broker: without_credentials(broker),
             client_id: None,
             security: Security::default(),
             max_size: None,
@@ -768,6 +834,7 @@ impl Builder {
             security,
             versions,
             connect_timeout: self.connect_timeout,
+            attempt_timeout: CONNECT_ATTEMPT_TIMEOUT,
             max_idle: self.max_idle,
             request_timeout: self.request_timeout,
             max_request_wait: self.max_request_wait,
@@ -1150,6 +1217,15 @@ impl ExtensionsRef for BytesConnection {
     }
 }
 
+/// The largest response that the client reads before a connection has logged in: the
+/// responses of ApiVersions, SaslHandshake and SaslAuthenticate are small, and a larger
+/// prefix from a peer that has not proven who it is would otherwise make the client allocate
+/// for it.
+pub(crate) const PRE_AUTHENTICATION_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// The most bytes that a read of a frame adds to its buffer at a time.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
 /// The time the Java client allows for a JoinGroup beyond its rebalance timeout. We allow
 /// it for every request that asks the broker to wait.
 const RESPONSE_MARGIN: Duration = Duration::from_secs(5);
@@ -1243,9 +1319,13 @@ impl BytesConnectionService {
         .map_err(Into::into)
     }
 
+    /// Reads one frame of at most `max` bytes after its size prefix. The buffer grows by at
+    /// most [`READ_CHUNK_BYTES`] at a time as bytes arrive, so a broker that announces a large
+    /// frame and sends little of it holds little memory.
     pub(crate) async fn read(
         &self,
         stream: &mut Stream,
+        max: usize,
         attributes: &[KeyValue],
     ) -> Result<Bytes, Error> {
         let start = SystemTime::now();
@@ -1253,24 +1333,36 @@ impl BytesConnectionService {
         let mut size = [0u8; 4];
         _ = stream.read_exact(&mut size).await?;
 
-        let mut buffer: Vec<u8> = vec![0u8; frame_length(size)?];
-        buffer[0..size.len()].copy_from_slice(&size[..]);
-        _ = stream
-            .read_exact(&mut buffer[4..])
-            .await
-            .inspect(|_| {
-                TCP_RECEIVE_DURATION.record(
-                    start
-                        .elapsed()
-                        .map_or(0, |duration| duration.as_millis() as u64),
-                    attributes,
-                );
+        let length = frame_length(size)?;
+        let body = length.saturating_sub(size.len());
+        if body > max {
+            return Err(Error::ResponseTooLarge { size: body, max });
+        }
 
-                TCP_BYTES_RECEIVED.add(buffer.len() as u64, attributes);
-            })
-            .inspect_err(|_| {
-                TCP_RECEIVE_ERRORS.add(1, attributes);
-            })?;
+        let mut buffer = Vec::with_capacity(length.min(size.len() + READ_CHUNK_BYTES));
+        buffer.extend_from_slice(&size);
+        async {
+            while buffer.len() < length {
+                let filled = buffer.len();
+                buffer.resize(filled + (length - filled).min(READ_CHUNK_BYTES), 0);
+                _ = stream.read_exact(&mut buffer[filled..]).await?;
+            }
+            Ok::<_, io::Error>(())
+        }
+        .await
+        .inspect(|_| {
+            TCP_RECEIVE_DURATION.record(
+                start
+                    .elapsed()
+                    .map_or(0, |duration| duration.as_millis() as u64),
+                attributes,
+            );
+
+            TCP_BYTES_RECEIVED.add(buffer.len() as u64, attributes);
+        })
+        .inspect_err(|_| {
+            TCP_RECEIVE_ERRORS.add(1, attributes);
+        })?;
 
         Ok(Bytes::from(buffer)).inspect(|frame| debug!(len = frame.len()))
     }
@@ -1306,7 +1398,8 @@ impl Service<BytesConnection> for BytesConnectionService {
 
                 connection.correlation_id += 1;
 
-                self.read(&mut connection.stream, &attributes).await
+                self.read(&mut connection.stream, usize::MAX, &attributes)
+                    .await
             })
             .await
             .map_err(|_elapsed| {
@@ -1621,6 +1714,15 @@ mod tests {
 
     use super::*;
 
+    /// The URL that a pool keeps, and passes to its DNS lookup, metrics and logs, holds no
+    /// credentials.
+    #[test]
+    fn builder_drops_credentials_from_the_broker_url() -> Result<(), Error> {
+        let builder = Builder::broker(Url::parse("tcp://user:secret@localhost:9092")?);
+        assert_eq!("tcp://localhost:9092", builder.broker.as_str());
+        Ok(())
+    }
+
     fn init_tracing() -> Result<DefaultGuard, Error> {
         Ok(tracing::subscriber::set_default(
             tracing_subscriber::fmt()
@@ -1738,6 +1840,7 @@ mod tests {
             security: Security::default(),
             versions: BTreeMap::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            attempt_timeout: CONNECT_ATTEMPT_TIMEOUT,
             max_idle: DEFAULT_MAX_IDLE,
             request_timeout,
             max_request_wait,

@@ -340,3 +340,28 @@ fn zero_timeouts_resend_no_request_within_its_millisecond() -> Result<(), Error>
     );
     Ok(())
 }
+
+/// The consumer forgets each request that it abandoned once the request's own deadline has
+/// passed, so a driver that never reads [`ClassicConsumer::next_abandoned`] does not make the
+/// consumer keep them all.
+#[test]
+fn abandoned_requests_are_forgotten_after_their_deadline() -> Result<(), Error> {
+    let mut now = Instant::now();
+    let mut consumer = ClassicConsumer::new(manual())?;
+    consumer.assign([tp(0)], now)?;
+
+    // Every request times out, one minute after the next, as no response ever comes.
+    for _ in 0..1_000 {
+        now += Duration::from_secs(60);
+        _ = consumer.poll(now);
+        while consumer.next_request(now).is_some() {}
+        _ = events(&mut consumer);
+    }
+
+    let abandoned = std::iter::from_fn(|| consumer.next_abandoned()).count();
+    assert!(
+        abandoned <= 2,
+        "the consumer kept {abandoned} abandoned requests"
+    );
+    Ok(())
+}

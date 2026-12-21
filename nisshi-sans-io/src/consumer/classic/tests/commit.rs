@@ -274,6 +274,56 @@ fn sync_commit_times_out() -> Result<(), Error> {
     Ok(())
 }
 
+/// A synchronous commit that times out with its request unanswered reports the request as
+/// abandoned, so that a driver that still holds the request does not send it.
+#[test]
+fn timed_out_commit_abandons_its_request() -> Result<(), Error> {
+    let now = Instant::now();
+    let mut consumer = idle(now)?;
+    _ = consumer.commit_sync(Some(offsets(&[(0, 1)])), Some(Duration::from_secs(1)), now)?;
+    let (request, _) = commit_request(&mut consumer, now)?;
+    assert_matches!(consumer.next_abandoned(), None);
+
+    consumer.expire(now + Duration::from_secs(2));
+    assert_matches!(
+        completed_commits(&events(&mut consumer)).as_slice(),
+        [(_, Err(_))]
+    );
+    assert_eq!(Some(request.id), consumer.next_abandoned());
+    assert_matches!(consumer.next_abandoned(), None);
+    Ok(())
+}
+
+/// A commit whose request goes to a coordinator that the member has forgotten fails, and the
+/// consumer reports the request as abandoned, so that a driver does not send it once it
+/// reconnects, as Kafka removes the unsent requests of a disconnected node.
+#[test]
+fn commit_to_a_lost_coordinator_abandons_its_request() -> Result<(), Error> {
+    let (mut consumer, _, request) = committing(&[(0, 1)])?;
+    let now = Instant::now();
+
+    // The member's heartbeat fails, and the member forgets the coordinator.
+    let mut at = now;
+    let heartbeat = loop {
+        at += Duration::from_millis(500);
+        assert!(at < now + Duration::from_secs(10), "no heartbeat");
+        if let Some(heartbeat) = consumer.next_request(at)
+            && matches!(heartbeat.body, Body::HeartbeatRequest(_))
+        {
+            break heartbeat;
+        }
+    };
+    consumer.on_response(heartbeat.id, Err(RequestFailure::Disconnected), at);
+    _ = consumer.next_request(at);
+
+    assert_matches!(
+        completed_commits(&events(&mut consumer)).as_slice(),
+        [(_, Err(_))]
+    );
+    assert_eq!(Some(request.id), consumer.next_abandoned());
+    Ok(())
+}
+
 /// Kafka's [`testAsyncCommitCallbacksInvokedPriorToSyncCommitCompletion`]: commits complete in
 /// the order of the calls.
 ///
