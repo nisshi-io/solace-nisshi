@@ -514,6 +514,33 @@ async fn commit_async_resolves_once_the_offsets_are_committed() -> Result<()> {
     .await?
 }
 
+/// A consumer refuses to wait for a synchronous commit that another consumer queued, and the
+/// consumer that queued a commit still reports its outcome.
+#[tokio::test]
+async fn sync_commit_outcome_refuses_a_commit_that_another_consumer_queued() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    timeout(TEST_TIMEOUT, async {
+        let broker = spawn_broker(None).await?;
+        let queued_by = Consumer::new(config(&broker, Some(&alphanumeric_string(15))))?;
+        let other = Consumer::new(config(&broker, Some(&alphanumeric_string(15))))?;
+
+        let commit = queued_by.queue_commit_sync(Some(BTreeMap::new()), None)?;
+        assert_matches!(
+            other.sync_commit_outcome(commit).await,
+            Err(nisshi_client::Error::ForeignCommit)
+        );
+
+        let commit = queued_by.queue_commit_sync(Some(BTreeMap::new()), None)?;
+        queued_by.sync_commit_outcome(commit).await?;
+
+        queued_by.close(Duration::from_secs(5)).await?;
+        other.close(Duration::from_secs(5)).await?;
+        Ok(())
+    })
+    .await?
+}
+
 /// The broker has no SCRAM credentials, so it refuses every login.
 #[tokio::test]
 async fn refused_login_fails_poll_and_position() -> Result<()> {

@@ -175,6 +175,9 @@ pub enum Error {
     /// Another call polls the consumer, or runs its rebalance listener, at the same time:
     /// Kafka's `ConcurrentModificationException`. One caller at a time polls a consumer.
     ConcurrentPoll,
+    /// [`Consumer::sync_commit_outcome`] got a commit that another consumer queued.
+    /// Only the consumer that queued a commit knows its outcome.
+    ForeignCommit,
     DeadPoolBuild(#[from] BuildError),
     Io(Arc<io::Error>),
     Join(Arc<JoinError>),
@@ -307,6 +310,7 @@ impl Error {
             },
             Self::ConsumerStopped(_)
             | Self::ConcurrentPoll
+            | Self::ForeignCommit
             | Self::DeadPoolBuild(_)
             | Self::Join(_)
             | Self::Message(_)
@@ -423,6 +427,7 @@ impl fmt::Display for Error {
             Self::Config(error) => write!(f, "{error}"),
             Self::ConsumerStopped(reason) => write!(f, "the consumer stopped: {reason}"),
             Self::ConcurrentPoll => write!(f, "another call polls the consumer at the same time"),
+            Self::ForeignCommit => write!(f, "another consumer queued the commit"),
             Self::ResponseTooLarge { size, max } => write!(
                 f,
                 "the broker announced a response of {size} bytes, more than the {max} bytes \

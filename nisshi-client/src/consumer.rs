@@ -37,7 +37,8 @@
 //!
 //! A caller on a thread of its own, outside a Tokio task, polls with [`Consumer::try_poll`] and
 //! [`Consumer::wait_blocking`], and passes each [`PollStep::Rebalance`] to a listener of its
-//! own. [`Consumer::poll`] is built on the same steps.
+//! own. A task steps the same way with [`Consumer::wait`]. [`Consumer::poll`] is built on the
+//! same steps.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -67,7 +68,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -470,7 +471,7 @@ impl Consumer {
             if !waits {
                 return Ok(());
             }
-            self.wait(seen, later(Instant::now(), Duration::MAX))
+            self.wait_for_change(seen, later(Instant::now(), Duration::MAX))
                 .await?;
         }
     }
@@ -505,7 +506,7 @@ impl Consumer {
                         .wake_at
                         .map(Instant::from_std)
                         .map_or(deadline, |auto_commit| auto_commit.min(deadline));
-                    self.wait(wait.seen, wake_at).await?;
+                    self.wait_for_change(wait.seen, wake_at).await?;
                 }
             }
         }
@@ -545,6 +546,21 @@ impl Consumer {
         self.shared.changes.wait_blocking(wait.seen, timeout);
     }
 
+    /// Waits in a task until the driver changes the consumer after the step that returned
+    /// `wait`, until the time of [`Wait::wake_at`], or for at most `timeout`: the form of
+    /// [`Consumer::wait_blocking`] for a caller that steps with [`Consumer::try_poll`] inside a
+    /// task.
+    ///
+    /// The wait is cancel safe. Returns [`Error::ConsumerStopped`] when the driver stopped.
+    pub async fn wait(&self, wait: &Wait, timeout: Duration) -> Result<(), Error> {
+        let deadline = later(Instant::now(), timeout);
+        let wake_at = wait
+            .wake_at
+            .map(Instant::from_std)
+            .map_or(deadline, |wake_at| wake_at.min(deadline));
+        self.wait_for_change(wait.seen, wake_at).await
+    }
+
     /// Commits `offsets`, or the position of each assigned partition for `None`, and retries a
     /// retriable error for at most `timeout`, or `default.api.timeout.ms` for `None`, as
     /// Kafka's [`commitSync`] does.
@@ -556,6 +572,21 @@ impl Consumer {
         timeout: Option<Duration>,
     ) -> Result<(), Error> {
         self.ensure_running().await?;
+        let commit = self.queue_commit_sync(offsets, timeout)?;
+        self.sync_commit_outcome(commit).await
+    }
+
+    /// Queues the commit of [`Consumer::commit_sync`] before it returns, behind each commit
+    /// that the consumer queued before it and ahead of each that it queues after, and returns
+    /// the commit for [`Consumer::sync_commit_outcome`]. A caller that must place the commit
+    /// before what it does next, such as a commit that a callback makes, queues it here and
+    /// waits for its outcome later.
+    pub fn queue_commit_sync(
+        &self,
+        offsets: Option<BTreeMap<Partition, OffsetAndMetadata>>,
+        timeout: Option<Duration>,
+    ) -> Result<SyncCommit, Error> {
+        self.ensure_open()?;
         let (sender, receiver) = oneshot::channel();
 
         self.shared.call(|state| {
@@ -565,7 +596,23 @@ impl Consumer {
                 .map(|handle| state.wait_for_commit(handle, sender))
         })??;
 
-        self.outcome(receiver).await?
+        Ok(SyncCommit {
+            consumer: Arc::downgrade(&self.shared),
+            receiver,
+        })
+    }
+
+    /// Waits for the outcome of `commit`, which [`Consumer::queue_commit_sync`] queued, as
+    /// [`Consumer::commit_sync`] does: the commit retries a retriable error until its timeout,
+    /// and fails when the group fails or the driver stops.
+    ///
+    /// Returns [`Error::ForeignCommit`] for a commit that another consumer queued, because only
+    /// the consumer that queued a commit knows its outcome.
+    pub async fn sync_commit_outcome(&self, commit: SyncCommit) -> Result<(), Error> {
+        if !Weak::ptr_eq(&commit.consumer, &Arc::downgrade(&self.shared)) {
+            return Err(Error::ForeignCommit);
+        }
+        self.outcome(commit.receiver).await?
     }
 
     /// Commits `offsets`, or the position of each assigned partition for `None`, without
@@ -667,7 +714,7 @@ impl Consumer {
                 .into());
             }
 
-            self.wait(seen, deadline).await?;
+            self.wait_for_change(seen, deadline).await?;
         }
     }
 
@@ -829,7 +876,7 @@ impl Consumer {
                 return Ok(());
             }
 
-            self.wait(seen, deadline).await?;
+            self.wait_for_change(seen, deadline).await?;
         }
     }
 
@@ -937,11 +984,14 @@ impl Consumer {
 
     /// Waits until the driver changes the consumer after the change `seen`, or until
     /// `wake_at`.
-    async fn wait(&self, seen: u64, wake_at: Instant) -> Result<(), Error> {
+    async fn wait_for_change(&self, seen: u64, wake_at: Instant) -> Result<(), Error> {
+        // The stop goes first, because the driver counts a change as it stops, and a wait that
+        // took that change would return `Ok` from a stopped consumer.
         tokio::select! {
+            biased;
+            () = self.shared.stopped.cancelled() => self.ensure_running().await,
             () = self.shared.changes.changed_after(seen) => Ok(()),
             () = sleep_until(wake_at) => Ok(()),
-            () = self.shared.stopped.cancelled() => self.ensure_running().await,
         }
     }
 
@@ -1053,6 +1103,23 @@ fn closed() -> Error {
     nisshi_sans_io::Error::from(ConsumerError::Closed).into()
 }
 
+/// A commit that [`Consumer::queue_commit_sync`] queued, whose outcome
+/// [`Consumer::sync_commit_outcome`] waits for.
+pub struct SyncCommit {
+    /// The state of the consumer that queued the commit. Only that consumer reports the
+    /// commit's outcome.
+    consumer: Weak<Shared>,
+    receiver: oneshot::Receiver<Result<(), Error>>,
+}
+
+impl std::fmt::Debug for SyncCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(SyncCommit))
+            .field("receiver", &self.receiver)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The outcome of a commit of [`Consumer::commit_async`].
 #[derive(Debug)]
 pub struct CommitFuture {
@@ -1072,3 +1139,6 @@ impl Future for CommitFuture {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
