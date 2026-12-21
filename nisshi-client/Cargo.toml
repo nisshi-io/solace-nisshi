@@ -4,7 +4,21 @@ description = "A Service/Layer based Kafka client"
 authors.workspace = true
 edition.workspace = true
 homepage.workspace = true
-include.workspace = true
+# The workspace's list, without examples/consumer_scenario.rs: it builds on the client-diff
+# interpreter in compat/client-diff/, which the published crate does not hold.
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "examples/create_topic.rs",
+    "examples/fetch.rs",
+    "examples/group_consumer.rs",
+    "examples/list_offsets.rs",
+    "examples/metadata.rs",
+    "examples/produce.rs",
+    "examples/proxy.rs",
+    "src/**/*.rs",
+    "tests",
+]
 keywords.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -42,5 +56,6 @@ workspace = true
 [dev-dependencies]
 clap.workspace = true
 dotenv.workspace = true
+# Path only, so that `cargo publish` leaves it out: the interpreter is not published.
+nisshi-client-scenario = { path = "../compat/client-diff/interpreter" }
 rcgen.workspace = true
-serde_json.workspace = true

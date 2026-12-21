@@ -6123,6 +6123,7 @@ dependencies = [
  "deadpool",
  "dotenv",
  "humantime",
+ "nisshi-client-scenario",
  "nisshi-sans-io",
  "nisshi-service",
  "opentelemetry",
@@ -6132,7 +6133,6 @@ dependencies = [
  "rsasl",
  "rustls",
  "rustls-native-certs",
- "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -6160,6 +6160,19 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "nisshi-client-scenario"
+version = "0.9.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "nisshi-client",
+ "nisshi-sans-io",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
