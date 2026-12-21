@@ -2482,16 +2482,21 @@ where
         }
     }
 
-    /// Removes `member_id` after its session timeout, and logs the contact and the timeout that
-    /// its removal rests on. Returns whether it was a member.
-    fn remove_expired_member(&mut self, member_id: &str) -> bool {
+    /// Removes `member_id` after its session timeout, and logs how long the member has been silent
+    /// by `now` and the timeout that its removal rests on. Returns whether it was a member.
+    fn remove_expired_member(&mut self, now: SystemTime, member_id: &str) -> bool {
         let session_timeout = self.session_timeout();
 
         self.members.remove(member_id).is_some_and(|member| {
+            // A member that the group stores without a last contact is silent for `None`.
+            let silent_for = member
+                .last_contact
+                .map(|last_contact| now.duration_since(last_contact).unwrap_or_default());
+
             info!(
                 member_id,
                 generation_id = self.generation_id,
-                last_contact = ?member.last_contact,
+                ?silent_for,
                 ?session_timeout,
                 "removed after its session timeout"
             );
@@ -3581,7 +3586,7 @@ impl Group for Inner<Forming> {
         }
 
         let was_completing_rebalance = self.is_completing_rebalance();
-        _ = self.remove_expired_member(member_id);
+        _ = self.remove_expired_member(now, member_id);
         self.forget_removed_members();
 
         if was_completing_rebalance {
@@ -3841,7 +3846,7 @@ impl Group for Inner<Formed> {
     }
 
     fn expire_member(mut self, now: SystemTime, member_id: &str) -> (Self::ExpireState, Expiry) {
-        if !self.remove_expired_member(member_id) {
+        if !self.remove_expired_member(now, member_id) {
             return (self.into(), Expiry::NotAMember);
         }
 

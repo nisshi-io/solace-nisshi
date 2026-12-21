@@ -17,32 +17,40 @@
 use nisshi_sans_io::join_group_response::JoinGroupResponse;
 use pretty_assertions::assert_eq;
 
-use super::super::*;
+use super::{
+    super::*,
+    expire_member::{at, formed},
+};
 
-#[test]
-fn join_with_a_session_timeout_the_config_refuses_leaves_the_group_unchanged() -> Result<()> {
-    let group = Wrapper::Forming(Inner::new());
-    let protocols = [JoinGroupRequestProtocol::default()
-        .name("range".into())
-        .metadata(Bytes::from_static(b"m"))];
-
-    let request = JoinRequest {
+fn join_request<'a>(
+    session_timeout_ms: i32,
+    protocols: &'a [JoinGroupRequestProtocol],
+) -> JoinRequest<'a> {
+    JoinRequest {
         api_version: 9,
         client_id: Some("client"),
         client_host: None,
         group_id: "group",
-        session_timeout_ms: 0,
+        session_timeout_ms,
         rebalance_timeout_ms: 300_000,
         member_id: "",
         group_instance_id: None,
         protocol_type: "consumer",
-        protocols: Some(&protocols),
+        protocols: Some(protocols),
         reason: None,
-    };
+    }
+}
+
+/// Joins `group` with a session timeout of 0 ms, and checks that the join is refused with
+/// `INVALID_SESSION_TIMEOUT` and leaves the group as it was.
+fn assert_join_refused(group: Wrapper) -> Result<()> {
+    let protocols = [JoinGroupRequestProtocol::default()
+        .name("range".into())
+        .metadata(Bytes::from_static(b"m"))];
 
     let (joined, reply) = group.clone().join(
-        SystemTime::now(),
-        &request,
+        at(20_000),
+        &join_request(0, &protocols),
         &GroupCoordinatorConfig::default(),
     );
 
@@ -56,4 +64,15 @@ fn join_with_a_session_timeout_the_config_refuses_leaves_the_group_unchanged() -
     );
     assert_eq!(group, joined);
     Ok(())
+}
+
+#[test]
+fn join_with_a_session_timeout_the_config_refuses_leaves_the_group_unchanged() -> Result<()> {
+    assert_join_refused(Wrapper::Forming(Inner::new()))
+}
+
+#[test]
+fn join_of_a_stable_group_with_a_session_timeout_the_config_refuses_leaves_it_unchanged()
+-> Result<()> {
+    assert_join_refused(Wrapper::Formed(formed("leader", &[("leader", 0)], None)))
 }
