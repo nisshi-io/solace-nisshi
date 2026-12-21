@@ -114,30 +114,24 @@ fn join_member(
         };
         first_attempt = false;
 
-        let (updated, result) = future::block_on(async {
-            let request = JoinRequest {
-                api_version: 9,
-                client_id: Some(CLIENT_ID),
-                client_host: None,
-                group_id,
-                session_timeout_ms: 45_000,
-                rebalance_timeout_ms: 300_000,
-                member_id,
-                group_instance_id: None,
-                protocol_type: PROTOCOL_TYPE,
-                protocols: Some(protocols),
-                reason: None,
-            };
+        let request = JoinRequest {
+            api_version: 9,
+            client_id: Some(CLIENT_ID),
+            client_host: None,
+            group_id,
+            session_timeout_ms: 45_000,
+            rebalance_timeout_ms: 300_000,
+            member_id,
+            group_instance_id: None,
+            protocol_type: PROTOCOL_TYPE,
+            protocols: Some(protocols),
+            reason: None,
+        };
 
-            let (updated, _reply) = original
-                .join(SystemTime::now(), &request, Duration::from_secs(3))
-                .await;
+        let (updated, _reply) = original.join(SystemTime::now(), &request, Duration::from_secs(3));
 
-            let detail = GroupDetail::from(&updated);
-            let result = storage.update_group(group_id, detail, version).await;
-
-            (updated, result)
-        });
+        let detail = GroupDetail::from(&updated);
+        let result = future::block_on(storage.update_group(group_id, detail, version));
 
         match result {
             Ok(new_version) => {
@@ -185,24 +179,20 @@ fn sync_member(
         };
         first_attempt = false;
 
-        let (updated, body, result) = future::block_on(async {
-            let request = SyncRequest {
-                group_id,
-                generation_id,
-                member_id,
-                group_instance_id: None,
-                protocol_type: Some(protocol_type),
-                protocol_name: Some(protocol_name),
-                assignments,
-            };
+        let request = SyncRequest {
+            group_id,
+            generation_id,
+            member_id,
+            group_instance_id: None,
+            protocol_type: Some(protocol_type),
+            protocol_name: Some(protocol_name),
+            assignments,
+        };
 
-            let (updated, body) = original.sync(SystemTime::now(), &request).await;
+        let (updated, body) = original.sync(SystemTime::now(), &request);
 
-            let detail = GroupDetail::from(&updated);
-            let result = storage.update_group(group_id, detail, version).await;
-
-            (updated, body, result)
-        });
+        let detail = GroupDetail::from(&updated);
+        let result = future::block_on(storage.update_group(group_id, detail, version));
 
         match result {
             Ok(new_version) => {
