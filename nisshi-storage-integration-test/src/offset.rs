@@ -14,6 +14,7 @@
 
 //! Cases about committing and fetching the offsets of a consumer group, without a transaction.
 
+pub mod leader_epoch;
 pub mod offset_commit_fence;
 pub mod offset_commit_generation;
 pub mod offset_commit_v1_timestamp;

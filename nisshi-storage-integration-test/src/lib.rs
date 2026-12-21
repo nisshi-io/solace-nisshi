@@ -304,6 +304,27 @@ macro_rules! __area_offset {
                 #[allow(unused_imports)]
                 use super::*;
 
+                $crate::__file!(offset, leader_epoch, [
+                    [not_on_slatedb]
+                    fetch_returns_each_batch_at_the_leader_epoch(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    the_leader_epoch_answers_the_log_end(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    an_epoch_the_partition_never_had_answers_no_end_offset(
+                        cluster_id, broker_id, storage
+                    ),
+                    [not_on_slatedb]
+                    the_current_leader_epoch_is_checked(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    an_unknown_partition_is_unknown_before_its_epoch_is_checked(
+                        cluster_id, broker_id, storage
+                    ),
+                    [not_on_slatedb]
+                    a_committed_epoch_from_a_fetch_validates_its_offset(
+                        cluster_id, broker_id, storage
+                    ),
+                ], $config);
+
                 $crate::__file!(offset, offset_commit_fence, [
                     commit_after_leaving_through_another_broker_is_fenced(
                         cluster_id, broker_id, storage
@@ -649,6 +670,7 @@ macro_rules! __unless_listed {
     (@search group_cache_miss; [group_cache_miss $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search list_groups; [list_groups $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search rebalance_timing; [rebalance_timing $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search leader_epoch; [leader_epoch $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search offset_commit_fence; [offset_commit_fence $(, $rest:ident)*]; $($item:tt)*) => {};
     (
         @search offset_commit_generation;

@@ -41,6 +41,7 @@ mod list_groups;
 mod list_offsets;
 mod list_partition_reassignments;
 mod metadata;
+mod offset_for_leader_epoch;
 mod produce;
 #[cfg(test)]
 mod produce_all;
@@ -113,6 +114,9 @@ use nisshi_sans_io::{
     incremental_alter_configs_response::AlterConfigsResourceResponse,
     record::{deflated, inflated},
     txn_offset_commit_response::TxnOffsetCommitResponseTopic,
+};
+pub use offset_for_leader_epoch::{
+    OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService,
 };
 use opentelemetry::{
     KeyValue,

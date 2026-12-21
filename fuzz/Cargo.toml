@@ -216,6 +216,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_offset_for_leader_epoch_storage"
+path = "fuzz_targets/fuzz_offset_for_leader_epoch_storage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_list_partition_reassignments_storage"
 path = "fuzz_targets/fuzz_list_partition_reassignments_storage.rs"
 test = false

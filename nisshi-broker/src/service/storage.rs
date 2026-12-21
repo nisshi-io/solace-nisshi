@@ -19,8 +19,8 @@ use nisshi_sans_io::{
     DescribeClusterRequest, DescribeConfigsRequest, DescribeProducersRequest,
     DescribeTopicPartitionsRequest, DescribeUserScramCredentialsRequest, EndTxnRequest,
     FetchRequest, FindCoordinatorRequest, IncrementalAlterConfigsRequest, InitProducerIdRequest,
-    ListOffsetsRequest, ListPartitionReassignmentsRequest, MetadataRequest, ProduceRequest,
-    RequestInput, TxnOffsetCommitRequest,
+    ListOffsetsRequest, ListPartitionReassignmentsRequest, MetadataRequest,
+    OffsetForLeaderEpochRequest, ProduceRequest, RequestInput, TxnOffsetCommitRequest,
 };
 use nisshi_schema::Registry;
 use nisshi_service::{
@@ -33,9 +33,9 @@ use nisshi_storage::{
     DescribeConfigsService, DescribeProducersService, DescribeTopicPartitionsService,
     DescribeUserScramCredentialsService, FetchService, FetchValidationLayer,
     FindCoordinatorService, IncrementalAlterConfigsService, InitProducerIdService, KnownTopics,
-    ListOffsetsService, ListPartitionReassignmentsService, MetadataService, ProduceService,
-    Storage, TopicCreationConfig, TxnAddOffsetsService, TxnAddPartitionService, TxnEndService,
-    TxnOffsetCommitService,
+    ListOffsetsService, ListPartitionReassignmentsService, MetadataService,
+    OffsetForLeaderEpochService, ProduceService, Storage, TopicCreationConfig,
+    TxnAddOffsetsService, TxnAddPartitionService, TxnEndService, TxnOffsetCommitService,
 };
 use rama::{Layer as _, Service, layer::MapErrLayer};
 
@@ -73,6 +73,7 @@ where
         init_producer_id,
         list_offsets,
         list_partition_reassignments,
+        offset_for_leader_epoch,
         end_txn,
         txn_offset_commit,
     ]
@@ -330,6 +331,26 @@ where
                 FrameRequestLayer::<DescribeProducersRequest>::new(),
             )
                 .into_layer(DescribeProducersService { storage })
+                .boxed(),
+        )
+        .map_err(Into::into)
+}
+
+pub fn offset_for_leader_epoch<S>(
+    builder: FrameRouteBuilder<Error>,
+    storage: S,
+) -> Result<FrameRouteBuilder<Error>, Error>
+where
+    S: Storage,
+{
+    builder
+        .with_route(
+            OffsetForLeaderEpochRequest::KEY,
+            (
+                MapErrLayer::new(Error::from),
+                FrameRequestLayer::<OffsetForLeaderEpochRequest>::new(),
+            )
+                .into_layer(OffsetForLeaderEpochService { storage })
                 .boxed(),
         )
         .map_err(Into::into)
