@@ -6144,6 +6144,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nisshi-client-diff"
+version = "0.9.2"
+dependencies = [
+ "clap",
+ "nisshi-proxy",
+ "nix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "nisshi-fuzz-harness"
 version = "0.9.2"
 dependencies = [
