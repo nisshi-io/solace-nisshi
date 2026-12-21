@@ -126,6 +126,16 @@ impl Recording {
             .filter(move |exchange| exchange.is(client_id, api_key, Direction::Request))
     }
 
+    /// Returns the time of the first request of `api_key` that any client sent.
+    pub(crate) fn first_request(&self, api_key: i16) -> Option<Duration> {
+        self.exchanges
+            .iter()
+            .find(|exchange| {
+                exchange.api_key == api_key && exchange.direction == Direction::Request
+            })
+            .map(|exchange| exchange.time)
+    }
+
     /// Returns the responses of `api_key` that `client_id` received.
     pub(crate) fn responses<'a>(
         &'a self,

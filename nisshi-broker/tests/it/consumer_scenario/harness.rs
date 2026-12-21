@@ -16,8 +16,12 @@
 //! of it, and a scenario run whose actors all run in this process.
 
 use std::{
+    fs::{self, File},
+    io,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
+    thread,
     time::Duration,
 };
 
@@ -32,13 +36,13 @@ use nisshi_client_scenario::{
 use nisshi_proxy::Proxy;
 use nisshi_storage::ArcDynStorage;
 use serde_json::Value;
-use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
     task::JoinHandle,
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use super::{
@@ -64,7 +68,8 @@ pub(crate) struct Cluster {
     proxy_cancellation: CancellationToken,
     outage: Arc<Mutex<Option<OutageStorage>>>,
     observations: Arc<Observations>,
-    folder: TempDir,
+    /// The proxy's recording, beside the test's log, so that a failed run keeps both.
+    recording: PathBuf,
 }
 
 impl Drop for Cluster {
@@ -81,6 +86,7 @@ impl Cluster {
         F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
         C: Coordinator,
     {
+        log_to_file()?;
         let outage = Arc::new(Mutex::new(None));
         let observations = Arc::new(Observations::default());
 
@@ -108,7 +114,13 @@ impl Cluster {
         });
         wait_until_listening(broker_addr).await?;
 
-        let folder = tempfile::tempdir()?;
+        let recording = log_path("recording.log")?;
+        // The proxy refuses to write over a recording, and the file of an earlier run of the
+        // same test may exist.
+        match fs::remove_file(&recording) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let proxy_addr = listener.local_addr()?;
         let proxy_url = Url::parse(&format!("tcp://{proxy_addr}"))?;
@@ -118,7 +130,7 @@ impl Cluster {
             proxy_url,
             Url::parse(&format!("tcp://{broker_addr}"))?,
         )
-        .record(Some(folder.path().join("recording.jsonl")))
+        .record(Some(recording.clone()))
         .cancellation(proxy_cancellation.clone());
         let proxy = tokio::spawn(async move { proxy.serve(listener).await });
 
@@ -130,7 +142,7 @@ impl Cluster {
             proxy_cancellation,
             outage,
             observations,
-            folder,
+            recording,
         })
     }
 
@@ -175,8 +187,39 @@ impl Cluster {
         timeout(HANG_GUARD, &mut self.proxy)
             .await
             .map_err(|_| anyhow!("the proxy did not stop"))???;
-        Recording::read(&self.folder.path().join("recording.jsonl"))
+        Recording::read(&self.recording)
     }
+}
+
+/// Writes the events of every thread to `logs/nisshi-broker/<test>.log`, at debug level for the
+/// broker, the client and the interpreter. The broker and the consumers log from the
+/// runtime's worker threads, which a subscriber set for the test's thread does not reach, and
+/// nextest runs each test in a process of its own, so the subscriber is the process's.
+fn log_to_file() -> Result<()> {
+    let file = File::create(log_path("log")?)?;
+    let filter = EnvFilter::from_default_env()
+        .add_directive("nisshi_broker=debug".parse()?)
+        .add_directive("nisshi_client=debug".parse()?)
+        .add_directive("nisshi_sans_io=debug".parse()?);
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(Arc::new(file))
+        .with_ansi(false)
+        .try_init()
+        .map_err(|error| anyhow!("{error}"))
+}
+
+/// Returns `logs/nisshi-broker/<test>.<extension>`. nextest names the test's thread after the
+/// test.
+fn log_path(extension: &str) -> Result<PathBuf> {
+    let name = thread::current()
+        .name()
+        .ok_or_else(|| anyhow!("unnamed thread"))?
+        .to_owned();
+    Ok(PathBuf::from(format!(
+        "../logs/{}/{name}.{extension}",
+        env!("CARGO_PKG_NAME")
+    )))
 }
 
 /// A scenario with every actor in this process, its barriers, and the events of its actors.
@@ -214,9 +257,24 @@ impl ScenarioRun {
         })
     }
 
-    /// Runs every actor of the scenario to its end.
-    pub(crate) async fn run(&self) -> Result<()> {
-        self.start().await?
+    /// Waits for `actors`, from [`ScenarioRun::start`], to end. When an actor failed, or the
+    /// actors did not end within `limit`, prints every event, so that the test's output shows
+    /// what each actor saw.
+    pub(crate) async fn finish(
+        &self,
+        actors: JoinHandle<Result<()>>,
+        limit: Duration,
+    ) -> Result<()> {
+        let outcome = match timeout(limit, actors).await {
+            Ok(ended) => ended.map_err(anyhow::Error::from).and_then(|ran| ran),
+            Err(_) => Err(anyhow!("the scenario did not end within {limit:?}")),
+        };
+        if outcome.is_err() {
+            for event in self.events.events() {
+                println!("{event}");
+            }
+        }
+        outcome
     }
 
     /// Waits until every party reached the barrier `name`, and fails if an actor failed first.

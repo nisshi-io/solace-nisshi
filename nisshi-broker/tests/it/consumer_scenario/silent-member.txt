@@ -5,7 +5,8 @@
 # heartbeats reach the coordinator again: m2 learns that it left the group, reports its
 # partition lost and rejoins, and each member owns one partition again. m1 owns one partition
 # again only after a rebalance that m2 joined, so m2 polls for its partition only after the
-# barrier `rejoined`, which m1 reaches after that rebalance.
+# barrier `rejoined`, which m1 reaches after that rebalance. Neither closes before both have
+# printed their assignment, because a close moves the other's partitions.
 producer p
 consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 heartbeat.interval.ms=200 retry.backoff.ms=100 retry.backoff.max.ms=100
 consumer m2 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 heartbeat.interval.ms=200 retry.backoff.ms=100 retry.backoff.max.ms=100
@@ -38,5 +39,7 @@ m2 poll assigned=1
 
 m1 assignment rejoined
 m2 assignment rejoined
+m1 barrier printed poll
+m2 barrier printed poll
 m1 close
 m2 close

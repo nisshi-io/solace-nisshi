@@ -43,11 +43,10 @@ use anyhow::{Result, anyhow, ensure};
 use nisshi_broker::coordinator::group::Coordinator;
 use nisshi_sans_io::{
     ApiKey as _, ErrorCode, FindCoordinatorRequest, HeartbeatRequest, JoinGroupRequest,
-    SyncGroupRequest,
+    LeaveGroupRequest, OffsetCommitRequest, OffsetFetchRequest, SyncGroupRequest,
 };
 use nisshi_storage::ArcDynStorage;
 use pretty_assertions::assert_eq;
-use tokio::time::timeout;
 
 use crate::common::outage_storage::{Failing, transient};
 use harness::{Cluster, HANG_GUARD, ScenarioRun};
@@ -100,16 +99,14 @@ scenarios_on!(controller);
 
 /// Runs `scenario` to its end, and fails if any actor failed.
 async fn run_to_end(scenario: &ScenarioRun) -> Result<()> {
-    timeout(SCENARIO_LIMIT, scenario.run())
-        .await
-        .map_err(|_| anyhow!("the scenario did not end within {SCENARIO_LIMIT:?}"))?
+    scenario.finish(scenario.start(), SCENARIO_LIMIT).await
 }
 
 /// Three `cooperative-sticky` members join one at a time, and commit before they give up a
-/// partition. Kafka 3.9.1's client against Kafka, in the trace diff's recordings, sends
-/// JoinGroup 6, 5 and 3 times: one request answered `MEMBER_ID_REQUIRED` (KIP-394), then one
-/// for each of the 5, 4 and 2 generations that the member joins, two for each later join
-/// (KIP-429).
+/// partition. Each join takes two rebalances (KIP-429), so the group has 5 generations. In the
+/// trace diff's recordings, `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 6, 5
+/// and 3 times: one request answered `MEMBER_ID_REQUIRED` (KIP-394), then one for each of the
+/// 5, 4 and 2 generations that the member joins.
 async fn cooperative_join<F, C>(coordinator: F) -> Result<()>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
@@ -189,9 +186,10 @@ where
 
 /// A static member closes without leaving the group and comes back within its session
 /// timeout. The coordinator keeps its partition for it, so no member rejoins while it is away,
-/// and it gets the same partition back without a rebalance. Kafka 3.9.1's client against
-/// Kafka sends JoinGroup 3 times from m1 (no `MEMBER_ID_REQUIRED` for a static member) and 2
-/// times from m2, and the group has 2 generations.
+/// and it gets the same partition back without a rebalance. In the trace diff's recordings,
+/// `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 3 times from m1, which gets no
+/// `MEMBER_ID_REQUIRED` as a static member, and 2 times from m2, and the group has 2
+/// generations.
 async fn static_restart<F, C>(coordinator: F) -> Result<()>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
@@ -320,9 +318,7 @@ where
             .await?;
     }
     scenario.barriers.release("healed");
-    timeout(SCENARIO_LIMIT, actors)
-        .await
-        .map_err(|_| anyhow!("the scenario did not end within {SCENARIO_LIMIT:?}"))???;
+    scenario.finish(actors, SCENARIO_LIMIT).await?;
 
     for member in &members {
         let stable = scenario.assignment(member, "stable")?;
@@ -331,6 +327,10 @@ where
     }
 
     let recording = cluster.recording().await?;
+    // The first member to close makes the other rejoin, at the end of the scenario.
+    let closing = recording
+        .first_request(LeaveGroupRequest::KEY)
+        .ok_or_else(|| anyhow!("no member left the group"))?;
     for member in &members {
         let faulted = recording
             .responses(member, HeartbeatRequest::KEY)
@@ -359,6 +359,16 @@ where
             rate(lookups, span),
         );
 
+        // Each answer of COORDINATOR_NOT_AVAILABLE to any request makes the member look up the
+        // coordinator, so the bound on lookups holds only while heartbeats are the member's
+        // only requests to the coordinator.
+        for api_key in [OffsetFetchRequest::KEY, OffsetCommitRequest::KEY] {
+            assert_eq!(
+                0,
+                recording.requests(member, api_key).filter(in_span).count(),
+                "{member} sent API {api_key} to the coordinator in the window"
+            );
+        }
         ensure!(
             heartbeats <= bound,
             "{member}: {heartbeats} Heartbeat in {span:?}, more than {bound}"
@@ -375,7 +385,7 @@ where
             0,
             recording
                 .requests(member, JoinGroupRequest::KEY)
-                .filter(|join| join.time >= first)
+                .filter(|join| join.time >= first && join.time < closing)
                 .count(),
             "{member} rejoined after its first heartbeat answered {error:?}"
         );
@@ -401,9 +411,7 @@ where
     scenario.all_reached("m2-removed").await?;
     cluster.observations().heal();
     scenario.barriers.release("m2-removed");
-    timeout(SCENARIO_LIMIT, actors)
-        .await
-        .map_err(|_| anyhow!("the scenario did not end within {SCENARIO_LIMIT:?}"))???;
+    scenario.finish(actors, SCENARIO_LIMIT).await?;
 
     ensure!(
         !scenario.events("m2", "lost").is_empty(),
@@ -437,16 +445,24 @@ struct Joined {
     generations: BTreeSet<i64>,
 }
 
-/// Returns the JoinGroup requests and the generations joined of each of `members`.
+/// Returns the JoinGroup requests and the generations joined of each of `members`, before the
+/// first LeaveGroup of the recording. The first member to close makes the others rejoin, at
+/// the end of the scenario, if they have not closed yet.
 fn join_counts<'a>(
     recording: &Recording,
     members: &[&'a str],
 ) -> Result<BTreeMap<&'a str, Joined>> {
+    let closing = recording
+        .first_request(LeaveGroupRequest::KEY)
+        .unwrap_or(Duration::MAX);
     members
         .iter()
         .map(|member| {
             let mut generations = BTreeSet::new();
-            for answer in recording.responses(member, JoinGroupRequest::KEY) {
+            for answer in recording
+                .responses(member, JoinGroupRequest::KEY)
+                .filter(|answer| answer.time < closing)
+            {
                 if answer.error_code()? == ErrorCode::None {
                     _ = generations.insert(answer.generation_id().ok_or_else(|| {
                         anyhow!("{member}: a JoinGroup answer without a generation")
@@ -456,7 +472,10 @@ fn join_counts<'a>(
             Ok((
                 *member,
                 Joined {
-                    requests: recording.requests(member, JoinGroupRequest::KEY).count(),
+                    requests: recording
+                        .requests(member, JoinGroupRequest::KEY)
+                        .filter(|join| join.time < closing)
+                        .count(),
                     generations,
                 },
             ))
