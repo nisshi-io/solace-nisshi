@@ -159,8 +159,6 @@ kafka * confluent:trace:*:apis:only-java:OffsetForLeaderEpoch | librdkafka: libr
 * commit-restart confluent:outcome:m1:events:position.offset | librdkafka: `position` returns the offset after the last message
 * offset-reset confluent:outcome:m2:events:position.offset | librdkafka: `position` returns the offset after the last message
 * static-restart confluent:outcome:m1:events:position.offset | librdkafka: librdkafka's `range` leader orders members
-* seek-after-assign confluent:outcome:m1:events:only-confluent:position | librdkafka: A seek right after `assign` fails
-* seek-after-assign confluent:outcome:m1:events:only-java:position | librdkafka: A seek right after `assign` fails
 * auto-commit confluent:trace:*:fields:OffsetCommit.generation_id_or_member_epoch | librdkafka: librdkafka commits stored offsets
 * cooperative-join confluent:trace:*:fields:OffsetCommit.generation_id_or_member_epoch | librdkafka: librdkafka commits stored offsets
 kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | librdkafka: librdkafka commits stored offsets
@@ -192,14 +190,8 @@ kafka cooperative-join confluent:trace:*:fields:OffsetCommit.topics[[]].partitio
 * eager-takeover confluent:trace:*:counts:SyncGroup:java=4:confluent=3 | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * eager-takeover confluent:trace:*:counts:OffsetFetch:java=5:confluent=4 | librdkafka: librdkafka and rust-rdkafka have no `enforceRebalance`
 * seek-after-assign confluent:outcome:m1:events:only-confluent:error:seek:IllegalStateException | librdkafka: A seek right after `assign` fails
-* seek-after-assign confluent:outcome:group:records:t-0 | librdkafka: A seek right after `assign` fails
-* seek-after-assign confluent:trace:*:fetch:partitions:only-java:* | librdkafka: A seek right after `assign` fails
-* seek-after-assign confluent:trace:*:fetch:partitions:only-confluent:* | librdkafka: A seek right after `assign` fails
-* seek-after-assign confluent:trace:*:apis:only-confluent:FindCoordinator | librdkafka: librdkafka looks up the committed offset of each partition
 * seek-after-assign confluent:trace:*:apis:only-confluent:OffsetFetch | librdkafka: librdkafka looks up the committed offset of each partition
-* seek-after-assign confluent:trace:*:apis:only-confluent:ListOffsets | librdkafka: librdkafka looks up the committed offset of each partition
 * seek-after-assign confluent:trace:*:counts:OffsetFetch:java=0:confluent=1 | librdkafka: librdkafka looks up the committed offset of each partition
-* seek-after-assign confluent:trace:*:counts:ListOffsets:java=0:confluent=1 | librdkafka: librdkafka looks up the committed offset of each partition
 * seek-pause-resume librdkafka:trace:*:counts:ListOffsets:java=1:librdkafka=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * seek-pause-resume confluent:trace:*:counts:ListOffsets:java=1:confluent=2 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
 * subscription-change librdkafka:trace:*:counts:ListOffsets:java=2:librdkafka=3 | librdkafka: librdkafka sends one ListOffsets request for each partition that it resets
