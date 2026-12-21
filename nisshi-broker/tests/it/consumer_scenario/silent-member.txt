@@ -1,0 +1,42 @@
+# Two members of a stable group. From the barrier `stable`, the test answers each heartbeat of
+# m2 itself, so that the coordinator hears nothing from m2 and removes it at its session
+# timeout: m1 then owns both partitions. m2 commits nothing in that time, because a commit
+# would keep it in the group. Once m1 owns both partitions, at the barrier `m2-removed`, m2's
+# heartbeats reach the coordinator again: m2 learns that it left the group, reports its
+# partition lost and rejoins, and each member owns one partition again. m1 owns one partition
+# again only after a rebalance that m2 joined, so m2 polls for its partition only after the
+# barrier `rejoined`, which m1 reaches after that rebalance.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 heartbeat.interval.ms=200 retry.backoff.ms=100 retry.backoff.max.ms=100
+consumer m2 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 heartbeat.interval.ms=200 retry.backoff.ms=100 retry.backoff.max.ms=100
+
+p topic t 2
+p barrier ready
+
+m1 barrier ready
+m1 start
+m1 subscribe t
+m1 poll assigned=2
+m1 barrier m1-alone
+
+m2 barrier m1-alone
+m2 start
+m2 subscribe t
+m2 poll assigned=1
+m2 barrier stable poll
+m1 poll assigned=1
+m1 barrier stable poll
+
+m1 poll assigned=2
+m1 barrier m2-removed poll
+m2 barrier m2-removed poll
+
+m1 poll assigned=1
+m1 barrier rejoined poll
+m2 barrier rejoined poll
+m2 poll assigned=1
+
+m1 assignment rejoined
+m2 assignment rejoined
+m1 close
+m2 close
