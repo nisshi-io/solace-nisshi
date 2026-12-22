@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests of how `Controller` expires the members whose sessions have lapsed, by their stored last
-//! contact. Each group is built from the document that storage holds, as `Controller` builds it.
-//! Each test reads the group into [`Contacts`] at `START`, so that the instants it passes on the
-//! monotonic clock run in step with the wall-clock times it passes.
+//! Tests of session expiry on the monotonic clock. A session starts when the coordinator
+//! first reads a stored contact.
 
 use pretty_assertions::assert_eq;
 
@@ -53,6 +51,24 @@ fn settle_at(
         contacts,
         monotonic_at(start, millis),
     )
+}
+
+#[test]
+fn next_change_converts_the_earlier_join_deadline_to_monotonic_time() {
+    let group = group::forming(
+        "joined",
+        &[("joined", 0), ("absent", 0)],
+        group::join_phase(group::at(6_000), &["joined"]),
+        None,
+    );
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
+    let monotonic_now = monotonic_at(start, 1_000);
+
+    assert_eq!(
+        Some(monotonic_now + Duration::from_secs(2)),
+        next_change(&group, GROUP, &contacts, group::at(4_000), monotonic_now)
+    );
 }
 
 #[test]
@@ -170,7 +186,7 @@ fn a_member_without_a_last_contact_expires_at_once() {
     let start = tokio::time::Instant::now();
     let contacts = read_at(&group, start);
     assert_eq!(
-        Some(start + SESSION_TIMEOUT),
+        Some(start),
         next_change(&group, GROUP, &contacts, group::at(0), start)
     );
     let settled = settle_at(group, &contacts, start, 0);

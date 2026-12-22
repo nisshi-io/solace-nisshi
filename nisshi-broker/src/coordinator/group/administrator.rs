@@ -194,7 +194,9 @@ where
 
     /// Caches the group as this coordinator learned it, and records its members' contacts.
     fn cache(&self, group_id: &str, group: Wrapper, version: Option<Version>) -> Result<()> {
-        self.observe(group_id, &group)?;
+        self.contacts
+            .lock()?
+            .observe(group_id, &group, tokio::time::Instant::now());
 
         self.wrappers
             .lock()
@@ -295,12 +297,14 @@ where
         group_id: &str,
         group: &Wrapper,
     ) -> Result<()> {
-        let now = tokio::time::Instant::now();
+        let monotonic_now = tokio::time::Instant::now();
         let until_deadline = self
             .contacts
             .lock()
-            .map(|contacts| next_change(group, group_id, &contacts, SystemTime::now(), now))?
-            .map(|deadline| deadline.saturating_duration_since(now))
+            .map(|contacts| {
+                next_change(group, group_id, &contacts, SystemTime::now(), monotonic_now)
+            })?
+            .map(|deadline| deadline.saturating_duration_since(monotonic_now))
             .unwrap_or(self.config.poll_interval);
 
         tokio::select! {
@@ -311,16 +315,8 @@ where
         Ok(())
     }
 
-    /// Records the contacts that `group` stores, as this coordinator reads them now.
-    fn observe(&self, group_id: &str, group: &Wrapper) -> Result<()> {
-        self.contacts
-            .lock()
-            .map(|mut contacts| contacts.observe(group_id, group, tokio::time::Instant::now()))
-            .map_err(Into::into)
-    }
-
-    /// Returns the group after each change that the passing of time causes by `now`, with each
-    /// session timed on this coordinator's monotonic clock.
+    /// Settles a group using the contacts recorded when the coordinator cached it.
+    /// If the cached copy is stale, reading it must not overwrite newer contacts.
     fn settled(&self, group: Wrapper, group_id: &str, now: SystemTime) -> Result<Wrapper> {
         self.contacts
             .lock()
@@ -330,55 +326,53 @@ where
             .map_err(Into::into)
     }
 
-    /// Returns each group in `groups` as it is now. A request reads a group to report its state,
-    /// so the group gets each change that is due by then, as for any other request: a member whose
-    /// session has expired is removed, and a join phase whose deadline has passed ends. The settled
-    /// group is not stored.
-    ///
-    /// The coordinator records the contacts of each group as storage holds it, before it settles
-    /// the group. A member that the settle removes stays in storage, so it must stay in
-    /// [`Contacts`] too, or the next read would count its stored contact as new.
+    /// Settles a group read directly from storage. Keep its stored contacts even if settling
+    /// removes a member, or the next read will restart that member's session.
+    fn settle_stored(
+        &self,
+        group_id: &str,
+        detail: GroupDetail,
+        now: SystemTime,
+    ) -> Result<Wrapper> {
+        let group = Wrapper::from_group_detail(detail);
+        let mut contacts = self.contacts.lock()?;
+        let monotonic_now = tokio::time::Instant::now();
+        contacts.observe(group_id, &group, monotonic_now);
+        Ok(settle_with_sessions(
+            group,
+            group_id,
+            now,
+            &contacts,
+            monotonic_now,
+        ))
+    }
+
+    /// Returns each group's state after session expiry and any deadlines due by now.
+    /// A list or describe request leaves the stored group unchanged.
     fn settled_groups(&self, groups: Vec<NamedGroupDetail>) -> Result<Vec<NamedGroupDetail>> {
         let now = SystemTime::now();
-        let monotonic_now = tokio::time::Instant::now();
-
-        let mut contacts = self.contacts.lock()?;
-
-        Ok(groups
+        groups
             .into_iter()
             .map(|NamedGroupDetail { name, response }| match response {
                 GroupDetailResponse::Found(detail) => {
-                    let stored = Wrapper::from_group_detail(detail);
-                    contacts.observe(&name, &stored, monotonic_now);
-
-                    let settled =
-                        settle_with_sessions(stored, &name, now, &contacts, monotonic_now);
-
-                    NamedGroupDetail::found(name, GroupDetail::from(&settled))
+                    let settled = self.settle_stored(&name, detail, now)?;
+                    Ok(NamedGroupDetail::found(name, GroupDetail::from(&settled)))
                 }
-
                 GroupDetailResponse::ErrorCode(error_code) => {
-                    NamedGroupDetail::error_code(name, error_code)
+                    Ok(NamedGroupDetail::error_code(name, error_code))
                 }
             })
-            .collect())
+            .collect()
     }
 }
 
-/// Expires each member whose session has lapsed by `monotonic_now`. The group stores each
-/// member's last contact as a wall-clock time, and `contacts` holds the instant at which this
-/// coordinator first read that value. A member's session lapses when the coordinator has read the
-/// same stored contact for longer than the session timeout, or when the group stores no contact for
-/// the member. The group refuses a member that is parked in a join or a sync.
+/// Expires members if their sessions have lapsed, unless they are waiting in a join or sync.
+/// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
+/// pending member deadlines still use the wall clock (SOL-162350).
 ///
-/// The wall clock only stamps contacts, and the stamps are only compared for equality, so a step
-/// of the wall clock, forward or back, changes no member's lapse, as in Kafka, which times
-/// sessions on `System.nanoTime` ([`SystemTimer`]).
-///
-/// A stored contact that this coordinator has not read before counts as contact when it reads it.
-/// So after a restart, and on a broker that has not read the group before, each member gets one
-/// whole session timeout from this coordinator's first read of the group, of any kind, as Kafka's
-/// [`onGroupLoaded`] gives each member of a group that a broker loads.
+/// If this coordinator reads a stored contact for the first time, it counts that read as
+/// contact from the member. After a restart, each member gets a full session from that read,
+/// as in Kafka's [`onGroupLoaded`] if the stored group still has members.
 ///
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
@@ -390,26 +384,36 @@ fn expire_lapsed_sessions(
     monotonic_now: tokio::time::Instant,
 ) -> Wrapper {
     let session_timeout = group.session_timeout();
-    let mut expired = group.member_ids();
-    expired.retain(|member_id| {
-        group.last_contact(member_id).is_none_or(|contact| {
-            contacts
-                .first_read(group_id, member_id, contact)
-                .is_some_and(|first_read| {
-                    monotonic_now.saturating_duration_since(first_read) > session_timeout
-                })
+    let expired = group
+        .member_ids()
+        .into_iter()
+        .filter(|member_id| !group.is_parked(member_id))
+        .filter_map(|member_id| {
+            let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
+            deadline
+                .is_none_or(|deadline| monotonic_now > deadline)
+                .then_some((member_id, deadline))
         })
-    });
-
+        .collect::<Vec<_>>();
+    let (group, expiry) = group.expire_members(now, expired.iter().map(|(id, _)| id.as_str()));
+    if expiry == ExpireOutcome::Removed {
+        for (member_id, deadline) in expired {
+            let elapsed_since_first_read =
+                deadline.map(|deadline| monotonic_now.duration_since(deadline - session_timeout));
+            info!(
+                group_id,
+                member_id,
+                ?elapsed_since_first_read,
+                ?session_timeout,
+                "removed after its session timeout"
+            );
+        }
+    }
     group
-        .expire_members(now, expired.iter().map(String::as_str))
-        .0
 }
 
-/// Makes each change that the passing of time causes by `now`: expires each member whose session
-/// has lapsed by `monotonic_now`, then makes the changes that the group's deadlines cause by `now`.
-/// Expiry comes first, so that a member whose session has lapsed is gone before its join phase
-/// ends.
+/// Settles sessions before group deadlines. If a session has lapsed, remove the member
+/// before the join phase ends.
 fn settle_with_sessions(
     group: Wrapper,
     group_id: &str,
@@ -420,9 +424,8 @@ fn settle_with_sessions(
     expire_lapsed_sessions(group, group_id, now, contacts, monotonic_now).settle(group_id, now)
 }
 
-/// Returns the earliest instant at which [`settle_with_sessions`] would change the group: the end
-/// of the session of a member that is not parked, or a deadline of the group, which the group
-/// stores as a wall-clock time and this converts with `now`.
+/// Returns the next session or group deadline on the monotonic clock. If a member is
+/// waiting in a join or sync, its session cannot expire.
 fn next_change(
     group: &Wrapper,
     group_id: &str,
@@ -430,19 +433,14 @@ fn next_change(
     now: SystemTime,
     monotonic_now: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
-    let session_timeout = group.session_timeout();
-
     group
         .member_ids()
         .iter()
         .filter(|member_id| !group.is_parked(member_id))
-        .filter_map(|member_id| {
-            group.last_contact(member_id).map(|last_contact| {
-                contacts
-                    .first_read(group_id, member_id, last_contact)
-                    .unwrap_or(monotonic_now)
-                    + session_timeout
-            })
+        .map(|member_id| {
+            contacts
+                .session_deadline(group_id, group, member_id, monotonic_now)
+                .unwrap_or(monotonic_now)
         })
         .chain(
             group
@@ -1053,13 +1051,7 @@ where
             for group_id in group_ids.iter().cloned() {
                 let refusal = match described.remove(&group_id) {
                     Some(GroupDetailResponse::Found(detail)) => {
-                        // The coordinator removes each member whose session
-                        // timeout has expired, so that a member that never sent
-                        // `LeaveGroup` does not keep the group alive.
-                        let stored = Wrapper::from_group_detail(detail);
-                        self.observe(&group_id, &stored)?;
-                        let wrapper = self.settled(stored, &group_id, now)?;
-
+                        let wrapper = self.settle_stored(&group_id, detail, now)?;
                         (!wrapper.member_ids().is_empty()).then_some(ErrorCode::NonEmptyGroup)
                     }
 
@@ -1159,9 +1151,8 @@ where
 
         let listed = match self.storage.list_groups().await {
             Ok(groups) => {
-                // A listing names every group that storage holds, so a group that it doesn't
-                // name was deleted by another broker, or created after the listing. Forgetting
-                // the second kind only gives its members a whole session from the next read.
+                // Forget deleted groups. If another request created a group after the listing,
+                // its members get a full session starting at the next read.
                 let names = groups
                     .iter()
                     .map(|group| group.name.clone())

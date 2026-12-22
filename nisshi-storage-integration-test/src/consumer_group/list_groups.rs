@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::random;
+use crate::{group, random};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, SystemTime},
@@ -403,11 +403,7 @@ pub async fn group_whose_sessions_expired_is_listed_as_empty(
     let listed = listed_state_by(&controller, None).await?;
     assert_eq!(Some(&"Stable".into()), listed.get(&group_id));
 
-    // The paused clock moves the broker's monotonic clock past the session, with no request in
-    // flight, and the resumed clock keeps the offset.
-    tokio::time::pause();
-    tokio::time::advance(session_timeout + Duration::from_millis(1)).await;
-    tokio::time::resume();
+    group::advance_past_session(session_timeout).await;
 
     for _ in 0..2 {
         let listed = listed_state_by(&controller, None).await?;

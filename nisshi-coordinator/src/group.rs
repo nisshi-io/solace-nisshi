@@ -594,9 +594,8 @@ impl Wrapper {
     /// Returns when `member_id` last made contact with the coordinator, or `None` if it isn't a
     /// member or the group stores no contact for it.
     ///
-    /// The value is a wall-clock time, so that every broker that reads the group reads it the
-    /// same way. A coordinator times the session on its own monotonic clock, from the moment it
-    /// first reads this value, so that a step of the wall clock changes no session.
+    /// Every broker reads the same wall-clock time. If the clock steps, the age of this
+    /// contact can differ from the elapsed time.
     pub fn last_contact(&self, member_id: &str) -> Option<SystemTime> {
         match self {
             Self::Forming(inner) => inner.members.get(member_id),
@@ -1075,21 +1074,19 @@ where
         }
     }
 
-    /// Removes `member_id` for an expired session. Logs the session timeout and how long the
-    /// member has been silent as of `now`. Returns whether it was a member.
+    /// Removes `member_id` after its session timeout and returns whether it was a member.
     fn remove_expired_member(&mut self, now: SystemTime, member_id: &str) -> bool {
         let session_timeout = self.session_timeout();
 
         self.members.remove(member_id).is_some_and(|member| {
-            // A member that the group stores without a last contact is silent for `None`.
-            let silent_for = member
+            let wall_clock_contact_age = member
                 .last_contact
                 .map(|last_contact| now.duration_since(last_contact).unwrap_or_default());
 
             info!(
                 member_id,
                 generation_id = self.generation_id,
-                ?silent_for,
+                ?wall_clock_contact_age,
                 ?session_timeout,
                 "removed after its session timeout"
             );

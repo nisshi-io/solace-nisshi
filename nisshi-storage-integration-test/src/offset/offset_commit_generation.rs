@@ -89,11 +89,7 @@ pub async fn commit_that_expires_the_last_member_passes_the_new_generation(
     assert!(formed.members.contains_key(&member_id), "{formed:?}");
     let session_timeout = Duration::from_millis(u64::try_from(formed.session_timeout_ms)?);
 
-    // The coordinator times sessions on its monotonic clock. The paused clock moves it past the
-    // member's session, with no request in flight, and the resumed clock keeps the offset.
-    tokio::time::pause();
-    tokio::time::advance(session_timeout + Duration::from_millis(1)).await;
-    tokio::time::resume();
+    group::advance_past_session(session_timeout).await;
 
     assert_eq!(
         vec![ErrorCode::None],

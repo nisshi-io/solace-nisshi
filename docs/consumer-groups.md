@@ -147,7 +147,8 @@ These `kafka-consumer-groups` operations work with Nisshi:
 `--delete-offsets` does not work, see [Limits](#limits).
 
 As in Kafka, `--reset-offsets` and `--delete` refuse a group that has members. Stop the
-consumers first.
+consumers first. If the group still appears as `Stable`, [wait for the session timeout](#limits)
+and retry on the same broker.
 
 ## Timeouts and broker settings
 
@@ -192,7 +193,11 @@ Four broker options affect groups:
   it cannot ([#1051]): stop every consumer, then start them with the new assignor.
 - Kafka applies a session timeout or a rebalance deadline when its timer fires. Nisshi applies it
   when the group gets its next request, so a member can leave the group, or a rebalance can end,
-  later than it would in Kafka.
+  later than it would in Kafka. Each broker starts the session timer when it first reads a
+  member's last contact. After a restart, or if a broker has never read the group, an abandoned
+  group can still appear as `Stable` for a full session timeout after that first read. Listing
+  or describing a group does not save the removal of expired members. Another broker may
+  therefore need to wait again.
 - The librdkafka and franz-go test suites in CI find three differences from Kafka, which the
   [Kafka clients tested](compatibility.md#kafka-clients-tested) section lists: members of groups
   that rebalance at the same time can get UNKNOWN_MEMBER_ID; a consumer that exceeds
