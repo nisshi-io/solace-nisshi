@@ -171,6 +171,23 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
+  # compat/client-diff/driver-confluent/requirements.txt pins confluent-kafka, for the
+  # confluent-kafka-python driver of the client trace diff, by the SHA-256s of its wheels. Its
+  # wheel bundles librdkafka, so a bump can change the librdkafka that
+  # compat/client-diff/FINDINGS.md describes, and needs a run of the diff.
+  - package-ecosystem: "pip"
+    directory: "/compat/client-diff/driver-confluent"
+    schedule:
+      interval: "weekly"
+      day: "saturday"
+      time: "06:00"
+      timezone: "America/Toronto"
+    target-branch: "main"
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    cooldown:
+      default-days: 7
   # The Dockerfile's alpine base and .devcontainer's rust base are pinned to
   # exact digests. A digest pin only stays current if something deliberately
   # bumps it, so both get the same Dependabot coverage the other ecosystems

@@ -1,0 +1,33 @@
+# A member with cooperative-sticky stops polling for longer than max.poll.interval.ms. The
+# consumer leaves the group, so a commit fails, and its next poll reports the partitions lost,
+# not revoked, and rejoins. The member resumes from its last commit, so it reads no record
+# twice.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 max.poll.interval.ms=6000 partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+p topic t 1
+p produce t 0 2
+p barrier produced
+m1 barrier produced
+m1 start
+m1 subscribe t
+m1 poll records=2
+m1 commit-sync
+m1 committed t:0
+# max.poll.interval.ms is 6000, the shortest that librdkafka accepts: it must be at least
+# session.timeout.ms, which a broker holds to 6000 or more. Sleeping one and a half times as
+# long leaves the group before the sleep ends.
+m1 sleep 9000
+m1 commit-sync
+# The assignment stays until the next poll, which runs the listener and rejoins. The member
+# rejoins while it polls at the barrier and for the records.
+m1 assignment before-poll
+m1 barrier failed-commit poll
+p barrier failed-commit
+p produce t 0 2
+p barrier produced-again
+m1 barrier produced-again poll
+m1 poll records=4
+m1 assignment rejoined
+m1 commit-sync
+m1 committed t:0
+m1 close

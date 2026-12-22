@@ -20,6 +20,12 @@ extern crate nisshi_rdkafka as rdkafka;
 
 use std::process::ExitCode;
 
+/// The items of the scenario context's `ClientContext` impl that only rust-rdkafka has: none
+/// here, because this crate reports no statistics.
+macro_rules! librdkafka_client_context {
+    () => {};
+}
+
 #[path = "../../compat/client-diff/driver-rdkafka/src/scenario.rs"]
 mod scenario;
 
