@@ -64,20 +64,20 @@ impl<'cli> KafkaConsoleProducer<'cli> {
     /// Panics if the producer fails, or if the broker rejects a record.
     #[track_caller]
     pub fn produce_values(&self, topic: &str, values: &[impl AsRef<str>]) -> Output {
-        self.produce_values_with(topic, values, &[])
+        let produced = self.run_console_producer(topic, values, &[]);
+        assert_every_record_accepted(&produced);
+        produced
     }
 
-    /// Like [`KafkaConsoleProducer::produce_values`], with each of `properties` as a `name=value`
-    /// producer config. The producer sends `InitProducerId` unless a property turns idempotence
-    /// off.
+    /// Like [`KafkaConsoleProducer::produce_values`], with each batch compressed with `codec`.
     #[track_caller]
-    pub fn produce_values_with(
+    pub fn produce_compressed_values(
         &self,
         topic: &str,
         values: &[impl AsRef<str>],
-        properties: &[&str],
+        codec: &str,
     ) -> Output {
-        let produced = self.run_console_producer(topic, values, properties);
+        let produced = self.run_console_producer(topic, values, &["--compression-codec", codec]);
         assert_every_record_accepted(&produced);
         produced
     }
@@ -94,13 +94,9 @@ impl<'cli> KafkaConsoleProducer<'cli> {
         &self,
         topic: &str,
         values: &[impl AsRef<str>],
-        properties: &[&str],
+        options: &[&str],
     ) -> Output {
-        let mut args = vec!["--topic", topic];
-
-        for property in properties {
-            args.extend(["--producer-property", property]);
-        }
+        let args = [&["--topic", topic], options].concat();
 
         let input = values
             .iter()
