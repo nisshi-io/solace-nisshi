@@ -21,7 +21,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -47,9 +50,11 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use super::{
+    coordinator,
     observed::{Observations, Observed},
     producer::WireProducer,
     recording::Recording,
+    replay,
 };
 use crate::common::{
     alphanumeric_string, outage_storage::OutageStorage, test_broker, wire::wait_until_listening,
@@ -71,12 +76,25 @@ pub(crate) struct Cluster {
     observations: Arc<Observations>,
     /// The proxy's recording, beside the test's log, so that a failed run keeps both.
     recording: PathBuf,
+    /// Whether the test read its recording through [`Cluster::recording`], which replays it.
+    replayed: bool,
+    /// Whether a scenario run on this cluster failed, so that the test ends with that failure
+    /// instead of [`Cluster`]'s check that it replayed.
+    scenario_failed: Arc<AtomicBool>,
 }
 
 impl Drop for Cluster {
     fn drop(&mut self) {
         self.proxy_cancellation.cancel();
         self.broker.abort();
+        // A test that never reads its recording never replays it, and would lose the replay's
+        // checks without a sign.
+        if !self.replayed && !thread::panicking() && !self.scenario_failed.load(Ordering::Relaxed) {
+            panic!(
+                "the test ended without reading its recording through `Cluster::recording`, so \
+                 the replay did not run. If the test also returned an error, this panic hides it."
+            );
+        }
     }
 }
 
@@ -146,6 +164,8 @@ impl Cluster {
             outage,
             observations,
             recording,
+            replayed: false,
+            scenario_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -182,17 +202,30 @@ impl Cluster {
             events,
             producer: Arc::new(WireProducer::new(self.broker_addr)),
             suffix,
+            failed: Arc::clone(&self.scenario_failed),
         })
     }
 
-    /// Stops the proxy, which writes every request and response it has queued, and returns its
-    /// recording.
+    /// Stops the proxy, which writes every request and response it has queued, replays the
+    /// recording against the group state machine, and returns it.
     pub(crate) async fn recording(&mut self) -> Result<Recording> {
+        self.replayed = true;
         self.proxy_cancellation.cancel();
         timeout(HANG_GUARD, &mut self.proxy)
             .await
             .map_err(|_| anyhow!("the proxy did not stop"))???;
-        Recording::read(&self.recording)
+        let recording = Recording::read(&self.recording)?;
+        let test = thread::current()
+            .name()
+            .ok_or_else(|| anyhow!("unnamed thread"))?
+            .to_owned();
+        replay::check(
+            &recording,
+            coordinator::controller_config(),
+            &test,
+            &log_path("replay.log")?,
+        )?;
+        Ok(recording)
     }
 
     /// Returns the path of the proxy's recording, once [`Cluster::recording`] has stopped the
@@ -245,6 +278,8 @@ pub(crate) struct ScenarioRun {
     producer: Arc<dyn Producer>,
     /// The suffix of the run's topic and group names.
     suffix: String,
+    /// Whether the run failed, shared with the [`Cluster`] that parsed the scenario.
+    failed: Arc<AtomicBool>,
 }
 
 impl ScenarioRun {
@@ -309,6 +344,7 @@ impl ScenarioRun {
             Err(_) => Err(anyhow!("the scenario did not end within {limit:?}")),
         };
         if outcome.is_err() {
+            self.failed.store(true, Ordering::Relaxed);
             for event in self.events.events() {
                 println!("{event}");
             }

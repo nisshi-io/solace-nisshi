@@ -31,17 +31,25 @@ pub(crate) enum Direction {
 /// A request or a response of the recording.
 #[derive(Clone, Debug)]
 pub(crate) struct Exchange {
+    /// The proxy's number of the client connection, which pairs a response with its request
+    /// together with the correlation id.
+    pub(crate) connection: u64,
+    pub(crate) correlation_id: i32,
     pub(crate) direction: Direction,
     /// The time since the proxy started.
     pub(crate) time: Duration,
-    connection: u64,
-    correlation_id: i32,
     pub(crate) api_key: i16,
+    pub(crate) api_version: i16,
     pub(crate) client_id: Option<String>,
     body: Value,
 }
 
 impl Exchange {
+    /// Returns the message body, as the recording wrote it.
+    pub(crate) fn body(&self) -> &Value {
+        &self.body
+    }
+
     /// Returns the field `name` of the message body.
     fn field(&self, name: &str) -> Option<&Value> {
         self.body
@@ -123,6 +131,11 @@ impl Recording {
                             .as_i64()
                             .ok_or_else(|| anyhow!("api_key: {line}"))?,
                     )?,
+                    api_version: i16::try_from(
+                        field("api_version")?
+                            .as_i64()
+                            .ok_or_else(|| anyhow!("api_version: {line}"))?,
+                    )?,
                     client_id: field("client_id")?.as_str().map(str::to_owned),
                     body: line.get("body").cloned().unwrap_or_default(),
                 })
@@ -141,6 +154,11 @@ impl Recording {
                     && request.api_key == response.api_key
             })
             .ok_or_else(|| anyhow!("missing request for {response:?}"))
+    }
+
+    /// Returns every request and response, in the order of the file.
+    pub(crate) fn exchanges(&self) -> &[Exchange] {
+        &self.exchanges
     }
 
     /// Returns the requests of `api_key` that `client_id` sent.

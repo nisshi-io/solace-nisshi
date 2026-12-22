@@ -623,7 +623,7 @@ impl Wrapper {
     }
 
     /// Returns the earliest time at which [`Wrapper::settle`] would change the group.
-    fn next_deadline(&self) -> Option<SystemTime> {
+    pub fn next_deadline(&self) -> Option<SystemTime> {
         match self {
             Self::Forming(inner) => inner.next_deadline(),
             Self::Formed(inner) => inner.next_deadline(),
