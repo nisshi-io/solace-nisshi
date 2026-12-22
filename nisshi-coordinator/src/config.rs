@@ -24,8 +24,8 @@ pub struct GroupCoordinatorConfig {
     pub initial_rebalance_delay: Duration,
 
     /// How long a held `JoinGroup` or `SyncGroup` waits at most before it reads the group from
-    /// storage again. A change by this broker wakes the request at once, and a change by another
-    /// broker that shares the storage reaches it only by this read.
+    /// storage again. A broker can wake the request on a local change, but needs this read to
+    /// detect a change by another broker. The state machine in this crate ignores this setting.
     pub poll_interval: Duration,
 
     /// The shortest session timeout that a `JoinGroup` may ask for, as Kafka's

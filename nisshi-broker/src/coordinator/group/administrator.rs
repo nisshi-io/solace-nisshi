@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Nisshi's group coordinator, [`Controller`], which runs the group state machine of
-//! [`nisshi_coordinator`] over storage. Each request reads the group, makes one
-//! step, and stores the result with a conditional write.
+//! [`Controller`] runs the group state machine of [`nisshi_coordinator`] over storage.
+//! Before a request takes its step, the coordinator reads the group, expires lapsed sessions
+//! and settles the group. It can skip the write if the group stays the same.
+//!
+//! Kafka keeps a rebalance in memory on one broker. Any Nisshi broker that shares the storage
+//! can coordinate a group, so the coordinator stores the rebalance with the group as
+//! [`GroupRebalance`](nisshi_storage::GroupRebalance). A conditional write lets only one broker
+//! advance the group from a given version. Kafka runs each timer when it fires. Here a deadline
+//! takes effect when a request next reads the group.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -58,9 +64,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 use crate::{Error, METER, Result};
 
-use nisshi_coordinator::response::{
-    heartbeat_response, join_error_response, offset_commit_response, sync_error_response,
-};
+use nisshi_coordinator::response;
 
 use super::{Coordinator, OffsetCommit};
 
@@ -400,7 +404,7 @@ where
                     &[KeyValue::new("method", "join_invalid_session_timeout")],
                 );
 
-                return Ok(join_error_response(member_id, error_code));
+                return Ok(response::join_error(member_id, error_code));
             }
         };
 
@@ -494,7 +498,7 @@ where
                                 member_id = held,
                                 "the join phase didn't end in time"
                             );
-                            return Ok(join_error_response(&held, ErrorCode::RebalanceInProgress));
+                            return Ok(response::join_error(&held, ErrorCode::RebalanceInProgress));
                         }
 
                         member_id = held;
@@ -507,7 +511,7 @@ where
         .await;
 
         answered.or_else(|error| {
-            Ok(join_error_response(
+            Ok(response::join_error(
                 member_id,
                 failed_request_error_code("join", group_id, Some(member_id), &error),
             ))
@@ -635,7 +639,7 @@ where
                                 group_id,
                                 member_id, "the leader's assignment didn't arrive in time"
                             );
-                            return Ok(sync_error_response(ErrorCode::RebalanceInProgress));
+                            return Ok(response::sync_error(ErrorCode::RebalanceInProgress));
                         }
 
                         self.wait_for_change(changed, &updated).await;
@@ -647,7 +651,7 @@ where
         .await;
 
         answered.or_else(|error| {
-            Ok(sync_error_response(failed_request_error_code(
+            Ok(response::sync_error(failed_request_error_code(
                 "sync",
                 group_id,
                 Some(member_id),
@@ -750,7 +754,7 @@ where
                 }
 
                 return Ok(match error_code {
-                    Some(error_code) => offset_commit_response(&offset_commit, error_code),
+                    Some(error_code) => response::offset_commit(&offset_commit, error_code),
 
                     None => {
                         self.store_group_offsets(wrapper.generation_id(), &offset_commit)
@@ -762,7 +766,7 @@ where
         .await;
 
         answered.or_else(|error| {
-            Ok(offset_commit_response(
+            Ok(response::offset_commit(
                 &offset_commit,
                 failed_request_error_code(
                     "offset_commit",
@@ -887,7 +891,7 @@ where
         .await;
 
         answered.or_else(|error| {
-            Ok(heartbeat_response(failed_request_error_code(
+            Ok(response::heartbeat(failed_request_error_code(
                 "heartbeat",
                 group_id,
                 Some(member_id),
