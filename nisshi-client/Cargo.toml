@@ -4,19 +4,20 @@ description = "A Service/Layer based Kafka client"
 authors.workspace = true
 edition.workspace = true
 homepage.workspace = true
-# The workspace's list, without examples/consumer_scenario.rs: it builds on the client-diff
-# interpreter in compat/client-diff/, which the published crate does not hold.
+# The scenario driver requires the unpublished interpreter.
 include = [
     "Cargo.toml",
     "LICENSE",
-    "examples/create_topic.rs",
-    "examples/fetch.rs",
-    "examples/group_consumer.rs",
-    "examples/list_offsets.rs",
-    "examples/metadata.rs",
-    "examples/produce.rs",
-    "examples/proxy.rs",
+    "benches/*.rs",
+    "build.rs",
+    "examples/*.rs",
+    "!examples/consumer_scenario.rs",
+    "message/*.json",
+    "src/**/*.avsc",
+    "src/**/*.json",
+    "src/**/*.proto",
     "src/**/*.rs",
+    "src/**/*.sql",
     "tests",
 ]
 keywords.workspace = true
