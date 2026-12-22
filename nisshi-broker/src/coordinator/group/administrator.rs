@@ -185,24 +185,28 @@ pub enum Reply {
     Held { member_id: String },
 }
 
-#[async_trait]
-pub trait Group: Debug + Send {
+/// A consumer group's state machine. Each method is one step: it takes the group, the time and
+/// a request, and returns the group's next state and the reply.
+///
+/// A step does not read the clock or storage, and it never waits, so a caller can run it between
+/// a read of the group and a conditional write of the result.
+pub trait Group: Debug {
     type JoinState;
     type SyncState;
     type HeartbeatState;
     type LeaveState;
     type OffsetCommitState;
 
-    async fn join(
+    fn join(
         self,
         now: SystemTime,
         request: &JoinRequest<'_>,
         initial_rebalance_delay: Duration,
     ) -> (Self::JoinState, Reply);
 
-    async fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Self::SyncState, Reply);
+    fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Self::SyncState, Reply);
 
-    async fn heartbeat(
+    fn heartbeat(
         self,
         now: SystemTime,
         group_id: &str,
@@ -211,7 +215,7 @@ pub trait Group: Debug + Send {
         group_instance_id: Option<&str>,
     ) -> (Self::HeartbeatState, Body);
 
-    async fn leave(
+    fn leave(
         self,
         now: SystemTime,
         group_id: &str,
@@ -601,7 +605,6 @@ impl Wrapper {
     }
 }
 
-#[async_trait]
 impl Group for Wrapper {
     type JoinState = Wrapper;
     type SyncState = Wrapper;
@@ -609,7 +612,7 @@ impl Group for Wrapper {
     type LeaveState = Wrapper;
     type OffsetCommitState = Wrapper;
 
-    async fn join(
+    fn join(
         self,
         now: SystemTime,
         request: &JoinRequest<'_>,
@@ -617,26 +620,26 @@ impl Group for Wrapper {
     ) -> (Wrapper, Reply) {
         match self {
             Self::Forming(inner) => {
-                let (state, reply) = inner.join(now, request, initial_rebalance_delay).await;
+                let (state, reply) = inner.join(now, request, initial_rebalance_delay);
                 (state.into(), reply)
             }
 
-            Self::Formed(inner) => inner.join(now, request, initial_rebalance_delay).await,
+            Self::Formed(inner) => inner.join(now, request, initial_rebalance_delay),
         }
     }
 
-    async fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Wrapper, Reply) {
+    fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Wrapper, Reply) {
         match self {
-            Wrapper::Forming(inner) => inner.sync(now, request).await,
+            Wrapper::Forming(inner) => inner.sync(now, request),
 
             Wrapper::Formed(inner) => {
-                let (state, reply) = inner.sync(now, request).await;
+                let (state, reply) = inner.sync(now, request);
                 (state.into(), reply)
             }
         }
     }
 
-    async fn leave(
+    fn leave(
         self,
         now: SystemTime,
         group_id: &str,
@@ -645,11 +648,11 @@ impl Group for Wrapper {
     ) -> (Wrapper, Body) {
         match self {
             Wrapper::Forming(inner) => {
-                let (state, body) = inner.leave(now, group_id, member_id, members).await;
+                let (state, body) = inner.leave(now, group_id, member_id, members);
                 (state.into(), body)
             }
 
-            Wrapper::Formed(inner) => inner.leave(now, group_id, member_id, members).await,
+            Wrapper::Formed(inner) => inner.leave(now, group_id, member_id, members),
         }
     }
 
@@ -671,7 +674,7 @@ impl Group for Wrapper {
         }
     }
 
-    async fn heartbeat(
+    fn heartbeat(
         self,
         now: SystemTime,
         group_id: &str,
@@ -689,16 +692,14 @@ impl Group for Wrapper {
 
         match self {
             Wrapper::Forming(inner) => {
-                let (state, body) = inner
-                    .heartbeat(now, group_id, generation_id, member_id, group_instance_id)
-                    .await;
+                let (state, body) =
+                    inner.heartbeat(now, group_id, generation_id, member_id, group_instance_id);
                 (state.into(), body)
             }
 
             Wrapper::Formed(inner) => {
-                let (state, body) = inner
-                    .heartbeat(now, group_id, generation_id, member_id, group_instance_id)
-                    .await;
+                let (state, body) =
+                    inner.heartbeat(now, group_id, generation_id, member_id, group_instance_id);
                 (state.into(), body)
             }
         }
@@ -1021,8 +1022,7 @@ where
                 let (updated, reply) = stored
                     .clone()
                     .settle(group_id, now)
-                    .join(now, &request, self.config.initial_rebalance_delay)
-                    .await;
+                    .join(now, &request, self.config.initial_rebalance_delay);
 
                 debug!(%updated, ?version, ?reply);
 
@@ -1173,11 +1173,7 @@ where
                 let (stored, version, _) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (updated, reply) = stored
-                    .clone()
-                    .settle(group_id, now)
-                    .sync(now, &request)
-                    .await;
+                let (updated, reply) = stored.clone().settle(group_id, now).sync(now, &request);
 
                 debug!(group_id, %updated, ?version, ?reply);
 
@@ -1245,8 +1241,7 @@ where
                 let (wrapper, body) = original
                     .clone()
                     .settle(group_id, now)
-                    .leave(now, group_id, member_id, members)
-                    .await;
+                    .leave(now, group_id, member_id, members);
 
                 if wrapper == original {
                     // An answer that changes nothing needs no write. The cache can be older than
@@ -1425,11 +1420,13 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = original
-                    .clone()
-                    .settle(group_id, now)
-                    .heartbeat(now, group_id, generation_id, member_id, group_instance_id)
-                    .await;
+                let (wrapper, body) = original.clone().settle(group_id, now).heartbeat(
+                    now,
+                    group_id,
+                    generation_id,
+                    member_id,
+                    group_instance_id,
+                );
 
                 if wrapper == original {
                     // An answer that changes nothing needs no write. The cache can be older than
@@ -3197,7 +3194,6 @@ fn member_id_required(member_id: String) -> Reply {
     )
 }
 
-#[async_trait::async_trait]
 impl Group for Inner<Forming> {
     type JoinState = Inner<Forming>;
     type SyncState = Wrapper;
@@ -3209,7 +3205,7 @@ impl Group for Inner<Forming> {
     /// do, in Kafka's Empty, PreparingRebalance and CompletingRebalance states.
     ///
     /// [`classicGroupJoinExistingMember`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4134
-    async fn join(
+    fn join(
         mut self,
         now: SystemTime,
         request: &JoinRequest<'_>,
@@ -3285,11 +3281,7 @@ impl Group for Inner<Forming> {
     /// assignment ends the rebalance, and each other member waits for it.
     ///
     /// [`classicGroupSyncToClassicGroup`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L5099
-    async fn sync(
-        mut self,
-        now: SystemTime,
-        request: &SyncRequest<'_>,
-    ) -> (Self::SyncState, Reply) {
+    fn sync(mut self, now: SystemTime, request: &SyncRequest<'_>) -> (Self::SyncState, Reply) {
         debug!(?request);
 
         if let Err(error_code) = self.validate_member(request.member_id, request.group_instance_id)
@@ -3387,7 +3379,7 @@ impl Group for Inner<Forming> {
     /// during the join phase tells the member to rejoin.
     ///
     /// [`classicGroupHeartbeatToClassicGroup`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L5366
-    async fn heartbeat(
+    fn heartbeat(
         mut self,
         now: SystemTime,
         group_id: &str,
@@ -3418,7 +3410,7 @@ impl Group for Inner<Forming> {
         (self, heartbeat_response(error_code))
     }
 
-    async fn leave(
+    fn leave(
         mut self,
         now: SystemTime,
         group_id: &str,
@@ -3466,7 +3458,6 @@ impl Group for Inner<Forming> {
     }
 }
 
-#[async_trait::async_trait]
 impl Group for Inner<Formed> {
     type JoinState = Wrapper;
     type SyncState = Inner<Formed>;
@@ -3477,7 +3468,7 @@ impl Group for Inner<Formed> {
     /// Handles `JoinGroup` in Kafka's Stable state. A follower that rejoins with the same metadata
     /// gets the current generation. The leader, or a member with new metadata, starts a rebalance,
     /// and so does a new member.
-    async fn join(
+    fn join(
         mut self,
         now: SystemTime,
         request: &JoinRequest<'_>,
@@ -3602,11 +3593,7 @@ impl Group for Inner<Formed> {
         (forming.into(), reply)
     }
 
-    async fn sync(
-        mut self,
-        now: SystemTime,
-        request: &SyncRequest<'_>,
-    ) -> (Self::SyncState, Reply) {
+    fn sync(mut self, now: SystemTime, request: &SyncRequest<'_>) -> (Self::SyncState, Reply) {
         debug!(?request);
 
         if let Err(error_code) = self.validate_member(request.member_id, request.group_instance_id)
@@ -3644,7 +3631,7 @@ impl Group for Inner<Formed> {
         (self, reply)
     }
 
-    async fn heartbeat(
+    fn heartbeat(
         mut self,
         now: SystemTime,
         group_id: &str,
@@ -3669,7 +3656,7 @@ impl Group for Inner<Formed> {
         (self, heartbeat_response(ErrorCode::None))
     }
 
-    async fn leave(
+    fn leave(
         mut self,
         now: SystemTime,
         group_id: &str,

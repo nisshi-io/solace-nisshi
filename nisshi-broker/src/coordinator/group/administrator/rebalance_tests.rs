@@ -118,7 +118,7 @@ impl Harness {
         self.group = Some(self.settled(now));
     }
 
-    async fn join_as(
+    fn join_as(
         &mut self,
         now: SystemTime,
         api_version: i16,
@@ -143,49 +143,44 @@ impl Harness {
 
         let (group, reply) = self
             .settled(now)
-            .join(now, &request, INITIAL_REBALANCE_DELAY)
-            .await;
+            .join(now, &request, INITIAL_REBALANCE_DELAY);
         self.group = Some(group);
         reply
     }
 
-    async fn join(&mut self, now: SystemTime, member_id: &str) -> Reply {
+    fn join(&mut self, now: SystemTime, member_id: &str) -> Reply {
         self.join_as(now, LATEST_JOIN_GROUP_VERSION, member_id, None, b"m")
-            .await
     }
 
     /// Returns the member id that `MEMBER_ID_REQUIRED` gives a new dynamic member.
-    async fn new_member_id(&mut self, now: SystemTime) -> String {
-        let response = join_response(&self.join(now, "").await);
+    fn new_member_id(&mut self, now: SystemTime) -> String {
+        let response = join_response(&self.join(now, ""));
         assert_eq!(ErrorCode::MemberIdRequired, error_code(response.error_code));
         response.member_id
     }
 
     /// Adds a dynamic member, and returns its id and the reply to its join.
-    async fn add_member(&mut self, now: SystemTime) -> (String, Reply) {
-        let member_id = self.new_member_id(now).await;
-        let reply = self.join(now, &member_id).await;
+    fn add_member(&mut self, now: SystemTime) -> (String, Reply) {
+        let member_id = self.new_member_id(now);
+        let reply = self.join(now, &member_id);
         (member_id, reply)
     }
 
     /// Adds a static member, and returns its id.
-    async fn add_static_member(&mut self, now: SystemTime, group_instance_id: &str) -> String {
-        match self
-            .join_as(
-                now,
-                LATEST_JOIN_GROUP_VERSION,
-                "",
-                Some(group_instance_id),
-                b"m",
-            )
-            .await
-        {
+    fn add_static_member(&mut self, now: SystemTime, group_instance_id: &str) -> String {
+        match self.join_as(
+            now,
+            LATEST_JOIN_GROUP_VERSION,
+            "",
+            Some(group_instance_id),
+            b"m",
+        ) {
             Reply::Held { member_id } => member_id,
             Reply::Ready(body) => panic!("the static member's join was answered: {body:?}"),
         }
     }
 
-    async fn sync(
+    fn sync(
         &mut self,
         now: SystemTime,
         member_id: &str,
@@ -202,22 +197,21 @@ impl Harness {
             assignments: Some(assignments),
         };
 
-        let (group, reply) = self.settled(now).sync(now, &request).await;
+        let (group, reply) = self.settled(now).sync(now, &request);
         self.group = Some(group);
         reply
     }
 
-    async fn heartbeat_as(
+    fn heartbeat_as(
         &mut self,
         now: SystemTime,
         member_id: &str,
         group_instance_id: Option<&str>,
         generation_id: i32,
     ) -> ErrorCode {
-        let (group, body) = self
-            .settled(now)
-            .heartbeat(now, GROUP, generation_id, member_id, group_instance_id)
-            .await;
+        let (group, body) =
+            self.settled(now)
+                .heartbeat(now, GROUP, generation_id, member_id, group_instance_id);
         self.group = Some(group);
         error_code(
             HeartbeatResponse::try_from(body)
@@ -226,20 +220,12 @@ impl Harness {
         )
     }
 
-    async fn heartbeat(
-        &mut self,
-        now: SystemTime,
-        member_id: &str,
-        generation_id: i32,
-    ) -> ErrorCode {
-        self.heartbeat_as(now, member_id, None, generation_id).await
+    fn heartbeat(&mut self, now: SystemTime, member_id: &str, generation_id: i32) -> ErrorCode {
+        self.heartbeat_as(now, member_id, None, generation_id)
     }
 
-    async fn leave(&mut self, now: SystemTime, member_id: &str) {
-        let (group, _) = self
-            .settled(now)
-            .leave(now, GROUP, Some(member_id), None)
-            .await;
+    fn leave(&mut self, now: SystemTime, member_id: &str) {
+        let (group, _) = self.settled(now).leave(now, GROUP, Some(member_id), None);
         self.group = Some(group);
     }
 
@@ -272,7 +258,7 @@ impl Harness {
 
     /// Syncs every member after a join phase, the leader first, and returns the members' ids with
     /// the leader first.
-    async fn sync_all(&mut self, now: SystemTime) -> Vec<String> {
+    fn sync_all(&mut self, now: SystemTime) -> Vec<String> {
         let leader = self.group().leader().expect("a leader").to_owned();
         let generation_id = self.group().generation_id();
         let member_ids = self.member_ids();
@@ -286,7 +272,7 @@ impl Harness {
             })
             .collect::<Vec<_>>();
 
-        let reply = self.sync(now, &leader, generation_id, &assignments).await;
+        let reply = self.sync(now, &leader, generation_id, &assignments);
         assert_eq!(
             ErrorCode::None,
             error_code(sync_response(&reply).error_code)
@@ -298,7 +284,7 @@ impl Harness {
             .into_iter()
             .filter(|member_id| *member_id != leader)
         {
-            let reply = self.sync(now, &member_id, generation_id, &[]).await;
+            let reply = self.sync(now, &member_id, generation_id, &[]);
             assert_eq!(
                 Self::assignment(&member_id),
                 sync_response(&reply).assignment
@@ -313,33 +299,33 @@ impl Harness {
     /// Forms a stable group, at generation 1 and 6 s, of `dynamic` members and a static member for each
     /// of `group_instance_ids`, which all join at the start. Returns the members' ids, the leader
     /// first.
-    async fn stable_group(&mut self, dynamic: usize, group_instance_ids: &[&str]) -> Vec<String> {
+    fn stable_group(&mut self, dynamic: usize, group_instance_ids: &[&str]) -> Vec<String> {
         for _ in 0..dynamic {
-            let (_, reply) = self.add_member(at(0)).await;
+            let (_, reply) = self.add_member(at(0));
             assert_matches!(reply, Reply::Held { .. });
         }
 
         for group_instance_id in group_instance_ids {
-            _ = self.add_static_member(at(0), group_instance_id).await;
+            _ = self.add_static_member(at(0), group_instance_id);
         }
 
         // The later members joined during the first delay, so the join phase gets a second.
         self.settle(at(6_000));
         assert_eq!(1, self.group().generation_id());
-        self.sync_all(at(6_000)).await
+        self.sync_all(at(6_000))
     }
 }
 
-#[tokio::test]
-async fn initial_join_phase_is_extended_by_new_members_up_to_the_rebalance_timeout() -> Result<()> {
+#[test]
+fn initial_join_phase_is_extended_by_new_members_up_to_the_rebalance_timeout() -> Result<()> {
     let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 7_000;
 
-    let (first, reply) = harness.add_member(at(0)).await;
+    let (first, reply) = harness.add_member(at(0));
     assert_eq!(held(&first), reply);
     assert_eq!(Some(at(3_000)), harness.deadline());
 
-    _ = harness.add_member(at(1_000)).await;
+    _ = harness.add_member(at(1_000));
 
     harness.settle(at(2_999));
     assert_eq!(Some(at(3_000)), harness.deadline());
@@ -348,49 +334,49 @@ async fn initial_join_phase_is_extended_by_new_members_up_to_the_rebalance_timeo
     harness.settle(at(3_000));
     assert_eq!(Some(at(6_000)), harness.deadline());
 
-    _ = harness.add_member(at(4_000)).await;
+    _ = harness.add_member(at(4_000));
 
     // Only 1 s of the rebalance timeout remains after the first two delays.
     harness.settle(at(6_000));
     assert_eq!(Some(at(7_000)), harness.deadline());
 
-    _ = harness.add_member(at(6_500)).await;
+    _ = harness.add_member(at(6_500));
 
     harness.settle(at(7_000));
     assert!(!harness.is_preparing_rebalance());
     assert_eq!(1, harness.group().generation_id());
 
-    let response = join_response(&harness.join(at(7_000), &first).await);
+    let response = join_response(&harness.join(at(7_000), &first));
     assert_eq!(ErrorCode::None, error_code(response.error_code));
     assert_eq!(first, response.leader);
     assert_eq!(4, response.members.unwrap_or_default().len());
     Ok(())
 }
 
-#[tokio::test]
-async fn initial_join_phase_ends_after_one_delay_without_new_members() -> Result<()> {
+#[test]
+fn initial_join_phase_ends_after_one_delay_without_new_members() -> Result<()> {
     let mut harness = Harness::new();
 
-    let (member_id, _) = harness.add_member(at(0)).await;
-    assert_eq!(held(&member_id), harness.join(at(2_999), &member_id).await);
+    let (member_id, _) = harness.add_member(at(0));
+    assert_eq!(held(&member_id), harness.join(at(2_999), &member_id));
 
-    let response = join_response(&harness.join(at(3_000), &member_id).await);
+    let response = join_response(&harness.join(at(3_000), &member_id));
     assert_eq!(1, response.generation_id);
     assert_eq!(member_id, response.leader);
     Ok(())
 }
 
-#[tokio::test]
-async fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() -> Result<()> {
+#[test]
+fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(1, &[]).await;
+    let members = harness.stable_group(1, &[]);
 
-    harness.leave(at(5_000), &members[0]).await;
+    harness.leave(at(5_000), &members[0]);
     assert!(harness.member_ids().is_empty());
     assert!(!harness.is_preparing_rebalance());
     assert_eq!(2, harness.group().generation_id());
 
-    let (member_id, reply) = harness.add_member(at(10_000)).await;
+    let (member_id, reply) = harness.add_member(at(10_000));
     assert_eq!(held(&member_id), reply);
     assert_matches!(
         harness.group().join_phase(),
@@ -408,62 +394,59 @@ async fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() ->
     Ok(())
 }
 
-#[tokio::test]
-async fn rebalance_ends_once_every_member_has_rejoined() -> Result<()> {
+#[test]
+fn rebalance_ends_once_every_member_has_rejoined() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
     let (leader, follower) = (&members[0], &members[1]);
 
     // The leader's rejoin starts a rebalance, even with the same metadata.
-    assert_eq!(held(leader), harness.join(at(10_000), leader).await);
+    assert_eq!(held(leader), harness.join(at(10_000), leader));
     assert!(harness.is_preparing_rebalance());
     assert_eq!(1, harness.group().generation_id());
 
     assert_eq!(
         ErrorCode::RebalanceInProgress,
-        harness.heartbeat(at(10_100), follower, 1).await
+        harness.heartbeat(at(10_100), follower, 1)
     );
 
     // The follower's rejoin ends the phase at once.
-    let response = join_response(&harness.join(at(10_200), follower).await);
+    let response = join_response(&harness.join(at(10_200), follower));
     assert_eq!(ErrorCode::None, error_code(response.error_code));
     assert_eq!(2, response.generation_id);
     assert_eq!(*leader, response.leader);
 
-    let response = join_response(&harness.join(at(10_300), leader).await);
+    let response = join_response(&harness.join(at(10_300), leader));
     assert_eq!(2, response.generation_id);
     assert_eq!(2, response.members.unwrap_or_default().len());
     Ok(())
 }
 
-#[tokio::test]
-async fn rebalance_waits_for_a_pending_member_id() -> Result<()> {
+#[test]
+fn rebalance_waits_for_a_pending_member_id() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
 
-    let pending = harness.new_member_id(at(10_000)).await;
+    let pending = harness.new_member_id(at(10_000));
     assert!(
         harness.is_stable(),
         "a pending member id doesn't start a rebalance"
     );
 
-    _ = harness.join(at(10_100), &members[0]).await;
-    assert_eq!(
-        held(&members[1]),
-        harness.join(at(10_200), &members[1]).await
-    );
+    _ = harness.join(at(10_100), &members[0]);
+    assert_eq!(held(&members[1]), harness.join(at(10_200), &members[1]));
 
-    let response = join_response(&harness.join(at(10_300), &pending).await);
+    let response = join_response(&harness.join(at(10_300), &pending));
     assert_eq!(2, response.generation_id);
     assert_eq!(3, harness.member_ids().len());
     Ok(())
 }
 
-#[tokio::test]
-async fn rebalance_timeout_removes_dynamic_members_that_did_not_rejoin_and_keeps_static_ones()
+#[test]
+fn rebalance_timeout_removes_dynamic_members_that_did_not_rejoin_and_keeps_static_ones()
 -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &["instance"]).await;
+    let members = harness.stable_group(2, &["instance"]);
     let leader = &members[0];
 
     let static_member = members
@@ -479,7 +462,7 @@ async fn rebalance_timeout_removes_dynamic_members_that_did_not_rejoin_and_keeps
 
     assert!(!leader.starts_with("instance-"), "the first member leads");
 
-    assert_eq!(held(leader), harness.join(at(10_000), leader).await);
+    assert_eq!(held(leader), harness.join(at(10_000), leader));
     assert_eq!(Some(at(30_000)), harness.deadline());
 
     harness.settle(at(29_999));
@@ -493,20 +476,20 @@ async fn rebalance_timeout_removes_dynamic_members_that_did_not_rejoin_and_keeps
     assert!(!harness.member_ids().contains(&dynamic_follower));
     assert_eq!(2, harness.group().generation_id());
 
-    let response = join_response(&harness.join(at(30_000), leader).await);
+    let response = join_response(&harness.join(at(30_000), leader));
     assert_eq!(2, response.members.unwrap_or_default().len());
     Ok(())
 }
 
-#[tokio::test]
-async fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_rebalance_ends()
--> Result<()> {
+#[test]
+fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_rebalance_ends() -> Result<()>
+{
     let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
     let (leader, crashed) = (&members[0], &members[1]);
 
-    assert_eq!(held(leader), harness.join(at(10_000), leader).await);
+    assert_eq!(held(leader), harness.join(at(10_000), leader));
 
     // The crashed member's last contact was its sync at 6 s, and its session timeout is 45 s.
     harness.settle(at(51_000));
@@ -518,65 +501,61 @@ async fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_reba
     Ok(())
 }
 
-#[tokio::test]
-async fn leave_during_a_rebalance_ends_it_when_every_remaining_member_has_rejoined() -> Result<()> {
+#[test]
+fn leave_during_a_rebalance_ends_it_when_every_remaining_member_has_rejoined() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(3, &[]).await;
+    let members = harness.stable_group(3, &[]);
 
-    _ = harness.join(at(10_000), &members[0]).await;
-    assert_eq!(
-        held(&members[1]),
-        harness.join(at(10_100), &members[1]).await
-    );
+    _ = harness.join(at(10_000), &members[0]);
+    assert_eq!(held(&members[1]), harness.join(at(10_100), &members[1]));
 
-    harness.leave(at(10_200), &members[2]).await;
+    harness.leave(at(10_200), &members[2]);
     assert!(!harness.is_preparing_rebalance());
     assert_eq!(2, harness.group().generation_id());
     Ok(())
 }
 
-#[tokio::test]
-async fn pending_member_that_leaves_lets_the_join_phase_end() -> Result<()> {
+#[test]
+fn pending_member_that_leaves_lets_the_join_phase_end() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
 
-    let pending = harness.new_member_id(at(10_000)).await;
-    _ = harness.join(at(10_100), &members[0]).await;
-    _ = harness.join(at(10_200), &members[1]).await;
+    let pending = harness.new_member_id(at(10_000));
+    _ = harness.join(at(10_100), &members[0]);
+    _ = harness.join(at(10_200), &members[1]);
     assert!(harness.is_preparing_rebalance());
 
-    harness.leave(at(10_300), &pending).await;
+    harness.leave(at(10_300), &pending);
     assert!(!harness.is_preparing_rebalance());
     assert_eq!(2, harness.group().generation_id());
     Ok(())
 }
 
-#[tokio::test]
-async fn leave_from_a_stable_group_starts_a_rebalance() -> Result<()> {
+#[test]
+fn leave_from_a_stable_group_starts_a_rebalance() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
 
-    harness.leave(at(10_000), &members[1]).await;
+    harness.leave(at(10_000), &members[1]);
     assert!(harness.is_preparing_rebalance());
     assert_eq!(1, harness.group().generation_id());
     assert_eq!(
         ErrorCode::RebalanceInProgress,
-        harness.heartbeat(at(10_100), &members[0], 1).await
+        harness.heartbeat(at(10_100), &members[0], 1)
     );
 
-    let response = join_response(&harness.join(at(10_200), &members[0]).await);
+    let response = join_response(&harness.join(at(10_200), &members[0]));
     assert_eq!(2, response.generation_id);
     Ok(())
 }
 
-#[tokio::test]
-async fn follower_rejoin_with_the_same_metadata_in_a_stable_group_is_answered_at_once() -> Result<()>
-{
+#[test]
+fn follower_rejoin_with_the_same_metadata_in_a_stable_group_is_answered_at_once() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
     let before = harness.group().clone();
 
-    let response = join_response(&harness.join(at(10_000), &members[1]).await);
+    let response = join_response(&harness.join(at(10_000), &members[1]));
     assert_eq!(ErrorCode::None, error_code(response.error_code));
     assert_eq!(1, response.generation_id);
     assert_eq!(members[0], response.leader);
@@ -585,38 +564,35 @@ async fn follower_rejoin_with_the_same_metadata_in_a_stable_group_is_answered_at
     Ok(())
 }
 
-#[tokio::test]
-async fn follower_rejoin_with_new_metadata_starts_a_rebalance() -> Result<()> {
+#[test]
+fn follower_rejoin_with_new_metadata_starts_a_rebalance() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
 
     assert_eq!(
         held(&members[1]),
-        harness
-            .join_as(
-                at(10_000),
-                LATEST_JOIN_GROUP_VERSION,
-                &members[1],
-                None,
-                b"new"
-            )
-            .await
+        harness.join_as(
+            at(10_000),
+            LATEST_JOIN_GROUP_VERSION,
+            &members[1],
+            None,
+            b"new"
+        )
     );
     assert!(harness.is_preparing_rebalance());
     Ok(())
 }
 
-#[tokio::test]
-async fn rejoin_with_the_same_metadata_while_awaiting_the_assignment_is_answered_at_once()
--> Result<()> {
+#[test]
+fn rejoin_with_the_same_metadata_while_awaiting_the_assignment_is_answered_at_once() -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
     let before = harness.group().clone();
 
     for member_id in [&leader, &follower] {
-        let response = join_response(&harness.join(at(7_000), member_id).await);
+        let response = join_response(&harness.join(at(7_000), member_id));
         assert_eq!(1, response.generation_id);
         assert_eq!(leader, response.leader);
     }
@@ -625,23 +601,19 @@ async fn rejoin_with_the_same_metadata_while_awaiting_the_assignment_is_answered
     Ok(())
 }
 
-#[tokio::test]
-async fn static_member_restart_takes_its_place_without_a_rebalance() -> Result<()> {
+#[test]
+fn static_member_restart_takes_its_place_without_a_rebalance() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(1, &["instance"]).await;
+    let members = harness.stable_group(1, &["instance"]);
     let (leader, old_member_id) = (&members[0], &members[1]);
 
-    let response = join_response(
-        &harness
-            .join_as(
-                at(10_000),
-                LATEST_JOIN_GROUP_VERSION,
-                "",
-                Some("instance"),
-                b"m",
-            )
-            .await,
-    );
+    let response = join_response(&harness.join_as(
+        at(10_000),
+        LATEST_JOIN_GROUP_VERSION,
+        "",
+        Some("instance"),
+        b"m",
+    ));
     assert_eq!(ErrorCode::None, error_code(response.error_code));
     assert_ne!(*old_member_id, response.member_id);
     assert_eq!(1, response.generation_id);
@@ -649,31 +621,26 @@ async fn static_member_restart_takes_its_place_without_a_rebalance() -> Result<(
     assert_eq!(Some(false), response.skip_assignment);
     assert!(harness.is_stable());
 
-    let sync = sync_response(&harness.sync(at(10_100), &response.member_id, 1, &[]).await);
+    let sync = sync_response(&harness.sync(at(10_100), &response.member_id, 1, &[]));
     assert_eq!(Harness::assignment(old_member_id), sync.assignment);
 
     assert_eq!(
         ErrorCode::FencedInstanceId,
-        harness
-            .heartbeat_as(at(10_200), old_member_id, Some("instance"), 1)
-            .await
+        harness.heartbeat_as(at(10_200), old_member_id, Some("instance"), 1)
     );
     Ok(())
 }
 
-#[tokio::test]
-async fn restarted_static_leader_skips_the_assignment_from_version_9() -> Result<()> {
+#[test]
+fn restarted_static_leader_skips_the_assignment_from_version_9() -> Result<()> {
     for (api_version, skips_assignment) in [(9, true), (8, false)] {
         let mut harness = Harness::new();
-        let members = harness.stable_group(0, &["leader", "follower"]).await;
+        let members = harness.stable_group(0, &["leader", "follower"]);
         let old_leader = &members[0];
         assert!(old_leader.starts_with("leader-"));
 
-        let response = join_response(
-            &harness
-                .join_as(at(10_000), api_version, "", Some("leader"), b"m")
-                .await,
-        );
+        let response =
+            join_response(&harness.join_as(at(10_000), api_version, "", Some("leader"), b"m"));
         assert!(harness.is_stable());
 
         if skips_assignment {
@@ -690,31 +657,28 @@ async fn restarted_static_leader_skips_the_assignment_from_version_9() -> Result
     Ok(())
 }
 
-#[tokio::test]
-async fn follower_sync_is_answered_once_the_leader_assignment_is_stored() -> Result<()> {
+#[test]
+fn follower_sync_is_answered_once_the_leader_assignment_is_stored() -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
 
-    assert_eq!(
-        held(&follower),
-        harness.sync(at(6_100), &follower, 1, &[]).await
-    );
+    assert_eq!(held(&follower), harness.sync(at(6_100), &follower, 1, &[]));
 
     let assignments = [&leader, &follower].map(|member_id| {
         SyncGroupRequestAssignment::default()
             .member_id(member_id.clone())
             .assignment(Harness::assignment(member_id))
     });
-    let reply = harness.sync(at(6_200), &leader, 1, &assignments).await;
+    let reply = harness.sync(at(6_200), &leader, 1, &assignments);
     assert_eq!(
         Harness::assignment(&leader),
         sync_response(&reply).assignment
     );
     assert!(harness.is_stable());
 
-    let reply = harness.sync(at(6_300), &follower, 1, &[]).await;
+    let reply = harness.sync(at(6_300), &follower, 1, &[]);
     assert_eq!(
         Harness::assignment(&follower),
         sync_response(&reply).assignment
@@ -722,20 +686,20 @@ async fn follower_sync_is_answered_once_the_leader_assignment_is_stored() -> Res
     Ok(())
 }
 
-#[tokio::test]
-async fn leader_assignment_gives_an_unassigned_member_an_empty_assignment() -> Result<()> {
+#[test]
+fn leader_assignment_gives_an_unassigned_member_an_empty_assignment() -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
 
-    let reply = harness.sync(at(6_100), &leader, 1, &[]).await;
+    let reply = harness.sync(at(6_100), &leader, 1, &[]);
     assert_eq!(
         ErrorCode::None,
         error_code(sync_response(&reply).error_code)
     );
 
-    let reply = harness.sync(at(6_200), &follower, 1, &[]).await;
+    let reply = harness.sync(at(6_200), &follower, 1, &[]);
     assert_eq!(
         ErrorCode::None,
         error_code(sync_response(&reply).error_code)
@@ -744,28 +708,22 @@ async fn leader_assignment_gives_an_unassigned_member_an_empty_assignment() -> R
     Ok(())
 }
 
-#[tokio::test]
-async fn member_that_never_syncs_is_removed_at_the_rebalance_timeout() -> Result<()> {
+#[test]
+fn member_that_never_syncs_is_removed_at_the_rebalance_timeout() -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
 
     let assignments = [SyncGroupRequestAssignment::default()
         .member_id(leader.clone())
         .assignment(Harness::assignment(&leader))];
-    _ = harness.sync(at(6_000), &leader, 1, &assignments).await;
+    _ = harness.sync(at(6_000), &leader, 1, &assignments);
     assert!(harness.is_stable());
 
     // The follower keeps heartbeating, so only the missing sync removes it.
-    assert_eq!(
-        ErrorCode::None,
-        harness.heartbeat(at(10_000), &follower, 1).await
-    );
-    assert_eq!(
-        ErrorCode::None,
-        harness.heartbeat(at(25_999), &follower, 1).await
-    );
+    assert_eq!(ErrorCode::None, harness.heartbeat(at(10_000), &follower, 1));
+    assert_eq!(ErrorCode::None, harness.heartbeat(at(25_999), &follower, 1));
     assert!(harness.is_stable());
 
     harness.settle(at(26_000));
@@ -773,13 +731,13 @@ async fn member_that_never_syncs_is_removed_at_the_rebalance_timeout() -> Result
     assert!(harness.is_preparing_rebalance());
     assert_eq!(
         ErrorCode::RebalanceInProgress,
-        harness.heartbeat(at(26_100), &leader, 1).await
+        harness.heartbeat(at(26_100), &leader, 1)
     );
     Ok(())
 }
 
-#[tokio::test]
-async fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejoin() -> Result<()> {
+#[test]
+fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejoin() -> Result<()> {
     let member = |member_id: &str| {
         (
             member_id.to_owned(),
@@ -813,41 +771,35 @@ async fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejo
 
     assert_eq!(Some(at(21_000)), harness.deadline());
 
-    assert_eq!(held("leader"), harness.join(at(2_000), "leader").await);
-    let response = join_response(&harness.join(at(2_100), "follower").await);
+    assert_eq!(held("leader"), harness.join(at(2_000), "leader"));
+    let response = join_response(&harness.join(at(2_100), "follower"));
     assert_eq!(4, response.generation_id);
     Ok(())
 }
 
-#[tokio::test]
-async fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
+#[test]
+fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
     let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
 
-    assert_eq!(
-        held(&follower),
-        harness.sync(at(6_100), &follower, 1, &[]).await
-    );
+    assert_eq!(held(&follower), harness.sync(at(6_100), &follower, 1, &[]));
 
     // The leader heartbeats while it computes the assignment, and the follower can't, because
     // its sync is held.
-    assert_eq!(
-        ErrorCode::None,
-        harness.heartbeat(at(40_000), &leader, 1).await
-    );
+    assert_eq!(ErrorCode::None, harness.heartbeat(at(40_000), &leader, 1));
 
     let assignments = [&leader, &follower].map(|member_id| {
         SyncGroupRequestAssignment::default()
             .member_id(member_id.clone())
             .assignment(Harness::assignment(member_id))
     });
-    _ = harness.sync(at(56_000), &leader, 1, &assignments).await;
+    _ = harness.sync(at(56_000), &leader, 1, &assignments);
     assert!(harness.is_stable());
 
-    let reply = harness.sync(at(56_100), &follower, 1, &[]).await;
+    let reply = harness.sync(at(56_100), &follower, 1, &[]);
     assert_eq!(
         Harness::assignment(&follower),
         sync_response(&reply).assignment
@@ -855,11 +807,10 @@ async fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()>
     Ok(())
 }
 
-#[tokio::test]
-async fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebalance() -> Result<()>
-{
+#[test]
+fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebalance() -> Result<()> {
     let mut harness = Harness::new();
-    let (_, followers) = followers_waiting_for_the_leader(&mut harness).await;
+    let (_, followers) = followers_waiting_for_the_leader(&mut harness);
 
     // The leader never sends SyncGroup, so its session expires 45 s after the join phase ended,
     // and the group rebalances. The followers' syncs are still held, so they haven't heard of the
@@ -875,7 +826,7 @@ async fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebala
     assert_eq!(followers, harness.member_ids());
 
     for follower in &followers {
-        let reply = harness.sync(at(51_300), follower, 1, &[]).await;
+        let reply = harness.sync(at(51_300), follower, 1, &[]);
         assert_eq!(
             ErrorCode::RebalanceInProgress,
             error_code(sync_response(&reply).error_code)
@@ -883,7 +834,7 @@ async fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebala
     }
 
     for follower in &followers {
-        _ = harness.join(at(51_400), follower).await;
+        _ = harness.join(at(51_400), follower);
     }
     assert_eq!(2, harness.group().generation_id());
     assert_eq!(followers, harness.member_ids());
@@ -893,10 +844,10 @@ async fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebala
 /// Forms a group of three dynamic members whose join phase ends at 6 s, and has each follower
 /// send SyncGroup at 6.1 s, where it is held for the leader's assignment. Returns the leader and
 /// the followers.
-async fn followers_waiting_for_the_leader(harness: &mut Harness) -> (String, BTreeSet<String>) {
+fn followers_waiting_for_the_leader(harness: &mut Harness) -> (String, BTreeSet<String>) {
     harness.rebalance_timeout_ms = 300_000;
     for _ in 0..3 {
-        _ = harness.add_member(at(0)).await;
+        _ = harness.add_member(at(0));
     }
     harness.settle(at(6_000));
 
@@ -908,27 +859,21 @@ async fn followers_waiting_for_the_leader(harness: &mut Harness) -> (String, BTr
         .collect::<BTreeSet<_>>();
 
     for follower in &followers {
-        assert_eq!(
-            held(follower),
-            harness.sync(at(6_100), follower, 1, &[]).await
-        );
+        assert_eq!(held(follower), harness.sync(at(6_100), follower, 1, &[]));
     }
 
     (leader, followers)
 }
 
-#[tokio::test]
-async fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance() -> Result<()> {
+#[test]
+fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance() -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, followers) = followers_waiting_for_the_leader(&mut harness).await;
+    let (leader, followers) = followers_waiting_for_the_leader(&mut harness);
 
     // The leader keeps its session alive, then leaves without sending SyncGroup, as a Java
     // leader does when its poll interval expires while it computes the assignment.
-    assert_eq!(
-        ErrorCode::None,
-        harness.heartbeat(at(40_000), &leader, 1).await
-    );
-    harness.leave(at(60_000), &leader).await;
+    assert_eq!(ErrorCode::None, harness.heartbeat(at(40_000), &leader, 1));
+    harness.leave(at(60_000), &leader);
     assert!(harness.is_preparing_rebalance());
 
     harness.settle(at(60_100));
@@ -936,18 +881,18 @@ async fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance()
     Ok(())
 }
 
-#[tokio::test]
-async fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_the_next_rebalance()
+#[test]
+fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_the_next_rebalance()
 -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, followers) = followers_waiting_for_the_leader(&mut harness).await;
+    let (leader, followers) = followers_waiting_for_the_leader(&mut harness);
 
     // The leader keeps its session alive but never sends SyncGroup, so the coordinator removes
     // it at the sync deadline, a rebalance timeout after the join phase ended.
     for heartbeat_at in (40_000..=280_000).step_by(40_000) {
         assert_eq!(
             ErrorCode::None,
-            harness.heartbeat(at(heartbeat_at), &leader, 1).await
+            harness.heartbeat(at(heartbeat_at), &leader, 1)
         );
     }
     harness.settle(at(306_001));
@@ -959,17 +904,17 @@ async fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_th
     Ok(())
 }
 
-#[tokio::test]
-async fn joined_member_outlasts_its_session_timeout_in_a_long_join_phase() -> Result<()> {
+#[test]
+fn joined_member_outlasts_its_session_timeout_in_a_long_join_phase() -> Result<()> {
     let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
     let (leader, follower) = (&members[0], &members[1]);
 
-    assert_eq!(held(leader), harness.join(at(10_000), leader).await);
+    assert_eq!(held(leader), harness.join(at(10_000), leader));
     assert_eq!(
         ErrorCode::RebalanceInProgress,
-        harness.heartbeat(at(30_000), follower, 1).await
+        harness.heartbeat(at(30_000), follower, 1)
     );
 
     // The leader's last contact was its join at 10 s, and its session timeout is 45 s, but it
@@ -980,28 +925,28 @@ async fn joined_member_outlasts_its_session_timeout_in_a_long_join_phase() -> Re
     Ok(())
 }
 
-#[tokio::test]
-async fn leave_during_the_initial_delay_does_not_end_it() -> Result<()> {
+#[test]
+fn leave_during_the_initial_delay_does_not_end_it() -> Result<()> {
     let mut harness = Harness::new();
-    let (member_id, _) = harness.add_member(at(0)).await;
+    let (member_id, _) = harness.add_member(at(0));
 
-    harness.leave(at(1_000), "unknown").await;
+    harness.leave(at(1_000), "unknown");
     assert!(harness.is_preparing_rebalance());
 
-    let pending = harness.new_member_id(at(1_100)).await;
-    harness.leave(at(1_200), &pending).await;
+    let pending = harness.new_member_id(at(1_100));
+    harness.leave(at(1_200), &pending);
     assert!(harness.is_preparing_rebalance());
 
-    assert_eq!(held(&member_id), harness.join(at(2_999), &member_id).await);
+    assert_eq!(held(&member_id), harness.join(at(2_999), &member_id));
     Ok(())
 }
 
-#[tokio::test]
-async fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty() -> Result<()> {
+#[test]
+fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty() -> Result<()> {
     let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
-    _ = harness.add_member(at(0)).await;
-    _ = harness.add_member(at(0)).await;
+    _ = harness.add_member(at(0));
+    _ = harness.add_member(at(0));
     harness.settle(at(6_000));
     assert_eq!(1, harness.group().generation_id());
 
@@ -1015,26 +960,19 @@ async fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty(
     Ok(())
 }
 
-#[tokio::test]
-async fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_rebalance()
--> Result<()> {
+#[test]
+fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_rebalance() -> Result<()> {
     let mut harness = Harness::new();
     harness.rebalance_timeout_ms = 300_000;
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
 
-    _ = harness.new_member_id(at(7_000)).await;
+    _ = harness.new_member_id(at(7_000));
 
     for member_id in [&leader, &follower] {
-        assert_eq!(
-            ErrorCode::None,
-            harness.heartbeat(at(30_000), member_id, 1).await
-        );
-        assert_eq!(
-            ErrorCode::None,
-            harness.heartbeat(at(50_000), member_id, 1).await
-        );
+        assert_eq!(ErrorCode::None, harness.heartbeat(at(30_000), member_id, 1));
+        assert_eq!(ErrorCode::None, harness.heartbeat(at(50_000), member_id, 1));
     }
 
     harness.settle(at(52_001));
@@ -1043,23 +981,19 @@ async fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_r
     Ok(())
 }
 
-#[tokio::test]
-async fn follower_waiting_for_the_assignment_is_told_to_rejoin_when_the_leader_leaves() -> Result<()>
-{
+#[test]
+fn follower_waiting_for_the_assignment_is_told_to_rejoin_when_the_leader_leaves() -> Result<()> {
     let mut harness = Harness::new();
-    let (leader, _) = harness.add_member(at(0)).await;
-    let (follower, _) = harness.add_member(at(0)).await;
+    let (leader, _) = harness.add_member(at(0));
+    let (follower, _) = harness.add_member(at(0));
     harness.settle(at(6_000));
 
-    assert_eq!(
-        held(&follower),
-        harness.sync(at(6_100), &follower, 1, &[]).await
-    );
+    assert_eq!(held(&follower), harness.sync(at(6_100), &follower, 1, &[]));
 
-    harness.leave(at(6_200), &leader).await;
+    harness.leave(at(6_200), &leader);
     assert!(harness.is_preparing_rebalance());
 
-    let reply = harness.sync(at(6_300), &follower, 1, &[]).await;
+    let reply = harness.sync(at(6_300), &follower, 1, &[]);
     assert_eq!(
         ErrorCode::RebalanceInProgress,
         error_code(sync_response(&reply).error_code)
@@ -1067,59 +1001,59 @@ async fn follower_waiting_for_the_assignment_is_told_to_rejoin_when_the_leader_l
     Ok(())
 }
 
-#[tokio::test]
-async fn heartbeat_error_codes_follow_the_group_state() -> Result<()> {
+#[test]
+fn heartbeat_error_codes_follow_the_group_state() -> Result<()> {
     let mut harness = Harness::new();
-    let (member_id, _) = harness.add_member(at(0)).await;
+    let (member_id, _) = harness.add_member(at(0));
 
     assert_eq!(
         ErrorCode::RebalanceInProgress,
-        harness.heartbeat(at(1_000), &member_id, 0).await,
+        harness.heartbeat(at(1_000), &member_id, 0),
         "the join phase"
     );
 
     harness.settle(at(3_000));
     assert_eq!(
         ErrorCode::None,
-        harness.heartbeat(at(3_100), &member_id, 1).await,
+        harness.heartbeat(at(3_100), &member_id, 1),
         "awaiting the assignment"
     );
     assert_eq!(
         ErrorCode::IllegalGeneration,
-        harness.heartbeat(at(3_200), &member_id, 0).await
+        harness.heartbeat(at(3_200), &member_id, 0)
     );
     assert_eq!(
         ErrorCode::UnknownMemberId,
-        harness.heartbeat(at(3_300), "unknown", 1).await
+        harness.heartbeat(at(3_300), "unknown", 1)
     );
 
-    _ = harness.sync_all(at(3_400)).await;
+    _ = harness.sync_all(at(3_400));
     assert_eq!(
         ErrorCode::None,
-        harness.heartbeat(at(3_500), &member_id, 1).await,
+        harness.heartbeat(at(3_500), &member_id, 1),
         "stable"
     );
     Ok(())
 }
 
-#[tokio::test]
-async fn sync_error_codes_follow_the_group_state() -> Result<()> {
+#[test]
+fn sync_error_codes_follow_the_group_state() -> Result<()> {
     let mut harness = Harness::new();
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
 
-    _ = harness.join(at(10_000), &members[0]).await;
+    _ = harness.join(at(10_000), &members[0]);
 
     assert_eq!(
         ErrorCode::RebalanceInProgress,
-        error_code(sync_response(&harness.sync(at(10_100), &members[1], 1, &[]).await).error_code)
+        error_code(sync_response(&harness.sync(at(10_100), &members[1], 1, &[])).error_code)
     );
     assert_eq!(
         ErrorCode::IllegalGeneration,
-        error_code(sync_response(&harness.sync(at(10_200), &members[1], 0, &[]).await).error_code)
+        error_code(sync_response(&harness.sync(at(10_200), &members[1], 0, &[])).error_code)
     );
     assert_eq!(
         ErrorCode::UnknownMemberId,
-        error_code(sync_response(&harness.sync(at(10_300), "unknown", 1, &[]).await).error_code)
+        error_code(sync_response(&harness.sync(at(10_300), "unknown", 1, &[])).error_code)
     );
     Ok(())
 }
@@ -1153,8 +1087,8 @@ fn offset_commit_fence(
     }
 }
 
-#[tokio::test]
-async fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
+#[test]
+fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
     let mut harness = Harness::new();
     assert_eq!(
         None,
@@ -1162,7 +1096,7 @@ async fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
         "empty"
     );
 
-    let members = harness.stable_group(2, &[]).await;
+    let members = harness.stable_group(2, &[]);
     let member = Some(members[1].as_str());
 
     assert_eq!(None, offset_commit_fence(harness.group(), Some(1), member));
@@ -1177,10 +1111,10 @@ async fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
 
     // A member commits the offsets of its revoked partitions in the join phase, at the
     // generation that the join phase hasn't changed yet.
-    _ = harness.join(at(10_000), &members[0]).await;
+    _ = harness.join(at(10_000), &members[0]);
     assert_eq!(None, offset_commit_fence(harness.group(), Some(1), member));
 
-    _ = harness.join(at(10_100), &members[1]).await;
+    _ = harness.join(at(10_100), &members[1]);
     assert_eq!(
         Some(ErrorCode::RebalanceInProgress),
         offset_commit_fence(harness.group(), Some(2), member),
@@ -1189,11 +1123,11 @@ async fn offset_commit_is_fenced_as_kafka_fences_it() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn dynamic_member_of_version_3_joins_without_member_id_required() -> Result<()> {
+#[test]
+fn dynamic_member_of_version_3_joins_without_member_id_required() -> Result<()> {
     let mut harness = Harness::new();
 
-    let Reply::Held { member_id } = harness.join_as(at(0), 3, "", None, b"m").await else {
+    let Reply::Held { member_id } = harness.join_as(at(0), 3, "", None, b"m") else {
         panic!("the join of a version 3 member was answered at once");
     };
 
