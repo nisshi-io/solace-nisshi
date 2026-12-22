@@ -213,11 +213,10 @@ pub enum Reply {
 
 /// What [`Group::expire_member`] did with the member that it was asked to expire.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Expiry {
-    /// The member is no longer in the group. `removed` lists every member id that the call
-    /// removed: the member, and in a stable group also each member that missed the sync deadline,
-    /// because the rebalance that the removal starts ends the wait for their `SyncGroup`.
-    Removed { removed: Vec<String> },
+pub enum ExpireOutcome {
+    /// The group removed the member. In a stable group, `member_ids` also includes
+    /// each other member who missed the sync deadline.
+    Removed { member_ids: Vec<String> },
 
     /// The member waits in a join phase or for the leader's assignment, so its session can't
     /// expire. Kafka treats such a member as heartbeating, because a client doesn't heartbeat while
@@ -303,7 +302,7 @@ pub trait Group: Debug {
     /// [five minutes]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L256
     /// [`expireClassicGroupMemberHeartbeat`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4423-L4458
     /// [`removeMemberAndUpdateClassicGroup`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4473-L4493
-    fn expire_member(self, now: SystemTime, member_id: &str) -> (Self::ExpireState, Expiry);
+    fn expire_member(self, now: SystemTime, member_id: &str) -> (Self::ExpireState, ExpireOutcome);
 }
 
 #[derive(Clone, Debug)]
@@ -642,11 +641,7 @@ impl Wrapper {
                 } else if was_completing_rebalance
                     && !inner.remove_members_pending_sync(now).is_empty()
                 {
-                    // A group whose last member is removed ends the rebalance at once, and becomes
-                    // empty at the next generation.
-                    inner.forget_removed_members();
-                    inner.prepare_rebalance(now);
-                    inner.complete_join_if_all_joined(now);
+                    inner.rebalance_after_removal(now);
                 }
 
                 Self::Forming(inner)
@@ -658,9 +653,7 @@ impl Wrapper {
                 if inner.remove_members_pending_sync(now).is_empty() {
                     Self::Formed(inner)
                 } else {
-                    let mut forming = inner.into_preparing_rebalance(now);
-                    forming.complete_join_if_all_joined(now);
-                    Self::Forming(forming)
+                    inner.rebalance_after_removal(now)
                 }
             }
         }
@@ -737,7 +730,7 @@ impl Group for Wrapper {
         }
     }
 
-    fn expire_member(self, now: SystemTime, member_id: &str) -> (Wrapper, Expiry) {
+    fn expire_member(self, now: SystemTime, member_id: &str) -> (Wrapper, ExpireOutcome) {
         match self {
             Self::Forming(inner) => {
                 let (state, expiry) = inner.expire_member(now, member_id);
@@ -2671,6 +2664,16 @@ impl Inner<Forming> {
         }
     }
 
+    fn rebalance_after_removal(&mut self, now: SystemTime) {
+        // During a join phase only absent members can expire. Filtering the joined set
+        // after each expiry would make a batch of expiries quadratic.
+        self.replace_missing_leader();
+        if self.state.join_phase.is_none() {
+            self.prepare_rebalance(now);
+        }
+        self.complete_join_if_all_joined(now);
+    }
+
     fn forget_removed_members(&mut self) {
         self.replace_missing_leader();
 
@@ -3123,6 +3126,12 @@ impl Inner<Formed> {
         .min()
     }
 
+    fn rebalance_after_removal(self, now: SystemTime) -> Wrapper {
+        let mut forming = self.into_preparing_rebalance(now);
+        forming.complete_join_if_all_joined(now);
+        forming.into()
+    }
+
     /// Returns the group in a join phase that starts now, with its protocol and its leader if the
     /// leader is still a member.
     fn into_preparing_rebalance(self, now: SystemTime) -> Inner<Forming> {
@@ -3565,13 +3574,11 @@ impl Group for Inner<Forming> {
         // can end a join phase, except during the initial delay, as Kafka's
         // `classicGroupLeaveToClassicGroup` does. The leave of a pending member id counts too.
         if any_left {
-            self.forget_removed_members();
-
-            if self.state.join_phase.is_some() {
+            if was_completing_rebalance {
+                self.rebalance_after_removal(now);
+            } else {
+                self.forget_removed_members();
                 self.complete_join_if_all_joined_after_join(now);
-            } else if was_completing_rebalance {
-                self.prepare_rebalance(now);
-                self.complete_join_if_all_joined(now);
             }
         }
 
@@ -3596,31 +3603,25 @@ impl Group for Inner<Forming> {
         (self, error_code)
     }
 
-    fn expire_member(mut self, now: SystemTime, member_id: &str) -> (Self::ExpireState, Expiry) {
+    fn expire_member(
+        mut self,
+        now: SystemTime,
+        member_id: &str,
+    ) -> (Self::ExpireState, ExpireOutcome) {
         if !self.members.contains_key(member_id) {
-            return (self, Expiry::NotAMember);
+            return (self, ExpireOutcome::NotAMember);
         }
 
         if self.is_parked(member_id) {
             tracing::trace!(member_id, "kept a parked member after its session timeout");
-            return (self, Expiry::Parked);
+            return (self, ExpireOutcome::Parked);
         }
 
-        let was_completing_rebalance = self.is_completing_rebalance();
         _ = self.remove_expired_member(now, member_id);
+        self.rebalance_after_removal(now);
 
-        // Only the leader can change here. The joined set excludes expired members, and
-        // starting a rebalance clears the pending syncs.
-        self.replace_missing_leader();
-
-        if was_completing_rebalance {
-            self.prepare_rebalance(now);
-        }
-
-        self.complete_join_if_all_joined(now);
-
-        let removed = vec![member_id.to_owned()];
-        (self, Expiry::Removed { removed })
+        let member_ids = vec![member_id.to_owned()];
+        (self, ExpireOutcome::Removed { member_ids })
     }
 }
 
@@ -3850,9 +3851,7 @@ impl Group for Inner<Formed> {
             .into();
 
         if any_left {
-            let mut forming = self.into_preparing_rebalance(now);
-            forming.complete_join_if_all_joined(now);
-            (forming.into(), body)
+            (self.rebalance_after_removal(now), body)
         } else {
             (self.into(), body)
         }
@@ -3869,20 +3868,25 @@ impl Group for Inner<Formed> {
         (self, error_code)
     }
 
-    fn expire_member(mut self, now: SystemTime, member_id: &str) -> (Self::ExpireState, Expiry) {
+    fn expire_member(
+        mut self,
+        now: SystemTime,
+        member_id: &str,
+    ) -> (Self::ExpireState, ExpireOutcome) {
         if !self.remove_expired_member(now, member_id) {
-            return (self.into(), Expiry::NotAMember);
+            return (self.into(), ExpireOutcome::NotAMember);
         }
 
         // The rebalance that the removal starts ends the wait for each pending `SyncGroup`, so
         // the members that missed the sync deadline are removed first, or they would stay in the
         // join phase.
-        let mut removed = vec![member_id.to_owned()];
-        removed.extend(self.remove_members_pending_sync(now));
+        let mut member_ids = vec![member_id.to_owned()];
+        member_ids.extend(self.remove_members_pending_sync(now));
 
-        let mut forming = self.into_preparing_rebalance(now);
-        forming.complete_join_if_all_joined(now);
-        (forming.into(), Expiry::Removed { removed })
+        (
+            self.rebalance_after_removal(now),
+            ExpireOutcome::Removed { member_ids },
+        )
     }
 }
 

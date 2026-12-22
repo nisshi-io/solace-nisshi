@@ -20,9 +20,9 @@ use super::{super::*, group};
 
 const GROUP: &str = "group";
 
-fn removed(member_ids: &[&str]) -> Expiry {
-    Expiry::Removed {
-        removed: member_ids
+fn removed(member_ids: &[&str]) -> ExpireOutcome {
+    ExpireOutcome::Removed {
+        member_ids: member_ids
             .iter()
             .map(|member_id| (*member_id).to_owned())
             .collect(),
@@ -41,7 +41,7 @@ fn member_whose_join_is_parked_is_not_expired() {
     assert!(group.is_parked("joined"));
     let (expired, expiry) = group.clone().expire_member(group::at(20_000), "joined");
 
-    assert_eq!(Expiry::Parked, expiry);
+    assert_eq!(ExpireOutcome::Parked, expiry);
     assert_eq!(group, expired);
 }
 
@@ -58,7 +58,7 @@ fn member_whose_sync_is_parked_is_not_expired() {
     assert!(group.is_parked("synced"));
     let (expired, expiry) = group.clone().expire_member(group::at(20_000), "synced");
 
-    assert_eq!(Expiry::Parked, expiry);
+    assert_eq!(ExpireOutcome::Parked, expiry);
     assert_eq!(group, expired);
 }
 
@@ -72,7 +72,7 @@ fn pending_member_id_is_not_parked_before_the_join_phase() {
 
     assert!(!group.is_parked("pending"));
     let (unchanged, expiry) = group.clone().expire_member(group::at(0), "pending");
-    assert_eq!(Expiry::NotAMember, expiry);
+    assert_eq!(ExpireOutcome::NotAMember, expiry);
     assert_eq!(group, unchanged);
 }
 
@@ -87,7 +87,7 @@ fn unknown_member_is_not_parked_while_the_group_waits_for_the_leader() {
 
     assert!(!group.is_parked("unknown"));
     let (unchanged, expiry) = group.clone().expire_member(group::at(0), "unknown");
-    assert_eq!(Expiry::NotAMember, expiry);
+    assert_eq!(ExpireOutcome::NotAMember, expiry);
     assert_eq!(group, unchanged);
 }
 
@@ -97,7 +97,7 @@ fn unknown_member_is_not_expired() {
 
     let (expired, expiry) = group.clone().expire_member(group::at(20_000), "unknown");
 
-    assert_eq!(Expiry::NotAMember, expiry);
+    assert_eq!(ExpireOutcome::NotAMember, expiry);
     assert_eq!(group, expired);
 }
 
