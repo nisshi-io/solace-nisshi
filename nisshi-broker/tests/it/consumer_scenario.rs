@@ -99,7 +99,7 @@ scenarios_on!(controller);
 
 /// Runs `scenario` to its end, and fails if any actor failed.
 async fn run_to_end(scenario: &ScenarioRun) -> Result<()> {
-    scenario.finish(scenario.start(), SCENARIO_LIMIT).await
+    scenario.finish(&mut scenario.start(), SCENARIO_LIMIT).await
 }
 
 /// Three `cooperative-sticky` members join one at a time, and commit before they give up a
@@ -296,11 +296,11 @@ where
     let scenario = cluster.scenario(include_str!("consumer_scenario/heartbeat-window.txt"))?;
     let members = scenario.consumers();
     scenario.barriers.hold("healed");
-    let actors = scenario.start();
+    let mut actors = scenario.start();
 
-    scenario.all_reached("stable").await?;
+    scenario.all_reached("stable", &mut actors).await?;
     fail(&members);
-    scenario.all_reached("healed").await?;
+    scenario.all_reached("healed", &mut actors).await?;
     let seen = members
         .iter()
         .map(|member| {
@@ -318,7 +318,7 @@ where
             .await?;
     }
     scenario.barriers.release("healed");
-    scenario.finish(actors, SCENARIO_LIMIT).await?;
+    scenario.finish(&mut actors, SCENARIO_LIMIT).await?;
 
     for member in &members {
         let stable = scenario.assignment(member, "stable")?;
@@ -404,14 +404,14 @@ where
     let mut cluster = Cluster::start(coordinator).await?;
     let scenario = cluster.scenario(include_str!("consumer_scenario/silent-member.txt"))?;
     scenario.barriers.hold("m2-removed");
-    let actors = scenario.start();
+    let mut actors = scenario.start();
 
-    scenario.all_reached("stable").await?;
+    scenario.all_reached("stable", &mut actors).await?;
     cluster.observations().silence("m2");
-    scenario.all_reached("m2-removed").await?;
+    scenario.all_reached("m2-removed", &mut actors).await?;
     cluster.observations().heal();
     scenario.barriers.release("m2-removed");
-    scenario.finish(actors, SCENARIO_LIMIT).await?;
+    scenario.finish(&mut actors, SCENARIO_LIMIT).await?;
 
     ensure!(
         !scenario.events("m2", "lost").is_empty(),

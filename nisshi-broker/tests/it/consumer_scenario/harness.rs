@@ -20,6 +20,7 @@ use std::{
     io,
     net::SocketAddr,
     path::PathBuf,
+    process,
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
@@ -114,9 +115,11 @@ impl Cluster {
         });
         wait_until_listening(broker_addr).await?;
 
-        let recording = log_path("recording.log")?;
-        // The proxy refuses to write over a recording, and the file of an earlier run of the
-        // same test may exist.
+        // The process id keeps two runs of the same test in one checkout apart, because each
+        // reads its own recording back as the test's input.
+        let recording = log_path(&format!("{}.recording.log", process::id()))?;
+        // The proxy refuses to write over a recording, and a file of an earlier process with the
+        // same id may exist.
         match fs::remove_file(&recording) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
@@ -262,7 +265,7 @@ impl ScenarioRun {
     /// what each actor saw.
     pub(crate) async fn finish(
         &self,
-        actors: JoinHandle<Result<()>>,
+        actors: &mut JoinHandle<Result<()>>,
         limit: Duration,
     ) -> Result<()> {
         let outcome = match timeout(limit, actors).await {
@@ -277,16 +280,27 @@ impl ScenarioRun {
         outcome
     }
 
-    /// Waits until every party reached the barrier `name`, and fails if an actor failed first.
-    pub(crate) async fn all_reached(&self, name: &str) -> Result<()> {
+    /// Waits until every party reached the barrier `name`.
+    ///
+    /// When they do not, because an actor failed or the wait reached [`HANG_GUARD`], waits for
+    /// `actors` to end as [`ScenarioRun::finish`] does, and fails with the failure of the actors
+    /// as the cause, so that the test's output names the actor and the step that failed.
+    pub(crate) async fn all_reached(
+        &self,
+        name: &str,
+        actors: &mut JoinHandle<Result<()>>,
+    ) -> Result<()> {
         if self
             .barriers
             .all_reached(name, self.run.barrier_parties(name), HANG_GUARD)
             .await
         {
-            Ok(())
-        } else {
-            bail!("not every actor reached the barrier {name}")
+            return Ok(());
+        }
+        let missed = format!("not every actor reached the barrier {name}");
+        match self.finish(actors, HANG_GUARD).await {
+            Ok(()) => bail!("{missed}, and the scenario ended"),
+            Err(error) => Err(error.context(missed)),
         }
     }
 
