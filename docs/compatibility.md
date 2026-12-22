@@ -50,8 +50,9 @@ Kafka can still answer a deleted record while it remains in a log segment. Under
 `read_committed`, both brokers return offset -1 if the winning offset is at or above the last
 stable offset. Neither looks for an earlier match.
 
-Kafka can answer with a commit marker because it stamps the marker at commit time. Nisshi's
-markers have timestamp 0, so a marker can win if no record with a later timestamp remains.
+[Kafka 3.9.1](https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/record/MemoryRecords.java#L692-L695)
+and Nisshi use the broker's clock to timestamp commit and abort markers. If a marker has the
+largest timestamp, ListOffsets can return its offset.
 
 PostgreSQL, SQLite and Turso read every record of the partition at or after the log start.
 The memory and S3 engines first read every batch if they need to rebuild an incomplete time
