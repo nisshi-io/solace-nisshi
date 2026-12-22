@@ -27,6 +27,7 @@ use tracing::{debug, error, instrument, warn};
 use crate::{
     Error, LEADER_EPOCH, ListOffsetResponse, Result, Storage, StorageOperation, Topition,
     service::{
+        PARTITION_SAMPLE,
         read_deadline::{LIST_OFFSETS_READ_DEADLINE, ReadDeadline},
         read_share::{ClientIdentity, ListOffsetsReadShare},
         storage_error_code,
@@ -39,10 +40,6 @@ use crate::{
 /// A storage engine with a connection pool adds its own limit across all
 /// requests, where it can size that limit from the pool.
 pub const LIST_OFFSETS_CONCURRENCY: usize = 4;
-
-/// How many partitions each per-request warning of a timeout or a storage
-/// error names.
-const PARTITION_SAMPLE: usize = 8;
 
 /// A [`Service`] using its [`Storage`] taking [`ListOffsetsRequest`] returning [`ListOffsetsResponse`].
 /// ```no_run

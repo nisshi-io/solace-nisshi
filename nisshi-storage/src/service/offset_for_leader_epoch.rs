@@ -27,6 +27,7 @@ use tracing::{debug, instrument, warn};
 use crate::{
     Error, LEADER_EPOCH, OffsetStage, Result, Storage, StorageOperation, TopicId, Topition,
     service::{
+        PARTITION_SAMPLE,
         read_deadline::{OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, ReadDeadline, TimedOut},
         read_share::FetchReadShare,
         storage_error_code,
@@ -39,9 +40,6 @@ use crate::{
 /// consumer sends one request for the partitions that it validates on each broker, and a dynostore
 /// engine reads each partition's watermark with a GET of its own.
 pub const OFFSET_FOR_LEADER_EPOCH_CONCURRENCY: usize = 4;
-
-/// How many partitions each per-request warning of a timeout or a storage error names.
-const PARTITION_SAMPLE: usize = 8;
 
 /// The epoch and end offset that a partition answers without an error when its epoch is not
 /// known, Kafka's `UNDEFINED_EPOCH` and `UNDEFINED_EPOCH_OFFSET`.

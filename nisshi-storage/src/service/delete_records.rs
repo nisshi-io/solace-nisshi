@@ -28,6 +28,7 @@ use tracing::{debug, error, instrument, warn};
 use crate::{
     DELETE_RECORDS_INVALID_LOW_WATERMARK, Error, Result, Storage, StorageOperation, Topition,
     service::{
+        PARTITION_SAMPLE,
         read_deadline::{
             DELETE_RECORDS_DEADLINE, QueueWait as _, ReadDeadline, ReadWait, TimedOut,
         },
@@ -101,9 +102,6 @@ impl Default for DeleteRecordsConcurrency {
         }
     }
 }
-
-/// How many failed partitions one log line names.
-const PARTITION_SAMPLE: usize = 8;
 
 /// A [`Service`] using its [`Storage`] taking [`DeleteRecordsRequest`] returning [`DeleteRecordsResponse`].
 #[derive(Clone, Debug)]

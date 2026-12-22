@@ -372,6 +372,9 @@ pub enum Response {
     UserScramCredential(Result<Option<ScramCredential>>),
 }
 
+/// How many failed partitions one log line names.
+const PARTITION_SAMPLE: usize = 8;
+
 /// Returns the error code that a partition answers when storage fails for
 /// it: [`Error::error_code`], with `KAFKA_STORAGE_ERROR` for an error that a
 /// retry may fix.

@@ -26,6 +26,7 @@ use tracing::{debug, instrument, warn};
 use crate::{
     Error, Result, Storage, StorageOperation, Topition,
     service::{
+        PARTITION_SAMPLE,
         read_deadline::{DESCRIBE_PRODUCERS_READ_DEADLINE, ReadDeadline, TimedOut},
         storage_error_code,
     },
@@ -35,9 +36,6 @@ use crate::{
 ///
 /// The value is the one of [`LIST_OFFSETS_CONCURRENCY`](crate::LIST_OFFSETS_CONCURRENCY).
 pub const DESCRIBE_PRODUCERS_CONCURRENCY: usize = 4;
-
-/// How many partitions each per-request warning of a timeout or a storage error names.
-const PARTITION_SAMPLE: usize = 8;
 
 /// What a request's partition came to.
 enum Described {
