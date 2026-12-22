@@ -47,8 +47,8 @@ const LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP: RangeInclusive<i16> = 0..=6;
 
 /// Returns the broker's routes, changed by `extend_routes`, before `build` adds `ApiVersions`.
 ///
-/// The routes serve the versions that an engine with `capabilities` answers. On an engine
-/// without [`StorageCapabilities::max_timestamp_lookup`], ListOffsets serves versions 0 to 6.
+/// Pass the capabilities of the factory that built `storage`. Without
+/// [`StorageCapabilities::max_timestamp_lookup`], ListOffsets serves versions 0 to 6.
 /// The cap applies before `extend_routes`, so that an extension that answers the lookup in place
 /// of the engine can set a wider range with [`FrameRouteBuilder::with_versions`].
 #[allow(clippy::too_many_arguments)]
@@ -98,7 +98,7 @@ where
 }
 
 /// Returns the service for one connection: the broker's [`routes`], built, behind the layers
-/// that read frames from TCP.
+/// that read frames from TCP. Pass the capabilities of the factory that built `storage`.
 #[allow(clippy::too_many_arguments)]
 pub fn services<C, S>(
     cluster_id: &str,

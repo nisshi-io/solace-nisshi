@@ -31,17 +31,14 @@ use nisshi_sans_io::{
 };
 use nisshi_storage::{AutoCreateRefusals, KnownTopics, StorageCapabilities, TopicCreationConfig};
 use rama::{Service as _, extensions::Extensions};
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout},
-};
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::common::{
     self, StorageType, init_tracing,
     recording_factory::RecordingFactory,
     test_broker::{self, ReadyBuilder},
-    wire::{round_trip, wait_until_listening},
+    wire::{advertised_versions, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,24 +53,9 @@ async fn advertised_list_offsets_versions(
     let run = tokio::spawn(broker.run(Instant::now()));
     wait_until_listening(addr).await?;
 
-    let mut stream = TcpStream::connect(addr).await?;
-    let frame = round_trip(
-        &mut stream,
-        ApiVersionsRequest::KEY,
-        0,
-        1,
-        ApiVersionsRequest::default().into(),
-    )
-    .await?;
-
+    let versions = advertised_versions(addr).await;
     run.abort();
-
-    Ok(ApiVersionsResponse::try_from(frame.body)?
-        .api_keys
-        .unwrap_or_default()
-        .iter()
-        .find(|api| api.api_key == ListOffsetsRequest::KEY)
-        .map(|api| (api.min_version, api.max_version)))
+    Ok(versions?.get(&ListOffsetsRequest::KEY).copied())
 }
 
 #[tokio::test]

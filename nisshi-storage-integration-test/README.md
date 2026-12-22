@@ -83,7 +83,7 @@ moves, splits or is renamed changes which cases a `without` name leaves out.
 | Area | Cases about |
 | --- | --- |
 | `consumer_group` | Joining, syncing, describing, listing and deleting consumer groups |
-| `list_offsets` | The offsets that ListOffsets answers from a partition's records |
+| `list_offsets` | Omit `max_timestamp` if the engine cannot answer `-3`. The `version_sentinels` cases still check `-4`, `-5` and version errors. |
 | `offset` | Committing and fetching a group's offsets, without a transaction |
 | `producer_id` | The producer IDs that the broker gives an idempotent producer |
 | `transactions` | Anything that needs a transactional ID |

@@ -87,8 +87,8 @@ fn max_timestamp_lookup_returns_the_first_record_with_the_largest_timestamp() {
     let largest = records.iter().map(|record| record.timestamp).max();
     let first_with_largest = records
         .iter()
-        .position(|record| Some(record.timestamp) == largest)
-        .and_then(|offset| i64::try_from(offset).ok());
+        .find(|record| Some(record.timestamp) == largest)
+        .map(|record| record.offset);
 
     let offsets = cli.get_offsets().at(&topic, "max-timestamp");
 

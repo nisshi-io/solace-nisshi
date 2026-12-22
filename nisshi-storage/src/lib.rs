@@ -2412,10 +2412,14 @@ pub trait Storage: Debug + Send + Sync + 'static {
     /// `ListOffsetsService` drops a `READ_COMMITTED` answer at or after the last stable offset,
     /// as Kafka does. An unknown partition answers [`ErrorCode::UnknownTopicOrPartition`].
     ///
-    /// An engine that cannot answer [`ListOffset::MaxTimestamp`] answers it with
-    /// [`ErrorCode::UnsupportedVersion`], and its broker must not advertise ListOffsets above
-    /// version 6 (`FrameRouteBuilder::with_versions`), because a client asks for that lookup
-    /// only at version 7 and later.
+    /// Kafka can answer a deleted record still in a log segment ([UnifiedLog.scala#L1379-L1390]).
+    /// Nisshi excludes it because a client cannot fetch an offset below the log start.
+    ///
+    /// The factory sets [`StorageCapabilities::max_timestamp_lookup`] to true when the engine
+    /// supports this lookup. Otherwise it sets the flag to false, the engine answers
+    /// [`ErrorCode::UnsupportedVersion`], and the broker caps ListOffsets at version 6.
+    ///
+    /// [UnifiedLog.scala#L1379-L1390]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1379-L1390
     async fn list_offsets(
         &self,
         isolation_level: IsolationLevel,

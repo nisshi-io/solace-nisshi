@@ -2428,7 +2428,10 @@ pub enum ListOffset {
 impl ListOffset {
     const EARLIEST_OFFSET: i64 = -2;
     const LATEST_OFFSET: i64 = -1;
-    const MAX_TIMESTAMP: i64 = -3;
+    /// Requests the first record with the largest timestamp (KIP-734).
+    pub const MAX_TIMESTAMP: i64 = -3;
+    /// Marks a lookup that needs a newer ListOffsets version. No version accepts this timestamp.
+    pub const UNSUPPORTED_LIST_OFFSETS_TIMESTAMP: i64 = i64::MIN;
     /// Requests the earliest offset still in local storage (KIP-405 tiered storage).
     pub const EARLIEST_LOCAL_TIMESTAMP: i64 = -4;
     /// Requests the latest offset moved to tiered storage (KIP-1005).
@@ -2436,7 +2439,8 @@ impl ListOffset {
 
     /// Returns the first ListOffsets version that accepts `timestamp`, or `None` for a negative
     /// timestamp that no version accepts. Kafka answers `UNSUPPORTED_VERSION` for a partition
-    /// whose timestamp is below its version ([KafkaApis.scala#L1163-L1169]).
+    /// when the request version is below the first version that accepts the partition's
+    /// timestamp ([KafkaApis.scala#L1163-L1169]).
     ///
     /// [KafkaApis.scala#L1163-L1169]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1163-L1169
     #[must_use]

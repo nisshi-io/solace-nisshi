@@ -311,6 +311,10 @@ macro_rules! __area_list_offsets {
                     [not_on_slatedb]
                     answers_the_record_with_the_largest_timestamp(cluster_id, broker_id, storage),
                     [not_on_slatedb]
+                    records_without_timestamps_answer_the_first_offset(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    a_log_start_inside_a_batch_keeps_its_remaining_records(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
                     a_tie_answers_the_lowest_offset(cluster_id, broker_id, storage),
                     [not_on_slatedb]
                     a_compressed_batch_answers_its_record_with_the_largest_timestamp(
@@ -319,7 +323,7 @@ macro_rules! __area_list_offsets {
                         storage
                     ),
                     [not_on_slatedb]
-                    a_log_append_time_topic_answers_the_first_record_of_the_last_appended_batch(
+                    a_log_append_time_topic_answers_the_first_record_with_the_latest_append_time(
                         cluster_id,
                         broker_id,
                         storage
@@ -338,6 +342,8 @@ macro_rules! __area_list_offsets {
                         broker_id,
                         storage
                     ),
+                ], $config);
+                $crate::__file!(list_offsets, version_sentinels, [
                     [not_on_slatedb]
                     earliest_local_and_latest_tiered_answer_as_without_tiered_storage(
                         cluster_id,
@@ -699,6 +705,7 @@ macro_rules! __unless_listed {
     (@search user_credentials; [user_credentials $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search init_producer_id; [init_producer_id $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search fetch_limits; [fetch_limits $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search version_sentinels; [version_sentinels $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search max_timestamp; [max_timestamp $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search txn_max_timestamp; [txn_max_timestamp $(, $rest:ident)*]; $($item:tt)*) => {};
     (

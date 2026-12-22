@@ -44,7 +44,7 @@ pub const LIST_OFFSETS_CONCURRENCY: usize = 4;
 /// error names.
 const PARTITION_SAMPLE: usize = 8;
 
-/// The leader epoch that Kafka answers for the last tiered offset of a partition without tiered
+/// The leader epoch for a missing offset, including the latest tiered offset without tiered
 /// storage ([UnifiedLog.scala#L1376-L1377]).
 ///
 /// [UnifiedLog.scala#L1376-L1377]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1376-L1377
@@ -96,9 +96,58 @@ impl Lookup {
 }
 
 /// The answer for one partition, and the leader epoch that the response gives it.
-type Answer = (Topition, ListOffsetResponse, i32);
+#[derive(Clone, Debug)]
+struct PartitionAnswer {
+    topition: Topition,
+    response: ListOffsetResponse,
+    leader_epoch: i32,
+}
 
-/// A [`Service`] using its [`Storage`] taking [`ListOffsetsRequest`] returning [`ListOffsetsResponse`].
+impl PartitionAnswer {
+    fn new(topition: Topition, response: ListOffsetResponse) -> Self {
+        // Kafka leaves the epoch unset when no record matches ([KafkaApis.scala#L1213-L1226]).
+        //
+        // [KafkaApis.scala#L1213-L1226]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1213-L1226
+        let leader_epoch = if response.error_code == ErrorCode::None && response.offset.is_none() {
+            NO_LEADER_EPOCH
+        } else {
+            ANSWER_LEADER_EPOCH
+        };
+        Self {
+            topition,
+            response,
+            leader_epoch,
+        }
+    }
+
+    fn as_partition(&self) -> ListOffsetsPartitionResponse {
+        ListOffsetsPartitionResponse::default()
+            .partition_index(self.topition.partition())
+            .error_code(self.response.error_code.into())
+            // Only version 0 encodes OldStyleOffsets. Later versions use the scalar offset.
+            .old_style_offsets(Some(self.response.offset.into_iter().collect()))
+            .timestamp(Some(self.response.timestamp().ok().flatten().unwrap_or(-1)))
+            .offset(Some(self.response.offset.unwrap_or(-1)))
+            .leader_epoch(Some(self.leader_epoch))
+    }
+
+    /// Returns the latest tiered offset for a partition without tiered storage, preserving
+    /// any error from the engine.
+    fn latest_tiered(mut self) -> Self {
+        if self.response.error_code == ErrorCode::None {
+            self.response = ListOffsetResponse {
+                offset: Some(-1),
+                ..Default::default()
+            };
+            self.leader_epoch = NO_LEADER_EPOCH;
+        }
+        self
+    }
+}
+
+/// Answers every ListOffsets lookup regardless of version. Before calling the service,
+/// replace each timestamp that needs a newer version with
+/// [`ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`].
 /// ```no_run
 /// use rama::Service;
 /// use nisshi_sans_io::{
@@ -189,7 +238,7 @@ where
         &self,
         isolation_level: IsolationLevel,
         lookups: &[(Topition, Lookup)],
-    ) -> Vec<Answer> {
+    ) -> Vec<PartitionAnswer> {
         let started_at = Instant::now();
         let deadline = started_at + LIST_OFFSETS_READ_DEADLINE;
 
@@ -223,7 +272,9 @@ where
             responses[index] = match answer {
                 Ok(Ok(answer)) if lookups[index].1 == Lookup::LatestTiered => answer
                     .into_iter()
-                    .map(|(topition, response)| latest_tiered(topition, response))
+                    .map(|(topition, response)| {
+                        PartitionAnswer::new(topition, response).latest_tiered()
+                    })
                     .collect(),
 
                 // Kafka answers `Earliest` and `Latest` without a timestamp
@@ -239,13 +290,12 @@ where
                     answer
                         .into_iter()
                         .map(|(topition, response)| {
-                            (
+                            PartitionAnswer::new(
                                 topition,
                                 ListOffsetResponse {
                                     timestamp: None,
                                     ..response
                                 },
-                                ANSWER_LEADER_EPOCH,
                             )
                         })
                         .collect()
@@ -253,24 +303,23 @@ where
 
                 Ok(Ok(answer)) => answer
                     .into_iter()
-                    .map(|(topition, response)| (topition, response, ANSWER_LEADER_EPOCH))
+                    .map(|(topition, response)| PartitionAnswer::new(topition, response))
                     .collect(),
 
                 Ok(Err(error)) => {
                     let error_code = storage_error_code(&error);
                     debug!(?error, ?topition, ?error_code, "list offsets");
 
-                    failed.push((topition, error_code));
+                    failed.push((topition, lookups[index].1, error_code));
                     _ = first_error.get_or_insert(error);
 
-                    vec![(
+                    vec![PartitionAnswer::new(
                         topition.clone(),
                         ListOffsetResponse {
                             error_code,
                             timestamp: None,
                             offset: Some(-1),
                         },
-                        ANSWER_LEADER_EPOCH,
                     )]
                 }
 
@@ -285,16 +334,15 @@ where
                 // [OffsetFetcherUtils.java#L170-L174]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/OffsetFetcherUtils.java#L170-L174
                 // [DelayedRemoteListOffsets.scala]: https://github.com/apache/kafka/blob/4.0.0/core/src/main/scala/kafka/server/DelayedRemoteListOffsets.scala#L144-L149
                 Err(reason) => {
-                    timed_out.push((topition, reason));
+                    timed_out.push((topition, lookups[index].1, reason));
 
-                    vec![(
+                    vec![PartitionAnswer::new(
                         topition.clone(),
                         ListOffsetResponse {
                             error_code: ErrorCode::RequestTimedOut,
                             timestamp: None,
                             offset: Some(-1),
                         },
-                        ANSWER_LEADER_EPOCH,
                     )]
                 }
             };
@@ -304,7 +352,7 @@ where
             let count = |stage: &str| {
                 timed_out
                     .iter()
-                    .filter(|(_, reason)| reason.stage() == stage)
+                    .filter(|(_, _, reason)| reason.stage() == stage)
                     .count()
             };
 
@@ -382,28 +430,6 @@ where
     }
 }
 
-/// Answers the last tiered offset of a partition that the storage engine read without an error.
-///
-/// Nisshi has no tiered storage, and Kafka answers a partition without it with offset -1,
-/// timestamp -1 and leader epoch -1 ([UnifiedLog.scala#L1376-L1377]).
-///
-/// [UnifiedLog.scala#L1376-L1377]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1376-L1377
-fn latest_tiered(topition: Topition, response: ListOffsetResponse) -> Answer {
-    if response.error_code == ErrorCode::None {
-        (
-            topition,
-            ListOffsetResponse {
-                error_code: ErrorCode::None,
-                timestamp: None,
-                offset: Some(-1),
-            },
-            NO_LEADER_EPOCH,
-        )
-    } else {
-        (topition, response, ANSWER_LEADER_EPOCH)
-    }
-}
-
 impl<G, I> Service<I> for ListOffsetsService<G>
 where
     G: Storage,
@@ -451,7 +477,7 @@ where
                                                     .old_style_offsets(None)
                                                     .timestamp(Some(-1))
                                                     .offset(Some(0))
-                                                    .leader_epoch(Some(0))
+                                                    .leader_epoch(Some(ANSWER_LEADER_EPOCH))
                                             })
                                             .collect()
                                     }))
@@ -477,19 +503,26 @@ where
                         if let Some(lookup) = Lookup::of(partition.timestamp) {
                             lookups.push((tp, lookup));
                         } else {
-                            debug!(
-                                ?tp,
-                                timestamp = partition.timestamp,
-                                "unsupported timestamp, answering UNSUPPORTED_VERSION"
-                            );
+                            if partition.timestamp == ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP
+                            {
+                                debug!(
+                                    ?tp,
+                                    "refused timestamp marker, answering UNSUPPORTED_VERSION"
+                                );
+                            } else {
+                                debug!(
+                                    ?tp,
+                                    timestamp = partition.timestamp,
+                                    "unsupported timestamp, answering UNSUPPORTED_VERSION"
+                                );
+                            }
 
-                            unsupported_timestamps.push((
+                            unsupported_timestamps.push(PartitionAnswer::new(
                                 tp,
                                 ListOffsetResponse {
                                     error_code: ErrorCode::UnsupportedVersion,
                                     ..Default::default()
                                 },
-                                ANSWER_LEADER_EPOCH,
                             ));
                         }
                     }
@@ -498,10 +531,10 @@ where
 
             // One line per request, not per partition, so a large request of bad timestamps
             // can't flood the log; each entry is at `debug!` above.
-            if let Some((tp, _, _)) = unsupported_timestamps.first() {
+            if let Some(first) = unsupported_timestamps.first() {
                 warn!(
                     count = unsupported_timestamps.len(),
-                    first = ?tp,
+                    first = ?first.topition,
                     "unsupported timestamps, answering UNSUPPORTED_VERSION"
                 );
             }
@@ -516,8 +549,8 @@ where
             Some(
                 offsets
                     .iter()
-                    .fold(BTreeSet::new(), |mut topics, (topition, _, _)| {
-                        _ = topics.insert(topition.topic());
+                    .fold(BTreeSet::new(), |mut topics, answer| {
+                        _ = topics.insert(answer.topition.topic());
                         topics
                     })
                     .iter()
@@ -527,44 +560,8 @@ where
                             .partitions(Some(
                                 offsets
                                     .iter()
-                                    .filter_map(|(topition, offset, leader_epoch)| {
-                                        if topition.topic() == *topic_name {
-                                            Some(
-                                                ListOffsetsPartitionResponse::default()
-                                                    .partition_index(topition.partition())
-                                                    .error_code(offset.error_code().into())
-                                                    // Only present on the wire for a v0
-                                                    // request (`OldStyleOffsets` is
-                                                    // `"versions": "0"` in
-                                                    // `ListOffsetsResponse.json`); the
-                                                    // encoder drops this field for any
-                                                    // later version based on the request's
-                                                    // own negotiated version, so populating
-                                                    // it unconditionally is safe for v1+.
-                                                    .old_style_offsets(Some(
-                                                        offset.offset().into_iter().collect(),
-                                                    ))
-                                                    .timestamp(
-                                                        offset
-                                                            .timestamp()
-                                                            .unwrap_or(Some(-1))
-                                                            .or(Some(-1)),
-                                                    )
-                                                    // `None` is sent as -1, as Kafka does:
-                                                    // [KafkaApis.scala#L1171-L1177].
-                                                    //
-                                                    // [KafkaApis.scala#L1171-L1177]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1171-L1177
-                                                    .offset(offset.offset().or(Some(-1)))
-                                                    // Kafka sends -1 (the schema default) when
-                                                    // the offset is unknown; nisshi sends 0
-                                                    // except for the last tiered offset.
-                                                    // Clients ignore the epoch for offset -1.
-                                                    .leader_epoch(Some(*leader_epoch)),
-                                            )
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    .filter(|answer| answer.topition.topic() == *topic_name)
+                                    .map(PartitionAnswer::as_partition)
                                     .collect(),
                             ))
                     })

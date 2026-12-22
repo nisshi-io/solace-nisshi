@@ -270,7 +270,7 @@ pub use input::TcpListenerInput;
 
 pub use list_offsets_timestamp_version::{
     ListOffsetsTimestampVersionLayer, ListOffsetsTimestampVersionService,
-    UNSUPPORTED_LIST_OFFSETS_TIMESTAMP, refuse_timestamps_above_version,
+    refuse_timestamps_that_need_a_newer_version,
 };
 
 pub use metadata_topic_ids::{

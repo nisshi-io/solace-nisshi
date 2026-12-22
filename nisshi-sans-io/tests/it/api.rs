@@ -385,8 +385,7 @@ fn list_offset() -> Result<()> {
     assert_eq!(ListOffset::MaxTimestamp, ListOffset::try_from(-3)?);
     assert_eq!(-3, i64::try_from(ListOffset::MaxTimestamp)?);
 
-    // The storage engines never see EARLIEST_LOCAL_TIMESTAMP (-4) or LATEST_TIERED_TIMESTAMP
-    // (-5), and no other negative is a lookup, so each is refused with a dedicated error.
+    // ListOffset has no variant for -4 or -5, and no timestamp below -5 is a lookup.
     for sentinel in [
         ListOffset::EARLIEST_LOCAL_TIMESTAMP,
         ListOffset::LATEST_TIERED_TIMESTAMP,

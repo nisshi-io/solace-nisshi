@@ -1425,6 +1425,11 @@ where
             .user_credentials_required(self.settings.authentication);
 
         let storage_capabilities = builder.capabilities()?;
+        if !storage_capabilities.max_timestamp_lookup {
+            info!(
+                "storage cannot look up the maximum timestamp, capping built-in ListOffsets at version 6"
+            );
+        }
 
         let storage = builder
             .build()

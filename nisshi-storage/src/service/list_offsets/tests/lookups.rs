@@ -61,16 +61,48 @@ async fn list_offsets_at(
     Ok(topics[0].partitions.clone().unwrap_or_default())
 }
 
-/// The error code, timestamp, offset and leader epoch of `partition`.
-fn answer(
-    partition: &ListOffsetsPartitionResponse,
-) -> (i16, Option<i64>, Option<i64>, Option<i32>) {
-    (
-        partition.error_code,
-        partition.timestamp,
-        partition.offset,
-        partition.leader_epoch,
-    )
+#[derive(Debug, Eq, PartialEq)]
+struct Reply {
+    error_code: i16,
+    timestamp: Option<i64>,
+    offset: Option<i64>,
+    leader_epoch: Option<i32>,
+}
+
+impl Reply {
+    fn found(offset: i64, timestamp: i64) -> Self {
+        Self {
+            error_code: 0,
+            timestamp: Some(timestamp),
+            offset: Some(offset),
+            leader_epoch: Some(0),
+        }
+    }
+
+    fn not_found() -> Self {
+        Self {
+            leader_epoch: Some(-1),
+            ..Self::found(-1, -1)
+        }
+    }
+
+    fn error(error: ErrorCode) -> Self {
+        Self {
+            error_code: error.into(),
+            ..Self::found(-1, -1)
+        }
+    }
+}
+
+impl From<&ListOffsetsPartitionResponse> for Reply {
+    fn from(partition: &ListOffsetsPartitionResponse) -> Self {
+        Self {
+            error_code: partition.error_code,
+            timestamp: partition.timestamp,
+            offset: partition.offset,
+            leader_epoch: partition.leader_epoch,
+        }
+    }
 }
 
 fn lookups(storage: &Stub) -> Result<Vec<ListOffset>> {
@@ -85,8 +117,8 @@ async fn max_timestamp_answers_the_record_and_its_timestamp() -> Result<()> {
         list_offsets_at(storage.clone(), IsolationLevel::ReadUncommitted, &[-3]).await?;
 
     assert_eq!(
-        vec![(0, Some(RECORD_TIME), Some(4), Some(0))],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        vec![Reply::found(4, RECORD_TIME)],
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
     assert_eq!(vec![ListOffset::MaxTimestamp], lookups(&storage)?);
 
@@ -111,13 +143,34 @@ async fn read_committed_max_timestamp_at_or_after_the_last_stable_offset_has_no_
 
     assert_eq!(
         vec![
-            (0, Some(RECORD_TIME), Some(3), Some(0)),
-            (0, Some(-1), Some(-1), Some(0)),
-            (0, Some(-1), Some(-1), Some(0)),
+            Reply::found(3, RECORD_TIME),
+            Reply::not_found(),
+            Reply::not_found(),
         ],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
 
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_partition_with_a_stalled_last_stable_read_times_out() -> Result<()> {
+    let storage = Stub {
+        last_stable: Some(4),
+        stalled_offset_stage: Some(0),
+        ..Stub::new(&[
+            Answer::OffsetAt(2, RECORD_TIME),
+            Answer::OffsetAt(3, RECORD_TIME),
+        ])
+    };
+    let partitions = list_offsets_at(storage, IsolationLevel::ReadCommitted, &[-3, -3]).await?;
+    assert_eq!(2, partitions.len());
+    assert_eq!(
+        i16::from(ErrorCode::RequestTimedOut),
+        partitions[0].error_code
+    );
+    assert_eq!(0, partitions[1].error_code);
+    assert_eq!(Some(3), partitions[1].offset);
     Ok(())
 }
 
@@ -130,13 +183,8 @@ async fn read_committed_max_timestamp_answers_a_failed_last_stable_read() -> Res
     let partitions = list_offsets_at(storage, IsolationLevel::ReadCommitted, &[-3]).await?;
 
     assert_eq!(
-        vec![(
-            i16::from(ErrorCode::UnknownServerError),
-            Some(-1),
-            Some(-1),
-            Some(0)
-        )],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        vec![Reply::error(ErrorCode::UnknownServerError)],
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
 
     Ok(())
@@ -151,8 +199,8 @@ async fn read_uncommitted_max_timestamp_does_not_read_the_last_stable_offset() -
     let partitions = list_offsets_at(storage, IsolationLevel::ReadUncommitted, &[-3]).await?;
 
     assert_eq!(
-        vec![(0, Some(RECORD_TIME), Some(3), Some(0))],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        vec![Reply::found(3, RECORD_TIME)],
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
 
     Ok(())
@@ -170,8 +218,8 @@ async fn earliest_local_timestamp_answers_the_earliest_offset() -> Result<()> {
     .await?;
 
     assert_eq!(
-        vec![(0, Some(-1), Some(2), Some(0))],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        vec![Reply::found(2, -1)],
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
     assert_eq!(vec![ListOffset::Earliest], lookups(&storage)?);
 
@@ -190,8 +238,8 @@ async fn latest_tiered_timestamp_answers_no_offset_and_no_leader_epoch() -> Resu
     .await?;
 
     assert_eq!(
-        vec![(0, Some(-1), Some(-1), Some(-1))],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        vec![Reply::not_found()],
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
     // The service still reads the partition, so that an unknown partition gets its error.
     assert_eq!(vec![ListOffset::Earliest], lookups(&storage)?);
@@ -211,13 +259,8 @@ async fn latest_tiered_timestamp_answers_the_error_of_an_unknown_partition() -> 
     .await?;
 
     assert_eq!(
-        vec![(
-            i16::from(ErrorCode::UnknownTopicOrPartition),
-            Some(-1),
-            Some(-1),
-            Some(0)
-        )],
-        partitions.iter().map(answer).collect::<Vec<_>>()
+        vec![Reply::error(ErrorCode::UnknownTopicOrPartition)],
+        partitions.iter().map(Reply::from).collect::<Vec<_>>()
     );
 
     Ok(())
@@ -242,16 +285,15 @@ async fn timestamp_that_is_not_a_lookup_answers_unsupported_version() -> Result<
 
     let mut answers = partitions
         .iter()
-        .map(|partition| (partition.partition_index, answer(partition)))
+        .map(|partition| (partition.partition_index, Reply::from(partition)))
         .collect::<Vec<_>>();
-    answers.sort_unstable();
+    answers.sort_unstable_by_key(|(index, _)| *index);
 
-    let unsupported = i16::from(ErrorCode::UnsupportedVersion);
     assert_eq!(
         vec![
-            (0, (unsupported, Some(-1), Some(-1), Some(0))),
-            (1, (unsupported, Some(-1), Some(-1), Some(0))),
-            (2, (0, Some(-1), Some(7), Some(0))),
+            (0, Reply::error(ErrorCode::UnsupportedVersion)),
+            (1, Reply::error(ErrorCode::UnsupportedVersion)),
+            (2, Reply::found(7, -1)),
         ],
         answers
     );

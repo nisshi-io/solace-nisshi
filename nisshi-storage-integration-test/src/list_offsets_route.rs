@@ -48,7 +48,10 @@ impl Answer {
 
     /// The answer of a lookup that matched no record.
     pub(crate) fn not_found() -> Self {
-        Self::error(ErrorCode::None)
+        Self {
+            leader_epoch: -1,
+            ..Self::error(ErrorCode::None)
+        }
     }
 
     /// The answer of a partition that failed with `error_code`.

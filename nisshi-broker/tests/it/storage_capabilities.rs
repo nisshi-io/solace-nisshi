@@ -21,9 +21,9 @@ use std::{assert_matches, sync::Arc};
 
 use bytes::Bytes;
 use nisshi_broker::{NODE_ID, Result};
-use nisshi_sans_io::ScramMechanism;
+use nisshi_sans_io::{ErrorCode, IsolationLevel, ListOffset, ScramMechanism};
 use nisshi_storage::{
-    ArcDynStorageFactory, Error, ScramCredential, Storage, StorageFactoryConfiguration,
+    ArcDynStorageFactory, Error, ScramCredential, Storage, StorageFactoryConfiguration, Topition,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -45,7 +45,8 @@ fn credential() -> ScramCredential {
 /// Builds `factory` on `url` and checks that its storage keeps SCRAM credentials exactly when
 /// `capabilities().user_credentials` says so.
 async fn assert_flag_matches_storage(factory: ArcDynStorageFactory, url: Url) -> Result<()> {
-    let expected = factory.capabilities().user_credentials;
+    let capabilities = factory.capabilities();
+    let expected = capabilities.user_credentials;
 
     let cluster = format!("storage-capabilities-{}", Uuid::now_v7());
 
@@ -68,6 +69,22 @@ async fn assert_flag_matches_storage(factory: ArcDynStorageFactory, url: Url) ->
     if expected {
         register_broker(cluster, NODE_ID, &storage).await?;
     }
+
+    assert!(capabilities.max_timestamp_lookup);
+    let partition = Topition::new("missing", 0);
+    let answers = storage
+        .list_offsets(
+            IsolationLevel::ReadUncommitted,
+            &[(partition.clone(), ListOffset::MaxTimestamp)],
+        )
+        .await?;
+    assert_eq!(1, answers.len());
+    assert_eq!(partition, answers[0].0);
+    assert_matches!(
+        answers[0].1.error_code(),
+        ErrorCode::UnknownTopicOrPartition | ErrorCode::None
+    );
+    assert_eq!(None, answers[0].1.offset());
 
     let upserted = storage
         .upsert_user_scram_credential(USER, ScramMechanism::Scram256, credential())
@@ -153,4 +170,23 @@ async fn turso() -> Result<()> {
     ))?;
 
     assert_flag_matches_storage(Arc::new(nisshi_storage_sql::LimboEngineFactory), url).await
+}
+
+#[cfg(feature = "dynostore")]
+#[test]
+fn object_store_factories_advertise_max_timestamp() {
+    use nisshi_storage::StorageFactory as _;
+    use nisshi_storage_dynostore::{
+        GoogleCloudStorageEngineFactory, S3OptimisticConcurrencyEngineFactory,
+    };
+    assert!(
+        S3OptimisticConcurrencyEngineFactory
+            .capabilities()
+            .max_timestamp_lookup
+    );
+    assert!(
+        GoogleCloudStorageEngineFactory
+            .capabilities()
+            .max_timestamp_lookup
+    );
 }

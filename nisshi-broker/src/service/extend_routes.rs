@@ -51,10 +51,12 @@ type Extend<G, S> =
 ///
 /// A replacement of a handler keeps the guards and the version range of its route. These are
 /// the fence of TxnOffsetCommit, the translation of an abortable-transaction error for a Produce
-/// below v11, the topic ID handling of Metadata, the refusal of a ListOffsets timestamp that is
-/// newer than the request's version, and the version range. The route table closes the
-/// connection of a request for a version outside that range, before the handler sees the
-/// request.
+/// below v11, the topic ID handling of Metadata and the timestamp check of ListOffsets.
+/// The route table closes the connection before the handler sees a request outside that range.
+///
+/// The timestamp check passes each partition that needs a newer ListOffsets version to the
+/// handler with [`nisshi_sans_io::ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`]. A replacement
+/// must answer that partition with `UNSUPPORTED_VERSION`.
 ///
 /// A replacement loses what the built-in handler does, such as the request validation of
 /// CreateTopics and Fetch, the schema validation of Produce, and the work on the storage.
@@ -70,7 +72,7 @@ type Extend<G, S> =
 /// A guard that the function adds with `with_guard` runs inside the guards of the broker. It runs
 /// after the route table has checked the version, and after the fence of TxnOffsetCommit, the
 /// translation for Produce, the topic ID handling of Metadata and the timestamp check of
-/// ListOffsets, so it does not see a request that one of them refuses.
+/// ListOffsets. It sees the same replacement timestamps as the handler.
 ///
 /// # Authentication
 ///

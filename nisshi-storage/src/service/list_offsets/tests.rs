@@ -114,6 +114,7 @@ struct Stub {
     /// The last stable offset of every partition, which `offset_stage`
     /// answers. `offset_stage` fails when it is `None`.
     last_stable: Option<i64>,
+    stalled_offset_stage: Option<i32>,
 }
 
 impl Stub {
@@ -151,7 +152,10 @@ impl Storage for Stub {
         unimplemented!()
     }
 
-    async fn offset_stage(&self, _topition: &Topition) -> Result<OffsetStage> {
+    async fn offset_stage(&self, topition: &Topition) -> Result<OffsetStage> {
+        if self.stalled_offset_stage == Some(topition.partition()) {
+            return pending().await;
+        }
         let last_stable = self
             .last_stable
             .ok_or_else(|| Error::Message("the stub has no offset stage".into()))?;

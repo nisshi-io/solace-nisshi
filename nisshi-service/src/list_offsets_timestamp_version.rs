@@ -18,10 +18,6 @@ use nisshi_sans_io::{Body, FrameInput, ListOffset, ListOffsetsRequest};
 use rama::{Layer, Service};
 use tracing::{debug, instrument};
 
-/// A timestamp that no ListOffsets version accepts. The ListOffsets service answers a partition
-/// with such a timestamp `UNSUPPORTED_VERSION`.
-pub const UNSUPPORTED_LIST_OFFSETS_TIMESTAMP: i64 = i64::MIN;
-
 /// A [`Layer`] for the ListOffsets route that refuses each partition whose timestamp asks for a
 /// lookup that the request's version does not have, such as the record with the largest
 /// timestamp (`-3`) before version 7.
@@ -29,8 +25,8 @@ pub const UNSUPPORTED_LIST_OFFSETS_TIMESTAMP: i64 = i64::MIN;
 /// Kafka answers such a partition `UNSUPPORTED_VERSION`, and answers the other partitions of the
 /// request ([KafkaApis.scala#L1197-L1199]). The ListOffsets service answers every negative
 /// timestamp that is not a lookup in the same way, and it does not see the request's version, so
-/// the layer replaces each refused timestamp with [`UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`] and
-/// passes the request on.
+/// the layer passes each refused partition on with the timestamp
+/// [`ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`].
 ///
 /// [KafkaApis.scala#L1197-L1199]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1197-L1199
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,7 +67,7 @@ where
             let api_version = req.frame.api_version()?;
 
             if let Body::ListOffsetsRequest(ref mut request) = req.frame.body {
-                refuse_timestamps_above_version(api_version, request);
+                refuse_timestamps_that_need_a_newer_version(api_version, request);
             }
         }
 
@@ -80,12 +76,14 @@ where
 }
 
 /// Replaces each timestamp of `request` that needs a newer version than `api_version` with
-/// [`UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`].
+/// [`ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`].
 ///
-/// [`ListOffsetsTimestampVersionLayer`] applies it to each request. A test that serves a
-/// ListOffsets request to the ListOffsets service without the layer, as a fuzz target does, can
-/// call this on the request first.
-pub fn refuse_timestamps_above_version(api_version: i16, request: &mut ListOffsetsRequest) {
+/// Call this before serving a request without [`ListOffsetsTimestampVersionLayer`]. The
+/// ListOffsets service cannot check the request version because it only receives the body.
+pub fn refuse_timestamps_that_need_a_newer_version(
+    api_version: i16,
+    request: &mut ListOffsetsRequest,
+) {
     for topic in request.topics.iter_mut().flatten() {
         for partition in topic.partitions.iter_mut().flatten() {
             if ListOffset::first_version(partition.timestamp)
@@ -99,7 +97,7 @@ pub fn refuse_timestamps_above_version(api_version: i16, request: &mut ListOffse
                     "timestamp needs a newer ListOffsets version"
                 );
 
-                partition.timestamp = UNSUPPORTED_LIST_OFFSETS_TIMESTAMP;
+                partition.timestamp = ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP;
             }
         }
     }
@@ -145,7 +143,7 @@ mod tests {
 
     #[test]
     fn each_sentinel_is_refused_below_its_version() {
-        let refused = UNSUPPORTED_LIST_OFFSETS_TIMESTAMP;
+        let refused = ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP;
 
         for (api_version, expected) in [
             (0, [RECORD_TIME, -1, -2, refused, refused, refused]),
@@ -155,7 +153,7 @@ mod tests {
             (9, EVERY_LOOKUP),
         ] {
             let mut request = request(&EVERY_LOOKUP);
-            refuse_timestamps_above_version(api_version, &mut request);
+            refuse_timestamps_that_need_a_newer_version(api_version, &mut request);
 
             assert_eq!(expected.to_vec(), timestamps(&request), "v{api_version}");
         }
@@ -166,7 +164,7 @@ mod tests {
     #[test]
     fn timestamp_that_no_version_accepts_passes_unchanged() {
         let mut request = request(&[-6, -100]);
-        refuse_timestamps_above_version(0, &mut request);
+        refuse_timestamps_that_need_a_newer_version(0, &mut request);
 
         assert_eq!(vec![-6, -100], timestamps(&request));
     }
