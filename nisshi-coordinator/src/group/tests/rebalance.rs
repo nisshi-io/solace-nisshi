@@ -78,9 +78,8 @@ fn held(member_id: &str) -> Reply {
     }
 }
 
-/// A group that each method settles at the given time and then sends a request to, as
-/// `Controller` does. A test decides when a member's session has expired, and calls
-/// [`Harness::expire`] then, as `Controller` does from the stored last contact.
+/// Settles the group before each request at the time the test supplies.
+/// The test calls [`Harness::expire`] separately when a session lapses.
 struct Harness {
     group: Option<Wrapper>,
     rebalance_timeout_ms: i32,
@@ -798,6 +797,7 @@ fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
     });
     _ = harness.sync(at(56_000), &leader, 1, &assignments);
     assert!(harness.is_stable());
+    assert_eq!(Some(at(56_000)), harness.group().last_contact(&follower));
 
     let reply = harness.sync(at(56_100), &follower, 1, &[]);
     assert_eq!(
@@ -880,6 +880,9 @@ fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance() -> Re
     assert_eq!(ErrorCode::None, harness.heartbeat(at(40_000), &leader, 1));
     harness.leave(at(60_000), &leader);
     assert!(harness.is_preparing_rebalance());
+    for follower in &followers {
+        assert_eq!(Some(at(60_000)), harness.group().last_contact(follower));
+    }
 
     harness.settle(at(60_100));
     assert_eq!(followers, harness.member_ids());
@@ -902,6 +905,9 @@ fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_the_next
     }
     harness.settle(at(306_001));
     assert!(harness.is_preparing_rebalance());
+    for follower in &followers {
+        assert_eq!(Some(at(306_001)), harness.group().last_contact(follower));
+    }
     assert_eq!(followers, harness.member_ids());
 
     harness.settle(at(306_100));
@@ -982,9 +988,11 @@ fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_rebalan
 
     _ = harness.new_member_id(at(7_000));
 
-    for member_id in [&leader, &follower] {
-        assert_eq!(ErrorCode::None, harness.heartbeat(at(30_000), member_id, 1));
-        assert_eq!(ErrorCode::None, harness.heartbeat(at(50_000), member_id, 1));
+    for now in [at(30_000), at(50_000)] {
+        for member_id in [&leader, &follower] {
+            assert_eq!(ErrorCode::None, harness.heartbeat(now, member_id, 1));
+            assert_eq!(Some(now), harness.group().last_contact(member_id));
+        }
     }
 
     harness.settle(at(52_001));

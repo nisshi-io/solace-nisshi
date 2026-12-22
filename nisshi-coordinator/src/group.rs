@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use super::{
     request::{GroupProtocol, JoinRequest, OffsetCommit, SyncRequest},
-    response::{heartbeat_response, join_error_response, sync_error_response},
+    response,
 };
 
 /// The session timeout that the coordinator uses for a group stored with a session timeout that
@@ -83,8 +83,8 @@ pub enum ExpireOutcome {
     NotAMember,
 }
 
-/// A consumer group's state machine. Each method is one step: it takes the group, the time and
-/// a request, and returns the group's next state and the reply.
+/// A consumer group's state machine. Each step takes the group, the time and the step's input.
+/// It returns the group's next state and the result of the step.
 ///
 /// A step does not read the clock or storage, and it never waits, so a caller can run it between
 /// a read of the group and a conditional write of the result.
@@ -859,8 +859,11 @@ impl Inner<Forming> {
         Self::new_at(SystemTime::now())
     }
 
-    /// Returns an empty group created at `now`. The creation time becomes a deadline when a member
-    /// is stored with no last contact, so a caller that runs the group on its own clock passes it.
+    /// Returns an empty group created at `now`. Pass the time on the clock that runs the group.
+    ///
+    /// If a stored group is still forming and has members but neither a join phase nor a pending
+    /// sync, [`Wrapper::from_group_detail`] sets a join deadline. It adds the rebalance timeout to
+    /// the latest contact, or to the creation time if every member lacks a last contact.
     pub fn new_at(now: SystemTime) -> Self {
         Self {
             session_timeout_ms: Default::default(),
@@ -893,12 +896,12 @@ fn new_member_id(prefix: Option<&str>) -> String {
 
 /// Returns a `JoinGroup` reply that reports `error_code` to `member_id`.
 fn join_error(member_id: &str, error_code: ErrorCode) -> Reply {
-    Reply::Ready(join_error_response(member_id, error_code))
+    Reply::Ready(response::join_error(member_id, error_code))
 }
 
 /// Returns a `SyncGroup` reply that reports `error_code`.
 fn sync_error(error_code: ErrorCode) -> Reply {
-    Reply::Ready(sync_error_response(error_code))
+    Reply::Ready(response::sync_error(error_code))
 }
 
 impl<S> Inner<S>
@@ -2094,11 +2097,11 @@ impl Group for Inner<Forming> {
         debug!(group_id, generation_id, member_id, group_instance_id);
 
         if let Err(error_code) = self.validate_member(member_id, group_instance_id) {
-            return (self, heartbeat_response(error_code));
+            return (self, response::heartbeat(error_code));
         }
 
         if generation_id != self.generation_id {
-            return (self, heartbeat_response(ErrorCode::IllegalGeneration));
+            return (self, response::heartbeat(ErrorCode::IllegalGeneration));
         }
 
         if let Some(member) = self.members.get_mut(member_id) {
@@ -2111,7 +2114,7 @@ impl Group for Inner<Forming> {
             ErrorCode::None
         };
 
-        (self, heartbeat_response(error_code))
+        (self, response::heartbeat(error_code))
     }
 
     fn leave(
@@ -2347,18 +2350,18 @@ impl Group for Inner<Formed> {
         debug!(group_id, generation_id, member_id, group_instance_id);
 
         if let Err(error_code) = self.validate_member(member_id, group_instance_id) {
-            return (self, heartbeat_response(error_code));
+            return (self, response::heartbeat(error_code));
         }
 
         if generation_id != self.generation_id {
-            return (self, heartbeat_response(ErrorCode::IllegalGeneration));
+            return (self, response::heartbeat(ErrorCode::IllegalGeneration));
         }
 
         if let Some(member) = self.members.get_mut(member_id) {
             member.last_contact = Some(now);
         }
 
-        (self, heartbeat_response(ErrorCode::None))
+        (self, response::heartbeat(ErrorCode::None))
     }
 
     fn leave(

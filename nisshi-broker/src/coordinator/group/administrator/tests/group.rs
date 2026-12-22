@@ -44,8 +44,7 @@ fn members(last_contacts: &[(&str, u64)]) -> BTreeMap<String, GroupMember> {
         .collect()
 }
 
-/// Returns a group at generation 1, led by `leader`, with the session timeout below the
-/// rebalance timeout, as with clients' defaults.
+/// Returns a group at generation 1 with a session timeout shorter than the rebalance timeout.
 fn group(state: GroupState, last_contacts: &[(&str, u64)], rebalance: GroupRebalance) -> Wrapper {
     Wrapper::from_group_detail(GroupDetail {
         session_timeout_ms: SESSION_TIMEOUT_MS,

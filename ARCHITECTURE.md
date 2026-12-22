@@ -115,8 +115,9 @@ with `ProduceTopicService`, which reads the topic's configuration. For each part
 check the batch, validate its timestamps, validate its records against the schema, and then write
 the batch with `StorePartitionService`. Each step is public, so another service can compose them. Consumer group handlers live in `nisshi-broker/src/broker/group/` and call
 the group coordinator in `nisshi-broker/src/coordinator/group/`, which keeps group state in
-storage too. The coordinator reads a group, runs one step of the state machine in
-`nisshi-coordinator`, and stores the result with a conditional write.
+storage too. The coordinator reads the group, expires lapsed sessions and settles the group
+before it runs the request's step in `nisshi-coordinator`. It uses a conditional write to store
+the group and can skip the write if the group stays the same.
 
 ## A stateless broker
 
@@ -147,9 +148,10 @@ describes.
 ## Tests
 
 [CONTRIBUTING](CONTRIBUTING.md) explains how to build and test, and which checks CI runs on each
-storage engine. In short: each of `nisshi-broker`, `nisshi-sans-io` and `nisshi-service` has one
-integration test binary, `tests/it/`, with a file per feature or Kafka API;
-`nisshi-storage-integration-test` holds the broker tests that run on any storage engine, and
-`nisshi-broker` runs them on each of its engines; `nisshi-smoke-test`
-runs the Kafka command line tools against a real broker; `compat/` runs the librdkafka and franz-go
-test suites; and `fuzz/` fuzzes the codec and the storage handlers.
+storage engine. Each of `nisshi-broker`, `nisshi-client`, `nisshi-coordinator`, `nisshi-proxy`,
+`nisshi-sans-io` and `nisshi-service` builds one integration test binary, `it`, with a file per
+feature or Kafka API in `tests/it/`. `nisshi-storage-integration-test` uses its own `it` binary to
+test the suite itself. It holds the broker tests that run on any storage engine, and
+`nisshi-broker` runs them on each of its engines. `nisshi-smoke-test` runs the Kafka command line
+tools against a real broker. `compat/` runs the librdkafka and franz-go test suites, and `fuzz/`
+fuzzes the codec and the storage handlers.

@@ -27,7 +27,7 @@ use tracing::debug;
 use super::request::OffsetCommit;
 
 /// Returns a `JoinGroup` response that reports `error_code` to `member_id`.
-pub fn join_error_response(member_id: &str, error_code: ErrorCode) -> Body {
+pub fn join_error(member_id: &str, error_code: ErrorCode) -> Body {
     debug!(join_outcome = ?error_code);
 
     JoinGroupResponse::default()
@@ -46,7 +46,7 @@ pub fn join_error_response(member_id: &str, error_code: ErrorCode) -> Body {
 }
 
 /// Returns a `SyncGroup` response that reports `error_code`.
-pub fn sync_error_response(error_code: ErrorCode) -> Body {
+pub fn sync_error(error_code: ErrorCode) -> Body {
     debug!(sync_outcome = ?error_code);
 
     SyncGroupResponse::default()
@@ -58,7 +58,7 @@ pub fn sync_error_response(error_code: ErrorCode) -> Body {
         .into()
 }
 
-pub fn heartbeat_response(error_code: ErrorCode) -> Body {
+pub fn heartbeat(error_code: ErrorCode) -> Body {
     debug!(heartbeat_outcome = ?error_code);
 
     HeartbeatResponse::default()
@@ -67,7 +67,7 @@ pub fn heartbeat_response(error_code: ErrorCode) -> Body {
         .into()
 }
 
-pub fn offset_commit_response(detail: &OffsetCommit<'_>, error_code: ErrorCode) -> Body {
+pub fn offset_commit(detail: &OffsetCommit<'_>, error_code: ErrorCode) -> Body {
     OffsetCommitResponse::default()
         .throttle_time_ms(Some(0))
         .topics(detail.topics.map(|topics| {

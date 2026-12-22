@@ -125,11 +125,15 @@ fn one_member_joins_syncs_and_heartbeats_on_the_callers_clock() -> Result<(), ni
         protocol_name: Some("range"),
         assignments: Some(&assignments),
     };
-    let (group, reply) = group.sync(deadline, &sync);
+    let sync_at = deadline + Duration::from_secs(1);
+    let (group, reply) = group.sync(sync_at, &sync);
+    assert_eq!(Some(sync_at), group.last_contact(&member_id));
     let synced = SyncGroupResponse::try_from(ready(reply))?;
     assert_eq!(Bytes::from_static(b"assigned"), synced.assignment);
 
-    let (_, body) = group.heartbeat(deadline, GROUP, 1, &member_id, None);
+    let heartbeat_at = sync_at + Duration::from_secs(3);
+    let (group, body) = group.heartbeat(heartbeat_at, GROUP, 1, &member_id, None);
+    assert_eq!(Some(heartbeat_at), group.last_contact(&member_id));
     assert_eq!(
         i16::from(ErrorCode::None),
         HeartbeatResponse::try_from(body)?.error_code
