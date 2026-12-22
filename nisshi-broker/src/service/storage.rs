@@ -42,6 +42,9 @@ use rama::{Layer as _, Service, layer::MapErrLayer};
 
 use crate::Error;
 
+/// Adds the routes of the storage request handlers, with ListOffsets at versions 0 to 9 whatever
+/// the engine answers. Use [`super::routes`] or the broker's builder, which cap ListOffsets for an
+/// engine without the max-timestamp lookup.
 pub fn services<S>(
     builder: FrameRouteBuilder<Error>,
     storage: S,
@@ -437,6 +440,9 @@ where
         .map_err(Into::into)
 }
 
+/// Adds the ListOffsets route at versions 0 to 9 whatever the engine answers. Use
+/// [`super::routes`] or the broker's builder, which cap it for an engine without the
+/// max-timestamp lookup.
 pub fn list_offsets<S>(
     builder: FrameRouteBuilder<Error>,
     storage: S,
