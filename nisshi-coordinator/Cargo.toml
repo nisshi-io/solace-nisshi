@@ -1,0 +1,25 @@
+[package]
+name = "nisshi-coordinator"
+description = "Nisshi's consumer group state machine, which a coordinator runs with the time as an input"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+include.workspace = true
+keywords.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+nisshi-sans-io.workspace = true
+nisshi-storage.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
