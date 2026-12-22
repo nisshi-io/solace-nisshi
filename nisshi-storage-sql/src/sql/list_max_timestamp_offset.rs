@@ -38,26 +38,21 @@ sql_row! {
     }
 }
 
-impl Row {
-    /// Returns the answer for the partition of this row.
-    pub(crate) fn response(self) -> Result<ListOffsetResponse> {
-        Ok(ListOffsetResponse {
-            error_code: ErrorCode::None,
-            timestamp: self
-                .timestamp
-                .filter(|_| self.offset_id.is_some())
-                .map(KafkaTimestamp::system_time)
-                .transpose()?,
-            offset: self.offset_id,
-        })
-    }
-
-    /// Returns the answer for a partition for which the query returned no row, because it does
-    /// not exist.
-    pub(crate) fn missing() -> ListOffsetResponse {
-        ListOffsetResponse {
+/// A missing partition returns no row. An empty partition returns a row with no offset.
+pub(crate) fn response(row: Option<Row>) -> Result<ListOffsetResponse> {
+    let Some(row) = row else {
+        return Ok(ListOffsetResponse {
             error_code: ErrorCode::UnknownTopicOrPartition,
             ..Default::default()
-        }
-    }
+        });
+    };
+    Ok(ListOffsetResponse {
+        timestamp: row
+            .timestamp
+            .filter(|_| row.offset_id.is_some())
+            .map(KafkaTimestamp::system_time)
+            .transpose()?,
+        offset: row.offset_id,
+        ..Default::default()
+    })
 }

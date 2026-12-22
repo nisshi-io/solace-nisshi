@@ -20,6 +20,9 @@
 //! latest versions return no row for a partition that does not exist. The timestamp version also
 //! returns no row when no record of the partition has a timestamp at or after `$4`.
 
+use nisshi_sans_io::ErrorCode;
+use nisshi_storage::{ListOffsetResponse, Result};
+
 use super::{Query, driver::KafkaTimestamp};
 
 /// The earliest version's name in the SQL cache. This version answers the offset of the first
@@ -51,4 +54,31 @@ sql_row! {
         /// answers the high watermark. It is `None` when that record is not stored.
         timestamp: Option<KafkaTimestamp>,
     }
+}
+
+/// Earliest and latest return no row only when the partition does not exist. Their answers
+/// carry no timestamp, so even a stored time outside the platform's range must not fail them.
+pub(crate) fn boundary_response(row: Option<Row>) -> ListOffsetResponse {
+    match row {
+        Some(row) => ListOffsetResponse {
+            offset: Some(row.offset_id),
+            ..Default::default()
+        },
+        None => ListOffsetResponse {
+            error_code: ErrorCode::UnknownTopicOrPartition,
+            ..Default::default()
+        },
+    }
+}
+
+/// A timestamp lookup returns no row for both a missing partition and a missing match.
+pub(crate) fn timestamp_response(row: Option<Row>) -> Result<ListOffsetResponse> {
+    let Some(row) = row else {
+        return Ok(ListOffsetResponse::default());
+    };
+    Ok(ListOffsetResponse {
+        offset: Some(row.offset_id),
+        timestamp: row.timestamp.map(KafkaTimestamp::system_time).transpose()?,
+        ..Default::default()
+    })
 }
