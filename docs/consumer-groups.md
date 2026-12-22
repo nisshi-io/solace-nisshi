@@ -154,14 +154,17 @@ consumers first.
 By default, Nisshi accepts a consumer's `session.timeout.ms` between 6,000 ms (6 seconds) and
 1,800,000 ms (30 minutes), inclusive, as Kafka 3.9.1 does. If JoinGroup returns
 `INVALID_SESSION_TIMEOUT`, set `session.timeout.ms` within the broker's bounds or change
-`--group-min-session-timeout` or `--group-max-session-timeout` on the broker. At startup, the broker
-checks that the range includes at least one whole number of milliseconds from 1 through
-2,147,483,647. The consumer must request a positive timeout even when the minimum is zero.
+`--group-min-session-timeout` or `--group-max-session-timeout` on the broker.
 
-The first member of an empty group sets the session timeout for the whole group. A later member
-that asks for a longer timeout still uses the first member's timeout. When the broker stores
-the first join, it logs "a joining member set the group's session timeout" at INFO. Look for
-`session_timeout_ms` on that line along with the member and client details.
+The broker refuses to start if the bounds exclude every timeout a consumer can request, for
+example if the minimum exceeds the maximum. The range must include at least one whole number
+of milliseconds from 1 through 2,147,483,647. The consumer must request a positive timeout
+even when the minimum is zero.
+
+The first member of an empty group sets the session timeout for the whole group. Until the group
+is empty again, every member uses that timeout, even if it asks for a shorter or longer one.
+When the broker stores the first join, it logs "a joining member set the group's session timeout"
+at INFO. Look for `session_timeout_ms` on that line along with the member and client details.
 
 Static membership (`group.instance.id`, KIP-345) works as in Kafka: a consumer that restarts with
 the same instance ID takes its place back in a stable group without a rebalance.
