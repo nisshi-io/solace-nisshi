@@ -25,16 +25,19 @@ use nisshi_sans_io::{
 use rama::{Service as _, extensions::Extensions};
 use tokio::time::Instant;
 
-use super::{OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService};
+use super::{
+    OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService, PARTITION_SAMPLE,
+    ReadFailures, TimedOut,
+};
 use crate::{
-    ByteLimit, Error, OffsetStage, Result,
+    ByteLimit, Error, OffsetStage, Result, Topition,
     service::{read_deadline::OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, read_share::FetchReadShare},
     storage_double::storage_double,
 };
 
 /// The offsets that partition 0 of topic `t` has in storage.
 const CURRENT: OffsetStage = OffsetStage {
-    last_stable: 10,
+    last_stable: 8,
     high_watermark: 10,
     log_start: 3,
 };
@@ -203,6 +206,44 @@ async fn the_end_offset_is_the_current_high_watermark_not_the_cached_one() -> Re
         answered(&response)
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_epoch_before_the_first_answers_the_log_start() -> Result<()> {
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(request(&[("t", &[asked(0, Some(0), -2)])]))
+    .await?;
+
+    assert_eq!(
+        vec![("t".into(), 0, ErrorCode::None, -2, 3)],
+        answered(&response)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_current_epoch_never_reads_the_offsets() -> Result<()> {
+    let storage = Partitions::default();
+    let response = OffsetForLeaderEpochService {
+        storage: storage.clone(),
+    }
+    .serve(request(&[(
+        "t",
+        &[asked(2, Some(-2), 0), asked(9, Some(1), 0)],
+    )]))
+    .await?;
+
+    assert_eq!(
+        vec![
+            ("t".into(), 2, ErrorCode::FencedLeaderEpoch, -1, -1),
+            ("t".into(), 9, ErrorCode::UnknownLeaderEpoch, -1, -1),
+        ],
+        answered(&response)
+    );
+    assert!(storage.asked.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -431,4 +472,32 @@ async fn metadata_and_offsets_share_one_concurrency_limit() -> Result<()> {
             .all(|(_, _, error_code, _, _)| *error_code == ErrorCode::RequestTimedOut)
     );
     Ok(())
+}
+
+#[test]
+fn failed_reads_keep_only_a_sample_and_the_first_cause() {
+    let mut failures = ReadFailures::default();
+    let partitions = (0..20).map(|index| Topition::new("t", index));
+    let timed_out = failures.outcome::<()>(Err(TimedOut::Reading), partitions.clone());
+    assert_eq!(Err(ErrorCode::RequestTimedOut), timed_out);
+    let failed = failures.outcome::<()>(
+        Ok(Err(Error::Api(ErrorCode::KafkaStorageError))),
+        partitions.clone(),
+    );
+    assert_eq!(Err(ErrorCode::KafkaStorageError), failed);
+
+    let extra = std::iter::once(Topition::new("other", 0));
+    _ = failures.outcome::<()>(Err(TimedOut::NotStarted), extra.clone());
+    _ = failures.outcome::<()>(Ok(Err(Error::Api(ErrorCode::UnknownServerError))), extra);
+
+    let sample = partitions.take(PARTITION_SAMPLE).collect::<Vec<_>>();
+    assert_eq!(21, failures.failed.count);
+    assert_eq!(sample, failures.failed.sample);
+    assert_eq!(21, failures.timed_out.count);
+    assert_eq!(sample, failures.timed_out.sample);
+    std::assert_matches!(failures.first_timeout, Some(TimedOut::Reading));
+    std::assert_matches!(
+        failures.first_error,
+        Some(Error::Api(ErrorCode::KafkaStorageError))
+    );
 }
