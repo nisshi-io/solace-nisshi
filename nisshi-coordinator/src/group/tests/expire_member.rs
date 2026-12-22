@@ -237,6 +237,23 @@ fn an_expired_static_member_leaves_before_the_join_deadline_restarts_sessions() 
 }
 
 #[test]
+fn the_earliest_member_deadline_expires_only_the_short_session() {
+    let mut formed = group::formed("leader", &[("short", 0), ("leader", 0)], None);
+    formed
+        .members
+        .get_mut("short")
+        .expect("member")
+        .session_timeout_ms = Some(6_000);
+    let group = Wrapper::Formed(formed);
+
+    assert_eq!(Some(group::at(6_000)), group.next_change());
+    let before = group.clone().settle_with_sessions(GROUP, group::at(5_999));
+    assert_eq!(group, before);
+    let settled = group.settle_with_sessions(GROUP, group::at(6_000));
+    assert_eq!(vec!["leader".to_owned()], settled.member_ids());
+}
+
+#[test]
 fn a_member_without_a_last_contact_expires_at_once() {
     let mut formed = group::formed("leader", &[("absent", 0), ("leader", 0)], None);
     formed

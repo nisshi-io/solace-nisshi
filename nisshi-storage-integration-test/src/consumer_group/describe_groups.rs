@@ -288,6 +288,7 @@ impl TestMember {
                 last_contact: Some(SystemTime::now()),
                 client_id: self.client_id.into(),
                 client_host: self.client_host.into(),
+                session_timeout_ms: None,
             },
         )
     }

@@ -471,11 +471,11 @@ impl Wrapper {
     }
 
     fn expire_lapsed_sessions(self, now: SystemTime) -> Self {
-        let session_timeout = self.session_timeout();
         let mut member_ids = self.member_ids();
         member_ids.retain(|member_id| {
             self.last_contact(member_id).is_none_or(|last_contact| {
-                now.duration_since(last_contact).unwrap_or_default() > session_timeout
+                now.duration_since(last_contact).unwrap_or_default()
+                    >= self.session_timeout(member_id)
             })
         });
 
@@ -504,13 +504,13 @@ impl Wrapper {
     /// If a member has no last contact, it has no deadline. Unless its request is parked,
     /// [settlement](Self::settle_with_sessions) removes it at once.
     pub fn next_change(&self) -> Option<SystemTime> {
-        let session_timeout = self.session_timeout();
-
         self.member_ids()
             .iter()
             .filter(|member_id| !self.is_parked(member_id))
-            .filter_map(|member_id| self.last_contact(member_id))
-            .map(|last_contact| last_contact + session_timeout)
+            .filter_map(|member_id| {
+                self.last_contact(member_id)
+                    .map(|last_contact| last_contact + self.session_timeout(member_id))
+            })
             .chain(self.next_deadline())
             .min()
     }
@@ -575,12 +575,12 @@ impl Wrapper {
         }
     }
 
-    /// Returns the session timeout for every member. If [`Self::session_timeout_ms`] is zero
-    /// or negative, the timeout is 45 seconds.
-    pub fn session_timeout(&self) -> Duration {
+    /// Returns the member's session timeout. If the member has none, use the group
+    /// timeout, or 45 seconds if the group timeout is zero or negative.
+    pub fn session_timeout(&self, member_id: &str) -> Duration {
         match self {
-            Self::Forming(inner) => inner.session_timeout(),
-            Self::Formed(inner) => inner.session_timeout(),
+            Self::Forming(inner) => inner.session_timeout_of(member_id),
+            Self::Formed(inner) => inner.session_timeout_of(member_id),
         }
     }
 
@@ -832,8 +832,9 @@ impl fmt::Display for Formed {
 
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Inner<S> {
-    /// The session timeout of the member that formed the group. Kafka keeps a session timeout for
-    /// each member. Nisshi applies one to the whole group, as it did before it stored rebalances.
+    /// The session timeout of the member that formed the group. A member stored without a
+    /// session timeout of its own lapses on it, and the group takes it as its rebalance timeout
+    /// when no member gave one.
     session_timeout_ms: i32,
     /// The largest rebalance timeout of a member that joined since the group was last empty.
     /// Kafka uses the largest rebalance timeout of the current members. Nisshi doesn't store a
@@ -929,6 +930,18 @@ where
         positive_millis(self.session_timeout_ms).unwrap_or(FALLBACK_SESSION_TIMEOUT)
     }
 
+    /// Returns the session timeout of `member_id`, or the group's if the member has none of its
+    /// own, as Kafka times each member on its own [`sessionTimeoutMs`].
+    ///
+    /// [`sessionTimeoutMs`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1282-L1284
+    fn session_timeout_of(&self, member_id: &str) -> Duration {
+        self.members
+            .get(member_id)
+            .and_then(|member| member.session_timeout_ms)
+            .and_then(positive_millis)
+            .unwrap_or_else(|| self.session_timeout())
+    }
+
     /// The time that the coordinator gives each phase of a rebalance.
     fn rebalance_timeout(&self) -> Duration {
         self.rebalance_timeout_ms
@@ -1018,6 +1031,7 @@ where
 
         member.join_response.metadata = metadata.clone();
         member.last_contact = Some(now);
+        member.session_timeout_ms = Some(request.session_timeout.as_millis());
         member.client_id = request.client_id.unwrap_or_default().to_owned();
         member.client_host = request.client_host.unwrap_or_default().to_owned();
     }
@@ -1347,10 +1361,14 @@ impl Inner<Forming> {
     /// Starts the join phase of an empty group, which lasts for `initial_rebalance_delay`, so that
     /// other members can join the same generation.
     ///
-    /// Kafka's Scala coordinator, the default of a 3.9.1 broker, also delays each rebalance of an
-    /// empty group, but extends the delay for new members only at generation 0. The Java
-    /// coordinator, which every Kafka 4 broker uses, extends it at every generation, and so does
-    /// Nisshi.
+    /// Kafka 3.9.1's default coordinator extends the delay for new members only at generation 0
+    /// ([`addMemberAndRebalance`]). Kafka 4.0's default coordinator, and 3.9.1 with the new
+    /// coordinator enabled, extend it at any generation after the group was empty
+    /// ([`addMemberThenRebalanceOrCompleteJoin`]). Nisshi follows 3.9.1's default, the version
+    /// that it implements.
+    ///
+    /// [`addMemberAndRebalance`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1329-L1331
+    /// [`addMemberThenRebalanceOrCompleteJoin`]: https://github.com/apache/kafka/blob/4.0.0/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L5159-L5162
     fn prepare_initial_rebalance(&mut self, now: SystemTime, initial_rebalance_delay: Duration) {
         info!(
             generation_id = self.generation_id,
@@ -1605,7 +1623,9 @@ impl Inner<Forming> {
 
         match self.state.join_phase.as_mut() {
             Some(join_phase) => {
-                if let Some(initial_delay) = join_phase.initial_delay.as_mut() {
+                if self.generation_id == 0
+                    && let Some(initial_delay) = join_phase.initial_delay.as_mut()
+                {
                     initial_delay.new_member_added = true;
                 }
             }
@@ -1635,7 +1655,13 @@ impl Inner<Forming> {
             .is_some_and(|join_phase| join_phase.joined.contains(member_id))
             && self.has_joined_with(member_id, metadata);
 
-        if !is_waiting {
+        if is_waiting {
+            // A held join runs again with the same request until the join phase ends. Only the
+            // session timeout is recorded here, so that a repeat leaves the group unchanged.
+            if let Some(member) = self.members.get_mut(member_id) {
+                member.session_timeout_ms = Some(request.session_timeout.as_millis());
+            }
+        } else {
             self.upsert_member(now, member_id, request, metadata);
 
             if self.state.join_phase.is_none() {
@@ -1815,6 +1841,7 @@ pub struct Member {
     last_contact: Option<SystemTime>,
     client_id: String,
     client_host: String,
+    session_timeout_ms: Option<i32>,
 }
 
 impl From<&Member> for GroupMember {
@@ -1824,6 +1851,7 @@ impl From<&Member> for GroupMember {
             last_contact: member.last_contact,
             client_id: member.client_id.clone(),
             client_host: member.client_host.clone(),
+            session_timeout_ms: member.session_timeout_ms,
         }
     }
 }
@@ -1835,6 +1863,7 @@ impl From<&GroupMember> for Member {
             last_contact: member.last_contact,
             client_id: member.client_id.clone(),
             client_host: member.client_host.clone(),
+            session_timeout_ms: member.session_timeout_ms,
         }
     }
 }

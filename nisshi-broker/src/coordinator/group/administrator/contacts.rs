@@ -100,7 +100,7 @@ impl Contacts {
         let read_at = self
             .first_read(group_id, member_id, last_contact)
             .unwrap_or(monotonic_now);
-        Some(read_at + group.session_timeout())
+        Some(read_at + group.session_timeout(member_id))
     }
 
     /// Forgets the contacts of `group_id`.

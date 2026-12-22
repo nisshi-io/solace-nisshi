@@ -1448,6 +1448,12 @@ pub struct GroupMember {
     /// joins again.
     #[serde(default)]
     pub client_host: String,
+    /// The session timeout that the member asked for in the `JoinGroup` from which the
+    /// coordinator last added or updated it. It is `None` for a member whose stored group lacks
+    /// the field, which the coordinator times on [`GroupDetail::session_timeout_ms`] until the
+    /// member joins again.
+    #[serde(default)]
+    pub session_timeout_ms: Option<i32>,
 }
 
 /// Group State
@@ -1544,6 +1550,9 @@ impl Display for ConsumerGroupState {
 /// A helper type that can be easily converted into [`consumer_group_describe_response::DescribedGroup`].
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct GroupDetail {
+    /// The session timeout of the member that formed the group. The coordinator times a member
+    /// stored without [`GroupMember::session_timeout_ms`] on it, and takes it as the group's
+    /// rebalance timeout when no member gave one.
     pub session_timeout_ms: i32,
     pub rebalance_timeout_ms: Option<i32>,
     pub members: BTreeMap<String, GroupMember>,

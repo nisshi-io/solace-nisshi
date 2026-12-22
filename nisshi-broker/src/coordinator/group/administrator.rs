@@ -405,9 +405,11 @@ impl ExpiredSession {
     }
 }
 
-/// Expires members if their sessions have lapsed, unless they are waiting in a join or sync.
-/// Returns the removals for this attempt because only a successful write confirms them.
+/// Expires members at their own session deadlines, unless they are waiting in a join or sync.
+/// A session ends at the deadline, as in Kafka's [`TimingWheel`], or immediately if the group
+/// has no contact for the member.
 /// Expiry precedes group deadlines because ending a join phase restarts sessions.
+/// Only a successful write confirms the returned removals.
 ///
 /// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
 /// pending member deadlines still use the wall clock (SOL-162350).
@@ -416,6 +418,7 @@ impl ExpiredSession {
 /// contact from the member. After a restart, each member gets a full session from that read,
 /// as in Kafka's [`onGroupLoaded`] if the stored group still has members.
 ///
+/// [`TimingWheel`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/TimingWheel.java#L149
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
 fn settle_with_sessions(
@@ -426,25 +429,26 @@ fn settle_with_sessions(
     monotonic_now: tokio::time::Instant,
 ) -> (Wrapper, Vec<ExpiredSession>) {
     let generation_id = group.generation_id();
-    let session_timeout = group.session_timeout();
     let expired = group
         .member_ids()
         .into_iter()
         .filter(|member_id| !group.is_parked(member_id))
         .filter_map(|member_id| {
             let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
-            deadline
-                .is_none_or(|deadline| monotonic_now > deadline)
-                .then(|| ExpiredSession {
-                    generation_id,
-                    session_timeout,
-                    elapsed_since_first_read: deadline
-                        .map(|deadline| monotonic_now.duration_since(deadline - session_timeout)),
-                    wall_clock_contact_age: group
-                        .last_contact(&member_id)
-                        .map(|contact| now.duration_since(contact).unwrap_or_default()),
-                    member_id,
-                })
+            if deadline.is_some_and(|deadline| monotonic_now < deadline) {
+                return None;
+            }
+            let session_timeout = group.session_timeout(&member_id);
+            Some(ExpiredSession {
+                generation_id,
+                session_timeout,
+                elapsed_since_first_read: deadline
+                    .map(|deadline| monotonic_now.duration_since(deadline - session_timeout)),
+                wall_clock_contact_age: group
+                    .last_contact(&member_id)
+                    .map(|contact| now.duration_since(contact).unwrap_or_default()),
+                member_id,
+            })
         })
         .collect::<Vec<_>>();
     let (group, expiry) = group.expire_members(
@@ -602,10 +606,8 @@ where
                     continue;
                 }
 
-                // The first member of an empty group sets the session timeout of every member
-                // until the group is empty again, and becomes the group's leader. The
-                // coordinator logs the timeout only after the store succeeds, because a store
-                // that loses a race to another broker keeps the other broker's value.
+                // Log the group's fallback timeout only after the store succeeds. If another
+                // broker wins the race, its first member sets the fallback.
                 if was_without_protocol && updated.protocol_name().is_some() {
                     info!(
                         group_id,
@@ -1760,6 +1762,7 @@ mod tests {
     mod join;
     pub(super) mod join_group;
     mod join_session_timeout;
+    mod member_session_timeout;
     mod next_change;
     mod session_clock;
     mod session_expiry;
