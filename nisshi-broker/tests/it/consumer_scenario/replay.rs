@@ -43,7 +43,11 @@ use super::recording::Recording;
 /// name. A scenario that no longer reaches a stable group of two members, or loses its static
 /// member, then fails here instead of losing its probes.
 const COVERAGE: &[(&str, &[Probe])] = &[
+    ("::auto_commit", INITIAL_DELAY),
+    ("::commit_restart", INITIAL_DELAY),
     ("::cooperative_join", DYNAMIC),
+    ("::eager_takeover", DYNAMIC),
+    ("::offset_reset", INITIAL_DELAY),
     ("::static_restart", STATIC),
     ("::heartbeats_through_a_storage_outage", DYNAMIC),
     ("::heartbeats_answered_load_in_progress", DYNAMIC),
@@ -56,6 +60,9 @@ const DYNAMIC: &[Probe] = &[
     Probe::Sync,
     Probe::InitialDelay,
 ];
+
+/// The probes of a scenario whose group is never stable with two members or more.
+const INITIAL_DELAY: &[Probe] = &[Probe::InitialDelay];
 
 const STATIC: &[Probe] = &[
     Probe::Session,

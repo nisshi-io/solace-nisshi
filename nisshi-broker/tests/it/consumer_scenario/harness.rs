@@ -16,15 +16,13 @@
 //! of it, and a scenario run whose actors all run in this process.
 
 use std::{
+    cell::Cell,
     fs::{self, File},
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
     process,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
 };
@@ -78,23 +76,48 @@ pub(crate) struct Cluster {
     recording: PathBuf,
     /// Whether the test read its recording through [`Cluster::recording`], which replays it.
     replayed: bool,
-    /// Whether a scenario run on this cluster failed, so that the test ends with that failure
-    /// instead of [`Cluster`]'s check that it replayed.
-    scenario_failed: Arc<AtomicBool>,
+}
+
+thread_local! {
+    /// The clusters that the test on this thread started, and how many of them replayed their
+    /// recording. A test's body runs on the test's thread, so the counts are the test's own.
+    static CLUSTERS: Cell<ClusterCounts> = const {
+        Cell::new(ClusterCounts {
+            started: 0,
+            replayed: 0,
+        })
+    };
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClusterCounts {
+    started: usize,
+    replayed: usize,
+}
+
+/// Returns `outcome`, the outcome of a scenario test's body, and fails a body that passed while
+/// a cluster that it started never replayed its recording through [`Cluster::recording`], which
+/// would lose the replay's checks without a sign. A failed body keeps its own error.
+pub(crate) fn check_replayed(outcome: Result<()>) -> Result<()> {
+    let counts = CLUSTERS.replace(ClusterCounts {
+        started: 0,
+        replayed: 0,
+    });
+    outcome?;
+    ensure!(
+        counts.started == counts.replayed,
+        "the test started {} clusters, and only {} replayed their recording through \
+         `Cluster::recording`",
+        counts.started,
+        counts.replayed
+    );
+    Ok(())
 }
 
 impl Drop for Cluster {
     fn drop(&mut self) {
         self.proxy_cancellation.cancel();
         self.broker.abort();
-        // A test that never reads its recording never replays it, and would lose the replay's
-        // checks without a sign.
-        if !self.replayed && !thread::panicking() && !self.scenario_failed.load(Ordering::Relaxed) {
-            panic!(
-                "the test ended without reading its recording through `Cluster::recording`, so \
-                 the replay did not run. If the test also returned an error, this panic hides it."
-            );
-        }
     }
 }
 
@@ -155,6 +178,10 @@ impl Cluster {
         .cancellation(proxy_cancellation.clone());
         let proxy = tokio::spawn(async move { proxy.serve(listener).await });
 
+        CLUSTERS.set(ClusterCounts {
+            started: CLUSTERS.get().started + 1,
+            ..CLUSTERS.get()
+        });
         Ok(Self {
             broker,
             broker_addr,
@@ -165,7 +192,6 @@ impl Cluster {
             observations,
             recording,
             replayed: false,
-            scenario_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -202,14 +228,19 @@ impl Cluster {
             events,
             producer: Arc::new(WireProducer::new(self.broker_addr)),
             suffix,
-            failed: Arc::clone(&self.scenario_failed),
         })
     }
 
     /// Stops the proxy, which writes every request and response it has queued, replays the
     /// recording against the group state machine, and returns it.
     pub(crate) async fn recording(&mut self) -> Result<Recording> {
-        self.replayed = true;
+        if !self.replayed {
+            self.replayed = true;
+            CLUSTERS.set(ClusterCounts {
+                replayed: CLUSTERS.get().replayed + 1,
+                ..CLUSTERS.get()
+            });
+        }
         self.proxy_cancellation.cancel();
         timeout(HANG_GUARD, &mut self.proxy)
             .await
@@ -278,8 +309,6 @@ pub(crate) struct ScenarioRun {
     producer: Arc<dyn Producer>,
     /// The suffix of the run's topic and group names.
     suffix: String,
-    /// Whether the run failed, shared with the [`Cluster`] that parsed the scenario.
-    failed: Arc<AtomicBool>,
 }
 
 impl ScenarioRun {
@@ -344,7 +373,6 @@ impl ScenarioRun {
             Err(_) => Err(anyhow!("the scenario did not end within {limit:?}")),
         };
         if outcome.is_err() {
-            self.failed.store(true, Ordering::Relaxed);
             for event in self.events.events() {
                 println!("{event}");
             }
@@ -421,5 +449,39 @@ impl ScenarioRun {
                     .collect()
             })
             .ok_or_else(|| anyhow!("{member} printed no assignment {label}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_that_passes_without_replaying_fails() -> Result<()> {
+        let started = Cluster::start(coordinator::controller()).await;
+        let checked = check_replayed(started.map(drop));
+        ensure!(
+            checked
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("only 0 replayed")),
+            "a test that never read its recording passed: {checked:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_that_fails_before_replaying_keeps_its_own_error() -> Result<()> {
+        let failed = async {
+            let _cluster = Cluster::start(coordinator::controller()).await?;
+            bail!("the scenario failed first");
+        };
+        let checked = check_replayed(failed.await);
+        ensure!(
+            checked
+                .as_ref()
+                .is_err_and(|error| error.to_string() == "the scenario failed first"),
+            "the test's own error was replaced: {checked:?}"
+        );
+        Ok(())
     }
 }
