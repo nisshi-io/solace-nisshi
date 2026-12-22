@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+use super::Run;
+use anyhow::Result;
 use async_trait::async_trait;
 use tokio::{
     sync::watch,
@@ -131,8 +133,10 @@ impl Default for MemoryBarriers {
 
 impl MemoryBarriers {
     /// Holds the barrier `name`: it does not pass until [`MemoryBarriers::release`].
-    pub fn hold(&self, name: &str) {
+    pub fn hold(&self, run: &Run, name: &str) -> Result<()> {
+        _ = run.barrier_parties(name)?;
         self.change(|state| _ = state.held.insert(name.to_owned()));
+        Ok(())
     }
 
     /// Releases the barrier `name`, which then passes once every party reached it.
@@ -140,9 +144,9 @@ impl MemoryBarriers {
         self.change(|state| _ = state.held.remove(name));
     }
 
-    /// Waits until every actor of `parties` reached the barrier `name`, or an actor failed, for
-    /// at most `limit`. Returns whether they all reached it.
-    pub async fn all_reached(&self, name: &str, parties: &[String], limit: Duration) -> bool {
+    /// Waits at most `limit` for every actor at the named barrier. Fails for an unknown name.
+    pub async fn all_reached(&self, run: &Run, name: &str, limit: Duration) -> Result<bool> {
+        let parties = run.barrier_parties(name)?;
         let mut version = self.version.subscribe();
         let done = |state: &MemoryState| {
             state.failed
@@ -155,7 +159,7 @@ impl MemoryBarriers {
             version.wait_for(|_| done(&self.state.lock().unwrap_or_else(PoisonError::into_inner))),
         )
         .await;
-        waited.is_ok() && !self.failed()
+        Ok(waited.is_ok() && !self.failed())
     }
 
     fn change(&self, update: impl FnOnce(&mut MemoryState)) {

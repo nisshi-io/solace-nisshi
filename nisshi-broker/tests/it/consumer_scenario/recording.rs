@@ -17,7 +17,7 @@
 
 use std::{fs, path::Path, time::Duration};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use nisshi_sans_io::ErrorCode;
 use serde_json::Value;
 
@@ -34,6 +34,8 @@ pub(crate) struct Exchange {
     pub(crate) direction: Direction,
     /// The time since the proxy started.
     pub(crate) time: Duration,
+    connection: u64,
+    correlation_id: i32,
     pub(crate) api_key: i16,
     pub(crate) client_id: Option<String>,
     body: Value,
@@ -58,7 +60,19 @@ impl Exchange {
         ErrorCode::try_from(code).map_err(Into::into)
     }
 
-    /// Returns the generation id of a JoinGroup response.
+    pub(crate) fn is_follower(&self) -> Result<bool> {
+        let leader = self
+            .field("leader")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing leader in {self:?}"))?;
+        let member = self
+            .field("member_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing member in {self:?}"))?;
+        Ok(!leader.is_empty() && member != leader)
+    }
+
+    /// Returns the generation id of a JoinGroup response or a SyncGroup request.
     pub(crate) fn generation_id(&self) -> Option<i64> {
         self.field("generation_id").and_then(Value::as_i64)
     }
@@ -92,10 +106,13 @@ impl Recording {
                 let direction = match field("direction")?.as_str() {
                     Some("request") => Direction::Request,
                     Some("response") => Direction::Response,
-                    _ => return Ok(None),
+                    Some("error") => bail!("proxy request failed: {line}"),
+                    _ => bail!("unknown direction: {line}"),
                 };
-                Ok(Some(Exchange {
+                Ok(Exchange {
                     direction,
+                    connection: serde_json::from_value(field("connection")?.clone())?,
+                    correlation_id: serde_json::from_value(field("correlation_id")?.clone())?,
                     time: Duration::from_micros(
                         field("time_us")?
                             .as_u64()
@@ -108,11 +125,22 @@ impl Recording {
                     )?,
                     client_id: field("client_id")?.as_str().map(str::to_owned),
                     body: line.get("body").cloned().unwrap_or_default(),
-                }))
+                })
             })
-            .filter_map(Result::transpose)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { exchanges })
+    }
+
+    pub(crate) fn request_for(&self, response: &Exchange) -> Result<&Exchange> {
+        self.exchanges
+            .iter()
+            .find(|request| {
+                request.direction == Direction::Request
+                    && request.connection == response.connection
+                    && request.correlation_id == response.correlation_id
+                    && request.api_key == response.api_key
+            })
+            .ok_or_else(|| anyhow!("missing request for {response:?}"))
     }
 
     /// Returns the requests of `api_key` that `client_id` sent.

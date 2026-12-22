@@ -41,9 +41,6 @@ async fn main() -> Result<ExitCode> {
     )?);
 
     let failures = run_actors(run, members, None).await?;
-    for failure in &failures {
-        eprintln!("consumer_scenario: {failure:#}");
-    }
 
     Ok(if failures.is_empty() {
         ExitCode::SUCCESS

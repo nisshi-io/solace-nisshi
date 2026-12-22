@@ -98,10 +98,10 @@ impl Producer for WireProducer {
             .flat_map(|topic| topic.partition_responses.unwrap_or_default())
             .next()
             .ok_or_else(|| anyhow!("empty produce response"))?;
+        let error = ErrorCode::try_from(answer.error_code)?;
         ensure!(
-            ErrorCode::None == ErrorCode::try_from(answer.error_code)?,
-            "produce to {topic}:{partition}: {:?}",
-            ErrorCode::try_from(answer.error_code)
+            error == ErrorCode::None,
+            "produce to {topic}:{partition}: {error:?}"
         );
         Ok((0..i64::from(count))
             .map(|delta| answer.base_offset + delta)

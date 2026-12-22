@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use nisshi_broker::{
     broker::{Broker, builtin_storage_factories},
     coordinator::group::Coordinator,
@@ -195,7 +195,7 @@ impl Cluster {
 }
 
 /// Writes the events of every thread to `logs/nisshi-broker/<test>.log`, at debug level for the
-/// broker, the client and the interpreter. The broker and the consumers log from the
+/// broker, the client and the protocol codec. The broker and the consumers log from the
 /// runtime's worker threads, which a subscriber set for the test's thread does not reach, and
 /// nextest runs each test in a process of its own, so the subscriber is the process's.
 fn log_to_file() -> Result<()> {
@@ -272,12 +272,29 @@ impl ScenarioRun {
             Ok(ended) => ended.map_err(anyhow::Error::from).and_then(|ran| ran),
             Err(_) => Err(anyhow!("the scenario did not end within {limit:?}")),
         };
+        let events = self.events.events();
+        // The shared interpreter reports client errors as events so a scenario can
+        // exercise a rejected operation. Every operation here must succeed.
+        let outcome = outcome.and_then(|()| {
+            for event in &events {
+                ensure!(
+                    event["event"] != "error"
+                        && (event["event"] != "commit" || event["error"].is_null()),
+                    "consumer step failed: {event}"
+                );
+            }
+            Ok(())
+        });
         if outcome.is_err() {
-            for event in self.events.events() {
+            for event in events {
                 println!("{event}");
             }
         }
         outcome
+    }
+
+    pub(crate) fn hold(&self, name: &str) -> Result<()> {
+        self.barriers.hold(&self.run, name)
     }
 
     /// Waits until every party reached the barrier `name`.
@@ -292,8 +309,8 @@ impl ScenarioRun {
     ) -> Result<()> {
         if self
             .barriers
-            .all_reached(name, self.run.barrier_parties(name), HANG_GUARD)
-            .await
+            .all_reached(&self.run, name, HANG_GUARD)
+            .await?
         {
             return Ok(());
         }

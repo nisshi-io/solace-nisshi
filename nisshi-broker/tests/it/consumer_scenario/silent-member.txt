@@ -1,8 +1,8 @@
-# Two members of a stable group. From the barrier `stable`, the test answers each heartbeat of
-# m2 itself, so that the coordinator hears nothing from m2 and removes it at its session
-# timeout: m1 then owns both partitions. m2 commits nothing in that time, because a commit
-# would keep it in the group. Once m1 owns both partitions, at the barrier `m2-removed`, m2's
-# heartbeats reach the coordinator again: m2 learns that it left the group, reports its
+# After the barrier `stable`, m2 sends a successful heartbeat to start a full session.
+# The test then answers each heartbeat of m2 itself. The coordinator hears nothing from m2
+# and removes it at its session timeout. Then m1 owns both partitions. A commit
+# would keep m2 in the group, so m2 sends none. At the barrier `m2-removed`, m2's
+# heartbeats reach the coordinator again. m2 learns that it left the group, reports its
 # partition lost and rejoins, and each member owns one partition again. m1 owns one partition
 # again only after a rebalance that m2 joined, so m2 polls for its partition only after the
 # barrier `rejoined`, which m1 reaches after that rebalance. Neither closes before both have

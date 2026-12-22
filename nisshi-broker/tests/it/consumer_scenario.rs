@@ -53,7 +53,10 @@ use harness::{Cluster, HANG_GUARD, ScenarioRun};
 use recording::{Exchange, Recording};
 
 /// The limit of a whole scenario. It only ends a hang: the interpreter limits each step.
-const SCENARIO_LIMIT: Duration = Duration::from_secs(300);
+const SCENARIO_LIMIT: Duration = Duration::from_secs(120);
+
+const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
+const MIN_RETRIES: usize = 5;
 
 /// The `retry.backoff.ms` of the fault scenarios, which also set `retry.backoff.max.ms` to it,
 /// so that each failed heartbeat waits exactly this long before the next.
@@ -102,9 +105,31 @@ async fn run_to_end(scenario: &ScenarioRun) -> Result<()> {
     scenario.finish(&mut scenario.start(), SCENARIO_LIMIT).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_commit_fails_the_broker_scenario() -> Result<()> {
+    let mut cluster = Cluster::start(coordinator::controller()).await?;
+    // This scenario deliberately sends oversized metadata. The interpreter reports
+    // the error and continues, but the broker harness must reject the run.
+    let scenario = cluster.scenario(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../compat/client-diff/scenarios/commit-metadata.txt"
+    )))?;
+    let failure = run_to_end(&scenario).await.unwrap_err();
+    let errors = scenario.events("m1", "error");
+    assert_eq!(1, errors.len());
+    assert_eq!("commit-sync", errors[0]["step"]);
+    assert_eq!("OffsetMetadataTooLarge", errors[0]["error"]);
+    _ = cluster.recording().await?;
+    assert_eq!(
+        format!("consumer step failed: {}", errors[0]),
+        failure.to_string()
+    );
+    Ok(())
+}
+
 /// Three `cooperative-sticky` members join one at a time, and commit before they give up a
-/// partition. Each join takes two rebalances (KIP-429), so the group has 5 generations. In the
-/// trace diff's recordings, `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 6, 5
+/// partition. Each join after the first takes two rebalances (KIP-429), for 5 generations.
+/// In the trace diff, `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 6, 5
 /// and 3 times: one request answered `MEMBER_ID_REQUIRED` (KIP-394), then one for each of the
 /// 5, 4 and 2 generations that the member joins.
 async fn cooperative_join<F, C>(coordinator: F) -> Result<()>
@@ -130,16 +155,7 @@ where
     }
     assert_eq!(6, owned.len());
 
-    let mut read = BTreeSet::new();
-    for member in ["m1", "m2", "m3"] {
-        for record in scenario.events(member, "record") {
-            ensure!(
-                read.insert((record["partition"].to_string(), record["offset"].as_i64())),
-                "{member} read {record} again"
-            );
-        }
-    }
-    assert_eq!(18, read.len());
+    check_records(&scenario, 18)?;
 
     let recording = cluster.recording().await?;
     let joins = join_counts(&recording, &["m1", "m2", "m3"])?;
@@ -147,41 +163,87 @@ where
         .values()
         .flat_map(|joined| joined.generations.iter().copied())
         .collect::<BTreeSet<_>>();
-    let sync_rebalances = ["m1", "m2", "m3"]
-        .into_iter()
-        .map(|member| {
-            answered(
-                &recording,
-                member,
-                SyncGroupRequest::KEY,
-                ErrorCode::RebalanceInProgress,
-            )
-        })
-        .sum::<Result<usize>>()?;
-
-    for (member, joined) in &joins {
+    let refusals = refused_syncs(&recording)?;
+    // If the follower misses a revocation, the group may need one extra rebalance.
+    // Otherwise the follower can rejoin in the next scheduled generation.
+    ensure!(
+        (5..=5 + refusals).contains(&generations.len()),
+        "unexpected generations {generations:?} after {refusals} refused syncs"
+    );
+    let extra = generations.len() - 5;
+    for (member, expected) in [("m1", 6), ("m2", 5), ("m3", 3)] {
+        let joined = &joins[member];
         assert_eq!(
             joined.generations.len() + 1,
             joined.requests,
-            "{member} sent a JoinGroup for each generation that it joined, after one answered \
-             MEMBER_ID_REQUIRED"
+            "{member} sent a JoinGroup per generation after MEMBER_ID_REQUIRED"
         );
-    }
-    assert_eq!(
-        5 + sync_rebalances,
-        generations.len(),
-        "5 generations, and one more for each SyncGroup answered REBALANCE_IN_PROGRESS"
-    );
-    if sync_rebalances == 0 {
-        assert_eq!(
-            BTreeMap::from([("m1", 6), ("m2", 5), ("m3", 3)]),
-            joins
-                .iter()
-                .map(|(member, joined)| (*member, joined.requests))
-                .collect::<BTreeMap<_, _>>()
+        ensure!(
+            (expected..=expected + extra).contains(&joined.requests),
+            "{member} sent {} JoinGroup requests for {generations:?}",
+            joined.requests
         );
     }
     Ok(())
+}
+
+fn check_records(scenario: &ScenarioRun, expected: usize) -> Result<()> {
+    let mut read = BTreeSet::new();
+    for member in scenario.consumers() {
+        for record in scenario.events(&member, "record") {
+            let partition = record["partition"]
+                .as_str()
+                .ok_or_else(|| anyhow!("no partition: {record}"))?;
+            let offset = record["offset"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("no offset: {record}"))?;
+            ensure!(
+                read.insert((partition.to_owned(), offset)),
+                "{member} read {record} again"
+            );
+        }
+    }
+    assert_eq!(expected, read.len());
+    Ok(())
+}
+
+/// Counts refusals only when another member started a new join before the coordinator
+/// answered a follower. The follower may already have been waiting for the assignment.
+fn refused_syncs(recording: &Recording) -> Result<usize> {
+    let mut refused = 0;
+    let members = ["m1", "m2", "m3"];
+    for member in members {
+        for answer in recording.responses(member, SyncGroupRequest::KEY) {
+            if answer.error_code()? == ErrorCode::None {
+                continue;
+            }
+            let sync = recording.request_for(answer)?;
+            let generation = sync
+                .generation_id()
+                .ok_or_else(|| anyhow!("no generation: {sync:?}"))?;
+            let joined = |client| {
+                recording
+                    .responses(client, JoinGroupRequest::KEY)
+                    .find(|join| join.generation_id() == Some(generation))
+            };
+            let join = joined(member).ok_or_else(|| anyhow!("no join for {sync:?}"))?;
+            ensure!(
+                answer.error_code()? == ErrorCode::RebalanceInProgress && join.is_follower()?,
+                "unexpected SyncGroup refusal for {member} in generation {generation}: {answer:?}"
+            );
+            ensure!(
+                members.iter().any(|&other| other != member
+                    && joined(other).is_some_and(|previous| {
+                        recording
+                            .requests(other, JoinGroupRequest::KEY)
+                            .any(|next| previous.time < next.time && next.time < answer.time)
+                    })),
+                "no new join before {member}'s SyncGroup refusal in generation {generation}"
+            );
+            refused += 1;
+        }
+    }
+    Ok(refused)
 }
 
 /// A static member closes without leaving the group and comes back within its session
@@ -209,6 +271,7 @@ where
     assert_eq!(m2, scenario.assignment("m2", "away")?);
     assert_eq!(m1, scenario.assignment("m1", "back")?);
     assert_eq!(m2, scenario.assignment("m2", "back")?);
+    check_records(&scenario, 6)?;
 
     let recording = cluster.recording().await?;
     let joins = join_counts(&recording, &["m1", "m2"])?;
@@ -231,9 +294,11 @@ where
 }
 
 /// The group storage fails for a window, so the coordinator answers each heartbeat
-/// `COORDINATOR_NOT_AVAILABLE`. As in Kafka 3.9.1's `AbstractCoordinator`, each member then
+/// `COORDINATOR_NOT_AVAILABLE`. As in Kafka 3.9.1's [`AbstractCoordinator`], each member then
 /// looks up the coordinator again, and heartbeats again after its backoff. The window is shorter
 /// than the session, so each member keeps its partition and no member rejoins.
+///
+/// [`AbstractCoordinator`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L1232-L1284
 async fn heartbeats_through_a_storage_outage<F, C>(coordinator: F) -> Result<()>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
@@ -251,8 +316,10 @@ where
 }
 
 /// The heartbeats of each member are answered `COORDINATOR_LOAD_IN_PROGRESS` for a window. Kafka
-/// 3.9.1's `AbstractCoordinator` treats the code as an unexpected heartbeat error: the member
-/// heartbeats again after its backoff, and does not look up the coordinator.
+/// 3.9.1's [`AbstractCoordinator`] treats the code as an unexpected heartbeat error. The member
+/// retries after its backoff without looking up the coordinator.
+///
+/// [`AbstractCoordinator`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java#L1232-L1284
 async fn heartbeats_answered_load_in_progress<F, C>(coordinator: F) -> Result<()>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
@@ -278,11 +345,7 @@ where
 /// ends it once each member has polled through the window. The barrier `healed` passes once
 /// each member's next heartbeat succeeds.
 ///
-/// Checks that each member got at least one heartbeat answered `error` and kept its partition,
-/// and that no member rejoined. From the first answer of `error` to the last, a member waits
-/// [`RETRY_BACKOFF`] after each, so it sends at most one Heartbeat per backoff, plus two for the
-/// ends of the span. It looks up the coordinator as often for `COORDINATOR_NOT_AVAILABLE`, and
-/// never for any other error.
+/// Checks that each member retries, keeps its partition and does not rejoin.
 async fn heartbeat_window<S, H>(
     cluster: &mut Cluster,
     error: ErrorCode,
@@ -295,7 +358,7 @@ where
 {
     let scenario = cluster.scenario(include_str!("consumer_scenario/heartbeat-window.txt"))?;
     let members = scenario.consumers();
-    scenario.barriers.hold("healed");
+    scenario.hold("healed")?;
     let mut actors = scenario.start();
 
     scenario.all_reached("stable", &mut actors).await?;
@@ -327,60 +390,12 @@ where
     }
 
     let recording = cluster.recording().await?;
-    // The first member to close makes the other rejoin, at the end of the scenario.
+    // The first member to leave makes the other rejoin.
     let closing = recording
         .first_request(LeaveGroupRequest::KEY)
         .ok_or_else(|| anyhow!("no member left the group"))?;
     for member in &members {
-        let faulted = recording
-            .responses(member, HeartbeatRequest::KEY)
-            .map(|answer| Ok((answer.error_code()? == error).then_some(answer.time)))
-            .filter_map(Result::transpose)
-            .collect::<Result<Vec<_>>>()?;
-        let (Some(first), Some(last)) = (faulted.first().copied(), faulted.last().copied()) else {
-            return Err(anyhow!("{member} got no heartbeat answered {error:?}"));
-        };
-        let span = last - first;
-        let in_span = |exchange: &&Exchange| exchange.time >= first && exchange.time <= last;
-        let heartbeats = recording
-            .requests(member, HeartbeatRequest::KEY)
-            .filter(in_span)
-            .count();
-        let lookups = recording
-            .requests(member, FindCoordinatorRequest::KEY)
-            .filter(in_span)
-            .count();
-        let bound = usize::try_from(span.as_millis() / RETRY_BACKOFF.as_millis())? + 2;
-
-        println!(
-            "{member}: {heartbeats} Heartbeat and {lookups} FindCoordinator in {span:?} of \
-             {error:?}: {:.1} and {:.1} a second",
-            rate(heartbeats, span),
-            rate(lookups, span),
-        );
-
-        // Each answer of COORDINATOR_NOT_AVAILABLE to any request makes the member look up the
-        // coordinator, so the bound on lookups holds only while heartbeats are the member's
-        // only requests to the coordinator.
-        for api_key in [OffsetFetchRequest::KEY, OffsetCommitRequest::KEY] {
-            assert_eq!(
-                0,
-                recording.requests(member, api_key).filter(in_span).count(),
-                "{member} sent API {api_key} to the coordinator in the window"
-            );
-        }
-        ensure!(
-            heartbeats <= bound,
-            "{member}: {heartbeats} Heartbeat in {span:?}, more than {bound}"
-        );
-        if error == ErrorCode::CoordinatorNotAvailable {
-            ensure!(
-                (1..=bound).contains(&lookups),
-                "{member}: {lookups} FindCoordinator in {span:?}, not 1 to {bound}"
-            );
-        } else {
-            assert_eq!(0, lookups, "{member}: FindCoordinator in {span:?}");
-        }
+        let first = check_retries(&recording, member, error, None)?;
         assert_eq!(
             0,
             recording
@@ -403,11 +418,15 @@ where
 {
     let mut cluster = Cluster::start(coordinator).await?;
     let scenario = cluster.scenario(include_str!("consumer_scenario/silent-member.txt"))?;
-    scenario.barriers.hold("m2-removed");
+    scenario.hold("m2-removed")?;
     let mut actors = scenario.start();
 
     scenario.all_reached("stable", &mut actors).await?;
-    cluster.observations().silence("m2");
+    let observations = cluster.observations();
+    observations
+        .wait_for_heartbeat("m2", observations.heartbeats_answered("m2"), HANG_GUARD)
+        .await?;
+    observations.silence("m2");
     scenario.all_reached("m2-removed", &mut actors).await?;
     cluster.observations().heal();
     scenario.barriers.release("m2-removed");
@@ -426,14 +445,41 @@ where
     assert_eq!(2, owned.len());
 
     let recording = cluster.recording().await?;
+    let lost = heartbeat_answers(&recording, "m2", ErrorCode::UnknownMemberId)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("m2 got no UNKNOWN_MEMBER_ID"))?;
+    let last = heartbeat_answers(&recording, "m2", ErrorCode::None)?
+        .into_iter()
+        .rfind(|answer| answer.time < lost.time)
+        .ok_or_else(|| anyhow!("m2 had no successful heartbeat before losing its partition"))?;
+    // The coordinator renews the session between the proxy's request and response.
+    let renewed = recording.request_for(last)?.time;
+    let removed = heartbeat_answers(&recording, "m1", ErrorCode::RebalanceInProgress)?
+        .into_iter()
+        .find(|answer| answer.time > last.time && answer.time < lost.time)
+        .ok_or_else(|| anyhow!("m1 saw no rebalance during m2's silence"))?;
     ensure!(
-        answered(
-            &recording,
-            "m2",
-            HeartbeatRequest::KEY,
-            ErrorCode::UnknownMemberId
-        )? > 0,
-        "the coordinator did not answer a heartbeat of m2 UNKNOWN_MEMBER_ID"
+        !recording
+            .requests("m2", LeaveGroupRequest::KEY)
+            .any(|leave| leave.time < lost.time),
+        "m2 left before the coordinator removed it"
+    );
+    let elapsed = removed.time - renewed;
+    // Allow for scheduling under load before m1 observes expiry on its next heartbeat.
+    ensure!(
+        (SESSION_TIMEOUT..=SESSION_TIMEOUT + Duration::from_secs(3)).contains(&elapsed),
+        "m1 saw m2 removed after {elapsed:?}, session timeout {SESSION_TIMEOUT:?}"
+    );
+    let first_failure = check_retries(
+        &recording,
+        "m2",
+        ErrorCode::CoordinatorLoadInProgress,
+        Some(renewed + SESSION_TIMEOUT),
+    )?;
+    ensure!(
+        last.time < first_failure && first_failure < removed.time,
+        "m2 did not start missing heartbeats between renewal and removal"
     );
     Ok(())
 }
@@ -446,8 +492,7 @@ struct Joined {
 }
 
 /// Returns the JoinGroup requests and the generations joined of each of `members`, before the
-/// first LeaveGroup of the recording. The first member to close makes the others rejoin, at
-/// the end of the scenario, if they have not closed yet.
+/// first LeaveGroup of the recording. The first member to leave makes the others rejoin.
 fn join_counts<'a>(
     recording: &Recording,
     members: &[&'a str],
@@ -483,14 +528,79 @@ fn join_counts<'a>(
         .collect()
 }
 
-/// Returns how many answers of `api_key` that `member` received have the error code `error`.
-fn answered(recording: &Recording, member: &str, api_key: i16, error: ErrorCode) -> Result<usize> {
+fn heartbeat_answers<'a>(
+    recording: &'a Recording,
+    member: &'a str,
+    error: ErrorCode,
+) -> Result<Vec<&'a Exchange>> {
     recording
-        .responses(member, api_key)
-        .map(|answer| answer.error_code().map(|code| code == error))
-        .filter(|matched| !matches!(matched, Ok(false)))
-        .collect::<Result<Vec<_>>>()
-        .map(|matched| matched.len())
+        .responses(member, HeartbeatRequest::KEY)
+        .filter_map(|answer| {
+            answer
+                .error_code()
+                .map(|code| (code == error).then_some(answer))
+                .transpose()
+        })
+        .collect()
+}
+
+/// Checks each member's requests between its first and last failed heartbeat.
+fn check_retries(
+    recording: &Recording,
+    member: &str,
+    error: ErrorCode,
+    session_expiry: Option<Duration>,
+) -> Result<Duration> {
+    let faulted = heartbeat_answers(recording, member, error)?;
+    let (Some(first), Some(last)) = (faulted.first(), faulted.last()) else {
+        return Err(anyhow!("{member} got no heartbeat answered {error:?}"));
+    };
+    let span = last.time - first.time;
+    let in_span = |exchange: &&Exchange| (first.time..=last.time).contains(&exchange.time);
+    let heartbeats = recording
+        .requests(member, HeartbeatRequest::KEY)
+        .filter(in_span)
+        .count();
+    let lookups = recording
+        .requests(member, FindCoordinatorRequest::KEY)
+        .filter(in_span)
+        .collect::<Vec<_>>();
+    // Allow a request at each end of the interval.
+    let bound = usize::try_from(span.as_millis() / RETRY_BACKOFF.as_millis())? + 2;
+    let count = lookups.len();
+    println!(
+        "{member}: {heartbeats} Heartbeat and {count} FindCoordinator in {span:?} of \
+         {error:?}: {:.1} and {:.1} a second",
+        rate(heartbeats, span),
+        rate(count, span),
+    );
+
+    // A failed offset request could trigger a lookup of its own.
+    for api_key in [OffsetFetchRequest::KEY, OffsetCommitRequest::KEY] {
+        assert_eq!(
+            0,
+            recording.requests(member, api_key).filter(in_span).count(),
+            "{member} sent API {api_key} to the coordinator in the window"
+        );
+    }
+    ensure!(
+        (MIN_RETRIES..=bound).contains(&heartbeats),
+        "{member}: {heartbeats} Heartbeat in {span:?}, expected {MIN_RETRIES} to {bound}"
+    );
+    if error == ErrorCode::CoordinatorNotAvailable {
+        ensure!(
+            (MIN_RETRIES..=bound).contains(&count),
+            "{member}: {count} FindCoordinator in {span:?}, expected {MIN_RETRIES} to {bound}"
+        );
+    } else {
+        // COORDINATOR_LOAD_IN_PROGRESS keeps the coordinator. Session expiry clears it.
+        ensure!(
+            count == 0
+                || (count == 1 && session_expiry.is_some_and(|expiry| lookups[0].time >= expiry)),
+            "{member}: unexpected FindCoordinator in {span:?}: {lookups:?}"
+        );
+    }
+    Ok(first.time)
 }
 
 /// Returns `count` events in `span` as a rate a second.

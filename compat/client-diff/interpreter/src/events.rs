@@ -25,7 +25,7 @@ pub trait Events: Debug + Send + Sync {
     fn emit(&self, event: Value);
 }
 
-/// Prints each event as a line on standard output, which the trace diff reads.
+/// Prints each event as a line on standard output.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdoutEvents;
 

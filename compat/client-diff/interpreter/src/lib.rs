@@ -16,9 +16,7 @@
 //! `compat/client-diff/driver/ScenarioDriver.java` does with Kafka's Java consumer, and each
 //! producer through the caller's [`Producer`].
 //!
-//! Two callers run it: the `consumer_scenario` example of `nisshi-client`, which runs the
-//! consumers of a trace-diff run and meets the Java driver at barriers in a shared folder, and
-//! the consumer scenarios of `nisshi-broker`'s tests, which run every actor in one process.
+//! Actors meet at barriers in memory or in a shared folder across processes.
 //!
 //! `compat/client-diff/README.md` describes the scenario format and the events.
 
@@ -194,11 +192,11 @@ impl Run {
     }
 
     /// Returns the actors that have a step `barrier NAME`.
-    pub fn barrier_parties(&self, name: &str) -> &[String] {
+    fn barrier_parties(&self, name: &str) -> Result<&[String]> {
         self.barrier_parties
             .get(name)
             .map(Vec::as_slice)
-            .unwrap_or_default()
+            .ok_or_else(|| anyhow!("unknown barrier {name}"))
     }
 
     /// Returns the name in this run of the scenario's topic `name`.
@@ -274,10 +272,11 @@ impl Run {
     /// not hold it.
     fn barrier_passed(&self, name: &str) -> bool {
         !self.barriers.held(name)
-            && self
-                .barrier_parties(name)
-                .iter()
-                .all(|party| self.barriers.reached(name, party))
+            && self.barrier_parties(name).is_ok_and(|parties| {
+                parties
+                    .iter()
+                    .all(|party| self.barriers.reached(name, party))
+            })
     }
 
     fn emit(&self, member: &str, event: &str, fields: Value) {
@@ -390,6 +389,7 @@ pub async fn run_actors(
     while let Some(outcome) = tasks.join_next().await {
         if let Err(error) = outcome.map_err(anyhow::Error::from).and_then(|ran| ran) {
             run.mark_failed();
+            eprintln!("consumer_scenario: {error:#}");
             failures.push(error);
         }
     }
@@ -836,6 +836,18 @@ mod tests {
         assert_matches!(parse_with_files("consumer m1\nm1 barrier Ready\n"), Err(_));
     }
 
+    #[tokio::test]
+    async fn an_unknown_barrier_cannot_be_held_or_passed() -> Result<()> {
+        let barriers = Arc::new(MemoryBarriers::default());
+        let run = parse("consumer m1", Arc::clone(&barriers) as Arc<dyn Barriers>)?;
+        assert_matches!(barriers.hold(&run, "missing"), Err(_));
+        assert_matches!(
+            barriers.all_reached(&run, "missing", Duration::ZERO).await,
+            Err(_)
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_held_barrier_passes_only_once_released() -> Result<()> {
         let barriers = Arc::new(MemoryBarriers::default());
@@ -844,7 +856,7 @@ mod tests {
             Arc::clone(&barriers) as Arc<dyn Barriers>,
         )?;
 
-        barriers.hold("ready");
+        barriers.hold(&run, "ready")?;
         barriers.reach("ready", "m1")?;
         assert!(!run.barrier_passed("ready"));
 

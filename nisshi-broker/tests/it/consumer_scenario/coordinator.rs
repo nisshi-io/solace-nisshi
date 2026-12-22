@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The group coordinators that the scenarios run on. Each function returns the factory that
-//! builds the coordinator on the broker's storage, as `Broker::builder_with_coordinator` takes
-//! it, and `consumer_scenario.rs` names each function once.
+//! Factories for group coordinators on the broker's storage.
 
 use nisshi_broker::coordinator::group::administrator::{Controller, GroupCoordinatorConfig};
 use nisshi_storage::ArcDynStorage;
