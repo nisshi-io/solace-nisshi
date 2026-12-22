@@ -48,7 +48,7 @@ use crate::{
 };
 
 /// Each batch that Fetch returns has the partition's leader epoch, although its producer wrote
-/// epoch -1, as a Java producer does.
+/// epoch 5. A broker that only replaces the default epoch (-1) would return 5.
 pub async fn fetch_returns_each_batch_at_the_leader_epoch<G>(
     cluster_id: impl Into<String>,
     broker_id: i32,
@@ -325,15 +325,14 @@ where
     let topition = Topition::new(topic.to_owned(), PARTITION);
 
     for _ in 0..count {
-        let batch: deflated::Batch = inflated::Batch::builder()
+        let mut batch: deflated::Batch = inflated::Batch::builder()
             .record(Record::builder().value(Some(Bytes::copy_from_slice(
                 random::alphanumeric_string(15).as_bytes(),
             ))))
             .build()
             .and_then(TryInto::try_into)?;
 
-        // The epoch that a Java producer writes, Kafka's `NO_PARTITION_LEADER_EPOCH`.
-        assert_eq!(-1, batch.partition_leader_epoch);
+        batch.partition_leader_epoch = 5;
 
         _ = storage.produce(None, &topition, batch).await?;
     }

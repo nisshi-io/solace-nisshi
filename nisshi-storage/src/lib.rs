@@ -1396,7 +1396,8 @@ impl OffsetStage {
 }
 
 /// The leader epoch of every partition. Nisshi has no leader elections, so a partition keeps the
-/// epoch that a Kafka partition gets at its first election.
+/// epoch that a Kafka partition gets at its first election. Turso and the null engine report
+/// an unknown epoch (-1) in Metadata.
 pub const LEADER_EPOCH: i32 = 0;
 
 /// The `low_watermark` of a `DeleteRecords` partition result that carries an

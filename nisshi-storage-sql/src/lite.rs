@@ -4007,7 +4007,7 @@ impl Storage for Delegate {
                                         partitions,
                                         replication_factor,
                                         error_code,
-                                        0,
+                                        nisshi_storage::LEADER_EPOCH,
                                     )?);
 
                                     MetadataResponseTopic::default()
@@ -4084,7 +4084,7 @@ impl Storage for Delegate {
                                         partitions,
                                         replication_factor,
                                         error_code,
-                                        0,
+                                        nisshi_storage::LEADER_EPOCH,
                                     )?);
 
                                     MetadataResponseTopic::default()
@@ -4165,7 +4165,7 @@ impl Storage for Delegate {
                         partitions,
                         replication_factor,
                         error_code,
-                        0,
+                        nisshi_storage::LEADER_EPOCH,
                     )?);
 
                     responses.push(
@@ -4331,7 +4331,7 @@ impl Storage for Delegate {
                                                 .error_code(ErrorCode::None.into())
                                                 .partition_index(partition_index)
                                                 .leader_id(self.node)
-                                                .leader_epoch(0)
+                                                .leader_epoch(nisshi_storage::LEADER_EPOCH)
                                                 .replica_nodes(Some(
                                                     nisshi_storage::single_node_replicas(
                                                         self.node,
@@ -4429,7 +4429,7 @@ impl Storage for Delegate {
                                                 .error_code(ErrorCode::None.into())
                                                 .partition_index(partition_index)
                                                 .leader_id(self.node)
-                                                .leader_epoch(0)
+                                                .leader_epoch(nisshi_storage::LEADER_EPOCH)
                                                 .replica_nodes(Some(
                                                     nisshi_storage::single_node_replicas(
                                                         self.node,
