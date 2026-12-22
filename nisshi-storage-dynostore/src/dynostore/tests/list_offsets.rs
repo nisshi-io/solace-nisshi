@@ -2302,7 +2302,7 @@ async fn max_timestamp_lookup_after_the_largest_record_is_deleted() -> Result<()
 }
 
 #[test]
-fn earlier_max_keeps_the_earlier_record_on_a_tie() {
+fn first_with_largest_timestamp_keeps_the_earlier_record_on_a_tie() {
     let earlier = RecordAt {
         offset: 1,
         timestamp: T0,
@@ -2318,18 +2318,21 @@ fn earlier_max_keeps_the_earlier_record_on_a_tie() {
 
     assert_eq!(
         Some(earlier),
-        RecordAt::earlier_max(Some(earlier), Some(later_tie))
+        RecordAt::first_with_largest_timestamp(Some(earlier), Some(later_tie))
     );
     assert_eq!(
         Some(later_larger),
-        RecordAt::earlier_max(Some(earlier), Some(later_larger))
+        RecordAt::first_with_largest_timestamp(Some(earlier), Some(later_larger))
     );
     assert_eq!(
         Some(later_tie),
-        RecordAt::earlier_max(None, Some(later_tie))
+        RecordAt::first_with_largest_timestamp(None, Some(later_tie))
     );
-    assert_eq!(Some(earlier), RecordAt::earlier_max(Some(earlier), None));
-    assert_eq!(None, RecordAt::earlier_max(None, None));
+    assert_eq!(
+        Some(earlier),
+        RecordAt::first_with_largest_timestamp(Some(earlier), None)
+    );
+    assert_eq!(None, RecordAt::first_with_largest_timestamp(None, None));
 }
 
 /// A record with a timestamp in the future raises the partition's maximum, and no later batch
@@ -2380,7 +2383,7 @@ async fn max_timestamp_lookup_stops_at_a_future_timestamp() -> Result<()> {
 
 /// The object of the newest entry's batch is removed after the listing, so the window from that
 /// entry does not reach the entry's timestamp. The lookup then reads the window before it, which
-/// holds the largest timestamp left.
+/// holds an earlier record with the same timestamp.
 #[tokio::test]
 async fn max_timestamp_lookup_reads_the_earlier_window_when_an_entry_batch_is_gone() -> Result<()> {
     let _guard = init_tracing()?;
@@ -2392,7 +2395,7 @@ async fn max_timestamp_lookup_reads_the_earlier_window_when_an_entry_batch_is_go
     create_topic(&storage, topic, 1).await?;
     seed_dense_index(&storage, &topition).await?;
 
-    for (expected, timestamp) in (0..).zip([T0 + 80, T0 + 100, T0 + 50]) {
+    for (expected, timestamp) in (0..).zip([T0 + 80, T0 + 100, T0 + 80]) {
         assert_eq!(expected, produce(&storage, &topition, &[timestamp]).await?);
     }
 
