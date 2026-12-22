@@ -78,6 +78,8 @@ uuid.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 crc-fast.workspace = true
+# Path only, so that `cargo publish` leaves it out: the comparison is not published.
+nisshi-client-diff = { path = "../compat/client-diff/tool" }
 # Path only, so that `cargo publish` leaves it out: the interpreter is not published.
 nisshi-client-scenario = { path = "../compat/client-diff/interpreter" }
 nisshi-client.workspace = true

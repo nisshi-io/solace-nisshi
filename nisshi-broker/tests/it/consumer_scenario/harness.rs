@@ -19,7 +19,7 @@ use std::{
     fs::{self, File},
     io,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -167,10 +167,11 @@ impl Cluster {
     pub(crate) fn scenario(&self, scenario: &str) -> Result<ScenarioRun> {
         let barriers = Arc::new(MemoryBarriers::default());
         let events = Arc::new(CollectedEvents::default());
+        let suffix = alphanumeric_string(10).to_lowercase();
         let run = Run::parse(
             scenario,
             self.proxy_addr.to_string(),
-            alphanumeric_string(10).to_lowercase(),
+            suffix.clone(),
             Arc::clone(&barriers) as Arc<dyn Barriers>,
             Arc::clone(&events) as Arc<dyn nisshi_client_scenario::Events>,
         )?;
@@ -180,6 +181,7 @@ impl Cluster {
             barriers,
             events,
             producer: Arc::new(WireProducer::new(self.broker_addr)),
+            suffix,
         })
     }
 
@@ -191,6 +193,16 @@ impl Cluster {
             .await
             .map_err(|_| anyhow!("the proxy did not stop"))???;
         Recording::read(&self.recording)
+    }
+
+    /// Returns the path of the proxy's recording, once [`Cluster::recording`] has stopped the
+    /// proxy. Until then, the proxy may still hold lines that it has not written.
+    pub(crate) fn recording_path(&self) -> Result<&Path> {
+        ensure!(
+            self.proxy.is_finished(),
+            "the proxy still runs, so its recording may lack lines"
+        );
+        Ok(&self.recording)
     }
 }
 
@@ -231,6 +243,8 @@ pub(crate) struct ScenarioRun {
     pub(crate) barriers: Arc<MemoryBarriers>,
     events: Arc<CollectedEvents>,
     producer: Arc<dyn Producer>,
+    /// The suffix of the run's topic and group names.
+    suffix: String,
 }
 
 impl ScenarioRun {
@@ -268,25 +282,34 @@ impl ScenarioRun {
         actors: &mut JoinHandle<Result<()>>,
         limit: Duration,
     ) -> Result<()> {
+        self.finish_actors(actors, limit).await?;
+        let events = self.events.events();
+        for event in &events {
+            if event["event"] == "error"
+                || (event["event"] == "commit" && !event["error"].is_null())
+            {
+                for observed in &events {
+                    println!("{observed}");
+                }
+                bail!("consumer step failed: {event}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for every actor to finish. A recorded scenario can expect a rejected step,
+    /// so its Kafka comparison checks the consumer errors in the events.
+    pub(crate) async fn finish_actors(
+        &self,
+        actors: &mut JoinHandle<Result<()>>,
+        limit: Duration,
+    ) -> Result<()> {
         let outcome = match timeout(limit, actors).await {
             Ok(ended) => ended.map_err(anyhow::Error::from).and_then(|ran| ran),
             Err(_) => Err(anyhow!("the scenario did not end within {limit:?}")),
         };
-        let events = self.events.events();
-        // The shared interpreter reports client errors as events so a scenario can
-        // exercise a rejected operation. Every operation here must succeed.
-        let outcome = outcome.and_then(|()| {
-            for event in &events {
-                ensure!(
-                    event["event"] != "error"
-                        && (event["event"] != "commit" || event["error"].is_null()),
-                    "consumer step failed: {event}"
-                );
-            }
-            Ok(())
-        });
         if outcome.is_err() {
-            for event in events {
+            for event in self.events.events() {
                 println!("{event}");
             }
         }
@@ -328,6 +351,16 @@ impl ScenarioRun {
             .filter(|(_, kind)| *kind == ActorKind::Consumer)
             .map(|(name, _)| name.to_owned())
             .collect()
+    }
+
+    /// Returns every event that the actors printed, in order.
+    pub(crate) fn all_events(&self) -> Vec<Value> {
+        self.events.events()
+    }
+
+    /// Returns the suffix of the run's topic and group names.
+    pub(crate) fn suffix(&self) -> &str {
+        &self.suffix
     }
 
     /// Returns the events of `member`, `event` in order.
