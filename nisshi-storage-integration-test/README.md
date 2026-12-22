@@ -1,8 +1,8 @@
 # nisshi-storage-integration-test
 
 Tests of Nisshi's broker running on top of a storage engine that the caller supplies. If an
-engine passes these tests, Nisshi's consumer group, offset, producer ID and transaction code works
-on it. Produce, fetch and topic tests aren't in the suite yet.
+engine passes these tests, Nisshi's consumer group, fetch, offset, producer ID and transaction code
+works on it. Produce and topic tests aren't in the suite yet.
 
 A test here checks Nisshi code above the `Storage` trait, such as the group coordinator or a
 request handler, and not the engine itself. The crate never builds an engine: each caller passes
@@ -83,6 +83,7 @@ moves, splits or is renamed changes which cases a `without` name leaves out.
 | Area | Cases about |
 | --- | --- |
 | `consumer_group` | Joining, syncing, describing, listing and deleting consumer groups |
+| `fetch` | Fetch byte limits and the leader epoch a consumer uses to check its position |
 | `offset` | Committing and fetching a group's offsets, without a transaction |
 | `producer_id` | The producer IDs that the broker gives an idempotent producer |
 | `transactions` | Anything that needs a transactional ID |

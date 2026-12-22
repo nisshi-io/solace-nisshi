@@ -735,9 +735,9 @@ where
     /// batch built from stored records holds the builder's -1. A consumer commits the epoch of
     /// the last batch that it read, and validates its committed position with
     /// OffsetForLeaderEpoch only when that epoch is not -1 (KIP-320). Nisshi's epoch never
-    /// changes, so setting it here gives the bytes that Kafka would have stored, also for the
-    /// batches that were stored before. If Nisshi ever has a second epoch, a batch must keep the
-    /// epoch that it was appended at, and this moves to the append path.
+    /// changes, so every batch Fetch returns, including one stored before Nisshi set the epoch,
+    /// carries the epoch a Kafka leader would have set. If Nisshi ever has a second epoch, the
+    /// broker must set the epoch on append so each batch keeps the epoch it was appended at.
     ///
     /// The epoch is outside the batch's CRC ([DefaultRecordBatch.java#L66-L69]), so this changes
     /// no checksum.

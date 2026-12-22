@@ -50,8 +50,8 @@ const UNDEFINED_EPOCH_OFFSET: i64 = -1;
 /// A [`Service`] using its [`Storage`] taking [`OffsetForLeaderEpochRequest`] returning
 /// [`OffsetForLeaderEpochResponse`].
 ///
-/// A consumer sends it to check a position that it got from a committed offset, or from a
-/// partition whose leader changed, against the log (KIP-320). Every partition of nisshi has one
+/// A consumer checks its position against the log (KIP-320) when it takes the position from a
+/// committed offset or when the partition's leader changes. Every partition of Nisshi has one
 /// leader epoch, [`LEADER_EPOCH`], which starts at the log start. Each requested partition is
 /// answered in the request's order, as Kafka 3.9.1 answers it with that one epoch
 /// ([`ReplicaManager.scala`], [`Partition.scala`], [`LeaderEpochFileCache.java`]):

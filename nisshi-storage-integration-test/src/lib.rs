@@ -262,6 +262,27 @@ macro_rules! __area_fetch {
                 #[allow(unused_imports)]
                 use super::*;
 
+                $crate::__file!(fetch, leader_epoch, [
+                    [not_on_slatedb]
+                    fetch_returns_each_batch_at_the_leader_epoch(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    the_leader_epoch_answers_the_log_end(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    minus_one_or_an_epoch_above_the_leader_epoch_returns_no_end_offset(
+                        cluster_id, broker_id, storage
+                    ),
+                    [not_on_slatedb]
+                    the_current_leader_epoch_is_checked(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    an_unknown_partition_is_unknown_before_its_epoch_is_checked(
+                        cluster_id, broker_id, storage
+                    ),
+                    [not_on_slatedb]
+                    a_committed_epoch_from_a_fetch_validates_its_offset(
+                        cluster_id, broker_id, storage
+                    ),
+                ], $config);
+
                 $crate::__file!(fetch, fetch_limits, [
                     [not_on_slatedb]
                     an_oversized_first_batch_counts_in_full_against_the_response_max_bytes(
@@ -303,27 +324,6 @@ macro_rules! __area_offset {
             pub mod offset {
                 #[allow(unused_imports)]
                 use super::*;
-
-                $crate::__file!(offset, leader_epoch, [
-                    [not_on_slatedb]
-                    fetch_returns_each_batch_at_the_leader_epoch(cluster_id, broker_id, storage),
-                    [not_on_slatedb]
-                    the_leader_epoch_answers_the_log_end(cluster_id, broker_id, storage),
-                    [not_on_slatedb]
-                    an_epoch_the_partition_never_had_answers_no_end_offset(
-                        cluster_id, broker_id, storage
-                    ),
-                    [not_on_slatedb]
-                    the_current_leader_epoch_is_checked(cluster_id, broker_id, storage),
-                    [not_on_slatedb]
-                    an_unknown_partition_is_unknown_before_its_epoch_is_checked(
-                        cluster_id, broker_id, storage
-                    ),
-                    [not_on_slatedb]
-                    a_committed_epoch_from_a_fetch_validates_its_offset(
-                        cluster_id, broker_id, storage
-                    ),
-                ], $config);
 
                 $crate::__file!(offset, offset_commit_fence, [
                     commit_after_leaving_through_another_broker_is_fenced(

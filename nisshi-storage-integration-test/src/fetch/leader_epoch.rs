@@ -18,8 +18,9 @@
 //!
 //! Every partition has one epoch, [`LEADER_EPOCH`], as a Kafka partition has before its first
 //! leader change. Kafka's leader sets its epoch on each batch that it appends, and
-//! OffsetForLeaderEpoch answers that epoch with the log end, and an epoch that the partition
-//! never had with epoch -1 and end offset -1 ([LeaderEpochFileCache.java#L286-L320]).
+//! OffsetForLeaderEpoch returns the log end for that epoch. For -1 or an epoch above the leader
+//! epoch, it returns epoch -1 and end offset -1. For an epoch below -1, it returns that epoch
+//! and the log start ([LeaderEpochFileCache.java#L286-L320]).
 //!
 //! An engine either sends Fetch the batches that it stored, as the in-memory and S3 engines do,
 //! or the records that it stored, which Fetch builds into batches, as the PostgreSQL and SQLite
@@ -27,24 +28,20 @@
 //!
 //! [LeaderEpochFileCache.java#L286-L320]: https://github.com/apache/kafka/blob/3.9.1/storage/src/main/java/org/apache/kafka/storage/internals/epoch/LeaderEpochFileCache.java#L286-L320
 
-use bytes::Bytes;
 use nisshi_broker::{Error, Result};
 use nisshi_sans_io::{
-    ErrorCode, FetchRequest, IsolationLevel, NULL_TOPIC_ID, OffsetForLeaderEpochRequest,
-    RequestInput,
-    fetch_request::{FetchPartition, FetchTopic},
+    ErrorCode, OffsetForLeaderEpochRequest, RequestInput,
     offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
-    record::{Record, deflated, inflated},
+    record::deflated,
 };
 use nisshi_storage::{
-    FetchService, FetchValidationLayer, LEADER_EPOCH, OffsetCommitRequest,
-    OffsetForLeaderEpochService, Storage, Topition,
+    LEADER_EPOCH, OffsetCommitRequest, OffsetForLeaderEpochService, Storage, Topition,
 };
-use rama::{Layer as _, Service as _, extensions::Extensions};
+use rama::{Service as _, extensions::Extensions};
 
 use crate::{
     commit_metadata::{self, Committed, METADATA, PARTITION},
-    random,
+    fetch, random,
 };
 
 /// Each batch that Fetch returns has the partition's leader epoch, although its producer wrote
@@ -61,7 +58,7 @@ where
     let high_watermark = produce(&storage, &topic, 3).await?;
     assert_eq!(3, high_watermark);
 
-    let batches = fetch(&storage, &topic, 0).await?;
+    let batches = fetch_batches(&storage, &topic, 0).await?;
     assert!(!batches.is_empty());
 
     for batch in batches {
@@ -114,9 +111,9 @@ where
     Ok(())
 }
 
-/// An epoch that the partition never had answers epoch -1 and end offset -1, with no error. An
-/// epoch below -1 is before the partition's first epoch, and answers itself with the log start.
-pub async fn an_epoch_the_partition_never_had_answers_no_end_offset<G>(
+/// For -1 or an epoch above the leader epoch, OffsetForLeaderEpoch returns epoch -1 and end
+/// offset -1. For an epoch below -1, it returns that epoch and the log start.
+pub async fn minus_one_or_an_epoch_above_the_leader_epoch_returns_no_end_offset<G>(
     cluster_id: impl Into<String>,
     broker_id: i32,
     storage: G,
@@ -242,7 +239,7 @@ where
     let topic = commit_metadata::create_topic(cluster_id, broker_id, &storage).await?;
     let high_watermark = produce(&storage, &topic, 3).await?;
 
-    let last_batch = fetch(&storage, &topic, 0)
+    let last_batch = fetch_batches(&storage, &topic, 0)
         .await?
         .pop()
         .ok_or_else(|| Error::Message(format!("{topic} returned no batch")))?;
@@ -325,13 +322,7 @@ where
     let topition = Topition::new(topic.to_owned(), PARTITION);
 
     for _ in 0..count {
-        let mut batch: deflated::Batch = inflated::Batch::builder()
-            .record(Record::builder().value(Some(Bytes::copy_from_slice(
-                random::alphanumeric_string(15).as_bytes(),
-            ))))
-            .build()
-            .and_then(TryInto::try_into)?;
-
+        let mut batch = fetch::single_record_batch()?;
         batch.partition_leader_epoch = 5;
 
         _ = storage.produce(None, &topition, batch).await?;
@@ -340,45 +331,28 @@ where
     Ok(storage.offset_stage(&topition).await?.high_watermark())
 }
 
-/// Fetches the partition from `fetch_offset` through [`FetchService`], and returns the batches
-/// that hold records.
-async fn fetch<G>(storage: &G, topic: &str, fetch_offset: i64) -> Result<Vec<deflated::Batch>>
+/// Returns the batches with records that [`nisshi_storage::FetchService`] sends for the
+/// partition at `fetch_offset`.
+async fn fetch_batches<G>(
+    storage: &G,
+    topic: &str,
+    fetch_offset: i64,
+) -> Result<Vec<deflated::Batch>>
 where
     G: Storage + Clone,
 {
-    let response = FetchValidationLayer::new()
-        .layer(FetchService {
-            storage: storage.clone(),
-        })
-        .serve(RequestInput {
-            request: FetchRequest::default()
-                .max_wait_ms(500)
-                .min_bytes(1)
-                .max_bytes(Some(1024 * 1024))
-                .isolation_level(Some((&IsolationLevel::ReadUncommitted).into()))
-                .topics(Some(
-                    [FetchTopic::default()
-                        .topic(Some(topic.into()))
-                        .topic_id(Some(NULL_TOPIC_ID))
-                        .partitions(Some(
-                            [FetchPartition::default()
-                                .partition(PARTITION)
-                                .fetch_offset(fetch_offset)
-                                .partition_max_bytes(1024 * 1024)]
-                            .into(),
-                        ))]
-                    .into(),
-                )),
-            extensions: Extensions::default(),
-        })
-        .await?;
-
-    let partitions = response
-        .responses
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|topic| topic.partitions.unwrap_or_default())
-        .collect::<Vec<_>>();
+    let partitions = fetch::partition_data(
+        fetch::fetch_offsets_within(
+            storage,
+            topic,
+            &[(PARTITION, fetch_offset)],
+            500,
+            1,
+            1024 * 1024,
+            1024 * 1024,
+        )
+        .await?,
+    );
     assert_eq!(1, partitions.len());
     assert_eq!(
         ErrorCode::None,
