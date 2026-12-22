@@ -138,15 +138,13 @@ pub(super) fn private_key(
     passphrase: Option<&[u8]>,
     options: KeyOptions,
 ) -> Result<PrivateKeyDer<'static>> {
-    let pem = fs::read_to_string(filename)
-        .map(Zeroizing::new)
-        .map_err(|cause| {
-            options.error(PrivateKeyError::Pem(TlsPkiPemError::Io(cause)), filename)
-        })?;
+    let pem = fs::read(filename).map(Zeroizing::new).map_err(|cause| {
+        options.error(PrivateKeyError::Pem(TlsPkiPemError::Io(cause)), filename)
+    })?;
 
     // A wrong passphrase may still decrypt to well-padded garbage; the
     // certificate and key are compared by `with_single_cert` afterwards.
-    let (key, encryption) = nisshi_pem::private_key(pem.as_bytes(), passphrase)
+    let (key, encryption) = nisshi_pem::private_key(&pem, passphrase)
         .map_err(|cause| options.error(cause, filename))?;
 
     if passphrase.is_some() && encryption == KeyEncryption::Unencrypted {
@@ -225,7 +223,7 @@ mod tests {
     }
 
     /// Writes `pem` to a key file in a new directory, and returns both.
-    fn key_file(pem: &str) -> (TempDir, PathBuf) {
+    fn key_file(pem: impl AsRef<[u8]>) -> (TempDir, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("key.pem");
         fs::write(&path, pem).unwrap();
@@ -241,7 +239,7 @@ mod tests {
 
     #[test]
     fn a_passphrase_for_an_unencrypted_key_is_warned_about_once() {
-        let (_directory, path) = key_file(&unencrypted_key());
+        let (_directory, path) = key_file(unencrypted_key());
 
         let (key, warnings) = warnings_of(|| private_key(&path, Some(b"unused"), KEY_OPTIONS));
 
@@ -268,7 +266,7 @@ mod tests {
 
     #[test]
     fn an_unencrypted_key_without_a_passphrase_is_not_warned_about() {
-        let (_directory, path) = key_file(&unencrypted_key());
+        let (_directory, path) = key_file(unencrypted_key());
 
         let (key, warnings) = warnings_of(|| private_key(&path, None, KEY_OPTIONS));
 
@@ -284,6 +282,15 @@ mod tests {
 
         _ = key.expect("the passphrase decrypts the key");
         assert_eq!(Vec::<String>::new(), warnings);
+    }
+
+    #[test]
+    fn text_before_the_key_does_not_have_to_be_utf8() {
+        let latin1_comment = b"Cl\xE9 priv\xE9e\n";
+        let (_directory, path) =
+            key_file([&latin1_comment[..], unencrypted_key().as_bytes()].concat());
+
+        _ = private_key(&path, None, KEY_OPTIONS).expect("a key after a Latin-1 comment");
     }
 
     #[test]
