@@ -25,8 +25,8 @@ use bytes::{BufMut as _, Bytes, BytesMut};
 use nisshi_auth::AuthenticationExtension;
 use nisshi_sans_io::{
     ApiKey, ApiVersionsRequest, Body, BodyInput, BytesInput, ErrorCode, Frame, FrameInput, Header,
-    Request, RequestInput, Response, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SaslHandshakeRequest, SuppressResponseExtension,
+    ProduceRequest, Request, RequestInput, Response, SaslAuthenticateRequest,
+    SaslAuthenticateResponse, SaslHandshakeRequest, SuppressResponseExtension,
 };
 use nisshi_storage::read_share::ClientIdentity;
 use opentelemetry::KeyValue;
@@ -464,7 +464,8 @@ where
 
         // The inner service marks an `acks=0` response for suppression in the store that these
         // `Extensions` share with it, so a clone reads the mark after the inner service returns.
-        let response_extensions = extensions.clone();
+        // Only a Produce response can be suppressed, so no other API pays for the clone.
+        let response_extensions = (api_key == ProduceRequest::KEY).then(|| extensions.clone());
 
         let Frame { body, .. } = {
             self.inner
@@ -570,7 +571,9 @@ where
                 //
                 // [KafkaApis.scala#L701-L718]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L701-L718
                 if let Some(error_counts) = error_counts.as_ref()
-                    && !SuppressResponseExtension::is_marked(&response_extensions)
+                    && !response_extensions
+                        .as_ref()
+                        .is_some_and(SuppressResponseExtension::is_marked)
                 {
                     error_counts.record(api_key);
                 }
