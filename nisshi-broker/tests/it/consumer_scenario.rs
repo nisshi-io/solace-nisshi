@@ -53,6 +53,7 @@ use pretty_assertions::assert_eq;
 
 use crate::common::outage_storage::{Failing, transient};
 use harness::{Cluster, HANG_GUARD, ScenarioRun};
+use kafka_recording::Compared;
 use recording::{Exchange, Recording};
 
 /// The limit of a whole scenario. It only ends a hang: the interpreter limits each step.
@@ -128,19 +129,8 @@ async fn rejected_commit_fails_the_broker_scenario() -> Result<()> {
 /// In the trace diff, `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 6, 5
 /// and 3 times: one request answered `MEMBER_ID_REQUIRED` (KIP-394), then one for each of the
 /// 5, 4 and 2 generations that the member joins.
-///
-/// The comparison with the recording checks what each member printed, which partitions it
-/// owned and the records it read. It does not compare the requests, so this test counts the
-/// JoinGroup requests and the generations itself.
-async fn cooperative_join<F, C>(name: &str, coordinator: F) -> Result<()>
-where
-    F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
-    C: Coordinator,
-{
-    let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(&kafka_recording::scenario_text(name)?)?;
-    run_to_end(&scenario).await?;
-    let recording = kafka_recording::compare(name, &scenario, &mut cluster).await?;
+fn cooperative_join(compared: &Compared) -> Result<()> {
+    let scenario = compared.scenario();
 
     for member in ["m1", "m2"] {
         assert_eq!(3, scenario.assignment(member, "two")?.len(), "{member}");
@@ -153,14 +143,15 @@ where
     }
     assert_eq!(6, owned.len());
 
-    check_records(&scenario, 18)?;
+    check_records(scenario, 18)?;
 
-    let joins = join_counts(&recording, &["m1", "m2", "m3"])?;
+    let recording = compared.recording();
+    let joins = join_counts(recording, &["m1", "m2", "m3"])?;
     let generations = joins
         .values()
         .flat_map(|joined| joined.generations.iter().copied())
         .collect::<BTreeSet<_>>();
-    let refusals = refused_syncs(&recording)?;
+    let refusals = refused_syncs(recording)?;
     // If the follower misses a revocation, the group may need one extra rebalance.
     // Otherwise the follower can rejoin in the next scheduled generation.
     ensure!(
@@ -251,18 +242,8 @@ fn refused_syncs(recording: &Recording) -> Result<usize> {
 /// `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 3 times from m1, which gets no
 /// `MEMBER_ID_REQUIRED` as a static member, and 2 times from m2, and the group has 2
 /// generations.
-///
-/// The comparison with the recording checks each member's partitions at each step. This test
-/// counts the JoinGroup requests and the generations, which the comparison does not compare.
-async fn static_restart<F, C>(name: &str, coordinator: F) -> Result<()>
-where
-    F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
-    C: Coordinator,
-{
-    let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(&kafka_recording::scenario_text(name)?)?;
-    run_to_end(&scenario).await?;
-    let recording = kafka_recording::compare(name, &scenario, &mut cluster).await?;
+fn static_restart(compared: &Compared) -> Result<()> {
+    let scenario = compared.scenario();
 
     let m1 = scenario.assignment("m1", "both")?;
     let m2 = scenario.assignment("m2", "both")?;
@@ -271,9 +252,10 @@ where
     assert_eq!(m2, scenario.assignment("m2", "away")?);
     assert_eq!(m1, scenario.assignment("m1", "back")?);
     assert_eq!(m2, scenario.assignment("m2", "back")?);
-    check_records(&scenario, 6)?;
+    check_records(scenario, 6)?;
 
-    let joins = join_counts(&recording, &["m1", "m2"])?;
+    let recording = compared.recording();
+    let joins = join_counts(recording, &["m1", "m2"])?;
     assert_eq!(
         BTreeMap::from([("m1", 3), ("m2", 2)]),
         joins
