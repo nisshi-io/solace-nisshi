@@ -19,15 +19,26 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use nisshi_broker::{broker::builtin_storage_factories, service::extend_routes::ExtendRoutes};
-use nisshi_sans_io::{ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, ListOffsetsRequest};
+use nisshi_broker::{
+    Error,
+    broker::builtin_storage_factories,
+    coordinator::group::administrator::Controller,
+    service::{extend_routes::ExtendRoutes, routes},
+};
+use nisshi_sans_io::{
+    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Frame, FrameInput, Header,
+    ListOffsetsRequest,
+};
+use nisshi_storage::{AutoCreateRefusals, KnownTopics, StorageCapabilities, TopicCreationConfig};
+use rama::{Service as _, extensions::Extensions};
 use tokio::{
     net::TcpStream,
     time::{Instant, timeout},
 };
+use uuid::Uuid;
 
 use crate::common::{
-    init_tracing,
+    self, StorageType, init_tracing,
     recording_factory::RecordingFactory,
     test_broker::{self, ReadyBuilder},
     wire::{round_trip, wait_until_listening},
@@ -126,4 +137,77 @@ async fn extension_can_set_a_wider_range_than_the_engines_cap() -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+/// The ListOffsets versions that the routes of the in-memory engine advertise, when the caller
+/// says that the engine has `capabilities`.
+async fn routed_list_offsets_versions(
+    capabilities: StorageCapabilities,
+) -> Result<Option<(i16, i16)>> {
+    let storage = common::storage_container(
+        StorageType::InMemory,
+        Uuid::now_v7().to_string(),
+        111,
+        "tcp://localhost:9092".parse()?,
+        None,
+    )
+    .await?;
+
+    let route = routes(
+        Controller::with_storage(storage.clone())?,
+        storage,
+        capabilities,
+        None,
+        TopicCreationConfig::default(),
+        AutoCreateRefusals::default(),
+        KnownTopics::default(),
+        None,
+    )?
+    .build()
+    .map_err(Error::from)?;
+
+    let response = route
+        .serve(FrameInput {
+            frame: Frame {
+                size: 0,
+                header: Header::Request {
+                    api_key: ApiVersionsRequest::KEY,
+                    api_version: 0,
+                    correlation_id: 0,
+                    client_id: None,
+                },
+                body: ApiVersionsRequest::default().into(),
+            },
+            extensions: Extensions::default(),
+        })
+        .await?;
+
+    Ok(ApiVersionsResponse::try_from(response.body)?
+        .api_keys
+        .unwrap_or_default()
+        .iter()
+        .find(|api| api.api_key == ListOffsetsRequest::KEY)
+        .map(|api| (api.min_version, api.max_version)))
+}
+
+/// A caller that builds the routes itself, as a test harness does, gets the versions that a
+/// broker on the same engine advertises.
+#[tokio::test]
+async fn routes_serve_the_versions_of_the_engines_capabilities() -> Result<()> {
+    let _guard = init_tracing()?;
+
+    assert_eq!(
+        Some((0, 6)),
+        routed_list_offsets_versions(StorageCapabilities::default()).await?
+    );
+    assert_eq!(
+        Some((0, 9)),
+        routed_list_offsets_versions(StorageCapabilities {
+            max_timestamp_lookup: true,
+            ..StorageCapabilities::default()
+        })
+        .await?
+    );
+
+    Ok(())
 }

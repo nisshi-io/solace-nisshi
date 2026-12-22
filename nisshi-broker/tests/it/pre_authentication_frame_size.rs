@@ -33,7 +33,7 @@ use nisshi_sans_io::{
 use nisshi_service::DEFAULT_PRE_AUTHENTICATION_MAXIMUM_FRAME_SIZE;
 use nisshi_storage::{
     ArcDynStorage, AutoCreateRefusals, KnownTopics, ScramCredential, Storage as _,
-    TopicCreationConfig,
+    StorageCapabilities, TopicCreationConfig,
 };
 use rama::{Service as _, extensions::Extensions, tcp::TcpStream as RamaTcpStream};
 use rand::{RngExt as _, rng};
@@ -119,6 +119,7 @@ async fn spawn_broker(sasl: bool) -> Result<RunningBroker> {
                 "pre-authentication",
                 coordinator.clone(),
                 storage.clone(),
+                StorageCapabilities::default(),
                 None,
                 TopicCreationConfig::default(),
                 AutoCreateRefusals::default(),

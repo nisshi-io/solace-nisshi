@@ -75,7 +75,7 @@ use nisshi_sans_io::{
 use nisshi_service::{FrameRouteService, routable_range};
 use nisshi_storage::{
     ArcDynStorage, AutoCreateRefusals, BrokerRegistrationRequest, KnownTopics, Storage,
-    StorageContainer, TopicCreationConfig,
+    StorageContainer, StorageFactory as _, TopicCreationConfig,
 };
 use nisshi_storage_dynostore::MemoryEngineFactory;
 use rama::Service as _;
@@ -210,6 +210,7 @@ fn broker_route(storage: ArcDynStorage) -> FrameRouteService<nisshi_broker::Erro
     routes(
         Controller::new(storage.clone(), GroupCoordinatorConfig::default()),
         storage,
+        MemoryEngineFactory.capabilities(),
         None,
         TopicCreationConfig::default(),
         AutoCreateRefusals::default(),

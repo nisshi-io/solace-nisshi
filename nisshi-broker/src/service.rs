@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::{ops::RangeInclusive, sync::Arc};
 
+use nisshi_sans_io::{ApiKey as _, ListOffsetsRequest};
 use nisshi_schema::Registry;
 use nisshi_service::{
     BytesFrameLayer, BytesFrameService, DEFAULT_PRE_AUTHENTICATION_MAXIMUM_FRAME_SIZE,
     FrameRouteBuilder, FrameRouteService, TcpBytesLayer, TcpBytesService, TcpContext,
     TcpContextLayer, TcpContextService,
 };
-use nisshi_storage::{AutoCreateRefusals, KnownTopics, Storage, TopicCreationConfig};
+use nisshi_storage::{
+    AutoCreateRefusals, KnownTopics, Storage, StorageCapabilities, TopicCreationConfig,
+};
 use rama::Layer;
 use rsasl::config::SASLConfig;
 use tracing::debug;
@@ -38,10 +41,21 @@ pub mod txn_offset_commit;
 pub(crate) type TcpRouteFrame =
     TcpContextService<TcpBytesService<BytesFrameService<FrameRouteService<Error>>>>;
 
+/// The ListOffsets versions before version 7, the first at which a client can ask for the
+/// record with the largest timestamp.
+const LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP: RangeInclusive<i16> = 0..=6;
+
 /// Returns the broker's routes, changed by `extend_routes`, before `build` adds `ApiVersions`.
+///
+/// The routes serve the versions that an engine with `capabilities` answers. On an engine
+/// without [`StorageCapabilities::max_timestamp_lookup`], ListOffsets serves versions 0 to 6.
+/// The cap applies before `extend_routes`, so that an extension that answers the lookup in place
+/// of the engine can set a wider range with [`FrameRouteBuilder::with_versions`].
+#[allow(clippy::too_many_arguments)]
 pub fn routes<C, S>(
     coordinator: C,
     storage: S,
+    capabilities: StorageCapabilities,
     schemas: Option<Registry>,
     topic_creation: TopicCreationConfig,
     auto_create_refusals: AutoCreateRefusals,
@@ -68,17 +82,29 @@ where
     })
     .and_then(|builder| txn_offset_commit::fence_txn_offset_commit(builder, coordinator.clone()))
     .and_then(auth::services)
+    .and_then(|builder| {
+        if capabilities.max_timestamp_lookup {
+            Ok(builder)
+        } else {
+            builder
+                .with_versions(ListOffsetsRequest::KEY, LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP)
+                .map_err(Into::into)
+        }
+    })
     .and_then(|builder| match extend_routes {
         Some(extend_routes) => extend_routes.apply(builder, &coordinator, &extend_storage),
         None => Ok(builder),
     })
 }
 
+/// Returns the service for one connection: the broker's [`routes`], built, behind the layers
+/// that read frames from TCP.
 #[allow(clippy::too_many_arguments)]
 pub fn services<C, S>(
     cluster_id: &str,
     coordinator: C,
     storage: S,
+    capabilities: StorageCapabilities,
     schemas: Option<Registry>,
     topic_creation: TopicCreationConfig,
     auto_create_refusals: AutoCreateRefusals,
@@ -93,6 +119,7 @@ where
     routes(
         coordinator,
         storage,
+        capabilities,
         schemas,
         topic_creation,
         auto_create_refusals,

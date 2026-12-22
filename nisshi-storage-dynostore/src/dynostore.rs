@@ -3180,19 +3180,29 @@ impl DynoStore {
     /// The lookup reads windows of batches back from the end of the partition. Each window
     /// starts at the offset of a time index entry, and every batch before that offset has a
     /// smaller maximum timestamp than the entry. So once the largest timestamp found reaches the
-    /// entry's timestamp, no earlier batch has a larger one, and the lookup stops. It usually
-    /// stops at the newest entry, so it reads the batches appended since that entry. It reads
-    /// further back only when the batch of an entry no longer holds a record at the entry's
-    /// timestamp, as after a delete of records, and then at most back to the log start.
+    /// entry's timestamp, no earlier batch has a larger one, and the lookup stops.
+    ///
+    /// A scan stops at the first record at the index's maximum timestamp, because no record is
+    /// later than that maximum and every earlier batch is below it. So a record with a timestamp
+    /// in the future, which no later batch raises, costs the read of the batches up to that
+    /// record, and not of every batch after it. The scan reads to the end of the window only
+    /// when the record at the index's maximum is gone, as after a delete of records or
+    /// retention.
+    ///
+    /// The lookup reads an earlier window only when its window did not reach the entry's
+    /// timestamp. The batch at an entry's offset holds a record at the entry's timestamp, unless
+    /// its object was removed after the listing. A window that starts at or before the log start
+    /// is the last one.
     async fn max_timestamp_lookup(&self, topition: &Topition) -> Result<ListOffsetResponse> {
         let (time_index, low) = self.time_index_for_lookup(topition).await?;
+        let largest = time_index.max_timestamp();
 
         let mut found: Option<RecordAt> = None;
         let mut window_end = None;
 
         for (&entry_timestamp, &entry_offset) in time_index.entries().iter().rev() {
             let window = self
-                .max_timestamp_scan(topition, entry_offset, window_end, low)
+                .max_timestamp_scan(topition, entry_offset, window_end, low, largest)
                 .await?;
             found = RecordAt::earlier_max(window, found);
 
@@ -3206,7 +3216,7 @@ impl DynoStore {
         }
 
         let window = self
-            .max_timestamp_scan(topition, 0, window_end, low)
+            .max_timestamp_scan(topition, 0, window_end, low, largest)
             .await?;
         RecordAt::earlier_max(window, found)
             .map_or(Ok(ListOffsetResponse::default()), RecordAt::response)
@@ -3216,12 +3226,16 @@ impl DynoStore {
     /// batches whose base offset is at or after `start_offset` and before `end_offset`, or
     /// before the end of the partition when `end_offset` is `None`. Among records with that
     /// timestamp, it returns the one with the lowest offset.
+    ///
+    /// The scan stops at the first record at or above `largest`, the largest timestamp of the
+    /// partition, because no later record has a larger one.
     async fn max_timestamp_scan(
         &self,
         topition: &Topition,
         start_offset: i64,
         end_offset: Option<i64>,
         low: i64,
+        largest: i64,
     ) -> Result<Option<RecordAt>> {
         let mut batches = self.batch_stream(topition, start_offset);
         let mut found: Option<RecordAt> = None;
@@ -3245,6 +3259,10 @@ impl DynoStore {
 
                 if offset >= low && found.is_none_or(|found| timestamp > found.timestamp) {
                     found = Some(RecordAt { offset, timestamp });
+
+                    if timestamp >= largest {
+                        return Ok(found);
+                    }
                 }
             }
         }

@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt, ops::RangeInclusive, sync::Arc};
+use std::{fmt, sync::Arc};
 
-use nisshi_sans_io::{ApiKey as _, ListOffsetsRequest};
 use nisshi_service::FrameRouteBuilder;
-use nisshi_storage::StorageCapabilities;
 
 use crate::{Error, Result};
 
@@ -105,38 +103,6 @@ impl<G, S> ExtendRoutes<G, S> {
         (self.0)(builder, coordinator, storage)
     }
 }
-
-/// Returns the [`ExtendRoutes`] of a broker on an engine with `capabilities`: `extend_routes`,
-/// after the version caps that the engine needs.
-///
-/// A cap applies before `extend_routes`, so that an extension that replaces a handler can set
-/// its own range with [`FrameRouteBuilder::with_versions`].
-pub(crate) fn for_capabilities<G, S>(
-    extend_routes: Option<ExtendRoutes<G, S>>,
-    capabilities: StorageCapabilities,
-) -> Option<ExtendRoutes<G, S>>
-where
-    G: 'static,
-    S: 'static,
-{
-    if capabilities.max_timestamp_lookup {
-        return extend_routes;
-    }
-
-    Some(ExtendRoutes::new(move |builder, coordinator, storage| {
-        let builder =
-            builder.with_versions(ListOffsetsRequest::KEY, LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP)?;
-
-        match &extend_routes {
-            Some(extend_routes) => extend_routes.apply(builder, coordinator, storage),
-            None => Ok(builder),
-        }
-    }))
-}
-
-/// The ListOffsets versions before version 7, the first at which a client can ask for the
-/// record with the largest timestamp.
-const LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP: RangeInclusive<i16> = 0..=6;
 
 impl<G, S> Clone for ExtendRoutes<G, S> {
     fn clone(&self) -> Self {

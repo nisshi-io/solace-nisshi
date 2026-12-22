@@ -30,11 +30,7 @@ use crate::{
         administrator::{Controller, GroupCoordinatorConfig},
     },
     otel,
-    service::{
-        TcpRouteFrame,
-        extend_routes::{self, ExtendRoutes},
-        services,
-    },
+    service::{TcpRouteFrame, extend_routes::ExtendRoutes, services},
 };
 use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -47,7 +43,8 @@ use nisshi_schema::{
 use nisshi_service::{PeerAddressExtension, ProgressBarExtension, ShutdownExtension};
 use nisshi_storage::{
     ArcDynStorage, ArcDynStorageFactory, AutoCreateRefusals, BrokerRegistrationRequest,
-    KnownTopics, Storage, StorageContainer, TopicCreationConfig, wait_for_detached_writes,
+    KnownTopics, Storage, StorageCapabilities, StorageContainer, TopicCreationConfig,
+    wait_for_detached_writes,
 };
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use rama::{Service, ServiceInput, extensions::Extensions, tcp::TcpStream};
@@ -307,6 +304,9 @@ pub struct Broker<G = Controller<ArcDynStorage>, S = ArcDynStorage> {
     known_topics: KnownTopics,
     extend_routes: Option<ExtendRoutes<G, S>>,
 
+    /// What the storage engine can do, which sets the versions that the routes serve.
+    storage_capabilities: StorageCapabilities,
+
     sasl_config: Option<Arc<SASLConfig>>,
     tls_server_config: Option<Arc<ServerConfig>>,
     silent: bool,
@@ -352,6 +352,7 @@ where
             self.cluster_id.as_str(),
             self.groups.clone(),
             self.storage.clone(),
+            self.storage_capabilities,
             self.schemas.clone(),
             self.topic_creation,
             self.auto_create_refusals.clone(),
@@ -1423,8 +1424,7 @@ where
             .silent(self.settings.silent)
             .user_credentials_required(self.settings.authentication);
 
-        let extend_routes =
-            extend_routes::for_capabilities(self.extend_routes, builder.capabilities()?);
+        let storage_capabilities = builder.capabilities()?;
 
         let storage = builder
             .build()
@@ -1462,7 +1462,8 @@ where
             topic_creation: self.settings.topic_creation,
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),
-            extend_routes,
+            extend_routes: self.extend_routes,
+            storage_capabilities,
             sasl_config,
             tls_server_config: self.settings.tls_server_config.map(Arc::new),
 
