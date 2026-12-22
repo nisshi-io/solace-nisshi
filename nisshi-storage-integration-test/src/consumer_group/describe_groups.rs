@@ -69,6 +69,22 @@ async fn describe(
     Ok(response.groups.unwrap_or_default())
 }
 
+/// Returns each group in `group_ids` as `controller` describes it.
+async fn describe_with<S>(
+    controller: &Controller<S>,
+    group_ids: &[String],
+) -> Result<Vec<DescribedGroup>>
+where
+    S: Storage + Clone,
+{
+    let response: DescribeGroupsResponse = controller
+        .describe_groups(Some(group_ids), false)
+        .await
+        .and_then(|body| TryInto::try_into(body).map_err(Into::into))?;
+
+    Ok(response.groups.unwrap_or_default())
+}
+
 pub async fn operations_omitted_unless_requested(storage: impl Storage + Clone) -> Result<()> {
     let group_id = random::alphanumeric_string(15);
     create_group(&storage, &group_id).await?;
@@ -172,6 +188,11 @@ pub async fn group_with_only_committed_offsets_is_empty(
 /// it describes the group, also when no member has sent a request since. The broker answers no
 /// protocol for the group, as Kafka does: Kafka forgets the protocol when the group becomes
 /// `Empty`, and answers a protocol only for a `Stable` group.
+///
+/// The broker times each session on its monotonic clock, from its first read of the member's
+/// stored contact. A broker that has not read the group before, as after a restart, gives each
+/// member one whole session from that read, as Kafka gives each member of a group that it loads.
+/// So the group stays `Stable` until a session after the broker's first describe.
 pub async fn group_whose_sessions_expired_is_described_as_empty(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -206,11 +227,26 @@ pub async fn group_whose_sessions_expired_is_described_as_empty(
         .await
         .map_err(|err| Error::Message(format!("update_group: {err:?}")))?;
 
-    let groups = describe(storage, &[group_id], false).await?;
+    let controller = Controller::with_storage(storage)?;
+    let group_ids = [group_id];
+
+    let groups = describe_with(&controller, &group_ids).await?;
     assert_eq!(1, groups.len());
-    assert_eq!("Empty", groups[0].group_state);
-    assert_eq!("", groups[0].protocol_data);
-    assert_eq!(Some(vec![]), groups[0].members);
+    assert_eq!("Stable", groups[0].group_state);
+
+    // The paused clock moves the broker's monotonic clock past the session, with no request in
+    // flight, and the resumed clock keeps the offset.
+    tokio::time::pause();
+    tokio::time::advance(session_timeout + Duration::from_millis(1)).await;
+    tokio::time::resume();
+
+    for _ in 0..2 {
+        let groups = describe_with(&controller, &group_ids).await?;
+        assert_eq!(1, groups.len());
+        assert_eq!("Empty", groups[0].group_state);
+        assert_eq!("", groups[0].protocol_data);
+        assert_eq!(Some(vec![]), groups[0].members);
+    }
 
     Ok(())
 }

@@ -479,10 +479,23 @@ impl Wrapper {
             })
         });
 
-        let expired = member_ids.iter().map(String::as_str);
+        self.expire_members(now, member_ids.iter().map(String::as_str))
+            .0
+    }
+
+    /// Expires the given members together before a rebalance can restart any sessions.
+    /// Returns [`ExpireOutcome::Removed`] if at least one member leaves.
+    pub fn expire_members<'a>(
+        self,
+        now: SystemTime,
+        expired: impl IntoIterator<Item = &'a str>,
+    ) -> (Self, ExpireOutcome) {
         match self {
-            Self::Forming(inner) => Self::Forming(inner.expire_members(now, expired).0),
-            Self::Formed(inner) => inner.expire_members(now, expired).0,
+            Self::Forming(inner) => {
+                let (inner, outcome) = inner.expire_members(now, expired);
+                (Self::Forming(inner), outcome)
+            }
+            Self::Formed(inner) => inner.expire_members(now, expired),
         }
     }
 
@@ -580,6 +593,10 @@ impl Wrapper {
 
     /// Returns when `member_id` last made contact with the coordinator, or `None` if it isn't a
     /// member or the group stores no contact for it.
+    ///
+    /// The value is a wall-clock time, so that every broker that reads the group reads it the
+    /// same way. A coordinator times the session on its own monotonic clock, from the moment it
+    /// first reads this value, so that a step of the wall clock changes no session.
     pub fn last_contact(&self, member_id: &str) -> Option<SystemTime> {
         match self {
             Self::Forming(inner) => inner.members.get(member_id),

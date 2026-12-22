@@ -289,7 +289,18 @@ async fn listed_state_by_group(
     storage: impl Storage + Clone,
     states_filter: Option<Vec<String>>,
 ) -> Result<BTreeMap<String, String>> {
-    let response: ListGroupsResponse = Controller::with_storage(storage)?
+    listed_state_by(&Controller::with_storage(storage)?, states_filter).await
+}
+
+/// Returns the state of each group that `controller` lists for `states_filter`.
+async fn listed_state_by<S>(
+    controller: &Controller<S>,
+    states_filter: Option<Vec<String>>,
+) -> Result<BTreeMap<String, String>>
+where
+    S: Storage + Clone,
+{
+    let response: ListGroupsResponse = controller
         .list_groups(states_filter.as_deref())
         .await
         .and_then(|body| TryInto::try_into(body).map_err(Into::into))?;
@@ -359,6 +370,11 @@ pub async fn states_filter_lists_only_groups_in_that_state(
 /// their sessions expire, as Kafka lists it, so an operator can find the abandoned group. The
 /// broker must remove each member whose session has expired before it reports the group's state,
 /// also when no member has sent a request since.
+///
+/// The broker times each session on its monotonic clock, from its first read of the member's
+/// stored contact. A broker that has not read the group before, as after a restart, gives each
+/// member one whole session from that read, as Kafka gives each member of a group that it loads.
+/// So the group stays `Stable` until a session after the broker's first listing.
 pub async fn group_whose_sessions_expired_is_listed_as_empty(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -382,10 +398,21 @@ pub async fn group_whose_sessions_expired_is_listed_as_empty(
     }
 
     let group_id = store_group(&storage, detail).await?;
+    let controller = Controller::with_storage(storage)?;
 
-    let listed = listed_state_by_group(storage, None).await?;
+    let listed = listed_state_by(&controller, None).await?;
+    assert_eq!(Some(&"Stable".into()), listed.get(&group_id));
 
-    assert_eq!(Some(&"Empty".into()), listed.get(&group_id));
+    // The paused clock moves the broker's monotonic clock past the session, with no request in
+    // flight, and the resumed clock keeps the offset.
+    tokio::time::pause();
+    tokio::time::advance(session_timeout + Duration::from_millis(1)).await;
+    tokio::time::resume();
+
+    for _ in 0..2 {
+        let listed = listed_state_by(&controller, None).await?;
+        assert_eq!(Some(&"Empty".into()), listed.get(&group_id));
+    }
 
     Ok(())
 }
