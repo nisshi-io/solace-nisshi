@@ -434,8 +434,8 @@ struct ReadLimits {
     /// [`ListOffsetsService`]: nisshi_storage::ListOffsetsService
     list_offsets: usize,
 
-    /// How many Fetch partition reads, of records or of an offset stage, are
-    /// in flight at once.
+    /// How many reads of records or offset stages can run at once. Fetch
+    /// and OffsetForLeaderEpoch share this limit for offset stages.
     ///
     /// Each read holds a pooled connection, so Fetch reads alone take at most
     /// half the pool. Fetch reads have their own limit instead of sharing
@@ -4007,27 +4007,39 @@ impl Postgres {
         tx.commit().await.map_err(Into::into).and(Ok(deleted))
     }
 
-    async fn topic_with_key<'a>(&self, topic: &'a str) -> Result<(&'a str, Option<&'a str>)> {
-        if let Some((base, key)) = topic.split_once('/')
-            && self
-                .describe_config(base, ConfigResource::Topic, None)
-                .await
-                .map(|configs| {
-                    topic_config::lookup(
-                        configs
-                            .configs
-                            .as_deref()
-                            .unwrap_or_default()
-                            .iter()
-                            .filter_map(|config| {
-                                Some((config.name.as_str(), config.value.as_deref()?))
-                            }),
-                        topic_config::VIRTUAL,
-                    )
-                    .and_then(|value| bool::from_str(value).ok())
-                    .unwrap_or_default()
-                })?
-        {
+    async fn topic_with_key<'a>(
+        &self,
+        topic: &'a str,
+        connection: Option<&Object>,
+    ) -> Result<(&'a str, Option<&'a str>)> {
+        let Some((base, key)) = topic.split_once('/') else {
+            return Ok((topic, None));
+        };
+
+        // If each metadata lookup holds one connection and waits for another, a full
+        // pool cannot make progress.
+        let owned;
+        let connection = match connection {
+            Some(connection) => connection,
+            None => {
+                owned = self.connection().await?;
+                &owned
+            }
+        };
+        let configs = self
+            .all_topic_configs(connection, base)
+            .await?
+            .unwrap_or_default();
+        let is_virtual = topic_config::lookup(
+            configs
+                .iter()
+                .filter_map(|config| Some((config.name.as_str(), config.value.as_deref()?))),
+            topic_config::VIRTUAL,
+        )
+        .and_then(|value| bool::from_str(value).ok())
+        .unwrap_or_default();
+
+        if is_virtual {
             Ok((base, Some(key)))
         } else {
             Ok((topic, None))
@@ -4036,20 +4048,20 @@ impl Postgres {
 
     #[instrument(skip(self), ret)]
     async fn base_topic<'a>(&self, topic: &'a str) -> Result<&'a str> {
-        self.topic_with_key(topic).await.map(|(topic, _key)| topic)
+        self.topic_with_key(topic, None)
+            .await
+            .map(|(topic, _key)| topic)
     }
 
-    #[instrument(skip(self), ret)]
-    async fn virtual_topic_id(&self, topic: &str, key: &str) -> Result<Uuid> {
+    #[instrument(skip(self, connection), ret)]
+    async fn virtual_topic_id(&self, connection: &Object, topic: &str, key: &str) -> Result<Uuid> {
         let uuid = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!("tag:nisshi.io,2026-04:virtual:{topic}:{key}",).as_bytes(),
         );
 
-        let c = self.connection().await.inspect_err(|err| error!(?err))?;
-
         self.prepare_query_one_row(
-            &c,
+            connection,
             virtual_topic_upsert::QUERY,
             &[&self.cluster, &topic, &key.as_bytes(), &uuid],
         )
@@ -4482,7 +4494,7 @@ impl Storage for Postgres {
         // A `/` in the name checks out a connection of its own, so this
         // runs before the read holds its connection.
         let (base_topic, key_filter): (&str, Option<&str>) =
-            self.topic_with_key(topition.topic()).await?;
+            self.topic_with_key(topition.topic(), None).await?;
 
         let permits = self.fetch_read_permits().await?;
         let mut connection = self
@@ -4806,12 +4818,12 @@ impl Storage for Postgres {
                     responses.push(match topic {
                         TopicId::Name(name) => {
                             let (base_topic, key) = self
-                                .topic_with_key(name.as_str())
+                                .topic_with_key(name.as_str(), Some(&c))
                                 .await
                                 .inspect(|(base_topic, key)| debug!(base_topic, key))?;
 
                             let vtid = if let Some(key) = key {
-                                self.virtual_topic_id(base_topic, key)
+                                self.virtual_topic_id(&c, base_topic, key)
                                     .await
                                     .map(|uuid| uuid.into_bytes())
                                     .map(Some)
@@ -6081,6 +6093,8 @@ pub(crate) const POSTGRES_EPOCH_SECONDS: u64 = 946_684_800;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod metadata;
+
     use super::*;
     use tokio_postgres::types::FromSql;
 
