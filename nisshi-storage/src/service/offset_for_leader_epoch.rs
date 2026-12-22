@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use futures::{StreamExt as _, stream};
+use std::collections::VecDeque;
+
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use nisshi_sans_io::{
     ApiKey, ErrorCode, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, RequestInput,
     offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
@@ -26,11 +28,12 @@ use crate::{
     Error, LEADER_EPOCH, OffsetStage, Result, Storage, StorageOperation, TopicId, Topition,
     service::{
         read_deadline::{OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, ReadDeadline, TimedOut},
+        read_share::FetchReadShare,
         storage_error_code,
     },
 };
 
-/// How many partitions of one OffsetForLeaderEpoch request are read from storage at once.
+/// How many metadata and offset reads one OffsetForLeaderEpoch request can run at once.
 ///
 /// The value is the one of [`LIST_OFFSETS_CONCURRENCY`](crate::LIST_OFFSETS_CONCURRENCY). A Java
 /// consumer sends one request for the partitions that it validates on each broker, and a dynostore
@@ -143,44 +146,43 @@ fn failed(partition: i32, error_code: ErrorCode) -> EpochEndOffset {
         .end_offset(UNDEFINED_EPOCH_OFFSET)
 }
 
-/// What a request's topic resolved to in the metadata.
-#[derive(Clone, Copy, Debug)]
-enum Resolved {
-    /// The topic exists with this many partitions, numbered from 0.
-    Partitions(usize),
-
-    /// The topic does not exist.
-    Unknown,
-
-    /// The metadata read failed with this error code, or did not end by the deadline.
-    Failed(ErrorCode),
+struct PartitionRead<'a> {
+    partition: &'a OffsetForLeaderPartition,
+    topic_index: usize,
+    partition_index: usize,
 }
 
-impl Resolved {
-    /// Returns whether `partition` is a partition of the topic.
-    fn has(self, partition: i32) -> bool {
-        match self {
-            Self::Partitions(count) => usize::try_from(partition).is_ok_and(|index| index < count),
-            Self::Unknown | Self::Failed(_) => false,
-        }
-    }
-}
-
-/// What a request's partition came to.
-enum Outcome {
-    /// The partition was not read: its topic or index is unknown, or its topic's metadata read
-    /// failed.
-    Unread(ErrorCode),
-
-    /// The read of the partition, or the reason that the deadline stopped it.
-    Read(Result<Result<OffsetStage>, TimedOut>),
+/// Keeps each answer in request order. A known partition gets a slot for its offset read
+/// because later reads can finish first.
+fn queue_partitions<'a>(
+    queued: &mut VecDeque<PartitionRead<'a>>,
+    topic_index: usize,
+    partitions: &'a [OffsetForLeaderPartition],
+    resolved: Result<usize, ErrorCode>,
+) -> Vec<EpochEndOffset> {
+    partitions
+        .iter()
+        .enumerate()
+        .map(|(partition_index, partition)| match resolved {
+            Err(error_code) => failed(partition.partition, error_code),
+            Ok(count) if usize::try_from(partition.partition).is_ok_and(|index| index < count) => {
+                queued.push_back(PartitionRead {
+                    partition,
+                    topic_index,
+                    partition_index,
+                });
+                EpochEndOffset::default()
+            }
+            Ok(_) => failed(partition.partition, ErrorCode::UnknownTopicOrPartition),
+        })
+        .collect()
 }
 
 impl<G> OffsetForLeaderEpochService<G>
 where
     G: Storage,
 {
-    /// Returns what each of `topics` resolves to in the metadata, read before `deadline`.
+    /// Returns the number of partitions in the topic's metadata.
     ///
     /// Kafka answers a partition that it does not host with `UNKNOWN_TOPIC_OR_PARTITION` before
     /// it compares the current leader epoch ([ReplicaManager.scala#L2585-L2611]). The index comes
@@ -188,139 +190,122 @@ where
     /// that it reads.
     ///
     /// [ReplicaManager.scala#L2585-L2611]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/ReplicaManager.scala#L2585-L2611
-    async fn resolve(&self, topics: &[OffsetForLeaderTopic], deadline: Instant) -> Vec<Resolved> {
-        let mut resolved = Vec::with_capacity(topics.len());
+    async fn resolve(
+        &self,
+        topic: &OffsetForLeaderTopic,
+        deadline: Instant,
+    ) -> Result<usize, ErrorCode> {
+        let read = ReadDeadline::new(StorageOperation::Metadata, deadline)
+            .run_until_deadline(
+                self.storage
+                    .metadata(Some(&[TopicId::Name(topic.topic.clone())])),
+            )
+            .await;
 
-        for topic in topics {
-            let read = ReadDeadline::new(StorageOperation::Metadata, deadline)
-                .run_until_deadline(
-                    self.storage
-                        .metadata(Some(&[TopicId::Name(topic.topic.clone())])),
-                )
-                .await;
-
-            resolved.push(match read {
-                Ok(Ok(metadata)) => match metadata.topics().first() {
-                    Some(found) if found.error_code == i16::from(ErrorCode::None) => {
-                        Resolved::Partitions(found.partitions.as_deref().map_or(0, <[_]>::len))
-                    }
-                    _ => Resolved::Unknown,
-                },
-
-                Ok(Err(error)) => {
-                    debug!(
-                        ?error,
-                        topic = topic.topic,
-                        "offset for leader epoch metadata"
-                    );
-                    Resolved::Failed(storage_error_code(&error))
+        match read {
+            Ok(Ok(metadata)) => match metadata.topics().first() {
+                Some(found) if found.error_code == i16::from(ErrorCode::None) => {
+                    Ok(found.partitions.as_deref().map_or(0, <[_]>::len))
                 }
-
-                Err(reason) => {
-                    debug!(
-                        ?reason,
-                        topic = topic.topic,
-                        "offset for leader epoch metadata"
-                    );
-                    Resolved::Failed(ErrorCode::RequestTimedOut)
-                }
-            });
+                _ => Err(ErrorCode::UnknownTopicOrPartition),
+            },
+            Ok(Err(error)) => {
+                debug!(
+                    ?error,
+                    topic = topic.topic,
+                    "offset for leader epoch metadata"
+                );
+                Err(storage_error_code(&error))
+            }
+            Err(reason) => {
+                debug!(
+                    ?reason,
+                    topic = topic.topic,
+                    "offset for leader epoch metadata"
+                );
+                Err(ErrorCode::RequestTimedOut)
+            }
         }
-
-        resolved
     }
 
-    /// Reads each known partition of `topics` with its own storage call, at most
-    /// [`OFFSET_FOR_LEADER_EPOCH_CONCURRENCY`] at once, and returns the answers in the order of
-    /// the request.
+    /// Starts offset reads as soon as a topic resolves. If metadata takes the whole deadline,
+    /// waiting for every topic would make the consumer retry even the partitions we can answer
+    /// ([`OffsetFetcherUtils.java`]).
+    ///
+    /// [`OffsetFetcherUtils.java`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/OffsetFetcherUtils.java#L366-L385
     async fn end_offsets(
         &self,
         topics: &[OffsetForLeaderTopic],
     ) -> Vec<OffsetForLeaderTopicResult> {
         let started_at = Instant::now();
         let deadline = started_at + OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE;
-
-        let resolved = self.resolve(topics, deadline).await;
-
-        // The reads are built up front (but not started) rather than in a `StreamExt::map`
-        // closure, whose lifetimes keep `serve` from being `Send`.
-        let reads = topics
-            .iter()
-            .zip(resolved)
-            .enumerate()
-            .flat_map(|(topic_index, (topic, resolved))| {
-                topic
-                    .partitions
-                    .iter()
-                    .flatten()
-                    .map(move |partition| (topic_index, topic, resolved, partition))
-            })
-            .map(|(topic_index, topic, resolved, partition)| async move {
-                let outcome = match resolved {
-                    Resolved::Failed(error_code) => Outcome::Unread(error_code),
-
-                    resolved if !resolved.has(partition.partition) => {
-                        Outcome::Unread(ErrorCode::UnknownTopicOrPartition)
-                    }
-
-                    _ => Outcome::Read(
-                        ReadDeadline::new(StorageOperation::CurrentOffsetStage, deadline)
-                            .run_until_deadline(self.storage.current_offset_stage(&Topition::new(
-                                &topic.topic,
-                                partition.partition,
-                            )))
-                            .await,
-                    ),
-                };
-
-                (topic_index, partition, outcome)
-            })
-            .collect::<Vec<_>>();
-
-        // `buffered`, not `buffer_unordered`, so that the answers come in the order of the
-        // request, which the response keeps.
-        let mut answers = stream::iter(reads).buffered(OFFSET_FOR_LEADER_EPOCH_CONCURRENCY);
-
         let mut responses = topics
             .iter()
-            .map(|topic| {
-                OffsetForLeaderTopicResult::default()
-                    .topic(topic.topic.clone())
-                    .partitions(Some(Vec::new()))
-            })
+            .map(|topic| OffsetForLeaderTopicResult::default().topic(topic.topic.clone()))
             .collect::<Vec<_>>();
 
         let mut partitions = 0;
         let mut timed_out: Vec<(Topition, TimedOut)> = Vec::new();
         let mut failed_reads: Vec<(Topition, Error)> = Vec::new();
+        let mut unresolved = topics.iter().enumerate();
+        let mut queued = VecDeque::<PartitionRead<'_>>::new();
+        let mut metadata = FuturesUnordered::new();
+        let mut offsets = FuturesUnordered::new();
 
-        while let Some((topic_index, partition, outcome)) = answers.next().await {
-            let topic = &topics[topic_index].topic;
-            partitions += 1;
+        loop {
+            while metadata.len() + offsets.len() < OFFSET_FOR_LEADER_EPOCH_CONCURRENCY {
+                if let Some(read) = queued.pop_front() {
+                    let topic = &topics[read.topic_index];
+                    let partition = read.partition;
+                    offsets.push(async move {
+                        let topition = Topition::new(&topic.topic, partition.partition);
+                        let outcome =
+                            ReadDeadline::new(StorageOperation::CurrentOffsetStage, deadline)
+                                .run_until_deadline(self.storage.current_offset_stage(&topition))
+                                .await;
+                        (read, topition, outcome)
+                    });
+                } else if let Some((topic_index, topic)) = unresolved.next() {
+                    metadata
+                        .push(async move { (topic_index, self.resolve(topic, deadline).await) });
+                } else {
+                    break;
+                }
+            }
 
+            let (read, topition, outcome) = tokio::select! {
+                Some((topic_index, resolved)) = metadata.next() => {
+                    let requested = topics[topic_index].partitions.as_deref().unwrap_or_default();
+                    partitions += requested.len();
+                    responses[topic_index].partitions = Some(queue_partitions(
+                        &mut queued, topic_index, requested, resolved,
+                    ));
+                    continue;
+                }
+                Some(answer) = offsets.next() => answer,
+                else => break,
+            };
+
+            let partition = read.partition;
             let answer = match outcome {
-                Outcome::Unread(error_code) => failed(partition.partition, error_code),
+                Ok(Ok(stage)) => epoch_end_offset(partition, stage),
 
-                Outcome::Read(Ok(Ok(stage))) => epoch_end_offset(partition, stage),
-
-                Outcome::Read(Ok(Err(error))) => {
-                    let topition = Topition::new(topic, partition.partition);
+                Ok(Err(error)) => {
                     let error_code = storage_error_code(&error);
                     debug!(?error, ?topition, ?error_code, "offset for leader epoch");
                     failed_reads.push((topition, error));
                     failed(partition.partition, error_code)
                 }
 
-                Outcome::Read(Err(reason)) => {
-                    timed_out.push((Topition::new(topic, partition.partition), reason));
+                Err(reason) => {
+                    timed_out.push((topition, reason));
                     failed(partition.partition, ErrorCode::RequestTimedOut)
                 }
             };
 
-            responses[topic_index]
+            responses[read.topic_index]
                 .partitions
-                .get_or_insert_default()
-                .push(answer);
+                .get_or_insert_default()[read.partition_index] = answer;
         }
 
         if !timed_out.is_empty() {
@@ -370,7 +355,8 @@ where
         Ok(OffsetForLeaderEpochResponse::default()
             .throttle_time_ms(Some(0))
             .topics(Some(
-                self.end_offsets(input.request.topics.as_deref().unwrap_or_default())
+                FetchReadShare::of(&input.extensions)
+                    .scope(self.end_offsets(input.request.topics.as_deref().unwrap_or_default()))
                     .await,
             )))
     }

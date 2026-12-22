@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use super::{OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService};
 use crate::{
     ByteLimit, Error, OffsetStage, Result,
-    service::read_deadline::OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE,
+    service::{read_deadline::OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, read_share::FetchReadShare},
     storage_double::storage_double,
 };
 
@@ -46,6 +46,7 @@ const CURRENT: OffsetStage = OffsetStage {
 #[derive(Clone, Debug, Default)]
 struct Partitions {
     asked: Arc<Mutex<Vec<i32>>>,
+    fetch_permits: Option<usize>,
 }
 
 storage_double!(Partitions {
@@ -70,18 +71,20 @@ storage_double!(Partitions {
     }
 
     async fn current_offset_stage(&self, topition: &Topition) -> Result<OffsetStage> {
+        let _permit = match self.fetch_permits {
+            Some(limit) => FetchReadShare::acquire(limit).await?,
+            None => None,
+        };
         self.asked.lock().unwrap().push(topition.partition());
 
         match (topition.topic(), topition.partition()) {
-            ("t", 0) => Ok(CURRENT),
+            ("t" | "other", 0) => Ok(CURRENT),
             ("t", 2) => Err(Error::Api(ErrorCode::KafkaStorageError)),
             ("t", 9) => pending().await,
             _ => Err(Error::Api(ErrorCode::UnknownTopicOrPartition)),
         }
     }
 
-    /// Topic `t` has 10 partitions, the metadata of topic `down` fails, and no other topic
-    /// exists.
     async fn metadata(&self, topics: Option<&[TopicId]>) -> Result<MetadataResponse> {
         let name = match topics.unwrap_or_default() {
             [TopicId::Name(name)] => name.as_str(),
@@ -89,7 +92,7 @@ storage_double!(Partitions {
         };
 
         let topic = match name {
-            "t" => MetadataResponseTopic::default()
+            "t" | "other" => MetadataResponseTopic::default()
                 .error_code(ErrorCode::None.into())
                 .name(Some(name.into()))
                 .partitions(Some(
@@ -99,6 +102,7 @@ storage_double!(Partitions {
                         })
                         .collect(),
                 )),
+            "stalled" => return pending().await,
             "down" => return Err(Error::Api(ErrorCode::KafkaStorageError)),
             _ => MetadataResponseTopic::default()
                 .error_code(ErrorCode::UnknownTopicOrPartition.into())
@@ -167,9 +171,7 @@ fn request(topics: &[(&str, &[Asked])]) -> RequestInput<OffsetForLeaderEpochRequ
 }
 
 /// Each answered partition as (topic, partition, error code, leader epoch, end offset).
-fn answered(
-    response: &OffsetForLeaderEpochResponse,
-) -> Vec<(String, i32, ErrorCode, i32, i64)> {
+fn answered(response: &OffsetForLeaderEpochResponse) -> Vec<(String, i32, ErrorCode, i32, i64)> {
     response
         .topics
         .iter()
@@ -342,5 +344,91 @@ async fn partitions_not_started_at_the_deadline_are_not_read() -> Result<()> {
         storage.asked.lock().unwrap().len()
     );
 
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_metadata_times_out_only_its_own_topic() -> Result<()> {
+    let started_at = Instant::now();
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(request(&[
+        ("t", &[asked(0, Some(0), 0)]),
+        ("stalled", &[asked(0, Some(0), 0)]),
+        ("other", &[asked(0, Some(0), 0)]),
+    ]))
+    .await?;
+
+    assert_eq!(OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, started_at.elapsed());
+    assert_eq!(
+        vec![
+            ("t".into(), 0, ErrorCode::None, 0, 10),
+            ("stalled".into(), 0, ErrorCode::RequestTimedOut, -1, -1),
+            ("other".into(), 0, ErrorCode::None, 0, 10),
+        ],
+        answered(&response)
+    );
+
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn offset_reads_share_fetch_permits_on_the_same_connection() -> Result<()> {
+    let storage = Partitions {
+        fetch_permits: Some(1),
+        ..Partitions::default()
+    };
+    let input = request(&[("t", &[asked(0, Some(0), 0)])]);
+    let permit = FetchReadShare::of(&input.extensions)
+        .scope(FetchReadShare::acquire(1))
+        .await?
+        .unwrap();
+    let service = OffsetForLeaderEpochService {
+        storage: storage.clone(),
+    };
+
+    let response = service.serve(input.clone()).await?;
+    assert_eq!(
+        vec![("t".into(), 0, ErrorCode::RequestTimedOut, -1, -1)],
+        answered(&response)
+    );
+    assert!(storage.asked.lock().unwrap().is_empty());
+
+    drop(permit);
+    let retry = service.serve(input).await?;
+    assert_eq!(
+        vec![("t".into(), 0, ErrorCode::None, 0, 10)],
+        answered(&retry)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn metadata_and_offsets_share_one_concurrency_limit() -> Result<()> {
+    let storage = Partitions::default();
+    // Partition 9 holds its slot until the deadline, as does the stalled metadata read.
+    let partitions = (0..OFFSET_FOR_LEADER_EPOCH_CONCURRENCY)
+        .map(|_| asked(9, Some(0), 0))
+        .collect::<Vec<_>>();
+
+    let response = OffsetForLeaderEpochService {
+        storage: storage.clone(),
+    }
+    .serve(request(&[
+        ("stalled", &[asked(0, Some(0), 0)]),
+        ("t", &partitions),
+    ]))
+    .await?;
+
+    assert_eq!(
+        OFFSET_FOR_LEADER_EPOCH_CONCURRENCY - 1,
+        storage.asked.lock().unwrap().len()
+    );
+    assert!(
+        answered(&response)
+            .iter()
+            .all(|(_, _, error_code, _, _)| *error_code == ErrorCode::RequestTimedOut)
+    );
     Ok(())
 }
