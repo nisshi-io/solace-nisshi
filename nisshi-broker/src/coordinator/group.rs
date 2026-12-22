@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod administrator;
+pub mod state_machine;
 
 use crate::Result;
 use async_trait::async_trait;
@@ -20,25 +21,11 @@ use nisshi_sans_io::{
     Body,
     join_group_request::JoinGroupRequestProtocol,
     leave_group_request::MemberIdentity,
-    offset_commit_request::OffsetCommitRequestTopic,
     offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopic},
     sync_group_request::SyncGroupRequestAssignment,
 };
+pub use state_machine::OffsetCommit;
 use std::fmt::Debug;
-
-#[derive(Debug)]
-pub struct OffsetCommit<'a> {
-    pub group_id: &'a str,
-    pub generation_id_or_member_epoch: Option<i32>,
-    pub member_id: Option<&'a str>,
-    pub group_instance_id: Option<&'a str>,
-    pub retention_time_ms: Option<i64>,
-    pub topics: Option<&'a [OffsetCommitRequestTopic]>,
-    /// Whether this is the group check of a `TxnOffsetCommit`, which Kafka does not hold to the
-    /// group's state: a group that waits for its leader's assignment does not refuse it, and
-    /// it is not a contact from the member.
-    pub is_transactional: bool,
-}
 
 #[async_trait]
 pub trait Coordinator: Clone + Debug + Send + Sync + 'static {

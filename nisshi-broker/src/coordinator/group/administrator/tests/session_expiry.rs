@@ -17,116 +17,20 @@
 
 use pretty_assertions::assert_eq;
 
-use super::super::*;
-
-const GROUP: &str = "group";
-const SESSION_TIMEOUT_MS: i32 = 10_000;
-const REBALANCE_TIMEOUT_MS: i32 = 60_000;
-
-/// Returns the time `millis` after the start of a test.
-fn at(millis: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis)
-}
-
-/// Returns members with the given ids, each last in contact at the given time.
-fn members(last_contacts: &[(&str, u64)]) -> BTreeMap<String, GroupMember> {
-    last_contacts
-        .iter()
-        .map(|(member_id, millis)| {
-            (
-                (*member_id).to_owned(),
-                GroupMember {
-                    join_response: JoinGroupResponseMember::default()
-                        .member_id((*member_id).to_owned())
-                        .metadata(Bytes::from_static(b"m")),
-                    last_contact: Some(at(*millis)),
-                    ..GroupMember::default()
-                },
-            )
-        })
-        .collect()
-}
-
-/// Returns a group at generation 1, led by `leader`, with the session timeout below the
-/// rebalance timeout, as with clients' defaults.
-fn group(state: GroupState, last_contacts: &[(&str, u64)], rebalance: GroupRebalance) -> Wrapper {
-    Wrapper::from_group_detail(GroupDetail {
-        session_timeout_ms: SESSION_TIMEOUT_MS,
-        rebalance_timeout_ms: Some(REBALANCE_TIMEOUT_MS),
-        members: members(last_contacts),
-        generation_id: 1,
-        skip_assignment: Some(false),
-        inception: at(0),
-        state,
-        rebalance: Box::new(rebalance),
-    })
-}
-
-/// Returns a forming group at generation 1, led by `leader`.
-fn forming(
-    leader: &str,
-    last_contacts: &[(&str, u64)],
-    join_phase: Option<JoinPhase>,
-    pending_sync: Option<PendingSync>,
-) -> Wrapper {
-    group(
-        GroupState::Forming {
-            protocol_type: Some("consumer".to_owned()),
-            protocol_name: Some("range".to_owned()),
-            leader: Some(leader.to_owned()),
-        },
-        last_contacts,
-        GroupRebalance {
-            join_phase,
-            pending_sync,
-            pending_members: BTreeMap::new(),
-        },
-    )
-}
-
-/// Returns a stable group at generation 1, led by `leader`.
-fn formed(leader: &str, last_contacts: &[(&str, u64)]) -> Wrapper {
-    group(
-        GroupState::Formed {
-            protocol_type: "consumer".to_owned(),
-            protocol_name: "range".to_owned(),
-            leader: leader.to_owned(),
-            assignments: BTreeMap::new(),
-        },
-        last_contacts,
-        GroupRebalance::default(),
-    )
-}
-
-fn join_phase(deadline: SystemTime, joined: &[&str]) -> Option<JoinPhase> {
-    Some(JoinPhase {
-        deadline,
-        joined: joined
-            .iter()
-            .map(|member_id| (*member_id).to_owned())
-            .collect(),
-        initial_delay: None,
-    })
-}
-
-fn pending_sync(deadline: SystemTime, members: &[&str]) -> Option<PendingSync> {
-    Some(PendingSync {
-        deadline,
-        members: members
-            .iter()
-            .map(|member_id| (*member_id).to_owned())
-            .collect(),
-    })
-}
+use super::{
+    super::*,
+    group::{self, REBALANCE_TIMEOUT_MS, SESSION_TIMEOUT_MS},
+    join_group::{self, GROUP},
+};
 
 #[test]
 fn settle_leaves_sessions_to_the_expire_member_step() {
-    let group = formed("leader", &[("leader", 0), ("follower", 0)]);
+    let group = group::formed("leader", &[("leader", 0), ("follower", 0)]);
 
-    let settled = group.clone().settle(GROUP, at(20_000));
+    let settled = group.clone().settle(GROUP, group::at(20_000));
     assert_eq!(group, settled);
 
-    let settled = group.settle_with_sessions(GROUP, at(20_000));
+    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
     assert!(settled.member_ids().is_empty());
 }
 
@@ -134,14 +38,14 @@ fn settle_leaves_sessions_to_the_expire_member_step() {
 fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
     // Both sessions have lapsed. "joined" is parked until "absent" goes, and the join phase that
     // then ends restarts its session.
-    let group = forming(
+    let group = group::forming(
         "joined",
         &[("absent", 0), ("joined", 0)],
-        join_phase(at(60_000), &["joined"]),
+        group::join_phase(group::at(60_000), &["joined"]),
         None,
     );
 
-    let settled = group.settle_with_sessions(GROUP, at(20_000));
+    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
@@ -152,29 +56,29 @@ fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
 fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
     // Both sessions have lapsed. "synced" is parked until "late" goes, and the rebalance that then
     // starts restarts its session.
-    let group = forming(
+    let group = group::forming(
         "late",
         &[("late", 0), ("synced", 0)],
         None,
-        pending_sync(at(60_000), &["late"]),
+        group::pending_sync(group::at(60_000), &["late"]),
     );
 
-    let settled = group.settle_with_sessions(GROUP, at(20_000));
+    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
 
     assert_eq!(vec!["synced".to_owned()], settled.member_ids());
     assert_eq!(Some("synced"), settled.leader());
     assert_eq!(
-        Some(at(20_000) + Duration::from_millis(60_000)),
+        Some(group::at(20_000) + Duration::from_millis(60_000)),
         settled.join_phase().map(|join_phase| join_phase.deadline)
     );
 }
 
 #[test]
 fn an_expired_static_member_leaves_before_the_join_deadline_restarts_sessions() {
-    let mut forming = GroupDetail::from(&forming(
+    let mut forming = GroupDetail::from(&group::forming(
         "joined",
         &[("joined", 0), ("absent", 0)],
-        join_phase(at(60_000), &["joined"]),
+        group::join_phase(group::at(60_000), &["joined"]),
         None,
     ));
     forming
@@ -184,16 +88,17 @@ fn an_expired_static_member_leaves_before_the_join_deadline_restarts_sessions() 
         .join_response
         .group_instance_id = Some("instance".into());
 
-    let settled = Wrapper::from_group_detail(forming).settle_with_sessions(GROUP, at(61_000));
+    let settled =
+        Wrapper::from_group_detail(forming).settle_with_sessions(GROUP, group::at(61_000));
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
-    assert_eq!(Some(at(61_000)), settled.last_contact("joined"));
+    assert_eq!(Some(group::at(61_000)), settled.last_contact("joined"));
 }
 
 #[test]
 fn a_member_without_a_last_contact_expires_at_once() {
-    let mut formed = GroupDetail::from(&formed("leader", &[("absent", 0), ("leader", 0)]));
+    let mut formed = GroupDetail::from(&group::formed("leader", &[("absent", 0), ("leader", 0)]));
     formed
         .members
         .get_mut("absent")
@@ -201,8 +106,8 @@ fn a_member_without_a_last_contact_expires_at_once() {
         .last_contact = None;
     let group = Wrapper::from_group_detail(formed);
 
-    assert_eq!(Some(at(10_000)), group.next_change());
-    let settled = group.settle_with_sessions(GROUP, at(0));
+    assert_eq!(Some(group::at(10_000)), group.next_change());
+    let settled = group.settle_with_sessions(GROUP, group::at(0));
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 
@@ -212,7 +117,7 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
     let controller = Controller::with_storage(storage.clone())?;
 
     let now = SystemTime::now();
-    let mut group = GroupDetail::from(&formed("leader", &[("leader", 0), ("lapsed", 0)]));
+    let mut group = GroupDetail::from(&group::formed("leader", &[("leader", 0), ("lapsed", 0)]));
     for (member_id, last_contact) in [("leader", now), ("lapsed", now - Duration::from_secs(60))] {
         if let Some(member) = group.members.get_mut(member_id) {
             member.last_contact = Some(last_contact);
@@ -225,9 +130,7 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
         .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
 
     // A new member gets MEMBER_ID_REQUIRED at once, after the coordinator has settled the group.
-    let protocols = [JoinGroupRequestProtocol::default()
-        .name("range".into())
-        .metadata(Bytes::from_static(b"m"))];
+    let protocols = join_group::protocols(b"m");
 
     _ = controller
         .join(

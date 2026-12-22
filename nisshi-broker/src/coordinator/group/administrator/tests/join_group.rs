@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use bytes::Bytes;
 use nisshi_storage::{ArcDynStorage, StorageContainer};
 use url::Url;
 

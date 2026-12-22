@@ -47,10 +47,5 @@ async fn refused_join_leaves_a_forming_group_unchanged_without_reading_storage()
 
 #[tokio::test]
 async fn refused_join_leaves_a_stable_group_unchanged_without_reading_storage() -> Result<()> {
-    assert_refusal_without_storage(Wrapper::Formed(group::formed(
-        "leader",
-        &[("leader", 0)],
-        None,
-    )))
-    .await
+    assert_refusal_without_storage(group::formed("leader", &[("leader", 0)])).await
 }
