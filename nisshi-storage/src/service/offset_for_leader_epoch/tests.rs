@@ -1,0 +1,346 @@
+// Copyright (c) Solace Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+};
+
+use nisshi_sans_io::{
+    ErrorCode, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, RequestInput,
+    metadata_response::{MetadataResponsePartition, MetadataResponseTopic},
+    offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
+};
+use rama::{Service as _, extensions::Extensions};
+use tokio::time::Instant;
+
+use super::{OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService};
+use crate::{
+    ByteLimit, Error, OffsetStage, Result,
+    service::read_deadline::OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE,
+    storage_double::storage_double,
+};
+
+/// The offsets that partition 0 of topic `t` has in storage.
+const CURRENT: OffsetStage = OffsetStage {
+    last_stable: 10,
+    high_watermark: 10,
+    log_start: 3,
+};
+
+/// An engine whose cached offsets of partition 0 of topic `t` are behind [`CURRENT`], as a
+/// dynostore broker's are after another broker's produce. Partition 1 is deleted after the
+/// metadata read, partition 2 fails, and partition 9 never answers. It records the partitions
+/// whose offsets it was asked for.
+#[derive(Clone, Debug, Default)]
+struct Partitions {
+    asked: Arc<Mutex<Vec<i32>>>,
+}
+
+storage_double!(Partitions {
+    async fn fetch(
+        &self,
+        _topition: &Topition,
+        _offset: i64,
+        _min_bytes: u32,
+        _limit: ByteLimit,
+        _isolation_level: IsolationLevel,
+        _fetched_sender: FetchedSender,
+    ) -> Result<ReadEnd> {
+        unimplemented!()
+    }
+
+    async fn offset_stage(&self, _topition: &Topition) -> Result<OffsetStage> {
+        Ok(OffsetStage {
+            high_watermark: 5,
+            last_stable: 5,
+            ..CURRENT
+        })
+    }
+
+    async fn current_offset_stage(&self, topition: &Topition) -> Result<OffsetStage> {
+        self.asked.lock().unwrap().push(topition.partition());
+
+        match (topition.topic(), topition.partition()) {
+            ("t", 0) => Ok(CURRENT),
+            ("t", 2) => Err(Error::Api(ErrorCode::KafkaStorageError)),
+            ("t", 9) => pending().await,
+            _ => Err(Error::Api(ErrorCode::UnknownTopicOrPartition)),
+        }
+    }
+
+    /// Topic `t` has 10 partitions, the metadata of topic `down` fails, and no other topic
+    /// exists.
+    async fn metadata(&self, topics: Option<&[TopicId]>) -> Result<MetadataResponse> {
+        let name = match topics.unwrap_or_default() {
+            [TopicId::Name(name)] => name.as_str(),
+            topics => unimplemented!("{topics:?}"),
+        };
+
+        let topic = match name {
+            "t" => MetadataResponseTopic::default()
+                .error_code(ErrorCode::None.into())
+                .name(Some(name.into()))
+                .partitions(Some(
+                    (0..10)
+                        .map(|index| {
+                            MetadataResponsePartition::default().partition_index(index)
+                        })
+                        .collect(),
+                )),
+            "down" => return Err(Error::Api(ErrorCode::KafkaStorageError)),
+            _ => MetadataResponseTopic::default()
+                .error_code(ErrorCode::UnknownTopicOrPartition.into())
+                .name(Some(name.into())),
+        };
+
+        Ok(MetadataResponse {
+            cluster: None,
+            controller: None,
+            brokers: vec![],
+            topics: vec![topic],
+        })
+    }
+
+    async fn aborted_transactions(
+        &self,
+        _topition: &Topition,
+        _offset: i64,
+        _last_stable_offset: i64,
+    ) -> Result<Vec<AbortedTransaction>> {
+        unimplemented!()
+    }
+});
+
+/// A partition of a request: its index, `current_leader_epoch` and `leader_epoch`.
+struct Asked {
+    partition: i32,
+    current_leader_epoch: Option<i32>,
+    leader_epoch: i32,
+}
+
+fn asked(partition: i32, current_leader_epoch: Option<i32>, leader_epoch: i32) -> Asked {
+    Asked {
+        partition,
+        current_leader_epoch,
+        leader_epoch,
+    }
+}
+
+fn request(topics: &[(&str, &[Asked])]) -> RequestInput<OffsetForLeaderEpochRequest> {
+    RequestInput {
+        request: OffsetForLeaderEpochRequest::default()
+            .replica_id(Some(-1))
+            .topics(Some(
+                topics
+                    .iter()
+                    .map(|(name, partitions)| {
+                        OffsetForLeaderTopic::default()
+                            .topic((*name).into())
+                            .partitions(Some(
+                                partitions
+                                    .iter()
+                                    .map(|asked| {
+                                        OffsetForLeaderPartition::default()
+                                            .partition(asked.partition)
+                                            .current_leader_epoch(asked.current_leader_epoch)
+                                            .leader_epoch(asked.leader_epoch)
+                                    })
+                                    .collect(),
+                            ))
+                    })
+                    .collect(),
+            )),
+        extensions: Extensions::new(),
+    }
+}
+
+/// Each answered partition as (topic, partition, error code, leader epoch, end offset).
+fn answered(
+    response: &OffsetForLeaderEpochResponse,
+) -> Vec<(String, i32, ErrorCode, i32, i64)> {
+    response
+        .topics
+        .iter()
+        .flatten()
+        .flat_map(|topic| {
+            topic.partitions.iter().flatten().map(|partition| {
+                (
+                    topic.topic.clone(),
+                    partition.partition,
+                    ErrorCode::try_from(partition.error_code).unwrap(),
+                    partition.leader_epoch.unwrap_or(-1),
+                    partition.end_offset,
+                )
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_end_offset_is_the_current_high_watermark_not_the_cached_one() -> Result<()> {
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(request(&[("t", &[asked(0, Some(0), 0)])]))
+    .await?;
+
+    assert_eq!(
+        vec![("t".into(), 0, ErrorCode::None, 0, 10)],
+        answered(&response)
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_partition_is_answered_in_the_order_of_the_request() -> Result<()> {
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(request(&[
+        (
+            "t",
+            &[
+                asked(2, Some(0), 0),
+                asked(0, None, 0),
+                asked(1, Some(0), 0),
+            ],
+        ),
+        ("u", &[asked(0, Some(-1), 0)]),
+        ("down", &[asked(0, Some(0), 0)]),
+    ]))
+    .await?;
+
+    assert_eq!(
+        vec![
+            ("t".into(), 2, ErrorCode::KafkaStorageError, -1, -1),
+            ("t".into(), 0, ErrorCode::None, 0, 10),
+            ("t".into(), 1, ErrorCode::UnknownTopicOrPartition, -1, -1),
+            ("u".into(), 0, ErrorCode::UnknownTopicOrPartition, -1, -1),
+            ("down".into(), 0, ErrorCode::KafkaStorageError, -1, -1),
+        ],
+        answered(&response)
+    );
+
+    Ok(())
+}
+
+/// A partition index that the topic does not have, and every partition of a topic that does
+/// not exist, answer `UNKNOWN_TOPIC_OR_PARTITION` without a read of their offsets, whatever
+/// their current leader epoch.
+#[tokio::test]
+async fn an_unknown_partition_is_not_read() -> Result<()> {
+    let storage = Partitions::default();
+
+    let response = OffsetForLeaderEpochService {
+        storage: storage.clone(),
+    }
+    .serve(request(&[
+        ("t", &[asked(10, Some(1), 0), asked(-1, Some(0), 0)]),
+        ("u", &[asked(0, Some(1), 0)]),
+    ]))
+    .await?;
+
+    assert_eq!(
+        vec![
+            ("t".into(), 10, ErrorCode::UnknownTopicOrPartition, -1, -1),
+            ("t".into(), -1, ErrorCode::UnknownTopicOrPartition, -1, -1),
+            ("u".into(), 0, ErrorCode::UnknownTopicOrPartition, -1, -1),
+        ],
+        answered(&response)
+    );
+    assert!(storage.asked.lock().unwrap().is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_without_topics_answers_no_topics() -> Result<()> {
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(RequestInput {
+        request: OffsetForLeaderEpochRequest::default().topics(None),
+        extensions: Extensions::new(),
+    })
+    .await?;
+
+    assert_eq!(Some(vec![]), response.topics);
+
+    Ok(())
+}
+
+/// A partition that is slow in storage answers `REQUEST_TIMED_OUT` at the deadline, and the
+/// partitions either side of it get their answers.
+#[tokio::test(start_paused = true)]
+async fn a_slow_partition_times_out_alone() -> Result<()> {
+    let started_at = Instant::now();
+
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(request(&[(
+        "t",
+        &[
+            asked(0, Some(0), 0),
+            asked(9, Some(0), 0),
+            asked(0, Some(0), 0),
+        ],
+    )]))
+    .await?;
+
+    assert_eq!(OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, started_at.elapsed());
+    assert_eq!(
+        vec![
+            ("t".into(), 0, ErrorCode::None, 0, 10),
+            ("t".into(), 9, ErrorCode::RequestTimedOut, -1, -1),
+            ("t".into(), 0, ErrorCode::None, 0, 10),
+        ],
+        answered(&response)
+    );
+
+    Ok(())
+}
+
+/// At most `OFFSET_FOR_LEADER_EPOCH_CONCURRENCY` partitions are read at once, and a partition
+/// that has not started at the deadline is never sent to storage.
+#[tokio::test(start_paused = true)]
+async fn partitions_not_started_at_the_deadline_are_not_read() -> Result<()> {
+    let storage = Partitions::default();
+
+    // Every partition is 9, which never answers, so each read that starts holds its place
+    // until the deadline.
+    let partitions = (0..OFFSET_FOR_LEADER_EPOCH_CONCURRENCY + 2)
+        .map(|_| asked(9, Some(0), 0))
+        .collect::<Vec<_>>();
+
+    let response = OffsetForLeaderEpochService {
+        storage: storage.clone(),
+    }
+    .serve(request(&[("t", &partitions)]))
+    .await?;
+
+    assert!(
+        answered(&response)
+            .iter()
+            .all(|(_, _, error_code, _, _)| *error_code == ErrorCode::RequestTimedOut)
+    );
+    assert_eq!(
+        OFFSET_FOR_LEADER_EPOCH_CONCURRENCY,
+        storage.asked.lock().unwrap().len()
+    );
+
+    Ok(())
+}
