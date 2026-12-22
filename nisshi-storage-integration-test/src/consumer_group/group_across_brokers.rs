@@ -53,6 +53,7 @@ const REBALANCE_TIMEOUT_MS: i32 = 300_000;
 const GROUP_COORDINATOR: GroupCoordinatorConfig = GroupCoordinatorConfig {
     initial_rebalance_delay: Duration::from_secs(1),
     poll_interval: Duration::from_millis(100),
+    ..GroupCoordinatorConfig::DEFAULT
 };
 
 /// How long a member sends heartbeats for, at most, until the coordinator reports a rebalance.
