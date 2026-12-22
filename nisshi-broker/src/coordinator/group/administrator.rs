@@ -78,7 +78,10 @@ use crate::{Error, METER, Result};
 
 use super::{Coordinator, OffsetCommit};
 
+mod session_timeout;
 mod subscription;
+
+pub use session_timeout::SessionTimeout;
 
 use subscription::{ChangeMap, Subscription};
 
@@ -147,19 +150,9 @@ impl GroupCoordinatorConfig {
         max_session_timeout: Duration::from_secs(30 * 60),
     };
 
-    /// Returns whether the coordinator accepts a `JoinGroup` that asks for `session_timeout_ms`:
-    /// a value from `min_session_timeout` to `max_session_timeout`, both included, as Kafka's
-    /// [`handleJoinGroup`] checks it.
-    ///
-    /// The coordinator refuses a value at or below zero also when `min_session_timeout` is zero,
-    /// which is stricter than Kafka. It uses `FALLBACK_SESSION_TIMEOUT` for a stored timeout that
-    /// is not positive, so the group would not keep the value that it accepted.
-    ///
-    /// [`handleJoinGroup`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L181-L183
+    /// Returns whether the coordinator accepts a `JoinGroup` that asks for `session_timeout_ms`.
     pub fn accepts_session_timeout(&self, session_timeout_ms: i32) -> bool {
-        positive_millis(session_timeout_ms).is_some_and(|session_timeout| {
-            (self.min_session_timeout..=self.max_session_timeout).contains(&session_timeout)
-        })
+        SessionTimeout::new(session_timeout_ms, self).is_ok()
     }
 }
 
@@ -177,7 +170,7 @@ pub struct JoinRequest<'a> {
     /// The client's address, as `DescribeGroups` reports it.
     pub client_host: Option<&'a str>,
     pub group_id: &'a str,
-    pub session_timeout_ms: i32,
+    pub session_timeout: SessionTimeout,
     /// The request's rebalance timeout, or its session timeout for version 0, which has no
     /// rebalance timeout.
     pub rebalance_timeout_ms: i32,
@@ -241,13 +234,12 @@ pub trait Group: Debug {
     type OffsetCommitState;
     type ExpireState;
 
-    /// Handles `JoinGroup`. If `config` rejects the session timeout, the reply is
-    /// `INVALID_SESSION_TIMEOUT` and the group stays as it is.
+    /// Handles `JoinGroup` with a session timeout checked by [`SessionTimeout::new`].
     fn join(
         self,
         now: SystemTime,
         request: &JoinRequest<'_>,
-        config: &GroupCoordinatorConfig,
+        initial_rebalance_delay: Duration,
     ) -> (Self::JoinState, Reply);
 
     fn sync(self, now: SystemTime, request: &SyncRequest<'_>) -> (Self::SyncState, Reply);
@@ -718,15 +710,15 @@ impl Group for Wrapper {
         self,
         now: SystemTime,
         request: &JoinRequest<'_>,
-        config: &GroupCoordinatorConfig,
+        initial_rebalance_delay: Duration,
     ) -> (Wrapper, Reply) {
         match self {
             Self::Forming(inner) => {
-                let (state, reply) = inner.join(now, request, config);
+                let (state, reply) = inner.join(now, request, initial_rebalance_delay);
                 (state.into(), reply)
             }
 
-            Self::Formed(inner) => inner.join(now, request, config),
+            Self::Formed(inner) => inner.join(now, request, initial_rebalance_delay),
         }
     }
 
@@ -1120,18 +1112,18 @@ where
             ?reason,
         );
 
-        // The group's join refuses this too. Checking first answers without a read of storage.
-        if !self.config.accepts_session_timeout(session_timeout_ms) {
-            COORDINATOR_REQUESTS.add(
-                1,
-                &[KeyValue::new("method", "join_invalid_session_timeout")],
-            );
+        let session_timeout = match SessionTimeout::new(session_timeout_ms, &self.config) {
+            Ok(timeout) => timeout,
+            Err(error_code) => {
+                debug!(session_timeout_ms, "refused the session timeout");
+                COORDINATOR_REQUESTS.add(
+                    1,
+                    &[KeyValue::new("method", "join_invalid_session_timeout")],
+                );
 
-            return Ok(join_error_response(
-                member_id,
-                ErrorCode::InvalidSessionTimeout,
-            ));
-        }
+                return Ok(join_error_response(member_id, error_code));
+            }
+        };
 
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join")]);
 
@@ -1158,7 +1150,7 @@ where
                     client_id,
                     client_host,
                     group_id,
-                    session_timeout_ms,
+                    session_timeout,
                     rebalance_timeout_ms: rebalance_timeout_ms.unwrap_or(session_timeout_ms),
                     member_id: &member_id,
                     group_instance_id,
@@ -1170,7 +1162,7 @@ where
                 let settled = stored.clone().settle_with_sessions(group_id, now);
                 let was_without_protocol = settled.protocol_name().is_none();
 
-                let (updated, reply) = settled.join(now, &request, &self.config);
+                let (updated, reply) = settled.join(now, &request, self.config.initial_rebalance_delay);
 
                 debug!(%updated, ?version, ?reply);
 
@@ -3004,7 +2996,7 @@ impl Inner<Forming> {
                 leader: None,
             });
 
-            self.session_timeout_ms = request.session_timeout_ms;
+            self.session_timeout_ms = request.session_timeout.as_millis();
             self.rebalance_timeout_ms = None;
         }
 
@@ -3348,18 +3340,9 @@ impl Group for Inner<Forming> {
         mut self,
         now: SystemTime,
         request: &JoinRequest<'_>,
-        config: &GroupCoordinatorConfig,
+        initial_rebalance_delay: Duration,
     ) -> (Self::JoinState, Reply) {
         debug!(?request);
-
-        if !config.accepts_session_timeout(request.session_timeout_ms) {
-            return (
-                self,
-                join_error(request.member_id, ErrorCode::InvalidSessionTimeout),
-            );
-        }
-
-        let initial_rebalance_delay = config.initial_rebalance_delay;
 
         let protocol =
             match request.joining_protocol(self.state.protocol.as_ref().map(|protocol| {
@@ -3380,11 +3363,9 @@ impl Group for Inner<Forming> {
                     .and_then(|group_instance_id| self.static_member_id(group_instance_id)),
             ) {
                 NewMember::Pending(member_id) => {
-                    _ = self.pending_members.insert(
-                        member_id.clone(),
-                        now + positive_millis(request.session_timeout_ms)
-                            .unwrap_or(FALLBACK_SESSION_TIMEOUT),
-                    );
+                    _ = self
+                        .pending_members
+                        .insert(member_id.clone(), now + request.session_timeout.duration());
                     (self, member_id_required(member_id))
                 }
 
@@ -3640,18 +3621,9 @@ impl Group for Inner<Formed> {
         mut self,
         now: SystemTime,
         request: &JoinRequest<'_>,
-        config: &GroupCoordinatorConfig,
+        initial_rebalance_delay: Duration,
     ) -> (Self::JoinState, Reply) {
         debug!(?request);
-
-        if !config.accepts_session_timeout(request.session_timeout_ms) {
-            return (
-                self.into(),
-                join_error(request.member_id, ErrorCode::InvalidSessionTimeout),
-            );
-        }
-
-        let initial_rebalance_delay = config.initial_rebalance_delay;
 
         let protocol = match request.joining_protocol(Some(GroupProtocol {
             protocol_type: &self.state.protocol_type,
@@ -3669,11 +3641,9 @@ impl Group for Inner<Formed> {
                     .and_then(|group_instance_id| self.static_member_id(group_instance_id)),
             ) {
                 NewMember::Pending(member_id) => {
-                    _ = self.pending_members.insert(
-                        member_id.clone(),
-                        now + positive_millis(request.session_timeout_ms)
-                            .unwrap_or(FALLBACK_SESSION_TIMEOUT),
-                    );
+                    _ = self
+                        .pending_members
+                        .insert(member_id.clone(), now + request.session_timeout.duration());
                     (self.into(), member_id_required(member_id))
                 }
 

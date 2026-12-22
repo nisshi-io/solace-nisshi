@@ -110,7 +110,11 @@ impl Harness {
             client_id: Some(CLIENT_ID),
             client_host: Some(CLIENT_HOST),
             group_id: GROUP,
-            session_timeout_ms: SESSION_TIMEOUT_MS,
+            session_timeout: SessionTimeout::new(
+                SESSION_TIMEOUT_MS,
+                &GroupCoordinatorConfig::DEFAULT,
+            )
+            .expect("valid session timeout"),
             rebalance_timeout_ms: self.rebalance_timeout_ms,
             member_id,
             group_instance_id,
@@ -119,12 +123,9 @@ impl Harness {
             reason: None,
         };
 
-        let config = GroupCoordinatorConfig {
-            initial_rebalance_delay: INITIAL_REBALANCE_DELAY,
-            ..GroupCoordinatorConfig::default()
-        };
-
-        let (group, reply) = self.settled(now).join(now, &request, &config);
+        let (group, reply) = self
+            .settled(now)
+            .join(now, &request, INITIAL_REBALANCE_DELAY);
         self.group = Some(group);
         reply
     }

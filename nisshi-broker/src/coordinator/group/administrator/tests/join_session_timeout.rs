@@ -12,67 +12,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The group state machine's check of the session timeout that a `JoinGroup` asks for.
-
-use nisshi_sans_io::join_group_response::JoinGroupResponse;
+use nisshi_storage::{ArcDynStorage, RequestChannelService};
 use pretty_assertions::assert_eq;
 
-use super::{
-    super::*,
-    group::{at, formed},
-};
+use super::{super::*, group, join_group};
 
-fn join_request<'a>(
-    session_timeout_ms: i32,
-    protocols: &'a [JoinGroupRequestProtocol],
-) -> JoinRequest<'a> {
-    JoinRequest {
-        api_version: 9,
-        client_id: Some("client"),
-        client_host: None,
-        group_id: "group",
-        session_timeout_ms,
-        rebalance_timeout_ms: 300_000,
-        member_id: "",
-        group_instance_id: None,
-        protocol_type: "consumer",
-        protocols: Some(protocols),
-        reason: None,
-    }
-}
+async fn assert_refusal_without_storage(group: Wrapper) -> Result<()> {
+    let (sender, mut requests) = nisshi_storage::bounded_channel(1);
+    let storage: ArcDynStorage = Arc::new(RequestChannelService::new(sender));
+    let controller = Controller::with_storage(storage)?;
+    controller.cache(join_group::GROUP, group.clone(), None)?;
 
-/// Joins `group` with a session timeout of 0 ms, and checks that the join is refused with
-/// `INVALID_SESSION_TIMEOUT` and leaves the group as it was.
-fn assert_join_refused(group: Wrapper) -> Result<()> {
-    let protocols = [JoinGroupRequestProtocol::default()
-        .name("range".into())
-        .metadata(Bytes::from_static(b"m"))];
-
-    let (joined, reply) = group.clone().join(
-        at(20_000),
-        &join_request(0, &protocols),
-        &GroupCoordinatorConfig::default(),
-    );
-
-    let Reply::Ready(body) = reply else {
-        panic!("the join was held: {reply:?}");
+    let response = tokio::select! {
+        reply = join_group::join(&controller, 0, "member") => reply?,
+        _ = requests.recv() => panic!("a refused join requested storage"),
     };
 
     assert_eq!(
         i16::from(ErrorCode::InvalidSessionTimeout),
-        JoinGroupResponse::try_from(body)?.error_code
+        response.error_code
     );
-    assert_eq!(group, joined);
+    assert!(requests.is_empty());
+    let (cached, _) = controller
+        .cached(join_group::GROUP, Duration::MAX)?
+        .expect("cached group");
+    assert_eq!(group, cached);
     Ok(())
 }
 
-#[test]
-fn join_with_a_session_timeout_the_config_refuses_leaves_the_group_unchanged() -> Result<()> {
-    assert_join_refused(Wrapper::Forming(Inner::new()))
+#[tokio::test]
+async fn refused_join_leaves_a_forming_group_unchanged_without_reading_storage() -> Result<()> {
+    assert_refusal_without_storage(Wrapper::Forming(Inner::new())).await
 }
 
-#[test]
-fn join_of_a_stable_group_with_a_session_timeout_the_config_refuses_leaves_it_unchanged()
--> Result<()> {
-    assert_join_refused(Wrapper::Formed(formed("leader", &[("leader", 0)], None)))
+#[tokio::test]
+async fn refused_join_leaves_a_stable_group_unchanged_without_reading_storage() -> Result<()> {
+    assert_refusal_without_storage(Wrapper::Formed(group::formed(
+        "leader",
+        &[("leader", 0)],
+        None,
+    )))
+    .await
 }

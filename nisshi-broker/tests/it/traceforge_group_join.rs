@@ -76,7 +76,8 @@ use bytes::Bytes;
 use nisshi_broker::coordinator::group::{
     Coordinator,
     administrator::{
-        Controller, Group, GroupCoordinatorConfig, Inner, JoinRequest, Reply, SyncRequest, Wrapper,
+        Controller, Group, GroupCoordinatorConfig, Inner, JoinRequest, Reply, SessionTimeout,
+        SyncRequest, Wrapper,
     },
 };
 use nisshi_sans_io::{
@@ -121,7 +122,8 @@ fn join_member(
             client_id: Some(CLIENT_ID),
             client_host: None,
             group_id,
-            session_timeout_ms: 45_000,
+            session_timeout: SessionTimeout::new(45_000, &GroupCoordinatorConfig::DEFAULT)
+                .expect("valid session timeout"),
             rebalance_timeout_ms: 300_000,
             member_id,
             group_instance_id: None,
@@ -133,7 +135,7 @@ fn join_member(
         let (updated, _reply) = original.join(
             SystemTime::now(),
             &request,
-            &GroupCoordinatorConfig::default(),
+            GroupCoordinatorConfig::DEFAULT.initial_rebalance_delay,
         );
 
         let detail = GroupDetail::from(&updated);
