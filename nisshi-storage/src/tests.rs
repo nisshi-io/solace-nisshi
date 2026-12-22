@@ -174,6 +174,27 @@ fn member_stored_without_client_id_and_host_reads_with_empty_ones() -> serde_jso
     Ok(())
 }
 
+/// A member that an earlier version stored has no `session_timeout_ms` field. It must decode
+/// with none, so that the coordinator times it on the group's session timeout.
+#[test]
+fn member_stored_without_a_session_timeout_reads_without_one() -> serde_json::Result<()> {
+    let mut detail = detail_with_one_member(GroupState::default(), GroupRebalance::default());
+    if let Some(member) = detail.members.get_mut("member") {
+        member.session_timeout_ms = Some(10_000);
+    }
+
+    let mut stored = serde_json::to_value(detail)?;
+    let member = stored["members"]["member"]
+        .as_object_mut()
+        .expect("a stored member is a JSON object");
+    assert!(member.remove("session_timeout_ms").is_some());
+
+    let detail = serde_json::from_value::<GroupDetail>(stored)?;
+
+    assert_eq!(None, detail.members["member"].session_timeout_ms);
+    Ok(())
+}
+
 /// Returns a detail with one member, in the given group state and rebalance.
 fn detail_with_one_member(state: GroupState, rebalance: GroupRebalance) -> GroupDetail {
     GroupDetail {

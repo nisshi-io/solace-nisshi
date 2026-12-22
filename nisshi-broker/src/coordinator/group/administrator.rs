@@ -366,7 +366,9 @@ where
     }
 }
 
-/// Expires members if their sessions have lapsed, unless they are waiting in a join or sync.
+/// Expires members at their own session deadlines, unless they are waiting in a join or sync.
+/// A session ends at the deadline, as in Kafka's [`TimingWheel`], or immediately if the group
+/// has no contact for the member.
 /// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
 /// pending member deadlines still use the wall clock (SOL-162350).
 ///
@@ -378,6 +380,7 @@ where
 /// rebalance, it restarts the sessions of members waiting for sync. If it ends the join
 /// phase, it restarts every remaining session. Each restart stamps a new contact.
 ///
+/// [`TimingWheel`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/TimingWheel.java#L149
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
 fn expire_lapsed_sessions(
@@ -389,8 +392,8 @@ fn expire_lapsed_sessions(
 ) -> Wrapper {
     for member_id in group.member_ids() {
         let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
-        if deadline.is_none_or(|deadline| monotonic_now > deadline) {
-            let session_timeout = group.session_timeout();
+        if deadline.is_none_or(|deadline| monotonic_now >= deadline) {
+            let session_timeout = group.session_timeout(&member_id);
             let generation_id = group.generation_id();
             let last_contact = group.last_contact(&member_id);
             let expiry;
@@ -578,10 +581,8 @@ where
                     continue;
                 }
 
-                // The first member of an empty group sets the session timeout of every member
-                // until the group is empty again, and becomes the group's leader. The
-                // coordinator logs the timeout only after the store succeeds, because a store
-                // that loses a race to another broker keeps the other broker's value.
+                // Log the group's fallback timeout only after the store succeeds. If another
+                // broker wins the race, its first member sets the fallback.
                 if was_without_protocol && updated.protocol_name().is_some() {
                     info!(
                         group_id,
@@ -1738,6 +1739,7 @@ mod tests {
     mod join;
     pub(super) mod join_group;
     mod join_session_timeout;
+    mod member_session_timeout;
     mod next_change;
     mod session_clock;
     mod session_expiry;
