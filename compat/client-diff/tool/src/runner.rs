@@ -270,6 +270,11 @@ async fn run_and_compare(
         })?;
     }
     create_folder(results)?;
+    let mut broker = format!("target {}\n", options.target.name());
+    if options.target == Target::Kafka {
+        broker.push_str(&format!("kafka-image {KAFKA_IMAGE}\n"));
+    }
+    write(&results.join("broker.txt"), &broker)?;
     reserve_scenario_folders(results, &scenarios)?;
 
     let mut harness = Harness {

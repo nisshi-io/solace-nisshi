@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     Drivers, Error, Report,
-    expected::{ExpectedDifference, Findings, NEVER_EXPECTED},
+    expected::{ExpectedDifference, Findings},
     files,
     run::Run,
     runner::{
@@ -61,12 +61,6 @@ const RUN_FILES: [&str; 6] = [
 /// against a Nisshi broker.
 const TARGET: &str = "nisshi";
 
-/// How to make a recording current, for each problem that a stale recording reports.
-const RE_RECORD: &str = "record it again: `just compat-client-diff-record` on a machine with \
-                         Docker, or `client-diff record` on the pull request's \
-                         compat-client-diff-results artifact (compat/client-diff/README.md, \
-                         Recordings)";
-
 /// The CI run that recorded a run against Kafka, which `RECORDED` names.
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -74,6 +68,13 @@ pub struct Source {
     pub ci_run: String,
     /// The commit that the run ran.
     pub head: String,
+}
+
+/// A follower's `SyncGroup` refused with `REBALANCE_IN_PROGRESS` after another member rejoined.
+#[derive(Clone, Copy, Debug)]
+pub struct RefusedSync<'a> {
+    pub member: &'a str,
+    pub generation: i64,
 }
 
 /// A run of a scenario in another process, to compare with the scenario's recording.
@@ -87,6 +88,8 @@ pub struct InProcessRun<'a> {
     pub suffix: &'a str,
     /// The consumers of the scenario.
     pub consumers: &'a [String],
+    /// Refusals verified against the join order in the proxy trace.
+    pub refused_syncs: &'a [RefusedSync<'a>],
 }
 
 /// The scenarios and the recordings of one client diff folder, such as `compat/client-diff/`.
@@ -180,60 +183,76 @@ impl Recordings {
     /// when it is.
     fn problem(&self, scenario: &str, text: &str) -> Result<Option<String>, Error> {
         let folder = self.folder(scenario);
+        let record_again = format!(
+            "record it again with `just compat-client-diff-record {scenario}` or use \
+             `client-diff record` on the CI artifact (compat/client-diff/README.md, Recordings)"
+        );
         if !folder.join(RUN).is_dir() {
             return Ok(Some(format!(
-                "{scenario}: no recording in {}; {RE_RECORD}",
+                "{scenario}: no recording in {}; {record_again}",
                 folder.display()
             )));
         }
         let recorded = Recorded::read(&folder.join("RECORDED"))?;
         let Some(hash) = recorded.get("scenario-sha256") else {
             return Ok(Some(format!(
-                "{scenario}: RECORDED has no scenario-sha256, in {}; {RE_RECORD}",
+                "{scenario}: RECORDED has no scenario-sha256, in {}; {record_again}",
                 folder.display()
             )));
         };
         if hash != sha256(text) {
             return Ok(Some(format!(
-                "{scenario}: the scenario changed since its recording, in {}; {RE_RECORD}",
+                "{scenario}: the scenario changed since its recording, in {}; {record_again}",
                 folder.display()
             )));
         }
         let image = recorded.get("kafka-image").unwrap_or("no image");
         if image != KAFKA_IMAGE {
             return Ok(Some(format!(
-                "{scenario}: recorded on {image}, not on {KAFKA_IMAGE}; {RE_RECORD}"
+                "{scenario}: recorded on {image}, not on {KAFKA_IMAGE}; {record_again}"
             )));
         }
         Ok(None)
     }
 
-    /// Copies the `rust` run of each of `scenarios` from `results`, the results of
-    /// `client-diff run kafka`, into the recordings, and writes its `RECORDED`. With no
-    /// scenarios, records each scenario that runs `rust` and that `results` holds.
+    /// Records successful `rust` runs from the pinned Kafka image. With no names, records
+    /// all available scenarios and reports which ones have no run.
     ///
-    /// Refuses a run of another text of the scenario than `scenarios/` holds, a run that lacks
-    /// its exit status or failed, and a run whose poll did not hold, because a comparison with
-    /// such a recording would compare with a failure.
+    /// Checks the whole selection before replacing any recording.
     pub fn record(
         &self,
         results: &Path,
         scenarios: &[String],
         source: &Source,
     ) -> Result<Vec<String>, Error> {
+        let broker = Recorded::read(&results.join("broker.txt"))?;
+        if broker.get("target") != Some("kafka") {
+            return Err(Error::Format(format!(
+                "{}: broker.txt must identify a Kafka run. Run `client-diff run kafka` again",
+                results.display()
+            )));
+        }
+        let image = broker.get("kafka-image").unwrap_or("no image");
+        if image != KAFKA_IMAGE {
+            return Err(Error::Format(format!(
+                "{}: broker.txt lists {image}, expected {KAFKA_IMAGE}",
+                results.display()
+            )));
+        }
         let texts = self.scenarios()?;
-        let names: Vec<String> = if scenarios.is_empty() {
-            texts
-                .iter()
-                .filter(|(name, text)| {
-                    ScenarioFile::parse(text).skip_run(RUN).is_none()
-                        && results.join(name).join(RUN).is_dir()
-                })
-                .map(|(name, _)| name.clone())
-                .collect()
-        } else {
-            scenarios.to_vec()
-        };
+        let mut names = scenarios.to_vec();
+        if names.is_empty() {
+            for (name, text) in &texts {
+                if ScenarioFile::parse(text).skip_run(RUN).is_some() {
+                    continue;
+                }
+                if results.join(name).join(RUN).is_dir() {
+                    names.push(name.clone());
+                } else {
+                    eprintln!("skipped {name}: no {RUN} run in {}", results.display());
+                }
+            }
+        }
         if names.is_empty() {
             return Err(Error::Format(format!(
                 "{}: no run {RUN} of a scenario to record",
@@ -252,8 +271,15 @@ impl Recordings {
                 )));
             }
             let run = folder.join(RUN);
-            check_recordable(name, &run)?;
+            let scenario = ScenarioFile::parse(text);
+            if scenario.skip_run(RUN).is_some() {
+                return Err(Error::Format(format!("{name}: scenario skips {RUN}")));
+            }
+            check_recordable(name, &run, &scenario.consumers)?;
+        }
 
+        for name in &names {
+            let run = results.join(name).join(RUN);
             let target = self.folder(name);
             remove_folder(&target)?;
             create_folder(&target.join(RUN))?;
@@ -263,8 +289,8 @@ impl Recordings {
             write(
                 &target.join("RECORDED"),
                 &format!(
-                    "scenario-sha256 {}\nkafka-image {KAFKA_IMAGE}\nci-run {}\nhead {}\n",
-                    sha256(text),
+                    "scenario-sha256 {}\nkafka-image {image}\nci-run {}\nhead {}\n",
+                    sha256(&texts[name]),
                     source.ci_run,
                     source.head
                 ),
@@ -313,9 +339,18 @@ impl Recordings {
 
         let drivers = Drivers::read(&self.root.join("drivers.json"))?;
         let findings = Findings::read(&self.root.join("FINDINGS.md"))?;
-        let (expected, mut problems) =
+        let (mut expected, mut problems) =
             ExpectedDifference::read_all(&self.root.join("expected-diffs.txt"), &findings)?;
-        let comparison = scenario::compare(&nisshi, Some(&kafka), &drivers)?;
+        let members = files::read_text(&kafka.join(RUN).join("consumers"))?;
+        if members.split_whitespace().ne(run.consumers.iter()) {
+            problems.push(format!(
+                "{scenario}: Kafka consumers {:?} differ from the run's {:?}",
+                members.trim(),
+                run.consumers
+            ));
+        }
+        let cooperative = (scenario == "cooperative-join").then_some(run.refused_syncs);
+        let comparison = scenario::compare(&nisshi, Some(&kafka), &drivers, cooperative)?;
 
         let mut lines = vec![format!(
             "== {scenario}: {} differences",
@@ -327,35 +362,14 @@ impl Recordings {
         if !comparison.kafka_compared.contains(RUN) {
             problems.push(format!("the run {RUN} was not compared with its recording"));
         }
-        let mut unexpected = 0;
-        for difference in &comparison.differences {
-            let key = &difference.key;
-            let matched = if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
-                None
-            } else {
-                expected
-                    .iter()
-                    .find(|entry| entry.matches(TARGET, scenario, key))
-            };
-            match matched {
-                Some(entry) => lines.push(format!(
-                    "  expected   {key}  [{}]\n    {}",
-                    entry.citation, difference.detail
-                )),
-                None => {
-                    unexpected += 1;
-                    lines.push(format!("  UNEXPECTED {key}\n    {}", difference.detail));
-                }
-            }
-        }
-        let passed = unexpected == 0 && problems.is_empty();
-        let last = format!(
-            "{scenario}: {unexpected} unexpected differences, {} other problems",
-            problems.len()
+        let unexpected = Report::append_differences(
+            &mut lines,
+            TARGET,
+            scenario,
+            &comparison.differences,
+            &mut expected,
         );
-        lines.extend(problems);
-        lines.push(last);
-        Ok(Report { lines, passed })
+        Ok(Report::finish(scenario, lines, unexpected, problems, ""))
     }
 }
 
@@ -386,7 +400,7 @@ impl InProcessRun<'_> {
     }
 }
 
-/// The lines `KEY VALUE` of a `RECORDED` file.
+/// The `KEY VALUE` lines of `broker.txt` or `RECORDED`.
 struct Recorded(BTreeMap<String, String>);
 
 impl Recorded {
@@ -408,7 +422,7 @@ impl Recorded {
 
 /// Fails unless the run in `run` of `scenario` finished, its drivers exited with 0, and each
 /// of its polls held.
-fn check_recordable(scenario: &str, run: &Path) -> Result<(), Error> {
+fn check_recordable(scenario: &str, run: &Path, consumers: &[String]) -> Result<(), Error> {
     let missing = Run::missing_statuses(run, &[RUN])?;
     if !missing.is_empty() {
         return Err(Error::Format(format!(
@@ -426,7 +440,17 @@ fn check_recordable(scenario: &str, run: &Path) -> Result<(), Error> {
             failed.join(", ")
         )));
     }
-    if Run::read(run)?.unmet_polls().next().is_some() {
+    let recorded = Run::read(run)?;
+    if recorded.members != consumers {
+        return Err(Error::Format(format!(
+            "{scenario}: consumers {:?}, expected {consumers:?}",
+            recorded.members
+        )));
+    }
+    if !run.join("events.jsonl").is_file() {
+        return Err(Error::Format(format!("{scenario}: missing events.jsonl")));
+    }
+    if recorded.unmet_polls().next().is_some() {
         return Err(Error::Format(format!(
             "{scenario}: a poll did not hold in {}",
             run.display()

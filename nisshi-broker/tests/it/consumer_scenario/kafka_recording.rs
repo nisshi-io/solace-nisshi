@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compares each in-process run of a scenario of `compat/client-diff/scenarios/` with the
-//! scenario's Kafka 3.9.1 recording in `compat/client-diff/recordings/`, as the trace diff
-//! compares a run against Nisshi with the same run against Kafka. A scenario whose text changed
+//! Compares consumer events and records with the scenario's Kafka 3.9.1 recording.
+//! The comparison excludes request and response traces. A scenario whose text changed
 //! since its recording fails its test, and so does a difference from Kafka that
 //! `expected-diffs.txt` does not list for the `nisshi` target.
 
@@ -22,14 +21,10 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use anyhow::{Context as _, Result, ensure};
 use nisshi_broker::coordinator::group::Coordinator;
-use nisshi_client_diff::recorded::{InProcessRun, Recordings};
+use nisshi_client_diff::recorded::Recordings;
 use nisshi_storage::ArcDynStorage;
 
-use super::{
-    SCENARIO_LIMIT,
-    harness::{Cluster, ScenarioRun},
-    recording::Recording,
-};
+use super::{SCENARIO_LIMIT, harness::Cluster};
 
 const CLIENT_DIFF: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../compat/client-diff");
 
@@ -98,46 +93,85 @@ where
     scenario
         .finish_actors(&mut scenario.start(), SCENARIO_LIMIT)
         .await?;
-    compare(name, scenario, &mut cluster).await
+    comparison::compare(name, scenario, &mut cluster).await
 }
 
-/// Compares the completed run with Kafka. A failed comparison keeps both runs beside
-/// the test log in a folder whose name ends in `.run`.
-async fn compare(name: &str, scenario: ScenarioRun, cluster: &mut Cluster) -> Result<Compared> {
-    let recording = cluster.recording().await?;
-    let trace = cluster.recording_path()?;
-    let report = Recordings::new(Path::new(CLIENT_DIFF)).compare(
-        name,
-        &InProcessRun {
-            events: &scenario.all_events(),
-            trace,
-            suffix: scenario.suffix(),
-            consumers: &scenario.consumers(),
-        },
-        &trace.with_extension("run"),
-    )?;
-    ensure!(report.passed, "{}", report.lines.join("\n"));
-    Ok(Compared {
-        recording,
-        scenario,
-    })
-}
+pub(crate) use comparison::Compared;
 
-/// A scenario run and its proxy trace after the run matched the Kafka recording. Only
-/// [`run_and_compare`] makes one, so a check that takes it can't run on a scenario that skipped
-/// the comparison.
-pub(crate) struct Compared {
-    recording: Recording,
-    scenario: ScenarioRun,
-}
+mod comparison {
+    use std::path::Path;
 
-impl Compared {
-    pub(crate) fn recording(&self) -> &Recording {
-        &self.recording
+    use anyhow::{Result, ensure};
+    use nisshi_client_diff::recorded::{InProcessRun, Recordings};
+
+    use super::CLIENT_DIFF;
+    use crate::consumer_scenario::{
+        harness::{Cluster, ScenarioRun},
+        recording::Recording,
+        refused_syncs,
+    };
+
+    /// Compares the completed run with Kafka. A failed comparison keeps both runs beside
+    /// the test log in a folder whose name ends in `.run`.
+    pub(super) async fn compare(
+        name: &str,
+        scenario: ScenarioRun,
+        cluster: &mut Cluster,
+    ) -> Result<Compared> {
+        let recording = cluster.recording().await?;
+        let refusals = if name == "cooperative-join" {
+            refused_syncs(&recording)?
+        } else {
+            Vec::new()
+        };
+        let trace = cluster.recording_path()?;
+        let recordings = Recordings::new(Path::new(CLIENT_DIFF));
+        let work = trace.with_extension("run");
+        let report = recordings.compare(
+            name,
+            &InProcessRun {
+                events: &scenario.all_events(),
+                trace,
+                suffix: scenario.suffix(),
+                consumers: &scenario.consumers(),
+                refused_syncs: &refusals,
+            },
+            &work,
+        )?;
+        ensure!(
+            report.passed,
+            "{}\nCompared runs in {}\nKafka recording in {}\nFix the difference or list it in \
+         expected-diffs.txt with a row in FINDINGS.md.",
+            report.lines.join("\n"),
+            work.display(),
+            recordings.folder(name).display()
+        );
+        Ok(Compared {
+            recording,
+            scenario,
+            refusal_count: refusals.len(),
+        })
     }
 
-    pub(crate) fn scenario(&self) -> &ScenarioRun {
-        &self.scenario
+    /// A scenario run and proxy trace that passed [`compare`].
+    pub(crate) struct Compared {
+        recording: Recording,
+        scenario: ScenarioRun,
+        refusal_count: usize,
+    }
+
+    impl Compared {
+        pub(crate) fn refusal_count(&self) -> usize {
+            self.refusal_count
+        }
+
+        pub(crate) fn recording(&self) -> &Recording {
+            &self.recording
+        }
+
+        pub(crate) fn scenario(&self) -> &ScenarioRun {
+            &self.scenario
+        }
     }
 }
 

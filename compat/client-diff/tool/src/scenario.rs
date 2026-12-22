@@ -29,6 +29,7 @@ use crate::{
     files,
     group::Group,
     json, outcome, python,
+    recorded::RefusedSync,
     run::{Run, RunPair},
     trace,
 };
@@ -58,6 +59,7 @@ pub(crate) fn compare(
     scenario_folder: &Path,
     baseline: Option<&Path>,
     drivers: &Drivers,
+    cooperative: Option<&[RefusedSync<'_>]>,
 ) -> Result<ScenarioComparison, Error> {
     let mut runs = BTreeMap::new();
     for name in files::sorted_names(scenario_folder)? {
@@ -94,7 +96,7 @@ pub(crate) fn compare(
     let mut unchecked_failures = Vec::new();
     for run in runs.values() {
         check_run(&mut differences, run);
-        if !drivers.run(&run.name)?.1.ordered_events {
+        if cooperative.is_some() || !drivers.run(&run.name)?.1.ordered_events {
             check_callbacks(&mut differences, run);
         }
     }
@@ -175,13 +177,20 @@ pub(crate) fn compare(
                 ));
                 continue;
             }
-            let kafka = Run::read(&folder)?;
+            let mut kafka = Run::read(&folder)?;
             if kafka.unmet_polls().next().is_some() {
                 unbased.push(format!(
                     "{name}: a poll of the Kafka run did not hold, see {}",
                     folder.display()
                 ));
                 continue;
+            }
+            let mut driver = driver.clone();
+            if let Some(refusals) = cooperative {
+                // A poll can meet its assignment count before the second rebalance ends.
+                // Its callbacks can then follow the next step's output.
+                driver.ordered_events = false;
+                omit_refused_assignments(&mut kafka, refusals)?;
             }
             _ = kafka_compared.insert(name.clone());
             compare_with_kafka(
@@ -190,7 +199,7 @@ pub(crate) fn compare(
                 &kafka,
                 run,
                 records_by_group,
-                driver,
+                &driver,
             )?;
         }
     }
@@ -203,6 +212,39 @@ pub(crate) fn compare(
         unbased,
         unchecked_failures,
     })
+}
+
+/// Omits only the empty Kafka callbacks for generations a follower missed. Each successful
+/// sync produces one `assigned` event, in order. A refusal produces none.
+fn omit_refused_assignments(kafka: &mut Run, refusals: &[RefusedSync<'_>]) -> Result<(), Error> {
+    for member in &kafka.members {
+        if !refusals.iter().any(|sync| sync.member == member) {
+            continue;
+        }
+        let generations: Vec<_> = kafka
+            .requests(member)?
+            .iter()
+            .filter(|request| {
+                request.api == "SyncGroup"
+                    && request
+                        .response
+                        .is_some_and(|response| response["error_code"] == 0)
+            })
+            .map(|request| request.body["generation_id"].as_i64())
+            .collect();
+        let mut generations = generations.into_iter();
+        kafka.events.retain(|event| {
+            if event["member"] != *member || event["event"] != "assigned" {
+                return true;
+            }
+            let generation = generations.next().flatten();
+            !event["partitions"].as_array().is_some_and(Vec::is_empty)
+                || !refusals
+                    .iter()
+                    .any(|sync| sync.member == member && Some(sync.generation) == generation)
+        });
+    }
+    Ok(())
 }
 
 /// Returns why the Kafka results in `baseline` hold no run in `run_folder` to compare a run of

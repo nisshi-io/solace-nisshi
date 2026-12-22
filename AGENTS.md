@@ -103,7 +103,7 @@ Cargo workspace (members, including `nisshi-fuzz-harness`, are listed in the roo
 | `nisshi-storage-sql` | Storage factories for `postgres://` and `sqlite://` (PostgreSQL, libSQL) |
 | `nisshi-storage-integration-test` | Tests of the broker on a storage engine that the caller passes in; `nisshi-broker` runs them on each engine in `tests/it/storage_integration.rs`. Not API-stable |
 | `nisshi-schema` | Schema registry + Iceberg/Delta/Parquet lake integration |
-| `nisshi-client-scenario` | The interpreter of the client trace diff's scenarios (`compat/client-diff/interpreter`), with `nisshi_client::Consumer`. The `consumer_scenario` example runs it for the trace diff, and `nisshi-broker` runs it in process in `tests/it/consumer_scenario.rs`, on each group coordinator, and compares each run with the scenario's Kafka recording in `compat/client-diff/recordings/`. Not published |
+| `nisshi-client-scenario` | The interpreter of the client trace diff's scenarios (`compat/client-diff/interpreter`), with `nisshi_client::Consumer`. The `consumer_scenario` example runs it for the trace diff, and `nisshi-broker` runs it in process in `tests/it/consumer_scenario.rs`, on each group coordinator, and compares only runs of scenarios in `compat/client-diff/scenarios/` with their Kafka recordings in `compat/client-diff/recordings/`. Not published |
 | `nisshi-client` | Async Kafka protocol client (rama service layers). Its `Consumer` drives the sans-io `ClassicConsumer` from a task of its own, over connections of its own: one to the bootstrap brokers, one for each broker and one for each group coordinator, outside the pooled service layers, as ARCHITECTURE.md explains |
 | `nisshi-client-diff` | `compat/client-diff/tool`: the `client-diff` command, which runs the client-diff scenarios against Kafka or Nisshi and compares Kafka's Java consumer with the other clients, and the `recorded` module, which compares a run in another process with a scenario's Kafka recording. Not published |
 | `nisshi-model` | Kafka JSON protocol definitions (used in build.rs) |
@@ -167,6 +167,9 @@ A read stuck in a blocking call can't be dropped, and the channel waits for it t
 - All `Error` types implement `Clone` (non-Clone errors wrapped in `Arc`)
 
 ## Checking Against Apache Kafka
+
+Never edit `compat/client-diff/recordings/` by hand. Record again as
+[Recordings](compat/client-diff/README.md#recordings) describes.
 
 Kafka's Java broker is the reference implementation, and no other spec exists. Compare against it when you plan, implement or review anything that a Kafka client can observe: the wire format, API version ranges, error codes, limits and defaults, what a client may do before it authenticates, and when the broker closes a connection.
 

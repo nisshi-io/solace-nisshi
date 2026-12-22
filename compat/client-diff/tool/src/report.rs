@@ -20,6 +20,7 @@ use std::{
 
 use crate::{
     Drivers, Error,
+    difference::Difference,
     expected::{ExpectedDifference, Findings, NEVER_EXPECTED},
     files, scenario,
 };
@@ -105,6 +106,7 @@ impl Report {
                 &folder,
                 baseline.map(|baseline| baseline.join(&scenario)).as_deref(),
                 &drivers,
+                None,
             ) {
                 Ok(comparison) => comparison,
                 Err(error) => {
@@ -160,29 +162,13 @@ impl Report {
             for reason in &comparison.unchecked_failures {
                 lines.push(format!("  failures not checked for {reason}"));
             }
-            for difference in &comparison.differences {
-                let key = &difference.key;
-                let matched = if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
-                    None
-                } else {
-                    expected
-                        .iter_mut()
-                        .find(|entry| entry.matches(&target, &scenario, key))
-                };
-                match matched {
-                    Some(entry) => {
-                        entry.used = true;
-                        lines.push(format!(
-                            "  expected   {key}  [{}]\n    {}",
-                            entry.citation, difference.detail
-                        ));
-                    }
-                    None => {
-                        unexpected += 1;
-                        lines.push(format!("  UNEXPECTED {key}\n    {}", difference.detail));
-                    }
-                }
-            }
+            unexpected += Self::append_differences(
+                &mut lines,
+                &target,
+                &scenario,
+                &comparison.differences,
+                &mut expected,
+            );
         }
 
         for entry in &expected {
@@ -232,27 +218,74 @@ impl Report {
             );
         }
 
-        let passed = unexpected == 0 && problems.is_empty();
-        let mut last = format!(
-            "{target}: {unexpected} unexpected differences, {} other problems",
-            problems.len()
-        );
+        let mut notes = String::new();
         if unchecked_members > 0 {
-            last.push_str(&format!(
+            notes.push_str(&format!(
                 ", {unchecked_members} mixed members whose failures were not checked"
             ));
         }
         if target == "nisshi" {
             match baseline {
                 Some(_) => {
-                    last.push_str(&format!(", {unbased_runs} runs without a Kafka baseline"))
+                    notes.push_str(&format!(", {unbased_runs} runs without a Kafka baseline"))
                 }
-                None => last.push_str(", no Kafka baseline"),
+                None => notes.push_str(", no Kafka baseline"),
             }
         }
+        Ok(Self::finish(&target, lines, unexpected, problems, &notes))
+    }
+
+    /// Appends each difference to the report, marks the expectations it used and
+    /// returns the number of unexpected differences.
+    pub(crate) fn append_differences(
+        lines: &mut Vec<String>,
+        target: &str,
+        scenario: &str,
+        differences: &[Difference],
+        expected: &mut [ExpectedDifference],
+    ) -> usize {
+        let mut unexpected = 0;
+        for difference in differences {
+            let key = &difference.key;
+            let matched = if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
+                None
+            } else {
+                expected
+                    .iter_mut()
+                    .find(|entry| entry.matches(target, scenario, key))
+            };
+            match matched {
+                Some(entry) => {
+                    entry.used = true;
+                    lines.push(format!(
+                        "  expected   {key}  [{}]\n    {}",
+                        entry.citation, difference.detail
+                    ));
+                }
+                None => {
+                    unexpected += 1;
+                    lines.push(format!("  UNEXPECTED {key}\n    {}", difference.detail));
+                }
+            }
+        }
+        unexpected
+    }
+
+    pub(crate) fn finish(
+        name: &str,
+        mut lines: Vec<String>,
+        unexpected: usize,
+        problems: Vec<String>,
+        notes: &str,
+    ) -> Self {
+        let passed = unexpected == 0 && problems.is_empty();
+        let last = format!(
+            "{name}: {unexpected} unexpected differences, {} other problems{notes}",
+            problems.len()
+        );
         lines.extend(problems);
         lines.push(last);
-        Ok(Self { lines, passed })
+        Self { lines, passed }
     }
 
     /// Writes the report to `report.txt` in `results`, a line for each of its lines.

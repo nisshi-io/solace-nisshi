@@ -14,7 +14,8 @@
 
 //! Consumer scenarios on each group coordinator: `nisshi_client::Consumer`s run a scenario
 //! file of the client trace diff against a broker on the memory engine, in this process, and
-//! each test checks what the consumers saw and the requests that each one sent.
+//! each test checks what the consumers saw. The fault tests, `cooperative_join` and
+//! `static_restart` also check requests or responses.
 //!
 //! Each scenario of `compat/client-diff/scenarios/` that runs `nisshi_client::Consumer` against
 //! Nisshi runs here too, and [`kafka_recording`] compares the run with the scenario's checked-in
@@ -44,6 +45,7 @@ use std::{
 
 use anyhow::{Result, anyhow, ensure};
 use nisshi_broker::coordinator::group::Coordinator;
+use nisshi_client_diff::recorded::RefusedSync;
 use nisshi_sans_io::{
     ApiKey as _, ErrorCode, FindCoordinatorRequest, HeartbeatRequest, JoinGroupRequest,
     LeaveGroupRequest, OffsetCommitRequest, OffsetFetchRequest, SyncGroupRequest,
@@ -151,7 +153,7 @@ fn cooperative_join(compared: &Compared) -> Result<()> {
         .values()
         .flat_map(|joined| joined.generations.iter().copied())
         .collect::<BTreeSet<_>>();
-    let refusals = refused_syncs(recording)?;
+    let refusals = compared.refusal_count();
     // If the follower misses a revocation, the group may need one extra rebalance.
     // Otherwise the follower can rejoin in the next scheduled generation.
     ensure!(
@@ -195,12 +197,12 @@ fn check_records(scenario: &ScenarioRun, expected: usize) -> Result<()> {
     Ok(())
 }
 
-/// Returns the number of refused SyncGroup requests. Returns an error unless each
-/// refusal is a `REBALANCE_IN_PROGRESS` reply to a follower. Another member of that
-/// generation must have sent a new JoinGroup request before the reply. The follower
-/// may already be waiting for its assignment.
-fn refused_syncs(recording: &Recording) -> Result<usize> {
-    let mut refused = 0;
+/// Returns the member and generation for each refused SyncGroup request.
+/// Returns an error unless each refusal is a `REBALANCE_IN_PROGRESS` reply to a follower.
+/// Another member of that generation must have sent a new JoinGroup request before
+/// the reply. The follower may already be waiting for its assignment.
+fn refused_syncs(recording: &Recording) -> Result<Vec<RefusedSync<'static>>> {
+    let mut refused = Vec::new();
     let members = ["m1", "m2", "m3"];
     for member in members {
         for answer in recording.responses(member, SyncGroupRequest::KEY) {
@@ -230,7 +232,7 @@ fn refused_syncs(recording: &Recording) -> Result<usize> {
                     })),
                 "no new join before {member}'s SyncGroup refusal in generation {generation}"
             );
-            refused += 1;
+            refused.push(RefusedSync { member, generation });
         }
     }
     Ok(refused)
