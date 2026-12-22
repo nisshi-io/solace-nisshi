@@ -16,6 +16,20 @@
 
 use std::process::ExitCode;
 
+/// The items of the scenario context's `ClientContext` impl that only rust-rdkafka has: the
+/// statistics callback, which keeps each partition's fetch state for `poll positioned`.
+macro_rules! librdkafka_client_context {
+    () => {
+        fn stats(&self, statistics: rdkafka::Statistics) {
+            self.set_fetch_states(statistics.topics.into_iter().flat_map(|(topic, entry)| {
+                entry.partitions.into_values().map(move |partition| {
+                    ((topic.clone(), partition.partition), partition.fetch_state)
+                })
+            }));
+        }
+    };
+}
+
 mod scenario;
 
 fn main() -> ExitCode {

@@ -21,6 +21,8 @@ m2 barrier produced
 m2 start
 m2 subscribe t
 m2 poll assigned=1
+# Polls until m2 has looked up the latest offset, so that p produces the next records after it.
+m2 poll positioned=t:0
 m2 position t:0
 m2 barrier positioned
 

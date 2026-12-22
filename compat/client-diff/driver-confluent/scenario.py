@@ -50,6 +50,11 @@ ASYNC_COMMIT_TIMEOUT = 30.0
 # returns as many records as a Java poll may.
 MAX_POLL_RECORDS = 500
 
+# How often librdkafka reports its statistics, in milliseconds. A poll for `positioned` reads each
+# partition's fetch state from them, so it holds at most this long after librdkafka has the
+# partition's fetch offset.
+STATISTICS_INTERVAL_MS = 100
+
 # The configuration keys whose values get the run's suffix, so that each run has its own group.
 SUFFIXED_CONFIGS = ("group.id", "group.instance.id", "transactional.id")
 
@@ -241,6 +246,8 @@ class Run:
             "client.id": actor.name,
             "error_cb": member.on_error,
             "on_commit": member.on_commit,
+            "statistics.interval.ms": STATISTICS_INTERVAL_MS,
+            "stats_cb": member.on_statistics,
         }
         for key, value in actor.config.items():
             if key.startswith("driver."):
@@ -289,6 +296,9 @@ class ConsumerActor:
         # The outcome of the asynchronous commit that the driver waits for: None until its
         # callback runs, then a list that holds the error, if any.
         self.async_commit = None
+        # The fetch state of each partition, keyed by (topic, partition), from librdkafka's last
+        # statistics. A rebalance empties it.
+        self.fetch_states = {}
 
     def emit(self, event, **fields):
         emit(self.actor.name, event, **fields)
@@ -298,9 +308,11 @@ class ConsumerActor:
         self.emit(event, **fields, during=self.step_name)
 
     def on_assign(self, consumer, partitions):
+        self.fetch_states = {}
         self.emit_callback("assigned", partitions=self.run.partition_names(partitions))
 
     def on_revoke(self, consumer, partitions):
+        self.fetch_states = {}
         self.emit_callback("revoked", partitions=self.run.partition_names(partitions))
         if self.actor.commits_on_revoke():
             try:
@@ -311,7 +323,17 @@ class ConsumerActor:
             self.emit_callback("commit", mode="on-revoke", error=error)
 
     def on_lost(self, consumer, partitions):
+        self.fetch_states = {}
         self.emit_callback("lost", partitions=self.run.partition_names(partitions))
+
+    def on_statistics(self, statistics):
+        """Keeps the fetch state of each partition from librdkafka's statistics."""
+        topics = json.loads(statistics).get("topics", {})
+        self.fetch_states = {
+            (topic, int(index)): partition["fetch_state"]
+            for topic, entry in topics.items()
+            for index, partition in entry.get("partitions", {}).items()
+        }
 
     def on_commit(self, error, partitions):
         # The log shows which commits reach the callback: auto-commits do too.
@@ -505,10 +527,12 @@ class ConsumerActor:
     def poll(self, step):
         """Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,...
         [timeout=MS]` holds: N records received since start, N partitions assigned, N
-        milliseconds passed, or each partition P owned.
+        milliseconds passed, or each partition P positioned.
 
-        librdkafka knows a position only after it returned a message of the partition, so the
-        condition `positioned` holds once the partitions are assigned, as in the librdkafka
+        librdkafka's `position` knows a position only after it returned a message of the
+        partition, so the condition `positioned` holds once librdkafka's statistics report each
+        partition P as fetching (`fetch_state` `active`): librdkafka then has the offset that it
+        fetches from, after any lookup that `auto.offset.reset` makes, as in the librdkafka
         driver.
         """
         if len(step) < 2:
@@ -542,8 +566,9 @@ class ConsumerActor:
             elif condition == "ms":
                 met = False
             elif condition == "positioned":
-                owned = {(p.topic, p.partition) for p in self.require_consumer().assignment()}
-                met = all(partition in owned for partition in positioned)
+                met = all(
+                    self.fetch_states.get(partition) == "active" for partition in positioned
+                )
             else:
                 raise ScenarioError(f"unknown poll condition {condition}")
             remaining = deadline - time.monotonic()

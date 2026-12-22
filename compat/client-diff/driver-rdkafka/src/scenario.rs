@@ -58,6 +58,11 @@ const ASYNC_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// the comparison.
 const RESERVED_CONFIGS: [&str; 3] = ["bootstrap.servers", "metadata.broker.list", "client.id"];
 
+/// How often librdkafka reports its statistics, in milliseconds. A poll for `positioned` reads each
+/// partition's fetch state from them, so it holds at most this long after librdkafka has the
+/// partition's fetch offset.
+const STATISTICS_INTERVAL_MS: &str = "100";
+
 /// The configuration keys whose values get the run's suffix, so that each run has its own group.
 const SUFFIXED_CONFIGS: [&str; 3] = ["group.id", "group.instance.id", "transactional.id"];
 
@@ -307,6 +312,9 @@ impl Run {
             };
             _ = config.set(key, value);
         }
+        if self.library == Library::Librdkafka {
+            _ = config.set("statistics.interval.ms", STATISTICS_INTERVAL_MS);
+        }
         Ok(config)
     }
 
@@ -482,6 +490,9 @@ struct ScenarioContext {
     /// The step that the member runs, which each callback prints as `during`, so that a
     /// comparison can check that a callback ran inside a call that polls.
     step: Mutex<String>,
+    /// The fetch state of each partition, keyed by topic and index, from librdkafka's last
+    /// statistics. A rebalance empties it. Always empty over `nisshi-rdkafka`.
+    fetch_states: Mutex<HashMap<(String, i32), String>>,
 }
 
 impl ScenarioContext {
@@ -502,6 +513,24 @@ impl ScenarioContext {
         step.clone_into(&mut self.step.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// Replaces the fetch state of each partition with `states`.
+    fn set_fetch_states(&self, states: impl IntoIterator<Item = ((String, i32), String)>) {
+        *self
+            .fetch_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = states.into_iter().collect();
+    }
+
+    /// Returns whether librdkafka's statistics report `partition` as fetching: librdkafka then
+    /// has the offset that it fetches from.
+    fn fetching(&self, partition: &Partition) -> bool {
+        self.fetch_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(partition.topic.clone(), partition.index))
+            .is_some_and(|state| state == "active")
+    }
+
     fn take_async_commit(&self) -> Option<Option<String>> {
         self.async_commit
             .lock()
@@ -518,10 +547,13 @@ impl ClientContext for ScenarioContext {
     fn error(&self, error: KafkaError, reason: &str) {
         eprintln!("{}: error {error:?}: {reason}", self.member);
     }
+
+    librdkafka_client_context!();
 }
 
 impl ConsumerContext for ScenarioContext {
     fn pre_rebalance(&self, base_consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        self.set_fetch_states([]);
         match rebalance {
             Rebalance::Revoke(partitions) if base_consumer.assignment_lost() => self.emit_callback(
                 "lost",
@@ -633,6 +665,7 @@ impl ConsumerActor {
                     commit_on_revoke: self.actor.commits_on_revoke(),
                     async_commit: Mutex::new(None),
                     step: Mutex::new("start".to_owned()),
+                    fetch_states: Mutex::new(HashMap::new()),
                 };
                 self.consumer = Some(
                     self.run
@@ -857,8 +890,9 @@ impl ConsumerActor {
 
     /// Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,... [timeout=MS]`
     /// holds: N records received since start, N partitions assigned, N milliseconds passed, or the
-    /// position of each partition P known. Over librdkafka, which knows a position only after it
-    /// returned a message of the partition, `positioned` holds once each P is assigned.
+    /// position of each partition P known. Over librdkafka, whose `position` knows a position
+    /// only after it returned a message of the partition, `positioned` holds once librdkafka's
+    /// statistics report each P as fetching.
     fn poll(&mut self, step: &[String]) -> StepResult {
         let until = argument(step, 1)?;
         let (condition, target) = until
@@ -918,18 +952,18 @@ impl ConsumerActor {
         Ok(())
     }
 
-    /// Returns whether the consumer knows the position of each of `partitions`. librdkafka knows
-    /// a position only after it returned a message of the partition, so over librdkafka the
-    /// condition holds once the partitions are assigned.
+    /// Returns whether the consumer knows the position of each of `partitions`. librdkafka's
+    /// `position` knows a position only after it returned a message of the partition, so over
+    /// librdkafka the condition holds once its statistics report each partition's `fetch_state`
+    /// as `active`: librdkafka then has the offset that it fetches from, after any lookup that
+    /// `auto.offset.reset` makes.
     fn positioned(&self, partitions: &[Partition]) -> StepResult<bool> {
         let consumer = self.consumer()?;
         if self.run.library == Library::Librdkafka {
-            let assignment = consumer.assignment()?;
-            return Ok(partitions.iter().all(|partition| {
-                assignment
-                    .find_partition(&partition.topic, partition.index)
-                    .is_some()
-            }));
+            let context = consumer.context();
+            return Ok(partitions
+                .iter()
+                .all(|partition| context.fetching(partition)));
         }
         let positions = consumer.position()?;
         Ok(partitions.iter().all(|partition| {
