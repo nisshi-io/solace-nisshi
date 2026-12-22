@@ -25,14 +25,14 @@ use rustls_pki_types::{
     pem::{Error as PemError, PemObject as _},
 };
 
-/// How the PEM stored a private key that [`private_key`] returned.
+/// The encryption that the private key returned by [`private_key`] had in the PEM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum KeyEncryption {
     /// The key was not encrypted, so a passphrase given for it was not used.
     Unencrypted,
     /// The key was an encrypted PKCS#8 key, and the passphrase decrypted it.
-    Pkcs8,
+    EncryptedPkcs8,
 }
 
 /// Why [`private_key`] returned no key.
@@ -109,7 +109,7 @@ pub fn private_key(
     if let Some(section) = encrypted_pkcs8_section(pem) {
         let passphrase = passphrase.ok_or(PrivateKeyError::PassphraseRequired)?;
 
-        return decrypt_pkcs8(section, passphrase).map(|key| (key, KeyEncryption::Pkcs8));
+        return decrypt_pkcs8(section, passphrase).map(|key| (key, KeyEncryption::EncryptedPkcs8));
     }
 
     match PrivateKeyDer::from_pem_slice(pem) {

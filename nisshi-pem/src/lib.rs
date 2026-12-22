@@ -31,7 +31,7 @@
 //! let (_key, encryption) = nisshi_pem::private_key(key_pem, passphrase)?;
 //!
 //! assert_eq!(1, chain.len());
-//! assert_eq!(KeyEncryption::Pkcs8, encryption);
+//! assert_eq!(KeyEncryption::EncryptedPkcs8, encryption);
 //! # Ok(())
 //! # }
 //! ```

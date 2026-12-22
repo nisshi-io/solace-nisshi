@@ -26,7 +26,7 @@ use crate::common::{
 /// Returns the key of `pem`, which the fixture passphrase decrypts.
 fn decrypted(pem: &str) -> PrivateKeyDer<'static> {
     let (key, encryption) = private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)).unwrap();
-    assert_eq!(KeyEncryption::Pkcs8, encryption);
+    assert_eq!(KeyEncryption::EncryptedPkcs8, encryption);
     key
 }
 
@@ -163,7 +163,7 @@ fn an_encrypted_key_wins_over_an_unencrypted_key_before_it() {
     let (key, encryption) = private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)).unwrap();
 
     assert_eq!(decrypted(EC_KEY_ENCRYPTED), key);
-    assert_eq!(KeyEncryption::Pkcs8, encryption);
+    assert_eq!(KeyEncryption::EncryptedPkcs8, encryption);
     // The unencrypted key does not stand in for the encrypted one.
     assert_matches!(
         private_key(pem.as_bytes(), None),
