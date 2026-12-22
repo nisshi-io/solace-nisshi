@@ -217,14 +217,54 @@ fn expiring_a_member_of_a_stable_group_starts_a_rebalance() {
 fn expiring_a_member_of_a_stable_group_also_removes_those_past_the_sync_deadline() {
     let group = Wrapper::Formed(formed(
         "leader",
-        &[("leader", 15_000), ("lapsed", 0), ("unsynced", 15_000)],
+        &[("leader", 15_000), ("expired", 0), ("unsynced", 15_000)],
         pending_sync(at(19_000), &["unsynced"]),
     ));
 
-    let (expired, expiry) = group.expire_member(at(20_000), "lapsed");
+    let (expired, expiry) = group.expire_member(at(20_000), "expired");
 
-    assert_eq!(removed(&["lapsed", "unsynced"]), expiry);
+    assert_eq!(removed(&["expired", "unsynced"]), expiry);
     assert_eq!(vec!["leader".to_owned()], expired.member_ids());
+}
+
+#[test]
+fn expiring_the_leader_reports_its_id_and_keeps_the_join_open_for_a_pending_id() {
+    let mut group = forming(
+        "absent",
+        &[("absent", 0), ("joined", 0)],
+        join_phase(at(60_000), &["joined"]),
+        None,
+    );
+    _ = group
+        .pending_members
+        .insert("pending".to_owned(), at(30_000));
+
+    let (group, expiry) = Wrapper::Forming(group).expire_member(at(20_000), "absent");
+
+    assert_eq!(removed(&["absent"]), expiry);
+    assert_eq!(Some("joined"), group.leader());
+    assert_eq!(
+        Some(at(60_000)),
+        group.join_phase().map(|phase| phase.deadline)
+    );
+    assert_eq!(1, group.generation_id());
+}
+
+#[test]
+fn expiry_while_waiting_for_the_leader_keeps_other_members_past_the_sync_deadline() {
+    let group = Wrapper::Forming(forming(
+        "leader",
+        &[("leader", 0), ("synced", 0), ("unsynced", 15_000)],
+        None,
+        pending_sync(at(19_000), &["leader", "unsynced"]),
+    ));
+
+    let (group, expiry) = group.expire_member(at(20_000), "leader");
+
+    assert_eq!(removed(&["leader"]), expiry);
+    assert_eq!(Some(at(20_000)), group.last_contact("synced"));
+    assert_eq!(Some(at(15_000)), group.last_contact("unsynced"));
+    assert!(group.join_phase().is_some());
 }
 
 #[test]
@@ -240,8 +280,7 @@ fn settle_leaves_sessions_to_the_expire_member_step() {
 
 #[test]
 fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
-    // Both sessions have lapsed. "joined" is parked until "absent" goes, and the join phase that
-    // then ends restarts its session.
+    // "joined" comes after "absent" so the session check sees the new generation.
     let group = Wrapper::Forming(forming(
         "joined",
         &[("absent", 0), ("joined", 0)],
@@ -258,8 +297,7 @@ fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
 
 #[test]
 fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
-    // Both sessions have lapsed. "synced" is parked until "late" goes, and the rebalance that then
-    // starts restarts its session.
+    // "synced" comes after "late" so the session check sees the new join phase.
     let group = Wrapper::Forming(forming(
         "late",
         &[("late", 0), ("synced", 0)],
@@ -277,13 +315,13 @@ fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
 }
 
 #[tokio::test]
-async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed() -> Result<()> {
+async fn join_through_the_controller_removes_a_member_whose_session_has_expired() -> Result<()> {
     let storage = super::storage("cluster", 111).await?;
     let controller = Controller::with_storage(storage.clone())?;
 
     let now = SystemTime::now();
-    let mut group = formed("leader", &[("leader", 0), ("lapsed", 0)], None);
-    for (member_id, last_contact) in [("leader", now), ("lapsed", now - Duration::from_secs(60))] {
+    let mut group = formed("leader", &[("leader", 0), ("expired", 0)], None);
+    for (member_id, last_contact) in [("leader", now), ("expired", now - Duration::from_secs(60))] {
         if let Some(member) = group.members.get_mut(member_id) {
             member.last_contact = Some(last_contact);
         }

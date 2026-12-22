@@ -242,8 +242,8 @@ pub trait Group: Debug {
     type OffsetCommitState;
     type ExpireState;
 
-    /// Handles `JoinGroup`. A request whose session timeout `config` doesn't accept gets
-    /// `INVALID_SESSION_TIMEOUT`, and the group stays as it is.
+    /// Handles `JoinGroup`. If `config` rejects the session timeout, the reply is
+    /// `INVALID_SESSION_TIMEOUT` and the group stays as it is.
     fn join(
         self,
         now: SystemTime,
@@ -281,15 +281,26 @@ pub trait Group: Debug {
         detail: &OffsetCommit<'_>,
     ) -> (Self::OffsetCommitState, Option<ErrorCode>);
 
-    /// Removes `member_id` from the group because its session has expired, unless its `JoinGroup`
-    /// or `SyncGroup` is parked, as Kafka's [`expireClassicGroupMemberHeartbeat`] refuses a member
-    /// that awaits a join or a sync. The caller decides that the session has expired. A removal
-    /// starts a rebalance, or ends the join phase once every remaining member has joined, as
-    /// Kafka's [`removeMemberAndUpdateClassicGroup`] does.
+    /// Removes `member_id` for an expired session. As in Kafka's
+    /// [`expireClassicGroupMemberHeartbeat`], a member keeps its place while its `JoinGroup`
+    /// or `SyncGroup` is parked. Kafka [times out] a new member after [five minutes] in a join
+    /// phase. Nisshi keeps it because the rebalance timeout already limits the join phase.
     ///
-    /// Kafka expires a new member that waits in a join phase. Nisshi keeps it, because the join
-    /// phase ends by the rebalance timeout.
+    /// As in Kafka's [`removeMemberAndUpdateClassicGroup`], a removal starts a rebalance
+    /// if the group has no join phase. During a join phase, a removal ends the phase if every
+    /// remaining member has joined and no member id is pending.
     ///
+    /// In a stable group the removal also drops members who missed the sync deadline.
+    /// If the group still awaits the leader's assignment, those members stay for the new
+    /// join phase.
+    ///
+    /// Check each session on the returned group before expiring another member. This step
+    /// doesn't check the last contact. Ending a join phase restarts every remaining session.
+    /// If the group awaits the leader's assignment, starting a rebalance restarts the sessions
+    /// of members who sent `SyncGroup`. In a stable group it restarts none.
+    ///
+    /// [times out]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4586-L4591
+    /// [five minutes]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L256
     /// [`expireClassicGroupMemberHeartbeat`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4423-L4458
     /// [`removeMemberAndUpdateClassicGroup`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4473-L4493
     fn expire_member(self, now: SystemTime, member_id: &str) -> (Self::ExpireState, Expiry);
@@ -608,9 +619,8 @@ impl Wrapper {
 
     /// Makes each change that the group's deadlines cause by `now`: the coordinator forgets each
     /// pending member id whose deadline has passed, ends a join phase whose deadline has passed,
-    /// and removes each member that has not sent `SyncGroup` by the sync deadline. It doesn't
-    /// expire sessions: a caller that judges a member's session makes
-    /// [`Group::expire_member`] first.
+    /// and removes each member that has not sent `SyncGroup` by the sync deadline.
+    /// It doesn't expire sessions. If a session has expired, call [`Group::expire_member`] first.
     ///
     /// Kafka makes these changes with a timer on the broker that coordinates the group. Nisshi has
     /// no such broker, so each request makes the changes that are due when it reads the group.
@@ -622,8 +632,8 @@ impl Wrapper {
                 let forgot_pending = inner.forget_pending_members(now);
 
                 if inner.state.join_phase.is_some() {
-                    // Kafka ends the join phase when an expiry leaves only joined members, also
-                    // during the initial delay.
+                    // Even during the initial delay, Kafka ends the join phase if the last
+                    // pending member id expires and every member has joined.
                     if forgot_pending {
                         inner.complete_join_if_all_joined(now);
                     }
@@ -669,13 +679,14 @@ impl Wrapper {
     pub fn is_parked(&self, member_id: &str) -> bool {
         match self {
             Self::Forming(inner) => {
-                inner.members.contains_key(member_id) && inner.is_waiting(member_id)
+                inner.members.contains_key(member_id) && inner.is_parked(member_id)
             }
             Self::Formed(_) => false,
         }
     }
 
-    /// Returns the session timeout that applies to every member of the group.
+    /// Returns the session timeout for every member. If [`Self::session_timeout_ms`] is zero
+    /// or negative, the timeout is 45 seconds.
     pub fn session_timeout(&self) -> Duration {
         match self {
             Self::Forming(inner) => inner.session_timeout(),
@@ -1016,34 +1027,22 @@ where
     }
 }
 
-/// Expires each member whose session has lapsed by `now`: its last contact, as the group stores
-/// it, is older than the session timeout, or the group stores none. The group refuses a member that
-/// is parked in a join or a sync.
-///
-/// Each member is checked again on the group that the previous expiry left, because an expiry can
-/// restart other members' sessions: one that starts a rebalance restarts the session of each
-/// member that has sent `SyncGroup`, and one that ends the join phase restarts every member's.
-fn expire_lapsed_sessions(mut group: Wrapper, now: SystemTime) -> Wrapper {
+/// Expires sessions before settling the group's deadlines so that an expired member leaves
+/// before the join phase ends. Check each last contact on the current group because an
+/// [expiry](Group::expire_member) can restart other sessions.
+#[instrument(skip(group, now))]
+fn settle_with_sessions(mut group: Wrapper, group_id: &str, now: SystemTime) -> Wrapper {
     for member_id in group.member_ids() {
-        let session_timeout = group.session_timeout();
-
-        let has_lapsed = group.last_contact(&member_id).is_none_or(|last_contact| {
-            now.duration_since(last_contact).unwrap_or_default() > session_timeout
+        let session_expired = group.last_contact(&member_id).is_none_or(|last_contact| {
+            now.duration_since(last_contact).unwrap_or_default() > group.session_timeout()
         });
 
-        if has_lapsed {
+        if session_expired {
             (group, _) = group.expire_member(now, &member_id);
         }
     }
 
-    group
-}
-
-/// Makes each change that the passing of time causes by `now`: expires each member whose session
-/// has lapsed, then makes the changes that the group's deadlines cause. Expiry comes first, so that
-/// a member whose session has lapsed is gone before its join phase ends.
-fn settle_with_sessions(group: Wrapper, group_id: &str, now: SystemTime) -> Wrapper {
-    expire_lapsed_sessions(group, now).settle(group_id, now)
+    group.settle(group_id, now)
 }
 
 /// Returns the earliest time at which [`settle_with_sessions`] would change the group: a deadline
@@ -2484,8 +2483,8 @@ where
         }
     }
 
-    /// Removes `member_id` after its session timeout, and logs how long the member has been silent
-    /// by `now` and the timeout that its removal rests on. Returns whether it was a member.
+    /// Removes `member_id` for an expired session. Logs the session timeout and how long the
+    /// member has been silent as of `now`. Returns whether it was a member.
     fn remove_expired_member(&mut self, now: SystemTime, member_id: &str) -> bool {
         let session_timeout = self.session_timeout();
 
@@ -2631,13 +2630,8 @@ where
 }
 
 impl Inner<Forming> {
-    /// Returns whether `member_id` waits in the join phase or for the leader's assignment, so
-    /// that its session can't expire.
-    ///
-    /// Kafka removes a new member that waits in a join phase for more than 5 minutes
-    /// (`CLASSIC_GROUP_NEW_MEMBER_JOIN_TIMEOUT_MS`). Nisshi doesn't, because the join phase ends
-    /// by the rebalance timeout, which clients set to 5 minutes by default.
-    fn is_waiting(&self, member_id: &str) -> bool {
+    /// Returns whether the member has a parked `JoinGroup` or `SyncGroup`.
+    fn is_parked(&self, member_id: &str) -> bool {
         match self.state.join_phase.as_ref() {
             Some(join_phase) => join_phase.joined.contains(member_id),
             None => self
@@ -2647,9 +2641,7 @@ impl Inner<Forming> {
         }
     }
 
-    /// Keeps the leader, the join phase and the pending syncs consistent with the members, after
-    /// the coordinator removes some.
-    fn forget_removed_members(&mut self) {
+    fn replace_missing_leader(&mut self) {
         if self
             .state
             .leader()
@@ -2658,6 +2650,10 @@ impl Inner<Forming> {
             let leader = self.members.keys().next().cloned();
             self.state.set_leader(leader);
         }
+    }
+
+    fn forget_removed_members(&mut self) {
+        self.replace_missing_leader();
 
         if let Some(join_phase) = self.state.join_phase.as_mut() {
             join_phase
@@ -2774,9 +2770,13 @@ impl Inner<Forming> {
     fn all_members_joined(&self) -> bool {
         self.pending_members.is_empty()
             && self.state.join_phase.as_ref().is_some_and(|join_phase| {
-                self.members
-                    .keys()
-                    .all(|member_id| join_phase.joined.contains(member_id))
+                // Many sessions can expire in one read. Avoid scanning the group after each
+                // removal while there are still more members than joins.
+                self.members.len() <= join_phase.joined.len()
+                    && self
+                        .members
+                        .keys()
+                        .all(|member_id| join_phase.joined.contains(member_id))
             })
     }
 
@@ -3582,14 +3582,17 @@ impl Group for Inner<Forming> {
             return (self, Expiry::NotAMember);
         }
 
-        if self.is_waiting(member_id) {
-            debug!(member_id, "kept a parked member after its session timeout");
+        if self.is_parked(member_id) {
+            tracing::trace!(member_id, "kept a parked member after its session timeout");
             return (self, Expiry::Parked);
         }
 
         let was_completing_rebalance = self.is_completing_rebalance();
         _ = self.remove_expired_member(now, member_id);
-        self.forget_removed_members();
+
+        // Only the leader can change here. The joined set excludes expired members, and
+        // starting a rebalance clears the pending syncs.
+        self.replace_missing_leader();
 
         if was_completing_rebalance {
             self.prepare_rebalance(now);
