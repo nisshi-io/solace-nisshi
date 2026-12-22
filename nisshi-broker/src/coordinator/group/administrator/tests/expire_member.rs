@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The expire-member step of the group state machine, and the coordinator's expiry of members
-//! whose stored last contact is older than the session timeout.
+//! The expire-member step of the group state machine.
 
-use nisshi_storage::ArcDynStorage;
 use pretty_assertions::assert_eq;
 
 use super::super::*;
@@ -313,90 +311,4 @@ fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
         Some(at(20_000) + Duration::from_millis(60_000)),
         settled.join_phase().map(|join_phase| join_phase.deadline)
     );
-}
-
-async fn controller_with_expired_member() -> Result<Controller<ArcDynStorage>> {
-    let storage = super::storage("cluster", 111).await?;
-
-    let now = SystemTime::now();
-    let mut group = formed("leader", &[("leader", 0), ("expired", 0)], None);
-    for (member_id, last_contact) in [("leader", now), ("expired", now - Duration::from_secs(60))] {
-        if let Some(member) = group.members.get_mut(member_id) {
-            member.last_contact = Some(last_contact);
-        }
-    }
-
-    _ = storage
-        .update_group(GROUP, GroupDetail::from(&Wrapper::Formed(group)), None)
-        .await
-        .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
-
-    Controller::with_storage(storage)
-}
-
-#[tokio::test]
-async fn join_through_the_controller_removes_a_member_whose_session_has_expired() -> Result<()> {
-    let controller = controller_with_expired_member().await?;
-
-    // A new member gets MEMBER_ID_REQUIRED at once, after the coordinator has settled the group.
-    let protocols = [JoinGroupRequestProtocol::default()
-        .name("range".into())
-        .metadata(Bytes::from_static(b"m"))];
-
-    _ = controller
-        .join(
-            9,
-            Some("client"),
-            None,
-            GROUP,
-            SESSION_TIMEOUT_MS,
-            Some(REBALANCE_TIMEOUT_MS),
-            "",
-            None,
-            "consumer",
-            Some(&protocols),
-            None,
-        )
-        .await?;
-
-    let (stored, _) = controller.stored_group(GROUP).await?;
-    assert_eq!(vec!["leader".to_owned()], stored.member_ids());
-    Ok(())
-}
-
-#[tokio::test]
-async fn sync_rejects_and_removes_an_expired_member() -> Result<()> {
-    let controller = controller_with_expired_member().await?;
-
-    let body = controller
-        .sync(GROUP, 1, "expired", None, None, None, None)
-        .await?;
-
-    let response = SyncGroupResponse::try_from(body).expect("a sync response");
-    assert_eq!(i16::from(ErrorCode::UnknownMemberId), response.error_code);
-    let (stored, _) = controller.stored_group(GROUP).await?;
-    assert_eq!(vec!["leader".to_owned()], stored.member_ids());
-    Ok(())
-}
-
-#[tokio::test]
-async fn leave_reports_an_expired_member_as_unknown_and_removes_it() -> Result<()> {
-    let controller = controller_with_expired_member().await?;
-    let members = [MemberIdentity::default().member_id("expired".into())];
-
-    let body = controller.leave(GROUP, None, Some(&members)).await?;
-
-    let response = LeaveGroupResponse::try_from(body).expect("a leave response");
-    assert_eq!(i16::from(ErrorCode::None), response.error_code);
-    assert_eq!(
-        Some(vec![
-            MemberResponse::default()
-                .member_id("expired".into())
-                .error_code(ErrorCode::UnknownMemberId.into())
-        ]),
-        response.members
-    );
-    let (stored, _) = controller.stored_group(GROUP).await?;
-    assert_eq!(vec!["leader".to_owned()], stored.member_ids());
-    Ok(())
 }

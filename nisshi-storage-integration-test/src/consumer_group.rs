@@ -19,6 +19,7 @@ pub mod cg_static;
 pub mod consumer_group_describe;
 pub mod delete_groups;
 pub mod describe_groups;
+pub mod expire_member;
 pub mod find_coordinator;
 pub mod group_across_brokers;
 pub mod group_cache_miss;
