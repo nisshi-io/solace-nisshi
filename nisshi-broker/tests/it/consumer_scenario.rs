@@ -55,6 +55,7 @@ use recording::{Exchange, Recording};
 /// The limit of a whole scenario. It only ends a hang: the interpreter limits each step.
 const SCENARIO_LIMIT: Duration = Duration::from_secs(120);
 
+/// The session timeout must match `session.timeout.ms` in `consumer_scenario/silent-member.txt`.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 const MIN_RETRIES: usize = 5;
 
@@ -207,8 +208,9 @@ fn check_records(scenario: &ScenarioRun, expected: usize) -> Result<()> {
     Ok(())
 }
 
-/// Counts refusals only when another member started a new join before the coordinator
-/// answered a follower. The follower may already have been waiting for the assignment.
+/// Returns the number of refused SyncGroup requests. The test fails unless every refusal
+/// is a `REBALANCE_IN_PROGRESS` reply to a follower after another member sends a new
+/// JoinGroup request. The follower may already be waiting for its assignment.
 fn refused_syncs(recording: &Recording) -> Result<usize> {
     let mut refused = 0;
     let members = ["m1", "m2", "m3"];

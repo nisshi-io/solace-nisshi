@@ -144,7 +144,8 @@ impl MemoryBarriers {
         self.change(|state| _ = state.held.remove(name));
     }
 
-    /// Waits at most `limit` for every actor at the named barrier. Fails for an unknown name.
+    /// Waits for all actors to reach the named barrier. Returns `Ok(false)` when `limit`
+    /// expires or as soon as an actor fails. Returns `Err` if the barrier name is unknown.
     pub async fn all_reached(&self, run: &Run, name: &str, limit: Duration) -> Result<bool> {
         let parties = run.barrier_parties(name)?;
         let mut version = self.version.subscribe();
