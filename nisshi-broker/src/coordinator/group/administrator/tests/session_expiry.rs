@@ -15,7 +15,10 @@
 //! Tests of how `Controller` expires the members whose sessions have lapsed, by their stored last
 //! contact. Each group is built from the document that storage holds, as `Controller` builds it.
 
+use nisshi_sans_io::{HeartbeatResponse, JoinGroupResponse};
+use nisshi_storage::ArcDynStorage;
 use pretty_assertions::assert_eq;
+use tokio::time::timeout;
 
 use super::{
     super::*,
@@ -170,5 +173,115 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
         vec!["leader".to_owned()],
         Wrapper::from_group_detail(stored).member_ids()
     );
+    Ok(())
+}
+
+/// Returns the member id that a `JoinGroup` without one was given with `MEMBER_ID_REQUIRED`.
+fn required_member_id(body: Body) -> Result<String> {
+    let response = JoinGroupResponse::try_from(body)?;
+    assert_eq!(
+        ErrorCode::MemberIdRequired,
+        ErrorCode::try_from(response.error_code)?
+    );
+    Ok(response.member_id)
+}
+
+/// Waits until storage holds a join phase that `member_id` has joined.
+async fn wait_until_parked(storage: &ArcDynStorage, member_id: &str) -> Result<Wrapper> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some((detail, _)) = storage.group_with_version(GROUP).await? {
+                let group = Wrapper::from_group_detail(detail);
+
+                if group.is_parked(member_id) {
+                    return Ok(group);
+                }
+            }
+
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| Error::Message(format!("{member_id} didn't park")))?
+}
+
+/// A third member joins a stable group of two, whose last contact was 3 s ago, well within their
+/// session timeout. While the third member waits in the join phase, the two others stay members,
+/// and their heartbeats get `REBALANCE_IN_PROGRESS`, which tells them to rejoin, as Kafka does. A
+/// coordinator that removed them for their session would answer `UNKNOWN_MEMBER_ID`, and they would
+/// lose their partitions without the commit of their rebalance listener.
+#[tokio::test]
+async fn live_members_stay_while_a_third_member_waits_to_join() -> Result<()> {
+    let storage = super::storage("cluster", 111).await?;
+    let controller = Controller::with_storage(storage.clone())?;
+
+    let contact = SystemTime::now() - Duration::from_secs(3);
+    let mut group = GroupDetail::from(&group::formed("m1", &[("m1", 0), ("m2", 0)]));
+    for member in group.members.values_mut() {
+        member.last_contact = Some(contact);
+    }
+
+    _ = storage
+        .update_group(GROUP, group, None)
+        .await
+        .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
+
+    let protocols = join_group::protocols(b"m");
+
+    let join = |member_id: String| {
+        let controller = controller.clone();
+        let protocols = protocols.clone();
+
+        async move {
+            controller
+                .join(
+                    9,
+                    Some("client"),
+                    None,
+                    GROUP,
+                    SESSION_TIMEOUT_MS,
+                    Some(REBALANCE_TIMEOUT_MS),
+                    &member_id,
+                    None,
+                    "consumer",
+                    Some(&protocols),
+                    None,
+                )
+                .await
+        }
+    };
+
+    let m3 = required_member_id(join(String::new()).await?)?;
+
+    // The join is held until the join phase ends, which needs m1 and m2 to rejoin.
+    let held = tokio::spawn(join(m3.clone()));
+    let parked = wait_until_parked(&storage, &m3).await?;
+    assert_eq!(vec!["m1".to_owned(), "m2".to_owned()], parked.waiting_for());
+
+    for member_id in ["m1", "m2"] {
+        let body = controller
+            .heartbeat(GROUP, parked.generation_id(), member_id, None)
+            .await?;
+
+        assert_eq!(
+            ErrorCode::RebalanceInProgress,
+            ErrorCode::try_from(HeartbeatResponse::try_from(body)?.error_code)?,
+            "{member_id}"
+        );
+    }
+
+    let (stored, _) = storage
+        .group_with_version(GROUP)
+        .await?
+        .ok_or_else(|| Error::Message(String::from("the group isn't stored")))?;
+    let stored = Wrapper::from_group_detail(stored);
+
+    let mut members = vec!["m1".to_owned(), "m2".to_owned(), m3.clone()];
+    members.sort();
+    assert_eq!(members, stored.member_ids());
+    assert!(stored.is_parked(&m3));
+    assert!(!held.is_finished());
+
+    held.abort();
     Ok(())
 }
