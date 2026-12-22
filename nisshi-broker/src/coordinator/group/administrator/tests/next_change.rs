@@ -18,12 +18,12 @@ use super::{super::*, group};
 
 #[test]
 fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
-    let group = Wrapper::Forming(group::forming(
+    let group = group::forming(
         "joined",
         &[("joined", 0), ("absent", 15_000)],
         group::join_phase(group::at(60_000), &["joined"]),
         None,
-    ));
+    );
 
     let settled = group.settle_with_sessions("group", group::at(20_000));
 
@@ -32,23 +32,19 @@ fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
 
 #[test]
 fn a_group_with_every_join_parked_waits_for_the_join_deadline() {
-    let group = Wrapper::Forming(group::forming(
+    let group = group::forming(
         "joined",
         &[("joined", 0)],
         group::join_phase(group::at(60_000), &["joined"]),
         None,
-    ));
+    );
 
     assert_eq!(Some(group::at(60_000)), group.next_change());
 }
 
 #[test]
 fn a_stable_group_wakes_when_the_first_session_ends() {
-    let group = Wrapper::Formed(group::formed(
-        "leader",
-        &[("follower", 5_000), ("leader", 1_000)],
-        None,
-    ));
+    let group = group::formed("leader", &[("follower", 5_000), ("leader", 1_000)]);
 
     assert_eq!(Some(group::at(11_000)), group.next_change());
 }
