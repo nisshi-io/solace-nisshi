@@ -94,6 +94,7 @@ Cargo workspace (members, including `nisshi-fuzz-harness`, are listed in the roo
 |-------|------|
 | `nisshi` | Binary entry point, subcommand dispatch |
 | `nisshi-broker` | Kafka API broker: `Broker<G, S>`, built only through `Broker::builder()` or `Broker::builder_with_coordinator()` |
+| `nisshi-coordinator` | The consumer group state machine (`Wrapper`, the `Group` steps, `GroupCoordinatorConfig`). Synchronous, holds no storage, and takes the time as an input. `nisshi-broker`'s `Controller` runs it over storage, and re-exports its names from their old paths |
 | `nisshi-sans-io` | **Code-generated** Kafka wire protocol (pure serde, no I/O) |
 | `nisshi-service` | Network service layers built on `rama` (Layer/Service composition) |
 | `nisshi-storage` | Storage abstraction: `Storage`/`StorageFactory` traits, `StorageContainer` builder |
@@ -162,7 +163,7 @@ A read stuck in a blocking call can't be dropped, and the channel waits for it t
 ### Broker Specifics
 
 - Node ID is always **111** (single-node, stateless design - this is intentional)
-- Group coordination in `nisshi-broker/src/coordinator/group/`
+- Group coordination: the state machine in `nisshi-coordinator`, and `Controller`, which runs it over storage, in `nisshi-broker/src/coordinator/group/`
 - All `Error` types implement `Clone` (non-Clone errors wrapped in `Arc`)
 
 ## Checking Against Apache Kafka
