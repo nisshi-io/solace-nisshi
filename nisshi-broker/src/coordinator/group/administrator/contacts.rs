@@ -23,9 +23,9 @@ use super::Wrapper;
 
 /// A member's stored last contact, and when this coordinator first read it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Seen {
+struct FirstRead {
     last_contact: SystemTime,
-    at: Instant,
+    read_at: Instant,
 }
 
 /// The stored last contact of each member of each group that this coordinator has read, with the
@@ -36,14 +36,12 @@ struct Seen {
 /// broker keeps this map for itself and compares stored values only for equality.
 #[derive(Debug, Default)]
 pub(super) struct Contacts {
-    groups: BTreeMap<String, BTreeMap<String, Seen>>,
+    groups: BTreeMap<String, BTreeMap<String, FirstRead>>,
 }
 
 impl Contacts {
-    /// Records the last contact that `group` stores for each of its members, as read at `now`. A
-    /// member keeps the instant at which this coordinator first read its stored contact, until the
-    /// group stores another. A member that the group no longer has is forgotten, and so is a group
-    /// without members.
+    /// Records each member's last contact. If the contact has not changed, the first read
+    /// still starts the session. If a member has left, forget its contact.
     pub(super) fn observe(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
         let seen = self.groups.remove(group_id).unwrap_or_default();
 
@@ -53,12 +51,18 @@ impl Contacts {
             .filter_map(|member_id| {
                 let last_contact = group.last_contact(&member_id)?;
 
-                let at = seen
+                let read_at = seen
                     .get(&member_id)
                     .filter(|seen| seen.last_contact == last_contact)
-                    .map_or(now, |seen| seen.at);
+                    .map_or(now, |seen| seen.read_at);
 
-                Some((member_id, Seen { last_contact, at }))
+                Some((
+                    member_id,
+                    FirstRead {
+                        last_contact,
+                        read_at,
+                    },
+                ))
             })
             .collect::<BTreeMap<_, _>>();
 
@@ -79,7 +83,24 @@ impl Contacts {
             .get(group_id)
             .and_then(|members| members.get(member_id))
             .filter(|seen| seen.last_contact == last_contact)
-            .map(|seen| seen.at)
+            .map(|seen| seen.read_at)
+    }
+
+    /// Returns the end of the session on the monotonic clock. If the group has no contact
+    /// for the member, the session has already lapsed (`None`). If this coordinator has not
+    /// read the contact before, the member gets a full session starting now.
+    pub(super) fn session_deadline(
+        &self,
+        group_id: &str,
+        group: &Wrapper,
+        member_id: &str,
+        monotonic_now: Instant,
+    ) -> Option<Instant> {
+        let last_contact = group.last_contact(member_id)?;
+        let read_at = self
+            .first_read(group_id, member_id, last_contact)
+            .unwrap_or(monotonic_now);
+        Some(read_at + group.session_timeout())
     }
 
     /// Forgets the contacts of `group_id`.

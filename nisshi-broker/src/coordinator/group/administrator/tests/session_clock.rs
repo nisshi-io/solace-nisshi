@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests of the clock on which `Controller` times sessions: the monotonic clock, from the moment
-//! the coordinator first reads each stored contact. The wall clock only stamps contacts.
+//! Session expiry uses the monotonic clock, starting at the first read of a stored contact.
+//! Join, sync and pending member deadlines still use the wall clock (SOL-162350).
 
 use pretty_assertions::assert_eq;
 
@@ -65,6 +65,59 @@ fn ids(member_ids: &[&str]) -> Vec<String> {
         .iter()
         .map(|member_id| (*member_id).to_owned())
         .collect()
+}
+
+#[test]
+fn contacts_forget_departed_members_and_removed_groups() {
+    let start = tokio::time::Instant::now();
+    let group = formed("leader", &[("leader", 0), ("follower", 0)]);
+    let mut contacts = read_at(&group, start);
+    assert_eq!(Some(start), contacts.first_read(GROUP, "follower", at(0)));
+
+    contacts.observe(GROUP, &formed("leader", &[("leader", 0)]), start);
+    assert_eq!(None, contacts.first_read(GROUP, "follower", at(0)));
+    assert_eq!(Some(start), contacts.first_read(GROUP, "leader", at(0)));
+
+    contacts.retain_groups(|name| name != GROUP);
+    assert_eq!(None, contacts.first_read(GROUP, "leader", at(0)));
+
+    contacts.observe(GROUP, &group, start);
+    assert_eq!(Some(start), contacts.first_read(GROUP, "leader", at(0)));
+    contacts.forget(GROUP);
+    assert_eq!(None, contacts.first_read(GROUP, "leader", at(0)));
+}
+
+#[test]
+fn next_change_allows_a_full_session_for_an_unread_contact() {
+    let group = formed("leader", &[("leader", 0)]);
+    let monotonic_now = tokio::time::Instant::now();
+    assert_eq!(
+        Some(monotonic_now + SESSION_TIMEOUT),
+        next_change(
+            &group,
+            GROUP,
+            &Contacts::default(),
+            at(60_000),
+            monotonic_now
+        )
+    );
+}
+
+#[test]
+fn a_member_without_a_contact_expires_immediately() {
+    let mut detail = GroupDetail::from(&formed("leader", &[("leader", 0)]));
+    for member in detail.members.values_mut() {
+        member.last_contact = None;
+    }
+    let group = Wrapper::from_group_detail(detail);
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
+    assert_eq!(
+        Some(start),
+        next_change(&group, GROUP, &contacts, at(0), start)
+    );
+    let settled = settle_with_sessions(group, GROUP, at(0), &contacts, start);
+    assert!(settled.member_ids().is_empty());
 }
 
 #[test]
@@ -139,8 +192,33 @@ fn next_change_is_the_earliest_lapse_on_the_monotonic_clock() {
     );
 }
 
-/// A coordinator that has not read the group before, as after a restart, gives each member a
-/// whole session from its first read, as Kafka gives each member of a group that it loads.
+async fn delete<O>(controller: &Controller<O>) -> Result<ErrorCode>
+where
+    O: Storage + Clone,
+{
+    let Body::DeleteGroupsResponse(response) = controller.delete_groups(&[GROUP.into()]).await?
+    else {
+        return Err(Error::Message(String::from("not a DeleteGroups response")));
+    };
+    let results = response.results.unwrap_or_default();
+    assert_eq!(1, results.len());
+    assert_eq!(GROUP, results[0].group_id);
+    ErrorCode::try_from(results[0].error_code).map_err(Into::into)
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_groups_counts_the_session_from_the_first_delete() -> Result<()> {
+    let storage = super::storage("cluster", 111).await?;
+    store(&storage, &[("silent", at(0))]).await?;
+    let controller = Controller::with_storage(storage.clone())?;
+
+    assert_eq!(ErrorCode::NonEmptyGroup, delete(&controller).await?);
+    tokio::time::advance(SESSION_TIMEOUT + Duration::from_millis(1)).await;
+    assert_eq!(ErrorCode::None, delete(&controller).await?);
+    assert!(storage.group_with_version(GROUP).await?.is_none());
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restarted_coordinator_gives_each_member_a_full_session() -> Result<()> {
     let storage = super::storage("cluster", 111).await?;
@@ -170,9 +248,8 @@ async fn a_restarted_coordinator_gives_each_member_a_full_session() -> Result<()
     Ok(())
 }
 
-/// Two coordinators share one storage. One member sends heartbeats through each. Neither removes a
-/// live member that sends its heartbeats through the other. Once a member stops, the other
-/// coordinator removes it within a session of its first read of the member's last contact.
+/// Each coordinator times a session from its own first read, even if another coordinator
+/// wrote the contact earlier.
 #[tokio::test(start_paused = true)]
 async fn two_coordinators_over_one_storage_keep_a_live_member_and_remove_a_silent_one() -> Result<()>
 {
@@ -184,26 +261,27 @@ async fn two_coordinators_over_one_storage_keep_a_live_member_and_remove_a_silen
     let a = Controller::with_storage(storage.clone())?;
     let b = Controller::with_storage(storage)?;
 
-    // Three sessions, with a heartbeat from each member every 3 s.
+    // Three sessions, with a heartbeat from each member every 3 s. Sending b's first keeps
+    // b from reading a's last heartbeat until the next round.
     for _ in 0..10 {
         tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(ErrorCode::None, heartbeat(&a, "through-a").await?);
         assert_eq!(ErrorCode::None, heartbeat(&b, "through-b").await?);
+        assert_eq!(ErrorCode::None, heartbeat(&a, "through-a").await?);
     }
 
-    assert_eq!(ids(&["through-a", "through-b"]), describe(&b).await?);
+    assert_eq!(ids(&["through-a", "through-b"]), describe(&a).await?);
 
-    // "through-a" stops. Coordinator b reads its last contact at its next heartbeat, 1 s later.
-    for _ in 0..9 {
+    // "through-a" stops. Coordinator b first reads the last contact 1 s later.
+    for _ in 0..10 {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(ErrorCode::None, heartbeat(&b, "through-b").await?);
     }
 
-    // 9 s after its last contact, and 8 s after b read it, "through-a" is in time.
+    // At 10.5 s since contact, only 9.5 s have passed since b read it.
+    tokio::time::advance(Duration::from_millis(500)).await;
     assert_eq!(ids(&["through-a", "through-b"]), describe(&b).await?);
 
-    // 12 s after its last contact, at least 11 s after b read it, "through-a" is gone.
-    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(ids(&["through-b"]), describe(&b).await?);
 
     Ok(())

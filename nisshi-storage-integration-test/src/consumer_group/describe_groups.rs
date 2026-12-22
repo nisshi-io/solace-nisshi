@@ -19,7 +19,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::random;
+use crate::{group, random};
 use bytes::Bytes;
 use nisshi_broker::{
     Error, Result,
@@ -61,24 +61,25 @@ async fn describe(
     group_ids: &[String],
     include_authorized_operations: bool,
 ) -> Result<Vec<DescribedGroup>> {
-    let response: DescribeGroupsResponse = Controller::with_storage(storage)?
-        .describe_groups(Some(group_ids), include_authorized_operations)
-        .await
-        .and_then(|body| TryInto::try_into(body).map_err(Into::into))?;
-
-    Ok(response.groups.unwrap_or_default())
+    describe_with(
+        &Controller::with_storage(storage)?,
+        group_ids,
+        include_authorized_operations,
+    )
+    .await
 }
 
 /// Returns each group in `group_ids` as `controller` describes it.
 async fn describe_with<S>(
     controller: &Controller<S>,
     group_ids: &[String],
+    include_authorized_operations: bool,
 ) -> Result<Vec<DescribedGroup>>
 where
     S: Storage + Clone,
 {
     let response: DescribeGroupsResponse = controller
-        .describe_groups(Some(group_ids), false)
+        .describe_groups(Some(group_ids), include_authorized_operations)
         .await
         .and_then(|body| TryInto::try_into(body).map_err(Into::into))?;
 
@@ -189,10 +190,8 @@ pub async fn group_with_only_committed_offsets_is_empty(
 /// protocol for the group, as Kafka does: Kafka forgets the protocol when the group becomes
 /// `Empty`, and answers a protocol only for a `Stable` group.
 ///
-/// The broker times each session on its monotonic clock, from its first read of the member's
-/// stored contact. A broker that has not read the group before, as after a restart, gives each
-/// member one whole session from that read, as Kafka gives each member of a group that it loads.
-/// So the group stays `Stable` until a session after the broker's first describe.
+/// If the broker first reads the member's stored contact on this describe, the group stays
+/// `Stable` for a full session from that read, even if the contact is old.
 pub async fn group_whose_sessions_expired_is_described_as_empty(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -230,18 +229,14 @@ pub async fn group_whose_sessions_expired_is_described_as_empty(
     let controller = Controller::with_storage(storage)?;
     let group_ids = [group_id];
 
-    let groups = describe_with(&controller, &group_ids).await?;
+    let groups = describe_with(&controller, &group_ids, false).await?;
     assert_eq!(1, groups.len());
     assert_eq!("Stable", groups[0].group_state);
 
-    // The paused clock moves the broker's monotonic clock past the session, with no request in
-    // flight, and the resumed clock keeps the offset.
-    tokio::time::pause();
-    tokio::time::advance(session_timeout + Duration::from_millis(1)).await;
-    tokio::time::resume();
+    group::advance_past_session(session_timeout).await;
 
     for _ in 0..2 {
-        let groups = describe_with(&controller, &group_ids).await?;
+        let groups = describe_with(&controller, &group_ids, false).await?;
         assert_eq!(1, groups.len());
         assert_eq!("Empty", groups[0].group_state);
         assert_eq!("", groups[0].protocol_data);
@@ -281,10 +276,7 @@ impl TestMember {
         }
     }
 
-    /// Returns the member as the group coordinator stores it, with `last_contact` set to the
-    /// current time. Before it describes a group, the coordinator removes each member whose
-    /// session timeout has expired, so it describes only a member whose `last_contact` is within
-    /// its session timeout.
+    /// Returns the stored member with the current wall-clock time as its last contact.
     fn stored(&self) -> (String, GroupMember) {
         (
             self.member_id.clone(),
