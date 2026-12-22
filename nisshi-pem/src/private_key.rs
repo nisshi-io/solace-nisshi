@@ -50,8 +50,8 @@ pub enum PrivateKeyError {
     #[error("the private key could not be read: {0}")]
     Pem(PemError),
 
-    /// The key has legacy OpenSSL PEM encryption (`Proc-Type: 4,ENCRYPTED`), which derives its
-    /// key with one round of MD5. `openssl pkcs8 -topk8` converts such a key.
+    /// The key has legacy OpenSSL PEM encryption (`Proc-Type: 4,ENCRYPTED`), which derives the
+    /// encryption key from the passphrase with one round of MD5.
     #[error("the private key uses legacy OpenSSL PEM encryption, which is not supported")]
     LegacyEncryption,
 
@@ -64,13 +64,14 @@ pub enum PrivateKeyError {
     #[error("the encrypted private key is malformed, or its encryption is not supported: {0}")]
     UnreadableEncryptedKey(pkcs8::Error),
 
-    /// The passphrase did not decrypt the key, or the encrypted data is malformed.
+    /// The passphrase did not decrypt the key, or the key's encryption parameters or encrypted
+    /// data are invalid.
     #[error("the private key could not be decrypted: {0}")]
     Decrypt(pkcs8::Error),
 
-    /// The key is encrypted with an algorithm that this crate does not support. `algorithm` is
-    /// its usual name, or its object identifier when it has none here. The passphrase is not
-    /// at fault.
+    /// The key is encrypted with an algorithm that this crate does not support. `algorithm`
+    /// names it for a message: its usual name, or the word "algorithm" and its object
+    /// identifier. The passphrase is not at fault.
     #[error("the private key is encrypted with {algorithm}, which is not supported")]
     UnsupportedEncryption { algorithm: String },
 }
@@ -80,11 +81,12 @@ const ENCRYPTED_PKCS8_BEGIN: &[u8] = b"-----BEGIN ENCRYPTED PRIVATE KEY-----";
 const ENCRYPTED_PKCS8_END: &[u8] = b"-----END ENCRYPTED PRIVATE KEY-----";
 
 /// Returns the private key in `pem`, decrypted with `passphrase` if it is an encrypted PKCS#8
-/// key, and how the PEM stored it.
+/// key, and the encryption that the key had in the PEM.
 ///
-/// An unencrypted key is a PKCS#8, SEC1 or RSA key. Sections of another kind are skipped, so
-/// `pem` can also hold the certificate chain. When `pem` holds an encrypted PKCS#8 key, this
-/// function returns that key, also when an unencrypted key comes before it.
+/// An unencrypted key is a PKCS#8, SEC1 or PKCS#1 key. Well-formed sections of another
+/// kind are skipped, so `pem` can also hold the certificate chain. When `pem` holds an encrypted
+/// PKCS#8 key, this function returns that key, also when an unencrypted key comes before it. Of
+/// two encrypted keys, or two unencrypted keys, it returns the first.
 ///
 /// A `Proc-Type: 4,ENCRYPTED` header anywhere in `pem` fails the call with
 /// [`PrivateKeyError::LegacyEncryption`], also when `pem` holds another key.
@@ -92,16 +94,19 @@ const ENCRYPTED_PKCS8_END: &[u8] = b"-----END ENCRYPTED PRIVATE KEY-----";
 /// A wrong passphrase can decrypt a key to bytes that are not the key, without an error. The
 /// caller finds that out when it pairs the key with its certificate.
 ///
-/// The caller owns `pem` and `passphrase`, and wipes them when it is done: this function keeps
-/// no copy of either. The returned key is not wiped when it is dropped, because
-/// [`PrivateKeyDer`] does not zeroize its bytes.
+/// `pem` must come from a trusted source. The parameters in an encrypted key set the CPU
+/// time and the memory that its decryption takes, and a malformed key can panic or abort the
+/// process.
+///
+/// The caller owns `pem` and `passphrase`, and wipes them when it is done. The PEM parser's
+/// working buffers can also hold the key, and they are freed without being wiped. The returned
+/// key is not wiped when it is dropped, but the caller can call `zeroize` on it.
 pub fn private_key(
     pem: &[u8],
     passphrase: Option<&[u8]>,
 ) -> Result<(PrivateKeyDer<'static>, KeyEncryption), PrivateKeyError> {
-    // This check comes first, and it reads the whole of `pem`. Without it, the parser reports
-    // a key with legacy encryption as malformed, and the caller cannot tell that the key
-    // needs converting.
+    // We look for legacy encryption before we parse `pem`, because the parser reports such a
+    // key as malformed, and the caller then cannot tell that the key needs converting.
     if position(pem, LEGACY_ENCRYPTION_HEADER).is_some() {
         return Err(PrivateKeyError::LegacyEncryption);
     }

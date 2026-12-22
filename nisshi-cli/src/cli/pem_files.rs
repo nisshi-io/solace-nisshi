@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reads the PEM files that the TLS options name, and reports a file that cannot be used with
-//! the option that named it.
+//! Reads the PEM and passphrase files that the TLS options name. Each error names the file.
 
 use std::{fs, io, path::Path};
 
@@ -33,8 +32,7 @@ pub(super) struct KeyOptions {
 }
 
 impl KeyOptions {
-    /// Returns the error for a key in `filename` that could not be read, with the option that
-    /// the user must change.
+    /// Returns the command's error for `cause`, which stopped the read of the key in `filename`.
     fn error(self, cause: PrivateKeyError, filename: &Path) -> Error {
         let path = filename.to_path_buf();
 

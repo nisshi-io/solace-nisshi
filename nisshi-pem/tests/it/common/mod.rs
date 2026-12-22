@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The OpenSSL-generated fixtures in `tests/fixtures/`, which show that the crate reads what
-//! `openssl` writes. Neither key protects anything.
+//! The certificates and keys that the tests read. `openssl` wrote the files in
+//! `tests/fixtures/`, so the tests check the crate against the output of `openssl`. None of the
+//! keys protects anything.
 
 /// The passphrase of every encrypted key.
 pub(crate) const FIXTURE_PASSPHRASE: &[u8] = b"correct-horse";

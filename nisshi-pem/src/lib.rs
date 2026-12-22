@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reads a TLS certificate chain and its private key from PEM, for a program that serves or
-//! opens TLS connections with Nisshi.
+//! Nisshi's rules for reading a TLS certificate chain and its private key from PEM, shared by
+//! the commands and by programs that embed Nisshi.
 //!
-//! The caller reads the files and passes their contents. The functions return the
-//! [`rustls_pki_types`] values that a `rustls` configuration takes.
+//! The caller reads the files and passes their contents. [`certificate_chain()`] and
+//! [`private_key()`] return the [`rustls_pki_types`] values that a `rustls` configuration
+//! takes, and [`passphrase()`] returns the passphrase that [`private_key()`] takes.
 //!
 //! ```
 //! use nisshi_pem::KeyEncryption;

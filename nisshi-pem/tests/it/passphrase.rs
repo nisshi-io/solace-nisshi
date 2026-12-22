@@ -19,7 +19,6 @@ fn a_trailing_newline_is_not_part_of_the_passphrase() {
     assert_eq!(Some(&b"pw"[..]), passphrase(b"pw\n"));
 }
 
-/// A passphrase file written on Windows, or with a blank line after the passphrase.
 #[test]
 fn every_trailing_carriage_return_and_newline_is_dropped() {
     assert_eq!(Some(&b"pw"[..]), passphrase(b"pw\r\n\n"));

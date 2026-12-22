@@ -35,7 +35,8 @@ pub enum CertificateChainError {
 
 /// Returns the certificate chain in `pem`: every `CERTIFICATE` section, in the order of the PEM.
 ///
-/// Sections of another kind are skipped, so `pem` can also hold the private key.
+/// Well-formed sections of another kind are skipped, so `pem` can also hold the private key. The
+/// PEM parser's working buffers then hold that key too, and they are freed without being wiped.
 pub fn certificate_chain(
     pem: &[u8],
 ) -> Result<Vec<CertificateDer<'static>>, CertificateChainError> {

@@ -21,13 +21,13 @@ use crate::common::{EC_CERT, RSA_CERT, RSA_KEY_ENCRYPTED_AES, unencrypted_key};
 
 #[test]
 fn every_certificate_is_returned_in_the_order_of_the_pem() {
-    let leaf = certificate_chain(EC_CERT.as_bytes()).unwrap();
-    let issuer = certificate_chain(RSA_CERT.as_bytes()).unwrap();
-    assert_eq!((1, 1), (leaf.len(), issuer.len()));
+    let ec_certificate = certificate_chain(EC_CERT.as_bytes()).unwrap();
+    let rsa_certificate = certificate_chain(RSA_CERT.as_bytes()).unwrap();
+    assert_eq!((1, 1), (ec_certificate.len(), rsa_certificate.len()));
 
     let chain = certificate_chain(format!("{EC_CERT}{RSA_CERT}").as_bytes()).unwrap();
 
-    assert_eq!([leaf, issuer].concat(), chain);
+    assert_eq!([ec_certificate, rsa_certificate].concat(), chain);
 }
 
 #[test]

@@ -947,8 +947,9 @@ mod tests {
         );
     }
 
-    // Keys and certificates that `openssl` wrote, from the tests of `nisshi-pem`. None of the
-    // keys protects anything. `with_single_cert` does not check validity dates, so an expired
+    // `openssl` wrote these keys and this certificate, which come from the tests of
+    // `nisshi-pem`. `FIXTURE_PASSPHRASE` is the passphrase of each key. None of the keys
+    // protects anything. `with_single_cert` does not check validity dates, so an expired
     // certificate still passes.
     const FIXTURE_PASSPHRASE: &[u8] = b"correct-horse";
 
