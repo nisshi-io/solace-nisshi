@@ -35,6 +35,19 @@ fn settle_leaves_sessions_to_the_expire_member_step() {
 }
 
 #[test]
+fn session_lapses_only_after_the_whole_timeout() {
+    // The follower's last contact is at 0 and the session timeout is 10 s. At exactly 10 s it is
+    // still in time, and 1 ms later its session has lapsed.
+    let group = group::formed("leader", &[("leader", 10_000), ("follower", 0)]);
+
+    let settled = group.clone().settle_with_sessions(GROUP, group::at(10_000));
+    assert_eq!(group, settled);
+
+    let settled = group.settle_with_sessions(GROUP, group::at(10_001));
+    assert_eq!(vec!["leader".to_owned()], settled.member_ids());
+}
+
+#[test]
 fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
     // Both sessions have lapsed. "joined" is parked until "absent" goes, and the join phase that
     // then ends restarts its session.
