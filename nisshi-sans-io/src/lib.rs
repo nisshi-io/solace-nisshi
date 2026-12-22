@@ -2420,17 +2420,35 @@ pub enum ListOffset {
     Earliest,
     Latest,
     Timestamp(SystemTime),
+    /// The record with the largest timestamp (KIP-734). When several records have that
+    /// timestamp, the one with the lowest offset.
+    MaxTimestamp,
 }
 
 impl ListOffset {
     const EARLIEST_OFFSET: i64 = -2;
     const LATEST_OFFSET: i64 = -1;
-    /// Requests the offset of the record with the highest timestamp (KIP-734). Not implemented.
     const MAX_TIMESTAMP: i64 = -3;
-    /// Requests the earliest offset still in local storage (KIP-405 tiered storage). Not implemented.
-    const EARLIEST_LOCAL_TIMESTAMP: i64 = -4;
-    /// Requests the latest offset moved to tiered storage (KIP-405). Not implemented.
-    const LATEST_TIERED_TIMESTAMP: i64 = -5;
+    /// Requests the earliest offset still in local storage (KIP-405 tiered storage).
+    pub const EARLIEST_LOCAL_TIMESTAMP: i64 = -4;
+    /// Requests the latest offset moved to tiered storage (KIP-1005).
+    pub const LATEST_TIERED_TIMESTAMP: i64 = -5;
+
+    /// Returns the first ListOffsets version that accepts `timestamp`, or `None` for a negative
+    /// timestamp that no version accepts. Kafka answers `UNSUPPORTED_VERSION` for a partition
+    /// whose timestamp is below its version ([KafkaApis.scala#L1163-L1169]).
+    ///
+    /// [KafkaApis.scala#L1163-L1169]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1163-L1169
+    #[must_use]
+    pub fn first_version(timestamp: i64) -> Option<i16> {
+        match timestamp {
+            0.. | Self::LATEST_OFFSET | Self::EARLIEST_OFFSET => Some(0),
+            Self::MAX_TIMESTAMP => Some(7),
+            Self::EARLIEST_LOCAL_TIMESTAMP => Some(8),
+            Self::LATEST_TIERED_TIMESTAMP => Some(9),
+            _ => None,
+        }
+    }
 }
 
 impl TryFrom<ListOffset> for i64 {
@@ -2441,6 +2459,7 @@ impl TryFrom<ListOffset> for i64 {
             ListOffset::Earliest => Ok(ListOffset::EARLIEST_OFFSET),
             ListOffset::Latest => Ok(ListOffset::LATEST_OFFSET),
             ListOffset::Timestamp(timestamp) => to_timestamp(&timestamp),
+            ListOffset::MaxTimestamp => Ok(ListOffset::MAX_TIMESTAMP),
         }
     }
 }
@@ -2452,9 +2471,7 @@ impl TryFrom<i64> for ListOffset {
         match value {
             Self::EARLIEST_OFFSET => Ok(Self::Earliest),
             Self::LATEST_OFFSET => Ok(Self::Latest),
-            Self::MAX_TIMESTAMP
-            | Self::EARLIEST_LOCAL_TIMESTAMP
-            | Self::LATEST_TIERED_TIMESTAMP => Err(Error::UnsupportedListOffsetTimestamp(value)),
+            Self::MAX_TIMESTAMP => Ok(Self::MaxTimestamp),
             timestamp if timestamp < 0 => Err(Error::UnsupportedListOffsetTimestamp(timestamp)),
             timestamp => to_system_time(timestamp).map(Self::Timestamp),
         }

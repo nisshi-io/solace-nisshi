@@ -34,10 +34,10 @@ use crate::{
     sql::{
         self, Cache, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
         consumer_group_select, default_hash, driver::KafkaTimestamp, driver::sqlite::StoredTime,
-        header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_offset,
-        producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
-        producer_epochs_select, producer_insert, producer_select_for_update, record_fetch,
-        remove_comments, result_columns::ResultColumns, topic_by_cluster,
+        header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_max_timestamp_offset,
+        list_offset, producer_epoch_current_for_producer, producer_epoch_for_current_txn,
+        producer_epoch_insert, producer_epochs_select, producer_insert, producer_select_for_update,
+        record_fetch, remove_comments, result_columns::ResultColumns, topic_by_cluster,
         topic_configuration_select, topic_configuration_select_name, topic_configuration_upsert,
         topic_insert, topic_select_name, topic_select_uuid, topition_insert,
         txn_offset_commit_tp_select_pending, txn_produce_offset_select_offset_range,
@@ -2122,12 +2122,36 @@ impl Storage for Engine {
                     list_offset::LATEST_UNCOMMITTED_QUERY
                 }
                 (ListOffsetRequest::Timestamp(_), _) => list_offset::LATEST_TIMESTAMP_QUERY,
+                (ListOffsetRequest::MaxTimestamp, _) => {
+                    let response = self
+                        .query_first(
+                            &c,
+                            list_max_timestamp_offset::QUERY,
+                            (
+                                self.cluster.as_str(),
+                                topition.topic(),
+                                topition.partition(),
+                            ),
+                        )
+                        .await
+                        .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?
+                        .map_or_else(
+                            || Ok(list_max_timestamp_offset::Row::missing()),
+                            list_max_timestamp_offset::Row::response,
+                        )?;
+
+                    debug!(cluster = self.cluster, ?topition, ?response);
+                    responses.push((topition.clone(), response));
+                    continue;
+                }
             };
 
             debug!(?query);
 
             let list_offset = match offset_type {
-                ListOffsetRequest::Earliest | ListOffsetRequest::Latest => self
+                ListOffsetRequest::Earliest
+                | ListOffsetRequest::Latest
+                | ListOffsetRequest::MaxTimestamp => self
                     .query_first(
                         &c,
                         query,
@@ -2165,9 +2189,9 @@ impl Storage for Engine {
                     // lookup finds no row when no record matches, and also when the partition
                     // does not exist. Both answer no offset (see `ListOffsetResponse::offset`).
                     let error_code = match offset_type {
-                        ListOffsetRequest::Earliest | ListOffsetRequest::Latest => {
-                            ErrorCode::UnknownTopicOrPartition
-                        }
+                        ListOffsetRequest::Earliest
+                        | ListOffsetRequest::Latest
+                        | ListOffsetRequest::MaxTimestamp => ErrorCode::UnknownTopicOrPartition,
                         ListOffsetRequest::Timestamp(_) => ErrorCode::None,
                     };
                     debug!(cluster = self.cluster, ?topition, ?offset_type, ?error_code);
@@ -2189,7 +2213,7 @@ impl Storage for Engine {
                     // request on an instant that this platform's `SystemTime` cannot hold,
                     // although the request never uses it.
                     let timestamp = match offset_type {
-                        ListOffsetRequest::Timestamp(_) => {
+                        ListOffsetRequest::Timestamp(_) | ListOffsetRequest::MaxTimestamp => {
                             timestamp.map(KafkaTimestamp::system_time).transpose()?
                         }
                         ListOffsetRequest::Earliest | ListOffsetRequest::Latest => None,

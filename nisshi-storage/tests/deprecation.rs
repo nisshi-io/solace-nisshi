@@ -54,6 +54,7 @@ impl StorageFactory for OldEngine {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: false,
+            ..StorageCapabilities::default()
         }
     }
 

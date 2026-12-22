@@ -62,6 +62,7 @@ impl StorageFactory for EngineFactory {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: true,
+            max_timestamp_lookup: false,
         }
     }
 

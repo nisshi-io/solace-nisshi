@@ -47,7 +47,10 @@ impl StorageFactory for LimboFactory {
     /// No SCRAM credentials yet: the Turso engine refuses to store them, with
     /// [`nisshi_storage::Error::UserCredentialsUnsupported`].
     fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::default()
+        StorageCapabilities {
+            user_credentials: false,
+            max_timestamp_lookup: true,
+        }
     }
 
     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {

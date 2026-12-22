@@ -115,7 +115,7 @@ use crate::{
     sql::{
         self, ColumnErrorCount, Query, QueryRow, ROWS_PER_FETCH, ResultRowReader,
         consumer_group_select, default_hash, driver::KafkaTimestamp, idempotent_epoch_check,
-        idempotent_sequence_check, list_offset, pg_record_fetch,
+        idempotent_sequence_check, list_max_timestamp_offset, list_offset, pg_record_fetch,
         producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
         producer_epochs_select, producer_insert, producer_select_for_update,
         result_columns::ResultColumns, topic_by_cluster, topic_configuration_select,
@@ -630,6 +630,13 @@ const FETCH_PLAN_SETTINGS: &str = "SET LOCAL enable_bitmapscan = off; \
      SET LOCAL enable_hashagg = off; \
      SET LOCAL enable_nestloop = off; \
      SET LOCAL enable_hashjoin = off";
+
+/// Settings for PostgreSQL's query planner in the transaction of a max-timestamp lookup. They turn
+/// off sequential and bitmap scans, so that PostgreSQL reads one partition's records through the
+/// primary key of `record`. All partitions share `record_default`, so a sequential scan would read
+/// every partition's records.
+const MAX_TIMESTAMP_PLAN_SETTINGS: &str = "SET LOCAL enable_bitmapscan = off; \
+     SET LOCAL enable_seqscan = off";
 
 /// How the records statement of a fetch ended on its connection.
 ///
@@ -2182,10 +2189,34 @@ impl Postgres {
         })
     }
 
+    /// Reads the record with the largest timestamp of `topition` on `c`, under
+    /// [`MAX_TIMESTAMP_PLAN_SETTINGS`].
+    async fn max_timestamp_offset_on(
+        &self,
+        c: &mut Object,
+        topition: &Topition,
+    ) -> Result<Option<list_max_timestamp_offset::Row>> {
+        let tx = c.transaction().await?;
+
+        tx.batch_execute(MAX_TIMESTAMP_PLAN_SETTINGS).await?;
+
+        let row = self
+            .prepare_query_optional_row(
+                &tx,
+                list_max_timestamp_offset::QUERY,
+                &[&self.cluster, &topition.topic(), &topition.partition()],
+            )
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(row)
+    }
+
     /// Reads `offsets` one statement at a time on `c`.
     async fn list_offsets_on(
         &self,
-        c: &Object,
+        c: &mut Object,
         isolation_level: IsolationLevel,
         offsets: &[(Topition, ListOffset)],
     ) -> Result<Vec<(Topition, ListOffsetResponse)>> {
@@ -2201,12 +2232,26 @@ impl Postgres {
                     list_offset::LATEST_UNCOMMITTED_QUERY
                 }
                 (ListOffset::Timestamp(_), _) => list_offset::LATEST_TIMESTAMP_QUERY,
+                (ListOffset::MaxTimestamp, _) => {
+                    let response = self
+                        .max_timestamp_offset_on(c, topition)
+                        .await
+                        .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?
+                        .map_or_else(
+                            || Ok(list_max_timestamp_offset::Row::missing()),
+                            list_max_timestamp_offset::Row::response,
+                        )?;
+
+                    debug!(cluster = self.cluster, ?topition, ?response);
+                    responses.push((topition.clone(), response));
+                    continue;
+                }
             };
 
             debug!(?query);
 
             let list_offset = match offset_type {
-                ListOffset::Earliest | ListOffset::Latest => self
+                ListOffset::Earliest | ListOffset::Latest | ListOffset::MaxTimestamp => self
                     .prepare_query_optional_row(
                         c,
                         query,
@@ -2240,7 +2285,7 @@ impl Postgres {
                     // lookup finds no row when no record matches, and also when the partition
                     // does not exist. Both answer no offset (see `ListOffsetResponse::offset`).
                     let error_code = match offset_type {
-                        ListOffset::Earliest | ListOffset::Latest => {
+                        ListOffset::Earliest | ListOffset::Latest | ListOffset::MaxTimestamp => {
                             ErrorCode::UnknownTopicOrPartition
                         }
                         ListOffset::Timestamp(_) => ErrorCode::None,
@@ -2264,7 +2309,7 @@ impl Postgres {
                     // request on an instant that this platform's `SystemTime` cannot hold,
                     // although the request never uses it.
                     let timestamp = match offset_type {
-                        ListOffset::Timestamp(_) => {
+                        ListOffset::Timestamp(_) | ListOffset::MaxTimestamp => {
                             timestamp.map(KafkaTimestamp::system_time).transpose()?
                         }
                         ListOffset::Earliest | ListOffset::Latest => None,
@@ -4765,12 +4810,12 @@ impl Storage for Postgres {
         debug!(cluster = self.cluster, ?isolation_level);
 
         let permits = self.list_offsets_read_permits().await?;
-        let connection = self
+        let mut connection = self
             .abandonable_connection(permits, StorageOperation::ListOffsets)
             .queued_for(ReadWait::EngineConnectionPool)
             .await?;
         let responses = self
-            .list_offsets_on(connection.object()?, isolation_level, offsets)
+            .list_offsets_on(connection.object_mut()?, isolation_level, offsets)
             .await;
         connection.release();
 
@@ -14620,6 +14665,64 @@ pub(crate) mod tests {
             tx.batch_execute("deallocate fetch_plan").await?;
         }
 
+        _ = tx.rollback().await;
+
+        Ok(())
+    }
+
+    /// Under [`MAX_TIMESTAMP_PLAN_SETTINGS`], the max-timestamp query reads the partition's
+    /// records through the primary key of `record_default`, and never scans the whole table, which
+    /// holds the records of every partition. Both the generic plan and a custom plan, built for
+    /// real parameters, keep that shape.
+    #[tokio::test]
+    async fn max_timestamp_query_plan_reads_the_partition_by_its_primary_key() -> Result<()> {
+        let Some((storage, topition)) = storage_with_empty_topic().await? else {
+            return Ok(());
+        };
+
+        let mut c = storage.connection().await?;
+        let tx = c.transaction().await?;
+
+        // The statistics of a nearly empty table make a sequential scan look cheap, which is when
+        // the planner would choose one.
+        tx.batch_execute("ANALYZE record;").await?;
+        tx.batch_execute(MAX_TIMESTAMP_PLAN_SETTINGS).await?;
+
+        let sql = storage.sql_lookup(list_max_timestamp_offset::QUERY.key())?;
+        let arguments = format!("'{}', '{}', 0", storage.cluster, topition.topic());
+
+        tx.batch_execute(&format!("prepare max_timestamp_plan as {sql}"))
+            .await?;
+
+        for explain in [
+            format!("explain (costs off, generic_plan) {sql}"),
+            format!("explain (costs off) execute max_timestamp_plan({arguments})"),
+        ] {
+            // The simple query protocol sends the statement without binding its parameters,
+            // which `generic_plan` needs.
+            let plan = tx
+                .simple_query(&explain)
+                .await?
+                .into_iter()
+                .filter_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("Index") && line.contains("record_default_pkey")),
+                "{explain}: {plan:#?}"
+            );
+            assert!(
+                plan.iter().all(|line| !line.contains("Seq Scan on record")
+                    && !line.contains("Bitmap Heap Scan on record")),
+                "{explain}: {plan:#?}"
+            );
+        }
+
+        tx.batch_execute("deallocate max_timestamp_plan").await?;
         _ = tx.rollback().await;
 
         Ok(())

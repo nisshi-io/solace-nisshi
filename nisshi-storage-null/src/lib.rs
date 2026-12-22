@@ -289,10 +289,11 @@ impl Storage for Engine {
             .iter()
             .map(|(topition, list_offset)| {
                 // No records are stored: Earliest/Latest answer 0, a Timestamp
-                // lookup answers no offset (see `ListOffsetResponse::offset`).
+                // or MaxTimestamp lookup answers no offset (see
+                // `ListOffsetResponse::offset`).
                 let offset = match list_offset {
                     ListOffset::Earliest | ListOffset::Latest => Some(0),
-                    ListOffset::Timestamp(_) => None,
+                    ListOffset::Timestamp(_) | ListOffset::MaxTimestamp => None,
                 };
 
                 (
@@ -677,6 +678,7 @@ mod tests {
                     (topition.clone(), ListOffset::Earliest),
                     (topition.clone(), ListOffset::Latest),
                     (topition.clone(), ListOffset::Timestamp(SystemTime::now())),
+                    (topition.clone(), ListOffset::MaxTimestamp),
                 ],
             )
             .await?;
@@ -690,6 +692,7 @@ mod tests {
             vec![
                 (ErrorCode::None, Some(0)),
                 (ErrorCode::None, Some(0)),
+                (ErrorCode::None, None),
                 (ErrorCode::None, None),
             ],
             offsets

@@ -670,6 +670,7 @@ impl StorageFactory for KeepsCredentials {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: true,
+            ..StorageCapabilities::default()
         }
     }
 

@@ -41,6 +41,7 @@ impl StorageFactory for LiteFactory {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: true,
+            max_timestamp_lookup: true,
         }
     }
 
