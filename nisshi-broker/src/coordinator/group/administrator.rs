@@ -1016,7 +1016,8 @@ where
     /// read. A change by another broker reaches them by the next read, within the poll interval.
     async fn wait_for_change(&self, changed: impl Future<Output = ()>, group: &Wrapper) {
         let now = SystemTime::now();
-        let until_deadline = next_change(group)
+        let until_deadline = group
+            .next_change()
             .map(|deadline| deadline.duration_since(now).unwrap_or_default())
             .unwrap_or(self.config.poll_interval);
 
@@ -1027,37 +1028,47 @@ where
     }
 }
 
-/// Expires sessions before settling the group's deadlines so that an expired member leaves
-/// before the join phase ends. Check each last contact on the current group because an
-/// [expiry](Group::expire_member) can restart other sessions.
-#[instrument(skip(group, now))]
-fn settle_with_sessions(mut group: Wrapper, group_id: &str, now: SystemTime) -> Wrapper {
-    for member_id in group.member_ids() {
-        let session_expired = group.last_contact(&member_id).is_none_or(|last_contact| {
-            now.duration_since(last_contact).unwrap_or_default() > group.session_timeout()
-        });
+/// The broker decides when a member's session expires. The group decides whether
+/// [expiry](Group::expire_member) removes the member.
+trait MemberSessions {
+    /// Expires sessions before settling the group's deadlines so that an expired member leaves
+    /// before the join phase ends.
+    fn settle_with_sessions(self, group_id: &str, now: SystemTime) -> Self;
 
-        if session_expired {
-            (group, _) = group.expire_member(now, &member_id);
-        }
-    }
-
-    group.settle(group_id, now)
+    /// Returns the earliest time when [settlement](Self::settle_with_sessions) can change
+    /// the group. A parked member's session timeout cannot change it.
+    fn next_change(&self) -> Option<SystemTime>;
 }
 
-/// Returns the earliest time at which [`settle_with_sessions`] would change the group: a deadline
-/// of the group, or the end of the session of a member that is not parked.
-fn next_change(group: &Wrapper) -> Option<SystemTime> {
-    let session_timeout = group.session_timeout();
+impl MemberSessions for Wrapper {
+    #[instrument(skip(self, now))]
+    fn settle_with_sessions(mut self, group_id: &str, now: SystemTime) -> Self {
+        for member_id in self.member_ids() {
+            // Check each last contact on the current group because an expiry can restart
+            // other sessions.
+            let session_expired = self.last_contact(&member_id).is_none_or(|last_contact| {
+                now.duration_since(last_contact).unwrap_or_default() > self.session_timeout()
+            });
 
-    group
-        .member_ids()
-        .iter()
-        .filter(|member_id| !group.is_parked(member_id))
-        .filter_map(|member_id| group.last_contact(member_id))
-        .map(|last_contact| last_contact + session_timeout)
-        .chain(group.next_deadline())
-        .min()
+            if session_expired {
+                (self, _) = self.expire_member(now, &member_id);
+            }
+        }
+
+        self.settle(group_id, now)
+    }
+
+    fn next_change(&self) -> Option<SystemTime> {
+        let session_timeout = self.session_timeout();
+
+        self.member_ids()
+            .iter()
+            .filter(|member_id| !self.is_parked(member_id))
+            .filter_map(|member_id| self.last_contact(member_id))
+            .map(|last_contact| last_contact + session_timeout)
+            .chain(self.next_deadline())
+            .min()
+    }
 }
 
 #[async_trait]
@@ -1162,7 +1173,7 @@ where
                     reason,
                 };
 
-                let settled = settle_with_sessions(stored.clone(), group_id, now);
+                let settled = stored.clone().settle_with_sessions(group_id, now);
                 let was_without_protocol = settled.protocol_name().is_none();
 
                 let (updated, reply) = settled.join(now, &request, &self.config);
@@ -1332,8 +1343,10 @@ where
                 let (stored, version, _) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (updated, reply) =
-                    settle_with_sessions(stored.clone(), group_id, now).sync(now, &request);
+                let (updated, reply) = stored
+                    .clone()
+                    .settle_with_sessions(group_id, now)
+                    .sync(now, &request);
 
                 debug!(group_id, %updated, ?version, ?reply);
 
@@ -1398,7 +1411,9 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = settle_with_sessions(original.clone(), group_id, now)
+                let (wrapper, body) = original
+                    .clone()
+                    .settle_with_sessions(group_id, now)
                     .leave(now, group_id, member_id, members);
 
                 if wrapper == original {
@@ -1448,7 +1463,9 @@ where
                 let (original, version) = self.stored_group(group_id).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, error_code) = settle_with_sessions(original.clone(), group_id, now)
+                let (wrapper, error_code) = original
+                    .clone()
+                    .settle_with_sessions(group_id, now)
                     .check_offset_commit(now, &offset_commit);
 
                 // The coordinator stores the group before the offsets, and stores the offsets only
@@ -1518,7 +1535,9 @@ where
             let (original, version) = self.stored_group(group_id).await?;
             let now = SystemTime::now();
 
-            let (wrapper, error_code) = settle_with_sessions(original.clone(), group_id, now)
+            let (wrapper, error_code) = original
+                .clone()
+                .settle_with_sessions(group_id, now)
                 .check_offset_commit(now, &detail);
 
             let is_unchanged = wrapper == original && version.is_some();
@@ -1574,7 +1593,9 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = settle_with_sessions(original.clone(), group_id, now)
+                let (wrapper, body) = original
+                    .clone()
+                    .settle_with_sessions(group_id, now)
                     .heartbeat(now, group_id, generation_id, member_id, group_instance_id);
 
                 if wrapper == original {
@@ -1655,11 +1676,8 @@ where
                         // The coordinator removes each member whose session
                         // timeout has expired, so that a member that never sent
                         // `LeaveGroup` does not keep the group alive.
-                        let wrapper = settle_with_sessions(
-                            Wrapper::from_group_detail(detail),
-                            &group_id,
-                            now,
-                        );
+                        let wrapper =
+                            Wrapper::from_group_detail(detail).settle_with_sessions(&group_id, now);
 
                         (!wrapper.members().is_empty()).then_some(ErrorCode::NonEmptyGroup)
                     }
@@ -1794,7 +1812,7 @@ fn settled_groups(groups: Vec<NamedGroupDetail>, now: SystemTime) -> Vec<NamedGr
         .into_iter()
         .map(|NamedGroupDetail { name, response }| match response {
             GroupDetailResponse::Found(detail) => {
-                let settled = settle_with_sessions(Wrapper::from_group_detail(detail), &name, now);
+                let settled = Wrapper::from_group_detail(detail).settle_with_sessions(&name, now);
 
                 NamedGroupDetail::found(name, GroupDetail::from(&settled))
             }

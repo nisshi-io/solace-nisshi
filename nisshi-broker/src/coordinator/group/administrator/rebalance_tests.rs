@@ -86,7 +86,10 @@ impl Harness {
     }
 
     fn settled(&mut self, now: SystemTime) -> Wrapper {
-        settle_with_sessions(self.group.take().expect("a group"), GROUP, now)
+        self.group
+            .take()
+            .expect("a group")
+            .settle_with_sessions(GROUP, now)
     }
 
     fn settle(&mut self, now: SystemTime) {
