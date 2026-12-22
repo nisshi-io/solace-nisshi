@@ -163,6 +163,7 @@ object_store = { version = "0.14.1", features = ["aws", "gcp"] }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = "0.33.0"
 opentelemetry-prometheus = "0.33.1"
+opentelemetry-proto = { version = "0.33.0", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 opentelemetry-semantic-conventions = "0.33.0"
 opentelemetry-stdout = "0.33.0"
 opentelemetry_sdk = { version = "0.33.0", features = ["testing"] }
@@ -178,6 +179,7 @@ prettyplease = "0.3.0"
 proc-macro2 = "1.0.106"
 prometheus = { version = "0.14", default-features = false }
 proptest = "1.0.0"
+prost = "0.14"
 protobuf = { version = "3.7.1", features = ["with-bytes"] }
 protobuf-json-mapping = "3.7.1"
 protobuf-parse = "3.7.1"

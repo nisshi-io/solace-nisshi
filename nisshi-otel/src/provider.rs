@@ -12,17 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Builds OpenTelemetry meter providers with the caller's resource and readers.
+
 use opentelemetry::Key;
 use opentelemetry_otlp::{Protocol, WithExportConfig as _};
 use opentelemetry_sdk::{
     Resource,
-    metrics::{MeterProviderBuilder, SdkMeterProvider},
+    metrics::{MeterProviderBuilder, SdkMeterProvider, reader::MetricReader},
 };
 use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use tracing::{debug, info};
 use url::Url;
 
-use crate::{Result, metrics_endpoint, prometheus};
+#[cfg(feature = "prometheus")]
+use crate::prometheus;
+use crate::{Result, metrics_endpoint};
 
 /// Builds a meter provider from the caller's resource, with the readers that the caller
 /// adds. A provider with no reader records nothing.
@@ -40,10 +44,18 @@ impl Builder {
         }
     }
 
-    /// Adds a reader that pushes every instrument's values over OTLP/HTTP to
+    /// Adds an SDK reader alongside any readers already configured.
+    pub fn with_reader(self, reader: impl MetricReader) -> Self {
+        Self {
+            inner: self.inner.with_reader(reader),
+            ..self
+        }
+    }
+
+    /// Adds a reader that pushes metrics over OTLP/HTTP to
     /// `otlp_endpoint_url` with `v1/metrics` appended, every 60 s unless
-    /// `OTEL_METRIC_EXPORT_INTERVAL` sets another interval.
-    pub fn otlp(self, otlp_endpoint_url: &Url) -> Result<Self> {
+    /// `OTEL_METRIC_EXPORT_INTERVAL` sets another interval in milliseconds.
+    pub fn with_otlp(self, otlp_endpoint_url: &Url) -> Result<Self> {
         debug!(resource = ?self.resource);
 
         let endpoint = metrics_endpoint(otlp_endpoint_url)?;
@@ -67,13 +79,10 @@ impl Builder {
         })
     }
 
-    /// Adds a reader whose [`prometheus::Scrape`] renders every instrument's values in the
-    /// Prometheus text format.
+    /// Adds a reader that collects metrics when its [`prometheus::Renderer`] renders.
+    #[cfg(feature = "prometheus")]
     pub fn with_prometheus(self, reader: prometheus::Reader) -> Self {
-        Self {
-            inner: self.inner.with_reader(reader.into_exporter()),
-            ..self
-        }
+        self.with_reader(reader.into_exporter())
     }
 
     /// Builds the provider. It does not install it as the global provider.

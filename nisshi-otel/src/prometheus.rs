@@ -19,12 +19,12 @@ use prometheus::{Registry, TextEncoder};
 
 use crate::{Error, Result};
 
-/// A reader that a [`crate::meter_provider::Builder`] takes through `with_prometheus`, and
-/// that keeps the instruments' values for a [`Scrape`] to render.
+/// A meter provider reader for the Prometheus text format. It collects the provider's
+/// instruments when its [`Renderer`] renders.
 #[derive(Debug)]
 pub struct Reader {
     exporter: PrometheusExporter,
-    scrape: Scrape,
+    renderer: Renderer,
 }
 
 impl Reader {
@@ -32,8 +32,8 @@ impl Reader {
         ReaderBuilder::default()
     }
 
-    pub fn scrape(&self) -> Scrape {
-        self.scrape.clone()
+    pub fn renderer(&self) -> Renderer {
+        self.renderer.clone()
     }
 
     pub(crate) fn into_exporter(self) -> PrometheusExporter {
@@ -61,28 +61,36 @@ impl ReaderBuilder {
 
         Ok(Reader {
             exporter,
-            scrape: Scrape { registry },
+            renderer: Renderer { registry },
         })
     }
 }
 
-/// Renders the values that a [`Reader`] holds.
+/// Renders the instruments of the provider that holds its [`Reader`].
 #[derive(Clone, Debug)]
-pub struct Scrape {
+pub struct Renderer {
     registry: Registry,
 }
 
-impl Scrape {
-    /// Returns every instrument's current values in the Prometheus text exposition format.
+impl Renderer {
+    /// Returns current measurements in the Prometheus text format. If instruments of
+    /// different types map to one Prometheus name, the reader drops the conflicting
+    /// instrument and logs a `MetricValidationFailed` warning.
     ///
-    /// The render collects each instrument on the calling thread, and runs the observable
-    /// instruments' callbacks there. It holds each instrument's lock while it reads that
-    /// instrument, and a new instrument waits until the render ends. So call it off the
-    /// async worker threads, and let concurrent scrapes share one render.
+    /// Rendering blocks the calling thread and runs observable instrument callbacks
+    /// there. Call it off the async worker threads. Each reader collects one scrape
+    /// at a time, so let concurrent scrapes share one render. During collection, a new
+    /// instrument waits and a measurement with a new set of labels can wait.
     ///
-    /// It returns empty text, not an error, once the provider that holds the reader has been
-    /// dropped or shut down, or when no provider was given the reader. The caller keeps that
-    /// provider alive for as long as it serves scrapes.
+    /// Keep the provider alive while serving scrapes. Collection fails before you
+    /// add the reader to a provider and after you shut down or drop the provider.
+    /// If an observable instrument's callback panics, the panic propagates and later
+    /// collections fail.
+    ///
+    /// On collection failure the reader logs a `MetricScrapeFailed` error and the
+    /// renderer returns empty text. If the resource has at least one attribute, a
+    /// successful render includes `target_info`, so respond to empty text with an
+    /// HTTP error status.
     pub fn render(&self) -> Result<String> {
         TextEncoder::new()
             .encode_to_string(&self.registry.gather())

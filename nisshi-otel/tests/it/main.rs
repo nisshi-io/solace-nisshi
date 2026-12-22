@@ -15,6 +15,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod meter_provider;
+#[cfg(feature = "prometheus")]
 pub mod prometheus;
 
 // Cargo only builds the modules declared above, so a file in `tests/it/` without a

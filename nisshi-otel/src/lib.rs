@@ -30,14 +30,16 @@ use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use tracing::warn;
 use url::{ParseError, Url};
 
-pub mod meter_provider;
+#[cfg(feature = "prometheus")]
 pub mod prometheus;
+pub mod provider;
 
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     ExporterBuild(Arc<ExporterBuildError>),
     Parse(#[from] ParseError),
+    #[cfg(feature = "prometheus")]
     Prometheus(Arc<dyn std::error::Error + Send + Sync>),
 }
 
@@ -130,14 +132,17 @@ pub fn metrics_endpoint(otlp_endpoint_url: &Url) -> Result<Url> {
     base.join("v1/metrics").map_err(Into::into)
 }
 
-/// Installs a global meter provider that pushes every instrument's values over OTLP/HTTP to
-/// `otlp_endpoint_url`, and returns it so the caller can flush and shut it down on exit.
+/// Installs a global meter provider that pushes metrics over OTLP/HTTP to
+/// `otlp_endpoint_url` with `v1/metrics` appended. Returns the provider so the caller
+/// can flush and shut it down on exit. A meter from [`global::meter`] keeps its original
+/// provider. If you call [`global::meter`] before installing a provider, that meter
+/// records nothing.
 pub fn meter_provider(
     otlp_endpoint_url: Url,
     fallback_service_name: impl Into<Value>,
 ) -> Result<SdkMeterProvider> {
-    let meter_provider = meter_provider::Builder::new(resource(fallback_service_name))
-        .otlp(&otlp_endpoint_url)?
+    let meter_provider = provider::Builder::new(resource(fallback_service_name))
+        .with_otlp(&otlp_endpoint_url)?
         .build();
 
     global::set_meter_provider(meter_provider.clone());

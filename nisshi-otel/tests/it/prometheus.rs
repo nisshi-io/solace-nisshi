@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::{
+    panic::{self, AssertUnwindSafe},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
 use nisshi_otel::{
-    meter_provider::Builder,
-    prometheus::{Reader, Scrape},
+    prometheus::{Reader, Renderer},
+    provider::Builder,
 };
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
 use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider};
@@ -26,11 +31,11 @@ fn resource() -> Resource {
         .build()
 }
 
-fn provider_and_scrape() -> (SdkMeterProvider, Scrape) {
+fn provider_and_renderer() -> (SdkMeterProvider, Renderer) {
     let reader = Reader::builder().build().unwrap();
-    let scrape = reader.scrape();
+    let renderer = reader.renderer();
     let provider = Builder::new(resource()).with_prometheus(reader).build();
-    (provider, scrape)
+    (provider, renderer)
 }
 
 fn record(provider: &SdkMeterProvider) {
@@ -63,7 +68,7 @@ fn record(provider: &SdkMeterProvider) {
 
 #[test]
 fn renders_a_counter_a_gauge_and_a_histogram_with_their_labels() {
-    let (provider, scrape) = provider_and_scrape();
+    let (provider, renderer) = provider_and_renderer();
     record(&provider);
 
     let expected = r#"# HELP queue_depth Requests waiting
@@ -84,22 +89,22 @@ request_duration_milliseconds_count{partition="3",topic="orders",otel_scope_name
 target_info{service_instance_id="pod-0",service_name="svc-a"} 1
 "#;
 
-    assert_eq!(expected, scrape.render().unwrap());
+    assert_eq!(expected, renderer.render().unwrap());
 }
 
 #[test]
 fn the_default_registry_stays_empty() {
-    let (provider, scrape) = provider_and_scrape();
+    let (provider, renderer) = provider_and_renderer();
     record(&provider);
 
-    assert!(scrape.render().unwrap().contains("records_total"));
+    assert!(renderer.render().unwrap().contains("records_total"));
     assert!(::prometheus::gather().is_empty());
 }
 
 #[test]
 fn each_reader_renders_only_its_own_provider() {
-    let (first, first_scrape) = provider_and_scrape();
-    let (second, second_scrape) = provider_and_scrape();
+    let (first, first_renderer) = provider_and_renderer();
+    let (second, second_renderer) = provider_and_renderer();
 
     first
         .meter("nisshi-test")
@@ -112,8 +117,8 @@ fn each_reader_renders_only_its_own_provider() {
         .build()
         .add(1, &[]);
 
-    let first_text = first_scrape.render().unwrap();
-    let second_text = second_scrape.render().unwrap();
+    let first_text = first_renderer.render().unwrap();
+    let second_text = second_renderer.render().unwrap();
 
     assert!(first_text.contains("first_total"), "{first_text}");
     assert!(!first_text.contains("second_total"), "{first_text}");
@@ -123,22 +128,41 @@ fn each_reader_renders_only_its_own_provider() {
 
 #[test]
 fn renders_nothing_after_the_provider_shuts_down() {
-    let (provider, scrape) = provider_and_scrape();
+    let (provider, renderer) = provider_and_renderer();
     record(&provider);
-    assert!(!scrape.render().unwrap().is_empty());
+    assert!(!renderer.render().unwrap().is_empty());
 
     provider.shutdown().unwrap();
 
-    assert_eq!("", scrape.render().unwrap());
+    assert_eq!("", renderer.render().unwrap());
 }
 
 #[test]
 fn renders_nothing_after_the_provider_is_dropped() {
-    let (provider, scrape) = provider_and_scrape();
+    let (provider, renderer) = provider_and_renderer();
     record(&provider);
-    assert!(!scrape.render().unwrap().is_empty());
+    assert!(!renderer.render().unwrap().is_empty());
 
     drop(provider);
 
-    assert_eq!("", scrape.render().unwrap());
+    assert_eq!("", renderer.render().unwrap());
+}
+
+#[test]
+fn renders_nothing_after_an_observable_callback_panics_once() {
+    let (provider, renderer) = provider_and_renderer();
+    let panic_once = AtomicBool::new(true);
+    let _gauge = provider
+        .meter("nisshi-test")
+        .u64_observable_gauge("queue.depth")
+        .with_callback(move |observer| {
+            if panic_once.swap(false, Ordering::Relaxed) {
+                panic!("callback failed");
+            }
+            observer.observe(7, &[]);
+        })
+        .build();
+
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| renderer.render())).is_err());
+    assert_eq!("", renderer.render().unwrap());
 }
