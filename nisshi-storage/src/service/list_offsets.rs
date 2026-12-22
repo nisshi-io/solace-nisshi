@@ -44,6 +44,60 @@ pub const LIST_OFFSETS_CONCURRENCY: usize = 4;
 /// error names.
 const PARTITION_SAMPLE: usize = 8;
 
+/// The leader epoch that Kafka answers for the last tiered offset of a partition without tiered
+/// storage ([UnifiedLog.scala#L1376-L1377]).
+///
+/// [UnifiedLog.scala#L1376-L1377]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1376-L1377
+const NO_LEADER_EPOCH: i32 = -1;
+
+/// The leader epoch that every other answer carries.
+const ANSWER_LEADER_EPOCH: i32 = 0;
+
+/// What one partition of a ListOffsets request asks for, read from its `timestamp`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lookup {
+    /// A lookup that the storage engine answers.
+    Storage(ListOffset),
+    /// The last offset in tiered storage (`-5`, KIP-1005).
+    LatestTiered,
+}
+
+impl Lookup {
+    /// Returns the lookup that `timestamp` asks for, or `None` for a negative timestamp that is
+    /// not a lookup. Kafka answers such a timestamp with `UNSUPPORTED_VERSION`
+    /// ([KafkaApis.scala#L1197-L1199]).
+    ///
+    /// Kafka answers the earliest local offset (`-4`) as the earliest offset when a partition
+    /// has no tiered storage ([UnifiedLog.scala#L1326-L1327]). Nisshi has no tiered storage, so
+    /// `-4` is an earliest lookup.
+    ///
+    /// [KafkaApis.scala#L1197-L1199]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1197-L1199
+    /// [UnifiedLog.scala#L1326-L1327]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1326-L1327
+    fn of(timestamp: i64) -> Option<Self> {
+        match timestamp {
+            ListOffset::EARLIEST_LOCAL_TIMESTAMP => Some(Self::Storage(ListOffset::Earliest)),
+            ListOffset::LATEST_TIERED_TIMESTAMP => Some(Self::LatestTiered),
+            timestamp => ListOffset::try_from(timestamp).ok().map(Self::Storage),
+        }
+    }
+
+    /// Returns the lookup that the storage engine runs.
+    ///
+    /// The last tiered offset reads the earliest offset, because Kafka answers an unknown
+    /// partition, or one that it cannot read, with an error before it answers that the
+    /// partition has no tiered offset. The earliest offset is the cheapest read that fails the
+    /// same way.
+    fn storage_lookup(self) -> ListOffset {
+        match self {
+            Self::Storage(list_offset) => list_offset,
+            Self::LatestTiered => ListOffset::Earliest,
+        }
+    }
+}
+
+/// The answer for one partition, and the leader epoch that the response gives it.
+type Answer = (Topition, ListOffsetResponse, i32);
+
 /// A [`Service`] using its [`Storage`] taking [`ListOffsetsRequest`] returning [`ListOffsetsResponse`].
 /// ```no_run
 /// use rama::Service;
@@ -134,10 +188,15 @@ where
     async fn list_offsets(
         &self,
         isolation_level: IsolationLevel,
-        offsets: &[(Topition, ListOffset)],
-    ) -> Vec<(Topition, ListOffsetResponse)> {
+        lookups: &[(Topition, Lookup)],
+    ) -> Vec<Answer> {
         let started_at = Instant::now();
         let deadline = started_at + LIST_OFFSETS_READ_DEADLINE;
+
+        let offsets = lookups
+            .iter()
+            .map(|(topition, lookup)| (topition.clone(), lookup.storage_lookup()))
+            .collect::<Vec<_>>();
 
         // The reads are built up front (but not started) rather than in a
         // `StreamExt::map` closure, whose lifetimes keep `serve` from being `Send`.
@@ -146,10 +205,7 @@ where
             .enumerate()
             .map(|(index, offset)| async move {
                 let answer = ReadDeadline::new(StorageOperation::ListOffsets, deadline)
-                    .run_until_deadline(
-                        self.storage
-                            .list_offsets(isolation_level, slice::from_ref(offset)),
-                    )
+                    .run_until_deadline(self.read_offset(isolation_level, offset))
                     .await;
 
                 (index, offset, answer)
@@ -165,6 +221,11 @@ where
 
         while let Some((index, (topition, list_offset), answer)) = answers.next().await {
             responses[index] = match answer {
+                Ok(Ok(answer)) if lookups[index].1 == Lookup::LatestTiered => answer
+                    .into_iter()
+                    .map(|(topition, response)| latest_tiered(topition, response))
+                    .collect(),
+
                 // Kafka answers `Earliest` and `Latest` without a timestamp
                 // ([Partition.scala#L1617-L1619], [UnifiedLog.scala#L1325-L1336]),
                 // so the timestamp that a storage engine returns for them is
@@ -184,12 +245,16 @@ where
                                     timestamp: None,
                                     ..response
                                 },
+                                ANSWER_LEADER_EPOCH,
                             )
                         })
                         .collect()
                 }
 
-                Ok(Ok(answer)) => answer,
+                Ok(Ok(answer)) => answer
+                    .into_iter()
+                    .map(|(topition, response)| (topition, response, ANSWER_LEADER_EPOCH))
+                    .collect(),
 
                 Ok(Err(error)) => {
                     let error_code = storage_error_code(&error);
@@ -205,6 +270,7 @@ where
                             timestamp: None,
                             offset: Some(-1),
                         },
+                        ANSWER_LEADER_EPOCH,
                     )]
                 }
 
@@ -228,6 +294,7 @@ where
                             timestamp: None,
                             offset: Some(-1),
                         },
+                        ANSWER_LEADER_EPOCH,
                     )]
                 }
             };
@@ -274,6 +341,66 @@ where
         }
 
         responses.into_iter().flatten().collect()
+    }
+
+    /// Reads one partition's offset from storage.
+    ///
+    /// Under `READ_COMMITTED`, Kafka finds the record with the largest timestamp among all the
+    /// records, then answers no offset when that record is at or after the last stable offset
+    /// ([Partition.scala#L1622-L1623]). It does not look for the largest timestamp below the
+    /// last stable offset. The service applies that rule after the storage engine's lookup, so
+    /// that an engine answers a max-timestamp lookup the same way at every isolation level.
+    ///
+    /// [Partition.scala#L1622-L1623]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/cluster/Partition.scala#L1622-L1623
+    async fn read_offset(
+        &self,
+        isolation_level: IsolationLevel,
+        offset: &(Topition, ListOffset),
+    ) -> Result<Vec<(Topition, ListOffsetResponse)>> {
+        let mut answer = self
+            .storage
+            .list_offsets(isolation_level, slice::from_ref(offset))
+            .await?;
+
+        if offset.1 == ListOffset::MaxTimestamp && isolation_level == IsolationLevel::ReadCommitted
+        {
+            for (topition, response) in &mut answer {
+                let Some(found) = response
+                    .offset
+                    .filter(|_| response.error_code == ErrorCode::None)
+                else {
+                    continue;
+                };
+
+                if found >= self.storage.offset_stage(topition).await?.last_stable() {
+                    *response = ListOffsetResponse::default();
+                }
+            }
+        }
+
+        Ok(answer)
+    }
+}
+
+/// Answers the last tiered offset of a partition that the storage engine read without an error.
+///
+/// Nisshi has no tiered storage, and Kafka answers a partition without it with offset -1,
+/// timestamp -1 and leader epoch -1 ([UnifiedLog.scala#L1376-L1377]).
+///
+/// [UnifiedLog.scala#L1376-L1377]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1376-L1377
+fn latest_tiered(topition: Topition, response: ListOffsetResponse) -> Answer {
+    if response.error_code == ErrorCode::None {
+        (
+            topition,
+            ListOffsetResponse {
+                error_code: ErrorCode::None,
+                timestamp: None,
+                offset: Some(-1),
+            },
+            NO_LEADER_EPOCH,
+        )
+    } else {
+        (topition, response, ANSWER_LEADER_EPOCH)
     }
 }
 
@@ -335,38 +462,35 @@ where
         };
 
         let topics = if let Some(topics) = input.request.topics {
-            let mut offsets = vec![];
+            let mut lookups = vec![];
 
-            // An out of range `timestamp` is scoped to its own partition (unlike
-            // `isolation_level` above), so only that partition is marked
-            // `INVALID_TIMESTAMP`; every other requested partition still resolves
-            // normally through storage.
-            let mut invalid_timestamps = vec![];
+            // A timestamp that is not a lookup is answered in its own partition (unlike
+            // `isolation_level` above), and every other partition of the request still
+            // resolves through storage.
+            let mut unsupported_timestamps = vec![];
 
             for topic in topics {
                 if let Some(ref partitions) = topic.partitions {
                     for partition in partitions {
                         let tp = Topition::new(topic.name.clone(), partition.partition_index);
 
-                        match ListOffset::try_from(partition.timestamp) {
-                            Ok(offset) => offsets.push((tp, offset)),
+                        if let Some(lookup) = Lookup::of(partition.timestamp) {
+                            lookups.push((tp, lookup));
+                        } else {
+                            debug!(
+                                ?tp,
+                                timestamp = partition.timestamp,
+                                "unsupported timestamp, answering UNSUPPORTED_VERSION"
+                            );
 
-                            Err(error) => {
-                                debug!(
-                                    ?error,
-                                    ?tp,
-                                    timestamp = partition.timestamp,
-                                    "invalid timestamp, answering INVALID_TIMESTAMP"
-                                );
-
-                                invalid_timestamps.push((
-                                    tp,
-                                    ListOffsetResponse {
-                                        error_code: ErrorCode::InvalidTimestamp,
-                                        ..Default::default()
-                                    },
-                                ));
-                            }
+                            unsupported_timestamps.push((
+                                tp,
+                                ListOffsetResponse {
+                                    error_code: ErrorCode::UnsupportedVersion,
+                                    ..Default::default()
+                                },
+                                ANSWER_LEADER_EPOCH,
+                            ));
                         }
                     }
                 }
@@ -374,25 +498,25 @@ where
 
             // One line per request, not per partition, so a large request of bad timestamps
             // can't flood the log; each entry is at `debug!` above.
-            if let Some((tp, _)) = invalid_timestamps.first() {
+            if let Some((tp, _, _)) = unsupported_timestamps.first() {
                 warn!(
-                    count = invalid_timestamps.len(),
+                    count = unsupported_timestamps.len(),
                     first = ?tp,
-                    "invalid timestamps, answering INVALID_TIMESTAMP"
+                    "unsupported timestamps, answering UNSUPPORTED_VERSION"
                 );
             }
 
             let mut offsets = ListOffsetsReadShare::of(&input.extensions)
-                .scope(self.list_offsets(isolation_level, &offsets))
+                .scope(self.list_offsets(isolation_level, &lookups))
                 .await;
             debug!(?offsets);
 
-            offsets.extend(invalid_timestamps);
+            offsets.extend(unsupported_timestamps);
 
             Some(
                 offsets
                     .iter()
-                    .fold(BTreeSet::new(), |mut topics, (topition, _)| {
+                    .fold(BTreeSet::new(), |mut topics, (topition, _, _)| {
                         _ = topics.insert(topition.topic());
                         topics
                     })
@@ -403,7 +527,7 @@ where
                             .partitions(Some(
                                 offsets
                                     .iter()
-                                    .filter_map(|(topition, offset)| {
+                                    .filter_map(|(topition, offset, leader_epoch)| {
                                         if topition.topic() == *topic_name {
                                             Some(
                                                 ListOffsetsPartitionResponse::default()
@@ -432,9 +556,10 @@ where
                                                     // [KafkaApis.scala#L1171-L1177]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L1171-L1177
                                                     .offset(offset.offset().or(Some(-1)))
                                                     // Kafka sends -1 (the schema default) when
-                                                    // the offset is unknown; nisshi always sends
-                                                    // 0. Clients ignore the epoch for offset -1.
-                                                    .leader_epoch(Some(0)),
+                                                    // the offset is unknown; nisshi sends 0
+                                                    // except for the last tiered offset.
+                                                    // Clients ignore the epoch for offset -1.
+                                                    .leader_epoch(Some(*leader_epoch)),
                                             )
                                         } else {
                                             None

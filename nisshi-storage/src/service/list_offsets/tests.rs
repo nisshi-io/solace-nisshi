@@ -49,17 +49,19 @@ use uuid::Uuid;
 
 use super::{LIST_OFFSETS_CONCURRENCY, ListOffsetsService};
 use crate::{
-    BrokerRegistrationRequest, ByteLimit, CommittedOffset, Error, GroupDetail,
-    ListOffsetResponse, MetadataResponse, NamedGroupDetail, OffsetCommitRequest, OffsetStage,
-    ProducerIdResponse, ReadEnd, Result, ScramCredential, SemaphoreProxy, Storage,
-    StorageOperation, TopicId, Topition, TxnAddPartitionsRequest, TxnAddPartitionsResponse,
-    TxnOffsetCommitRequest, UpdateError, Version,
+    BrokerRegistrationRequest, ByteLimit, CommittedOffset, Error, GroupDetail, ListOffsetResponse,
+    MetadataResponse, NamedGroupDetail, OffsetCommitRequest, OffsetStage, ProducerIdResponse,
+    ReadEnd, Result, ScramCredential, SemaphoreProxy, Storage, StorageOperation, TopicId, Topition,
+    TxnAddPartitionsRequest, TxnAddPartitionsResponse, TxnOffsetCommitRequest, UpdateError,
+    Version,
     service::{
         RequestChannelService, bounded_channel,
         read_deadline::{LIST_OFFSETS_READ_DEADLINE, ReadDeadline, ReadWait, TimedOut},
         read_share::ListOffsetsReadShare,
     },
 };
+
+mod lookups;
 
 const TOPIC: &str = "abc";
 
@@ -100,13 +102,18 @@ impl Drop for Dropped {
 }
 
 /// Storage answering `list_offsets` per partition: an offset, a read that
-/// never finishes, or an error. Records each call and each dropped read.
+/// never finishes, or an error. Records each call, the lookup of each call,
+/// and each dropped read.
 #[derive(Clone, Debug, Default)]
 struct Stub {
     partitions: BTreeMap<i32, Answer>,
     calls: Arc<Mutex<Vec<i32>>>,
+    lookups: Arc<Mutex<Vec<ListOffset>>>,
     dropped: Arc<Mutex<Vec<i32>>>,
     kept_read_shares: Arc<Mutex<Vec<OwnedSemaphorePermit>>>,
+    /// The last stable offset of every partition, which `offset_stage`
+    /// answers. `offset_stage` fails when it is `None`.
+    last_stable: Option<i64>,
 }
 
 impl Stub {
@@ -145,7 +152,15 @@ impl Storage for Stub {
     }
 
     async fn offset_stage(&self, _topition: &Topition) -> Result<OffsetStage> {
-        unimplemented!()
+        let last_stable = self
+            .last_stable
+            .ok_or_else(|| Error::Message("the stub has no offset stage".into()))?;
+
+        Ok(OffsetStage {
+            last_stable,
+            high_watermark: last_stable,
+            log_start: 0,
+        })
     }
 
     async fn list_offsets(
@@ -153,7 +168,7 @@ impl Storage for Stub {
         _isolation_level: IsolationLevel,
         offsets: &[(Topition, ListOffset)],
     ) -> Result<Vec<(Topition, ListOffsetResponse)>> {
-        let [(topition, _)] = offsets else {
+        let [(topition, lookup)] = offsets else {
             return Err(Error::Message(format!(
                 "expected one partition per storage call, got {offsets:?}"
             )));
@@ -161,6 +176,7 @@ impl Storage for Stub {
 
         let partition = topition.partition();
         self.calls.lock()?.push(partition);
+        self.lookups.lock()?.push(*lookup);
 
         match self.partitions.get(&partition) {
             Some(Answer::Offset(offset)) => Ok(vec![(
@@ -182,9 +198,9 @@ impl Storage for Stub {
             )]),
 
             Some(Answer::OffsetKeepingReadShare(offset)) => {
-                let permit = ListOffsetsReadShare::acquire(1).await?.ok_or_else(|| {
-                    Error::Message("the read ran outside a read share".into())
-                })?;
+                let permit = ListOffsetsReadShare::acquire(1)
+                    .await?
+                    .ok_or_else(|| Error::Message("the read ran outside a read share".into()))?;
                 self.kept_read_shares.lock()?.push(permit);
 
                 Ok(vec![(
@@ -218,10 +234,7 @@ impl Storage for Stub {
         }
     }
 
-    async fn register_broker(
-        &self,
-        _broker_registration: BrokerRegistrationRequest,
-    ) -> Result<()> {
+    async fn register_broker(&self, _broker_registration: BrokerRegistrationRequest) -> Result<()> {
         unimplemented!()
     }
 
@@ -330,10 +343,7 @@ impl Storage for Stub {
         unimplemented!()
     }
 
-    async fn group_with_version(
-        &self,
-        _group_id: &str,
-    ) -> Result<Option<(GroupDetail, Version)>> {
+    async fn group_with_version(&self, _group_id: &str) -> Result<Option<(GroupDetail, Version)>> {
         unimplemented!()
     }
 
@@ -450,10 +460,7 @@ impl Storage for Stub {
 }
 
 /// Asks for the latest offset of `partitions` partitions of one topic.
-async fn list_offsets(
-    storage: Stub,
-    partitions: i32,
-) -> Result<Vec<ListOffsetsPartitionResponse>> {
+async fn list_offsets(storage: Stub, partitions: i32) -> Result<Vec<ListOffsetsPartitionResponse>> {
     list_offsets_on_connection(storage, partitions, Extensions::default()).await
 }
 

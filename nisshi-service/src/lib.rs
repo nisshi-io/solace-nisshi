@@ -254,6 +254,7 @@ mod channel;
 mod consumer;
 mod frame;
 mod input;
+mod list_offsets_timestamp_version;
 mod metadata_topic_ids;
 mod peer_address;
 mod shutdown;
@@ -266,6 +267,11 @@ pub use api::{ApiVersionsService, FrameRouteBuilder, FrameRouteService};
 pub use version_gate::{CAPPED_API_VERSIONS, capped_range, routable_max_version, routable_range};
 
 pub use input::TcpListenerInput;
+
+pub use list_offsets_timestamp_version::{
+    ListOffsetsTimestampVersionLayer, ListOffsetsTimestampVersionService,
+    UNSUPPORTED_LIST_OFFSETS_TIMESTAMP, refuse_timestamps_above_version,
+};
 
 pub use metadata_topic_ids::{
     MetadataTopicIdLayer, MetadataTopicIdService, all_topics_at_v0, refuse_topic_ids,

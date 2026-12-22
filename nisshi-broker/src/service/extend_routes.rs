@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, ops::RangeInclusive, sync::Arc};
 
+use nisshi_sans_io::{ApiKey as _, ListOffsetsRequest};
 use nisshi_service::FrameRouteBuilder;
+use nisshi_storage::StorageCapabilities;
 
 use crate::{Error, Result};
 
@@ -51,7 +53,8 @@ type Extend<G, S> =
 ///
 /// A replacement of a handler keeps the guards and the version range of its route. These are
 /// the fence of TxnOffsetCommit, the translation of an abortable-transaction error for a Produce
-/// below v11, the topic ID handling of Metadata, and the version range. The route table closes the
+/// below v11, the topic ID handling of Metadata, the refusal of a ListOffsets timestamp that is
+/// newer than the request's version, and the version range. The route table closes the
 /// connection of a request for a version outside that range, before the handler sees the
 /// request.
 ///
@@ -59,7 +62,7 @@ type Extend<G, S> =
 /// CreateTopics and Fetch, the schema validation of Produce, and the work on the storage.
 ///
 /// The version range stays the range of the built-in route, and `ApiVersions` advertises it.
-/// [`FrameRouteBuilder::with_versions`] sets another range. For Produce, ListOffsets and
+/// [`FrameRouteBuilder::with_versions`] sets another range. For Produce and
 /// AddPartitionsToTxn, the built-in handler implements fewer versions than the protocol has, so
 /// `with_versions` accepts only a range within the built-in range until `wrap_route` changes the
 /// handler. After that, it accepts any range within the protocol's own range for the API.
@@ -68,8 +71,8 @@ type Extend<G, S> =
 ///
 /// A guard that the function adds with `with_guard` runs inside the guards of the broker. It runs
 /// after the route table has checked the version, and after the fence of TxnOffsetCommit, the
-/// translation for Produce and the topic ID handling of Metadata, so it does not see a request
-/// that one of them refuses.
+/// translation for Produce, the topic ID handling of Metadata and the timestamp check of
+/// ListOffsets, so it does not see a request that one of them refuses.
 ///
 /// # Authentication
 ///
@@ -102,6 +105,38 @@ impl<G, S> ExtendRoutes<G, S> {
         (self.0)(builder, coordinator, storage)
     }
 }
+
+/// Returns the [`ExtendRoutes`] of a broker on an engine with `capabilities`: `extend_routes`,
+/// after the version caps that the engine needs.
+///
+/// A cap applies before `extend_routes`, so that an extension that replaces a handler can set
+/// its own range with [`FrameRouteBuilder::with_versions`].
+pub(crate) fn for_capabilities<G, S>(
+    extend_routes: Option<ExtendRoutes<G, S>>,
+    capabilities: StorageCapabilities,
+) -> Option<ExtendRoutes<G, S>>
+where
+    G: 'static,
+    S: 'static,
+{
+    if capabilities.max_timestamp_lookup {
+        return extend_routes;
+    }
+
+    Some(ExtendRoutes::new(move |builder, coordinator, storage| {
+        let builder =
+            builder.with_versions(ListOffsetsRequest::KEY, LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP)?;
+
+        match &extend_routes {
+            Some(extend_routes) => extend_routes.apply(builder, coordinator, storage),
+            None => Ok(builder),
+        }
+    }))
+}
+
+/// The ListOffsets versions before version 7, the first at which a client can ask for the
+/// record with the largest timestamp.
+const LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP: RangeInclusive<i16> = 0..=6;
 
 impl<G, S> Clone for ExtendRoutes<G, S> {
     fn clone(&self) -> Self {

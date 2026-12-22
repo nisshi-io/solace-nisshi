@@ -46,8 +46,7 @@ pub use kafka_cli::{
     PartitionReplicas, PrintedLine, PrintsPartitionLines, RECORD_TOO_LARGE_EXCEPTION, Record,
     SASL_AUTHENTICATION_EXCEPTION, SASL_MECHANISM_NOT_ENABLED, SECURITY_DISABLED_EXCEPTION,
     ScramLogin, ScramMechanism, SendResult, StdoutLines, StoredRecord, TOPIC_EXISTS_EXCEPTION,
-    TRANSACTIONAL_ID_AUTHORIZATION_EXCEPTION, TopicPartition, UNSUPPORTED_VERSION_EXCEPTION,
-    VerifiableConsume, VerifiableProduce,
+    TRANSACTIONAL_ID_AUTHORIZATION_EXCEPTION, TopicPartition, VerifiableConsume, VerifiableProduce,
 };
 pub use postgres_server::PostgresServer;
 pub use storage_url::StorageUrl;

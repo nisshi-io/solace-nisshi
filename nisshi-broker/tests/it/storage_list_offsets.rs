@@ -199,8 +199,9 @@ async fn timestamp_no_match(storage: impl Storage + Clone, broker_id: i32) -> Re
     Ok(())
 }
 
-/// An invalid timestamp is answered `INVALID_TIMESTAMP` on its own partition: the valid
-/// partition beside it still resolves, and both sit under one topic entry.
+/// A negative timestamp that is not a lookup is answered `UNSUPPORTED_VERSION` on its own
+/// partition, as Kafka answers it: the valid partition beside it still resolves, and both sit
+/// under one topic entry.
 async fn invalid_timestamp_is_scoped_to_its_partition(
     storage: impl Storage + Clone,
     broker_id: i32,
@@ -273,7 +274,7 @@ async fn invalid_timestamp_is_scoped_to_its_partition(
 
     assert_eq!(1, partitions[1].partition_index);
     assert_eq!(
-        ErrorCode::InvalidTimestamp,
+        ErrorCode::UnsupportedVersion,
         ErrorCode::try_from(partitions[1].error_code)?
     );
 

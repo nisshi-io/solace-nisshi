@@ -30,7 +30,11 @@ use crate::{
         administrator::{Controller, GroupCoordinatorConfig},
     },
     otel,
-    service::{TcpRouteFrame, extend_routes::ExtendRoutes, services},
+    service::{
+        TcpRouteFrame,
+        extend_routes::{self, ExtendRoutes},
+        services,
+    },
 };
 use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -1408,7 +1412,7 @@ where
         let storage_cancellation = CancellationToken::new();
         let storage_stopper = StorageStopper::new(storage_cancellation.clone());
 
-        let storage = builder
+        let builder = builder
             .cluster_id(self.cluster_id.clone())
             .node_id(self.node_id)
             .advertised_listener(self.advertised_listener.clone())
@@ -1417,7 +1421,12 @@ where
             .storage(storage)
             .cancellation(storage_cancellation.clone())
             .silent(self.settings.silent)
-            .user_credentials_required(self.settings.authentication)
+            .user_credentials_required(self.settings.authentication);
+
+        let extend_routes =
+            extend_routes::for_capabilities(self.extend_routes, builder.capabilities()?);
+
+        let storage = builder
             .build()
             .await
             .map(|storage| Arc::new(storage) as ArcDynStorage)?;
@@ -1453,7 +1462,7 @@ where
             topic_creation: self.settings.topic_creation,
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),
-            extend_routes: self.extend_routes,
+            extend_routes,
             sasl_config,
             tls_server_config: self.settings.tls_server_config.map(Arc::new),
 

@@ -24,7 +24,8 @@ use nisshi_sans_io::{
 };
 use nisshi_schema::Registry;
 use nisshi_service::{
-    FrameRequestLayer, FrameRouteBuilder, MetadataTopicIdLayer, TransactionAbortableDowngradeLayer,
+    FrameRequestLayer, FrameRouteBuilder, ListOffsetsTimestampVersionLayer, MetadataTopicIdLayer,
+    TransactionAbortableDowngradeLayer,
 };
 use nisshi_storage::{
     AlterUserScramCredentialsService, AutoCreateRefusals, ConsumerGroupDescribeService,
@@ -444,7 +445,18 @@ where
     S: Storage,
 {
     builder
-        .with_capped_route::<ListOffsetsRequest, _>(ListOffsetsService { storage })
+        .with_route(
+            ListOffsetsRequest::KEY,
+            (
+                MapErrLayer::new(Error::from),
+                FrameRequestLayer::<ListOffsetsRequest>::new(),
+            )
+                .into_layer(ListOffsetsService { storage })
+                .boxed(),
+        )
+        .and_then(|builder| {
+            builder.with_guard(ListOffsetsRequest::KEY, ListOffsetsTimestampVersionLayer)
+        })
         .map_err(Into::into)
 }
 

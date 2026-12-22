@@ -53,6 +53,8 @@ pub mod consumer_group;
 pub mod fetch;
 pub mod group;
 mod init_producer;
+pub mod list_offsets;
+mod list_offsets_route;
 mod metadata_max_size;
 pub mod offset;
 pub mod producer_id;
@@ -129,6 +131,7 @@ macro_rules! __areas {
     ($config:tt) => {
         $crate::__area_consumer_group!($config);
         $crate::__area_fetch!($config);
+        $crate::__area_list_offsets!($config);
         $crate::__area_offset!($config);
         $crate::__area_producer_id!($config);
         $crate::__area_transactions!($config);
@@ -293,6 +296,66 @@ macro_rules! __area_fetch {
     };
 }
 
+/// Defines the `list_offsets` area, unless `without` names it. The case lists follow the rules of
+/// `__file!`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __area_list_offsets {
+    ($config:tt) => {
+        $crate::__unless_listed!(list_offsets; $config;
+            pub mod list_offsets {
+                #[allow(unused_imports)]
+                use super::*;
+
+                $crate::__file!(list_offsets, max_timestamp, [
+                    [not_on_slatedb]
+                    answers_the_record_with_the_largest_timestamp(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    a_tie_answers_the_lowest_offset(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    a_compressed_batch_answers_its_record_with_the_largest_timestamp(
+                        cluster_id,
+                        broker_id,
+                        storage
+                    ),
+                    [not_on_slatedb]
+                    a_log_append_time_topic_answers_the_first_record_of_the_last_appended_batch(
+                        cluster_id,
+                        broker_id,
+                        storage
+                    ),
+                    [not_on_slatedb]
+                    an_empty_partition_answers_no_offset(cluster_id, broker_id, storage),
+                    [not_on_slatedb]
+                    after_delete_records_answers_the_largest_timestamp_left(
+                        cluster_id,
+                        broker_id,
+                        storage
+                    ),
+                    [not_on_slatedb]
+                    an_unknown_partition_answers_unknown_topic_or_partition(
+                        cluster_id,
+                        broker_id,
+                        storage
+                    ),
+                    [not_on_slatedb]
+                    earliest_local_and_latest_tiered_answer_as_without_tiered_storage(
+                        cluster_id,
+                        broker_id,
+                        storage
+                    ),
+                    [not_on_slatedb]
+                    a_timestamp_above_the_request_version_answers_unsupported_version(
+                        cluster_id,
+                        broker_id,
+                        storage
+                    ),
+                ], $config);
+            }
+        );
+    };
+}
+
 /// Defines the `offset` area, unless `without` names it. The case lists follow the rules of
 /// `__file!`.
 #[doc(hidden)]
@@ -433,6 +496,15 @@ macro_rules! __area_transactions {
                 $crate::__file!(transactions, txn_offset_metadata_max_size, [
                     txn_offset_commit_rejects_metadata_over_the_limit(
                         cluster_id, broker_id, storage
+                    ),
+                ], $config);
+
+                $crate::__file!(transactions, txn_max_timestamp, [
+                    [not_on_slatedb]
+                    read_committed_answers_a_transactional_record_once_its_transaction_commits(
+                        cluster_id,
+                        broker_id,
+                        storage
                     ),
                 ], $config);
 
@@ -620,12 +692,15 @@ macro_rules! __unless_listed {
     };
     (@search consumer_group; [consumer_group $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search fetch; [fetch $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search list_offsets; [list_offsets $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search offset; [offset $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search producer_id; [producer_id $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search transactions; [transactions $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search user_credentials; [user_credentials $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search init_producer_id; [init_producer_id $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search fetch_limits; [fetch_limits $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search max_timestamp; [max_timestamp $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search txn_max_timestamp; [txn_max_timestamp $(, $rest:ident)*]; $($item:tt)*) => {};
     (
         @search scram_iteration_counts;
         [scram_iteration_counts $(, $rest:ident)*];

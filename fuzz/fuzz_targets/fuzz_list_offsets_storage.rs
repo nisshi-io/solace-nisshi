@@ -32,6 +32,7 @@ use std::sync::{Arc, LazyLock};
 use libfuzzer_sys::fuzz_target;
 use nisshi_fuzz_harness::{api_version, check_request, check_response};
 use nisshi_sans_io::ListOffsetsRequest;
+use nisshi_service::refuse_timestamps_above_version;
 use nisshi_storage::{ListOffsetsService, StorageContainer};
 use nisshi_storage_dynostore::MemoryEngineFactory;
 use rama::Service as _;
@@ -46,9 +47,14 @@ fuzz_target!(|input: (u16, ListOffsetsRequest)| {
 
     RUNTIME.block_on(async {
         // Serve what a client could actually have sent: the request as decoded off the wire.
-        let Some(request) = check_request(request, version).expect("encode/decode request") else {
+        let Some(mut request) = check_request(request, version).expect("encode/decode request")
+        else {
             return;
         };
+
+        // The broker's ListOffsets route refuses a timestamp that is newer than the request's
+        // version before the service sees it.
+        refuse_timestamps_above_version(version, &mut request);
 
         let mut builder = StorageContainer::builder()
             .cluster_id("fuzz")
