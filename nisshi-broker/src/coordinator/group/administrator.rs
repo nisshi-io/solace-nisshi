@@ -668,7 +668,9 @@ impl Wrapper {
     /// [`Group::expire_member`] refuses to expire it.
     pub fn is_parked(&self, member_id: &str) -> bool {
         match self {
-            Self::Forming(inner) => inner.is_waiting(member_id),
+            Self::Forming(inner) => {
+                inner.members.contains_key(member_id) && inner.is_waiting(member_id)
+            }
             Self::Formed(_) => false,
         }
     }
