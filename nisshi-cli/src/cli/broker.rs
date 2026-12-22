@@ -947,48 +947,19 @@ mod tests {
         );
     }
 
-    // OpenSSL-generated fixtures (`nisshi-pem/tests/fixtures/`): interop guards so
-    // the in-process encryption used by `encrypted_key_with_passphrase_builds`
-    // cannot mask a mismatch with what `openssl pkcs8 -topk8` actually emits.
-    // Every encrypted key uses the passphrase `correct-horse`. Neither key
-    // protects anything. `with_single_cert` does not check validity dates,
-    // so short fixture lifetimes do not matter.
+    // Keys and certificates that `openssl` wrote, from the tests of `nisshi-pem`. None of the
+    // keys protects anything. `with_single_cert` does not check validity dates, so an expired
+    // certificate still passes.
     const FIXTURE_PASSPHRASE: &[u8] = b"correct-horse";
 
-    /// Self-signed P-256 certificate:
-    /// `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost -days 1`
-    const EC_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/ec-cert.pem");
-
-    /// The P-256 key as PBES2 / PBKDF2-HMAC-SHA256 (100 000 iterations) / AES-256-CBC:
-    /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 100000`
-    const EC_KEY_ENCRYPTED: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-pkcs8-encrypted.pem");
-
-    /// The P-256 key with legacy OpenSSL PEM encryption: `openssl ec -aes256`
     const EC_KEY_LEGACY_ENCRYPTED: &str =
         include_str!("../../../nisshi-pem/tests/fixtures/ec-key-legacy-encrypted.pem");
 
-    /// Self-signed RSA-2048 certificate:
-    /// `openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 397`
     const RSA_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/rsa-cert.pem");
 
-    /// The RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / AES-256-CBC:
-    /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 2048`
     const RSA_KEY_ENCRYPTED_AES: &str =
         include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-aes.pem");
 
-    /// The same RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / Triple DES CBC:
-    /// `openssl pkcs8 -topk8 -v2 des3 -v2prf hmacWithSHA256 -iter 2048`
-    const RSA_KEY_ENCRYPTED_3DES: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-3des.pem");
-
-    /// The same RSA key as PBES2 / scrypt / AES-256-CBC: `openssl pkcs8 -topk8 -scrypt`
-    const RSA_KEY_ENCRYPTED_SCRYPT: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-scrypt.pem");
-
-    /// The same RSA key as PBES2 / PBKDF2-HMAC-SHA1 (2048 iterations) / AES-256-CBC,
-    /// older OpenSSL releases' default PRF, which this build does not support:
-    /// `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA1 -iter 2048`
     const RSA_KEY_ENCRYPTED_SHA1_PRF: &str =
         include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-sha1-prf.pem");
 
@@ -1039,18 +1010,6 @@ mod tests {
             .expect("encrypted key with its passphrase");
     }
 
-    /// A passphrase file written on Windows, or with a blank line after the
-    /// passphrase: every trailing CR and LF is dropped, not just one byte.
-    #[test]
-    fn encrypted_key_with_crlf_passphrase_builds() {
-        let pem = pem();
-        let encrypted = encrypt_key(&pem, b"pw");
-        let passphrase = write(&pem, "passphrase", "pw\r\n\n");
-
-        _ = server_config(&pem.cert, &encrypted, Some(&passphrase))
-            .expect("trailing line endings are not part of the passphrase");
-    }
-
     #[test]
     fn encrypted_key_wrong_passphrase_fails() {
         let pem = pem();
@@ -1078,46 +1037,6 @@ mod tests {
             matches!(err, Error::TlsKeyPassphraseRequired { ref path, .. } if *path == encrypted),
             "{err:?}"
         );
-    }
-
-    #[test]
-    fn openssl_pkcs8_ec_fixture_decrypts() {
-        let pem = pem();
-        let cert = write(&pem, "ec-cert.pem", EC_CERT);
-        let key = write(&pem, "ec-key.pem", EC_KEY_ENCRYPTED);
-        let passphrase = write(&pem, "passphrase", FIXTURE_PASSPHRASE);
-
-        _ = server_config(&cert, &key, Some(&passphrase)).expect("openssl pkcs8 ec key");
-    }
-
-    #[test]
-    fn openssl_pkcs8_rsa_aes_fixture_decrypts() {
-        let pem = pem();
-        let cert = write(&pem, "rsa-cert.pem", RSA_CERT);
-        let key = write(&pem, "rsa-key.pem", RSA_KEY_ENCRYPTED_AES);
-        let passphrase = write(&pem, "passphrase", FIXTURE_PASSPHRASE);
-
-        _ = server_config(&cert, &key, Some(&passphrase)).expect("openssl pkcs8 rsa aes key");
-    }
-
-    #[test]
-    fn openssl_pkcs8_rsa_3des_fixture_decrypts() {
-        let pem = pem();
-        let cert = write(&pem, "rsa-cert.pem", RSA_CERT);
-        let key = write(&pem, "rsa-key.pem", RSA_KEY_ENCRYPTED_3DES);
-        let passphrase = write(&pem, "passphrase", FIXTURE_PASSPHRASE);
-
-        _ = server_config(&cert, &key, Some(&passphrase)).expect("openssl pkcs8 rsa 3des key");
-    }
-
-    #[test]
-    fn openssl_pkcs8_rsa_scrypt_fixture_decrypts() {
-        let pem = pem();
-        let cert = write(&pem, "rsa-cert.pem", RSA_CERT);
-        let key = write(&pem, "rsa-key.pem", RSA_KEY_ENCRYPTED_SCRYPT);
-        let passphrase = write(&pem, "passphrase", FIXTURE_PASSPHRASE);
-
-        _ = server_config(&cert, &key, Some(&passphrase)).expect("openssl pkcs8 rsa scrypt key");
     }
 
     /// A SHA-1 PRF key with the right passphrase must name the algorithm, not

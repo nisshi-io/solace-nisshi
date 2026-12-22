@@ -14,7 +14,12 @@
 
 use std::assert_matches;
 
-use nisshi_pem::{KeyEncryption, PrivateKeyError, private_key};
+use nisshi_pem::{KeyEncryption, PrivateKeyError, certificate_chain, private_key};
+use pkcs8::{
+    PrivateKeyInfoRef,
+    der::pem::{LineEnding, encode_string},
+};
+use rcgen::KeyPair;
 use rustls_pki_types::{PrivateKeyDer, pem::Error as PemError};
 
 use crate::common::{
@@ -28,6 +33,43 @@ fn decrypted(pem: &str) -> PrivateKeyDer<'static> {
     let (key, encryption) = private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)).unwrap();
     assert_eq!(KeyEncryption::EncryptedPkcs8, encryption);
     key
+}
+
+/// Returns whether `key` is the private key of the certificate in `certificate_pem`.
+fn is_key_of(key: &PrivateKeyDer<'_>, certificate_pem: &str) -> bool {
+    let certificate = certificate_chain(certificate_pem.as_bytes())
+        .unwrap()
+        .remove(0);
+    let key_pair = KeyPair::try_from(key).unwrap();
+    let public_key = key_pair.public_key_raw();
+
+    // The DER of a certificate holds the public key's bytes unchanged.
+    certificate
+        .windows(public_key.len())
+        .any(|window| window == public_key)
+}
+
+/// Returns the key of `encrypted_pkcs8_pem` as an unencrypted PEM of the older format that
+/// `label` names. A PKCS#8 key wraps the bytes of that format.
+fn older_format(encrypted_pkcs8_pem: &str, label: &str) -> String {
+    let key = decrypted(encrypted_pkcs8_pem);
+    let key_info = PrivateKeyInfoRef::try_from(key.secret_der()).unwrap();
+    encode_string(label, LineEnding::LF, key_info.private_key.as_bytes()).unwrap()
+}
+
+#[test]
+fn an_unencrypted_sec1_or_pkcs1_key_is_returned() {
+    let sec1 = older_format(EC_KEY_ENCRYPTED, "EC PRIVATE KEY");
+    let pkcs1 = older_format(RSA_KEY_ENCRYPTED_AES, "RSA PRIVATE KEY");
+
+    assert_matches!(
+        private_key(sec1.as_bytes(), None),
+        Ok((PrivateKeyDer::Sec1(_), KeyEncryption::Unencrypted))
+    );
+    assert_matches!(
+        private_key(pkcs1.as_bytes(), None),
+        Ok((PrivateKeyDer::Pkcs1(_), KeyEncryption::Unencrypted))
+    );
 }
 
 #[test]
@@ -51,7 +93,10 @@ fn a_passphrase_for_an_unencrypted_key_is_reported_as_unused() {
 
 #[test]
 fn an_encrypted_ec_key_is_decrypted_with_its_passphrase() {
-    assert_matches!(decrypted(EC_KEY_ENCRYPTED), PrivateKeyDer::Pkcs8(_));
+    let key = decrypted(EC_KEY_ENCRYPTED);
+
+    assert_matches!(key, PrivateKeyDer::Pkcs8(_));
+    assert!(is_key_of(&key, EC_CERT));
 }
 
 /// The three fixtures hold one RSA key, so each must decrypt to the same key.
@@ -59,6 +104,7 @@ fn an_encrypted_ec_key_is_decrypted_with_its_passphrase() {
 fn an_rsa_key_is_decrypted_from_each_supported_encryption() {
     let from_aes = decrypted(RSA_KEY_ENCRYPTED_AES);
 
+    assert!(is_key_of(&from_aes, RSA_CERT));
     assert_eq!(from_aes, decrypted(RSA_KEY_ENCRYPTED_3DES));
     assert_eq!(from_aes, decrypted(RSA_KEY_ENCRYPTED_SCRYPT));
 }

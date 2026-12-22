@@ -263,7 +263,14 @@ mod tests {
 
         let (key, warnings) = warnings_of(|| private_key(&path, Some(&passphrase), KEY_OPTIONS));
 
-        assert_matches!(key, Err(Error::TlsPrivateKey { path: named, .. }) if named == path);
+        assert_matches!(
+            key,
+            Err(Error::TlsPrivateKey {
+                option: "--key",
+                path: named,
+                cause: TlsPkiPemError::NoItemsFound,
+            }) if named == path
+        );
         assert_eq!(Vec::<String>::new(), warnings);
     }
 
@@ -286,6 +293,21 @@ mod tests {
 
         _ = key.expect("the passphrase decrypts the key");
         assert_eq!(Vec::<String>::new(), warnings);
+    }
+
+    #[test]
+    fn a_wrong_passphrase_names_the_passphrase_option() {
+        let (directory, path) = key_file(ENCRYPTED_KEY);
+        let passphrase = passphrase_file(&directory, "not-the-passphrase");
+
+        assert_matches!(
+            private_key(&path, Some(&passphrase), KEY_OPTIONS),
+            Err(Error::TlsKeyDecrypt {
+                option: "--key-passphrase-file",
+                path: named,
+                cause: pkcs8::Error::EncryptedPrivateKey(_),
+            }) if named == path
+        );
     }
 
     #[test]
