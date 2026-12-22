@@ -56,6 +56,13 @@ fn private_key_error_messages() {
     );
     assert_eq!(
         format!(
+            "the encrypted private key is malformed, or its encryption is not supported: {}",
+            pkcs8::Error::ParametersMalformed
+        ),
+        PrivateKeyError::UnreadableEncryptedKey(pkcs8::Error::ParametersMalformed).to_string()
+    );
+    assert_eq!(
+        format!(
             "the private key could not be decrypted: {}",
             pkcs8::Error::ParametersMalformed
         ),

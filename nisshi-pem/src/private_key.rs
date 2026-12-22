@@ -14,7 +14,10 @@
 
 use pkcs8::{
     EncryptedPrivateKeyInfoRef, SecretDocument,
-    der::pem::{Error as Pkcs8PemError, PemLabel as _},
+    der::{
+        ErrorKind,
+        pem::{Error as Pkcs8PemError, PemLabel as _},
+    },
     pkcs5::Error as Pkcs5Error,
 };
 use rustls_pki_types::{
@@ -56,7 +59,12 @@ pub enum PrivateKeyError {
     #[error("the private key is encrypted, and no passphrase was given")]
     PassphraseRequired,
 
-    /// The passphrase did not decrypt the key, or the encrypted key is malformed.
+    /// The encrypted key could not be parsed, so the passphrase was not tried. The key is
+    /// malformed, or it has an encryption that this crate does not identify.
+    #[error("the encrypted private key is malformed, or its encryption is not supported: {0}")]
+    UnreadableEncryptedKey(pkcs8::Error),
+
+    /// The passphrase did not decrypt the key, or the encrypted data is malformed.
     #[error("the private key could not be decrypted: {0}")]
     Decrypt(pkcs8::Error),
 
@@ -101,12 +109,7 @@ pub fn private_key(
     if let Some(section) = encrypted_pkcs8_section(pem) {
         let passphrase = passphrase.ok_or(PrivateKeyError::PassphraseRequired)?;
 
-        return decrypt_pkcs8(section, passphrase)
-            .map(|key| (key, KeyEncryption::Pkcs8))
-            .map_err(|cause| match unsupported_encryption(&cause) {
-                Some(algorithm) => PrivateKeyError::UnsupportedEncryption { algorithm },
-                None => PrivateKeyError::Decrypt(cause),
-            });
+        return decrypt_pkcs8(section, passphrase).map(|key| (key, KeyEncryption::Pkcs8));
     }
 
     match PrivateKeyDer::from_pem_slice(pem) {
@@ -131,18 +134,41 @@ fn encrypted_pkcs8_section(pem: &[u8]) -> Option<&[u8]> {
     Some(&pem[start..end])
 }
 
-fn decrypt_pkcs8(section: &[u8], passphrase: &[u8]) -> pkcs8::Result<PrivateKeyDer<'static>> {
-    let section = str::from_utf8(section).map_err(|_| Pkcs8PemError::CharacterEncoding)?;
-    let (label, encrypted) = SecretDocument::from_pem(section)?;
-    EncryptedPrivateKeyInfoRef::validate_pem_label(label)?;
+fn decrypt_pkcs8(
+    section: &[u8],
+    passphrase: &[u8],
+) -> Result<PrivateKeyDer<'static>, PrivateKeyError> {
+    let encrypted =
+        encrypted_pkcs8_document(section).map_err(PrivateKeyError::UnreadableEncryptedKey)?;
 
-    let decrypted =
-        EncryptedPrivateKeyInfoRef::try_from(encrypted.as_bytes())?.decrypt(passphrase)?;
+    let decrypted = EncryptedPrivateKeyInfoRef::try_from(encrypted.as_bytes())
+        .map_err(|cause| unsupported_encryption_or(PrivateKeyError::UnreadableEncryptedKey, cause))?
+        .decrypt(passphrase)
+        .map_err(|cause| unsupported_encryption_or(PrivateKeyError::Decrypt, cause))?;
 
     // `decrypted` is zeroized on drop. The copy in the `PrivateKeyDer` is not, because
     // `PrivatePkcs8KeyDer` does not zeroize on drop. An unencrypted key from `from_pem_slice`
     // has the same property.
     Ok(PrivateKeyDer::Pkcs8(decrypted.as_bytes().to_vec().into()))
+}
+
+fn encrypted_pkcs8_document(section: &[u8]) -> pkcs8::Result<SecretDocument> {
+    let section = str::from_utf8(section).map_err(|_| Pkcs8PemError::CharacterEncoding)?;
+    let (label, encrypted) = SecretDocument::from_pem(section)?;
+    EncryptedPrivateKeyInfoRef::validate_pem_label(label)?;
+    Ok(encrypted)
+}
+
+/// Returns [`PrivateKeyError::UnsupportedEncryption`] if `cause` names an algorithm that is not
+/// supported, or else the `otherwise` error with `cause`.
+fn unsupported_encryption_or(
+    otherwise: fn(pkcs8::Error) -> PrivateKeyError,
+    cause: pkcs8::Error,
+) -> PrivateKeyError {
+    match unsupported_encryption(&cause) {
+        Some(algorithm) => PrivateKeyError::UnsupportedEncryption { algorithm },
+        None => otherwise(cause),
+    }
 }
 
 /// Returns the name of the encryption algorithm that `error` reports as not supported, or
@@ -151,19 +177,23 @@ fn unsupported_encryption(error: &pkcs8::Error) -> Option<String> {
     const HMAC_WITH_SHA1: &str = "1.2.840.113549.2.7";
     const DES_CBC: &str = "1.3.14.3.2.7";
 
-    match error {
-        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::UnsupportedAlgorithm { oid }) => {
-            Some(match oid.to_string().as_str() {
-                HMAC_WITH_SHA1 => "PBKDF2 with HMAC-SHA1".to_owned(),
-                DES_CBC => "DES-CBC".to_owned(),
-                other => format!("algorithm {other}"),
-            })
-        }
+    let oid = match error {
+        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::UnsupportedAlgorithm { oid }) => *oid,
         pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::NoPbes1CryptSupport) => {
-            Some("PBES1".to_owned())
+            return Some("PBES1".to_owned());
         }
-        _ => None,
-    }
+        pkcs8::Error::Asn1(error) => match error.kind() {
+            ErrorKind::OidUnknown { oid } => oid,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    Some(match oid.to_string().as_str() {
+        HMAC_WITH_SHA1 => "PBKDF2 with HMAC-SHA1".to_owned(),
+        DES_CBC => "DES-CBC".to_owned(),
+        other => format!("algorithm {other}"),
+    })
 }
 
 #[cfg(test)]

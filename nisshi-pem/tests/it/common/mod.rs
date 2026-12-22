@@ -30,6 +30,11 @@ pub(crate) const EC_KEY_ENCRYPTED: &str = include_str!("../../fixtures/ec-key-pk
 pub(crate) const EC_KEY_LEGACY_ENCRYPTED: &str =
     include_str!("../../fixtures/ec-key-legacy-encrypted.pem");
 
+/// The P-256 key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / ARIA-256-CBC, which the
+/// crate does not support:
+/// `openssl pkcs8 -topk8 -v2 aria-256-cbc -v2prf hmacWithSHA256 -iter 2048`
+pub(crate) const EC_KEY_ENCRYPTED_ARIA: &str = include_str!("../../fixtures/ec-key-pkcs8-aria.pem");
+
 /// Self-signed RSA-2048 certificate:
 /// `openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 397`
 pub(crate) const RSA_CERT: &str = include_str!("../../fixtures/rsa-cert.pem");

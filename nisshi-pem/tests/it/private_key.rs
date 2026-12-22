@@ -18,9 +18,9 @@ use nisshi_pem::{KeyEncryption, PrivateKeyError, private_key};
 use rustls_pki_types::{PrivateKeyDer, pem::Error as PemError};
 
 use crate::common::{
-    EC_CERT, EC_KEY_ENCRYPTED, EC_KEY_LEGACY_ENCRYPTED, ENCRYPTED_KEY_WITH_A_CUT_BODY,
-    FIXTURE_PASSPHRASE, RSA_CERT, RSA_KEY_ENCRYPTED_3DES, RSA_KEY_ENCRYPTED_AES,
-    RSA_KEY_ENCRYPTED_SCRYPT, RSA_KEY_ENCRYPTED_SHA1_PRF, unencrypted_key,
+    EC_CERT, EC_KEY_ENCRYPTED, EC_KEY_ENCRYPTED_ARIA, EC_KEY_LEGACY_ENCRYPTED,
+    ENCRYPTED_KEY_WITH_A_CUT_BODY, FIXTURE_PASSPHRASE, RSA_CERT, RSA_KEY_ENCRYPTED_3DES,
+    RSA_KEY_ENCRYPTED_AES, RSA_KEY_ENCRYPTED_SCRYPT, RSA_KEY_ENCRYPTED_SHA1_PRF, unencrypted_key,
 };
 
 /// Returns the key of `pem`, which the fixture passphrase decrypts.
@@ -89,19 +89,19 @@ fn a_malformed_encrypted_key_without_a_passphrase_requires_one() {
 }
 
 #[test]
-fn a_malformed_encrypted_key_fails_to_decrypt() {
+fn a_malformed_encrypted_key_is_unreadable() {
     assert_matches!(
         private_key(
             ENCRYPTED_KEY_WITH_A_CUT_BODY.as_bytes(),
             Some(FIXTURE_PASSPHRASE)
         ),
-        Err(PrivateKeyError::Decrypt(_))
+        Err(PrivateKeyError::UnreadableEncryptedKey(_))
     );
 }
 
 /// An encrypted section that is not UTF-8 is a malformed encrypted key.
 #[test]
-fn an_encrypted_key_that_is_not_utf8_fails_to_decrypt() {
+fn an_encrypted_key_that_is_not_utf8_is_unreadable() {
     let pem = [
         &b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n\xFF\n"[..],
         b"-----END ENCRYPTED PRIVATE KEY-----\n",
@@ -110,7 +110,7 @@ fn an_encrypted_key_that_is_not_utf8_fails_to_decrypt() {
 
     assert_matches!(
         private_key(&pem, Some(FIXTURE_PASSPHRASE)),
-        Err(PrivateKeyError::Decrypt(_))
+        Err(PrivateKeyError::UnreadableEncryptedKey(_))
     );
 }
 
@@ -121,6 +121,11 @@ fn an_unsupported_encryption_is_named() {
         private_key(RSA_KEY_ENCRYPTED_SHA1_PRF.as_bytes(), Some(FIXTURE_PASSPHRASE)),
         Err(PrivateKeyError::UnsupportedEncryption { algorithm })
             if algorithm == "PBKDF2 with HMAC-SHA1"
+    );
+    assert_matches!(
+        private_key(EC_KEY_ENCRYPTED_ARIA.as_bytes(), Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::UnsupportedEncryption { algorithm })
+            if algorithm == "algorithm 1.2.410.200046.1.1.12"
     );
 }
 

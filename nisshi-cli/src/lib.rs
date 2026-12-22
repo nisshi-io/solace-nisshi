@@ -119,6 +119,18 @@ pub enum Error {
         path.display()
     )]
     TlsKeyPassphraseRequired { option: &'static str, path: PathBuf },
+    /// The encrypted key could not be parsed, so the passphrase was not tried. `option` is the
+    /// flag that named the key.
+    #[error(
+        "TLS private key {} could not be loaded: {cause}. The encrypted key is malformed, or its \
+            encryption is not supported ({option}).",
+        path.display()
+    )]
+    TlsKeyUnreadableEncrypted {
+        option: &'static str,
+        path: PathBuf,
+        cause: pkcs8::Error,
+    },
     /// The passphrase did not decrypt the key. `option` is the passphrase file's flag.
     #[error(
         "TLS private key {} could not be decrypted: {cause}. Check the passphrase in {option}.",

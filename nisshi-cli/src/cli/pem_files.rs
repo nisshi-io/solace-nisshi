@@ -54,6 +54,11 @@ impl KeyOptions {
                 option: self.passphrase_file,
                 path,
             },
+            PrivateKeyError::UnreadableEncryptedKey(cause) => Error::TlsKeyUnreadableEncrypted {
+                option: self.key,
+                path,
+                cause,
+            },
             PrivateKeyError::Decrypt(cause) => Error::TlsKeyDecrypt {
                 option: self.passphrase_file,
                 path,
@@ -279,5 +284,20 @@ mod tests {
 
         _ = key.expect("the passphrase decrypts the key");
         assert_eq!(Vec::<String>::new(), warnings);
+    }
+
+    #[test]
+    fn a_malformed_encrypted_key_names_the_key_option_and_not_the_passphrase() {
+        let (_directory, path) = key_file(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBX\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        );
+
+        let error = private_key(&path, Some(PASSPHRASE), KEY_OPTIONS).expect_err("a cut key");
+
+        assert_matches!(
+            &error,
+            Error::TlsKeyUnreadableEncrypted { option: "--key", path: named, .. } if *named == path
+        );
+        assert!(!error.to_string().contains("passphrase"), "{error}");
     }
 }
