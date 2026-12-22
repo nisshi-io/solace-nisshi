@@ -19,7 +19,7 @@ use pretty_assertions::assert_eq;
 
 use super::{
     super::*,
-    expire_member::{at, formed},
+    group::{at, formed},
 };
 
 fn join_request<'a>(

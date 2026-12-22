@@ -1031,12 +1031,13 @@ where
 /// The broker decides when a member's session expires. The group decides whether
 /// [expiry](Group::expire_member) removes the member.
 trait MemberSessions {
-    /// Expires sessions before settling the group's deadlines so that an expired member leaves
-    /// before the join phase ends.
+    /// Expires sessions before settling the group's deadlines. Ending a join phase restarts
+    /// every remaining session, even if a static member didn't rejoin.
     fn settle_with_sessions(self, group_id: &str, now: SystemTime) -> Self;
 
-    /// Returns the earliest time when [settlement](Self::settle_with_sessions) can change
-    /// the group. A parked member's session timeout cannot change it.
+    /// Returns the next deadline for the group or a member whose request isn't parked.
+    /// If a member has no last contact, it has no deadline. Unless its request is parked,
+    /// [settlement](Self::settle_with_sessions) removes it at once.
     fn next_change(&self) -> Option<SystemTime>;
 }
 
@@ -4145,8 +4146,10 @@ mod tests {
     use super::*;
 
     mod expire_member;
+    mod group;
     pub(super) mod join_group;
     mod join_session_timeout;
+    mod next_change;
     mod session_timeout;
 
     #[test]

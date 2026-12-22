@@ -237,7 +237,7 @@ fn create_group_with_pending_members(storage: &ArcDynStorage, group_id: &str) {
     _ = future::block_on(storage.update_group(group_id, detail, None)).expect("create the group");
 }
 
-/// Ends the group's join phase, as the first request after its deadline does.
+/// Ends the join phase by applying the group's deadlines. It doesn't expire sessions.
 fn end_join_phase(
     storage: &ArcDynStorage,
     group_id: &str,
