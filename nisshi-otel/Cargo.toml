@@ -16,9 +16,11 @@ workspace = true
 
 [dependencies]
 opentelemetry-otlp.workspace = true
+opentelemetry-prometheus.workspace = true
 opentelemetry-semantic-conventions.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
+prometheus.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true

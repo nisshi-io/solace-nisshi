@@ -20,20 +20,25 @@ use std::{
 };
 
 use opentelemetry::{Key, KeyValue, Value, global};
-use opentelemetry_otlp::{ExporterBuildError, Protocol, WithExportConfig as _};
+use opentelemetry_otlp::ExporterBuildError;
 use opentelemetry_sdk::{
     Resource,
     metrics::SdkMeterProvider,
     resource::{EnvResourceDetector, ResourceDetector as _},
 };
 use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
-use tracing::{debug, info, warn};
+use tracing::warn;
 use url::{ParseError, Url};
 
+pub mod meter_provider;
+pub mod prometheus;
+
 #[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     ExporterBuild(Arc<ExporterBuildError>),
     Parse(#[from] ParseError),
+    Prometheus(Arc<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<ExporterBuildError> for Error {
@@ -125,38 +130,14 @@ pub fn metrics_endpoint(otlp_endpoint_url: &Url) -> Result<Url> {
     base.join("v1/metrics").map_err(Into::into)
 }
 
-fn without_credentials(url: &Url) -> Url {
-    let mut url = url.clone();
-    _ = url.set_username("");
-    _ = url.set_password(None);
-    url
-}
-
+/// Installs a global meter provider that pushes every instrument's values over OTLP/HTTP to
+/// `otlp_endpoint_url`, and returns it so the caller can flush and shut it down on exit.
 pub fn meter_provider(
     otlp_endpoint_url: Url,
     fallback_service_name: impl Into<Value>,
 ) -> Result<SdkMeterProvider> {
-    let resource = resource(fallback_service_name);
-    debug!(?resource);
-
-    let endpoint = metrics_endpoint(&otlp_endpoint_url)?;
-
-    info!(
-        endpoint = %without_credentials(&endpoint),
-        service_name = ?resource.get(&Key::new(SERVICE_NAME)),
-        attributes = ?resource.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
-        "exporting OTLP metrics"
-    );
-
-    let exporter = opentelemetry_otlp::MetricExporter::builder()
-        .with_http()
-        .with_protocol(Protocol::HttpBinary)
-        .with_endpoint(endpoint.to_string())
-        .build()?;
-
-    let meter_provider = SdkMeterProvider::builder()
-        .with_periodic_exporter(exporter)
-        .with_resource(resource)
+    let meter_provider = meter_provider::Builder::new(resource(fallback_service_name))
+        .otlp(&otlp_endpoint_url)?
         .build();
 
     global::set_meter_provider(meter_provider.clone());
