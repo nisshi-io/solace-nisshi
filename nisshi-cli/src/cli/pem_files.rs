@@ -105,45 +105,39 @@ pub(super) fn certificate_chain(
         })
 }
 
-/// Reads the passphrase file, if any, which the user gave as `option`. A file that holds no
-/// passphrase means "no passphrase", as a mounted secret that is empty does.
-pub(super) fn passphrase(
-    filename: Option<&Path>,
-    option: &'static str,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    let Some(filename) = filename else {
-        return Ok(None);
-    };
-
-    let mut contents =
-        fs::read(filename)
-            .map(Zeroizing::new)
-            .map_err(|cause| Error::TlsKeyPassphraseFile {
-                option,
-                path: filename.to_path_buf(),
-                cause,
-            })?;
-
-    let length = nisshi_pem::passphrase(&contents).map(<[u8]>::len);
-
-    Ok(length.map(|length| {
-        contents.truncate(length);
-        contents
-    }))
+/// Returns the contents of the passphrase file `filename`, which the user gave as `option`.
+fn passphrase_file_contents(filename: &Path, option: &'static str) -> Result<Zeroizing<Vec<u8>>> {
+    fs::read(filename)
+        .map(Zeroizing::new)
+        .map_err(|cause| Error::TlsKeyPassphraseFile {
+            option,
+            path: filename.to_path_buf(),
+            cause,
+        })
 }
 
-/// Reads the private key from `filename`, and decrypts it with `passphrase` if it is encrypted.
+/// Reads the private key from `filename`, and decrypts it with the passphrase in
+/// `passphrase_file` if it is encrypted.
 pub(super) fn private_key(
     filename: &Path,
-    passphrase: Option<&[u8]>,
+    passphrase_file: Option<&Path>,
     options: KeyOptions,
 ) -> Result<PrivateKeyDer<'static>> {
-    let pem = fs::read(filename).map(Zeroizing::new).map_err(|cause| {
-        options.error(PrivateKeyError::Pem(TlsPkiPemError::Io(cause)), filename)
-    })?;
+    let passphrase_contents = passphrase_file
+        .map(|file| passphrase_file_contents(file, options.passphrase_file))
+        .transpose()?;
+    let passphrase = passphrase_contents
+        .as_ref()
+        .and_then(|contents| nisshi_pem::passphrase(contents));
 
-    // A wrong passphrase may still decrypt to well-padded garbage; the
-    // certificate and key are compared by `with_single_cert` afterwards.
+    let pem = fs::read(filename)
+        .map(Zeroizing::new)
+        .map_err(|cause| Error::TlsPrivateKey {
+            option: options.key,
+            path: filename.to_path_buf(),
+            cause: TlsPkiPemError::Io(cause),
+        })?;
+
     let (key, encryption) = nisshi_pem::private_key(&pem, passphrase)
         .map_err(|cause| options.error(cause, filename))?;
 
@@ -184,7 +178,7 @@ mod tests {
         passphrase_file: "--key-passphrase-file",
     };
 
-    const PASSPHRASE: &[u8] = b"correct-horse";
+    const PASSPHRASE: &str = "correct-horse";
 
     /// A P-256 key that `PASSPHRASE` decrypts.
     const ENCRYPTED_KEY: &str =
@@ -230,6 +224,13 @@ mod tests {
         (directory, path)
     }
 
+    /// Writes `contents` to a passphrase file in `directory`, and returns its path.
+    fn passphrase_file(directory: &TempDir, contents: &str) -> PathBuf {
+        let path = directory.path().join("passphrase");
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
     fn unencrypted_key() -> String {
         rcgen::generate_simple_self_signed(["localhost".to_owned()])
             .unwrap()
@@ -239,9 +240,10 @@ mod tests {
 
     #[test]
     fn a_passphrase_for_an_unencrypted_key_is_warned_about_once() {
-        let (_directory, path) = key_file(unencrypted_key());
+        let (directory, path) = key_file(unencrypted_key());
+        let passphrase = passphrase_file(&directory, "unused");
 
-        let (key, warnings) = warnings_of(|| private_key(&path, Some(b"unused"), KEY_OPTIONS));
+        let (key, warnings) = warnings_of(|| private_key(&path, Some(&passphrase), KEY_OPTIONS));
 
         _ = key.expect("a passphrase for an unencrypted key is ignored");
         assert_eq!(
@@ -256,9 +258,10 @@ mod tests {
     /// The warning says that the key is not encrypted, so it waits until the key is read.
     #[test]
     fn a_passphrase_for_a_file_without_a_key_is_not_warned_about() {
-        let (_directory, path) = key_file("not a pem file");
+        let (directory, path) = key_file("not a pem file");
+        let passphrase = passphrase_file(&directory, "unused");
 
-        let (key, warnings) = warnings_of(|| private_key(&path, Some(b"unused"), KEY_OPTIONS));
+        let (key, warnings) = warnings_of(|| private_key(&path, Some(&passphrase), KEY_OPTIONS));
 
         assert_matches!(key, Err(Error::TlsPrivateKey { path: named, .. }) if named == path);
         assert_eq!(Vec::<String>::new(), warnings);
@@ -276,9 +279,10 @@ mod tests {
 
     #[test]
     fn a_passphrase_that_decrypts_the_key_is_not_warned_about() {
-        let (_directory, path) = key_file(ENCRYPTED_KEY);
+        let (directory, path) = key_file(ENCRYPTED_KEY);
+        let passphrase = passphrase_file(&directory, PASSPHRASE);
 
-        let (key, warnings) = warnings_of(|| private_key(&path, Some(PASSPHRASE), KEY_OPTIONS));
+        let (key, warnings) = warnings_of(|| private_key(&path, Some(&passphrase), KEY_OPTIONS));
 
         _ = key.expect("the passphrase decrypts the key");
         assert_eq!(Vec::<String>::new(), warnings);
@@ -295,11 +299,12 @@ mod tests {
 
     #[test]
     fn a_malformed_encrypted_key_names_the_key_option_and_not_the_passphrase() {
-        let (_directory, path) = key_file(
+        let (directory, path) = key_file(
             "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBX\n-----END ENCRYPTED PRIVATE KEY-----\n",
         );
+        let passphrase = passphrase_file(&directory, PASSPHRASE);
 
-        let error = private_key(&path, Some(PASSPHRASE), KEY_OPTIONS).expect_err("a cut key");
+        let error = private_key(&path, Some(&passphrase), KEY_OPTIONS).expect_err("a cut key");
 
         assert_matches!(
             &error,

@@ -141,21 +141,14 @@ impl ClientSecurity {
             .unwrap_or_default();
 
         let client_identity = match (self.tls_cert_file.as_deref(), self.tls_key_file.as_deref()) {
-            (Some(cert), Some(key)) => {
-                let passphrase = pem_files::passphrase(
+            (Some(cert), Some(key)) => Some((
+                pem_files::certificate_chain(cert, "--tls-cert-file")?,
+                pem_files::private_key(
+                    key,
                     self.tls_key_passphrase_file.as_deref(),
-                    CLIENT_KEY_OPTIONS.passphrase_file,
-                )?;
-
-                Some((
-                    pem_files::certificate_chain(cert, "--tls-cert-file")?,
-                    pem_files::private_key(
-                        key,
-                        passphrase.as_deref().map(Vec::as_slice),
-                        CLIENT_KEY_OPTIONS,
-                    )?,
-                ))
-            }
+                    CLIENT_KEY_OPTIONS,
+                )?,
+            )),
             (None, None) => None,
             // Not enforced by clap, because these options also come from the environment, and
             // a `requires` would reject a `.env` that sets one for tools that don't use TLS.

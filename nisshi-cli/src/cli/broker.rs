@@ -184,8 +184,6 @@ fn server_config(
     private_key: &Path,
     passphrase_file: Option<&Path>,
 ) -> Result<ServerConfig> {
-    let passphrase = pem_files::passphrase(passphrase_file, BROKER_KEY_OPTIONS.passphrase_file)?;
-
     // Both `ring` and `aws-lc-rs` are compiled into this binary (via other
     // dependencies), so the provider must be chosen explicitly: rustls panics
     // when asked to pick a default between two.
@@ -194,11 +192,7 @@ fn server_config(
         .with_no_client_auth()
         .with_single_cert(
             pem_files::certificate_chain(certs, "--cert")?,
-            pem_files::private_key(
-                private_key,
-                passphrase.as_deref().map(Vec::as_slice),
-                BROKER_KEY_OPTIONS,
-            )?,
+            pem_files::private_key(private_key, passphrase_file, BROKER_KEY_OPTIONS)?,
         )
         .map_err(Into::into)
 }
