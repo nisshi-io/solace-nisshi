@@ -584,6 +584,29 @@ fn tls_refuses_what_it_can_not_read() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 #[test]
+fn an_encrypted_keystore_key_is_refused_as_encrypted() -> Result<(), rcgen::Error> {
+    let (certificate, _) = pem_certificate()?;
+
+    let error = parse(&[
+        ("security.protocol", "SSL"),
+        ("ssl.keystore.type", "PEM"),
+        ("ssl.keystore.certificate.chain", &certificate),
+        (
+            "ssl.keystore.key",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        ),
+    ])
+    .expect_err("the consumer takes no key passphrase");
+
+    assert_eq!(
+        "Invalid value [hidden] for configuration ssl.keystore.key: the private key is \
+            encrypted, and no passphrase was given",
+        error.to_string()
+    );
+    Ok(())
+}
+
+#[test]
 fn plaintext_ignores_tls_settings() -> Result<(), ConfigError> {
     let settings = parse(&[("ssl.truststore.location", "/no/such/file.jks")])?;
     assert!(settings.security.tls_config().is_none());

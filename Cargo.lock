@@ -6127,6 +6127,7 @@ dependencies = [
  "dotenv",
  "humantime",
  "nisshi-client-scenario",
+ "nisshi-pem",
  "nisshi-sans-io",
  "nisshi-service",
  "opentelemetry",

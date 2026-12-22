@@ -31,7 +31,7 @@ use nisshi_sans_io::{
         classic::{ConsumerConfig, OffsetResetStrategy},
     },
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tracing::warn;
 use url::Url;
 
@@ -894,29 +894,21 @@ impl JaasTokens<'_> {
 }
 
 fn certificates(key: &str, pem: &str) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
-        .and_then(|certificates| {
-            if certificates.is_empty() {
-                Err("no certificate found".to_owned())
-            } else {
-                Ok(certificates)
-            }
-        })
-        .map_err(|reason| ConfigError::InvalidValue {
-            key: key.into(),
-            value: "[PEM]".into(),
-            reason,
-        })
+    nisshi_pem::certificate_chain(pem.as_bytes()).map_err(|error| ConfigError::InvalidValue {
+        key: key.into(),
+        value: "[PEM]".into(),
+        reason: error.to_string(),
+    })
 }
 
 fn private_key(key: &str, pem: &str) -> Result<PrivateKeyDer<'static>, ConfigError> {
-    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|error| ConfigError::InvalidValue {
-        key: key.into(),
-        value: "[hidden]".into(),
-        reason: error.to_string(),
-    })
+    nisshi_pem::private_key(pem.as_bytes(), None)
+        .map(|(key, _)| key)
+        .map_err(|error| ConfigError::InvalidValue {
+            key: key.into(),
+            value: "[hidden]".into(),
+            reason: error.to_string(),
+        })
 }
 
 fn invalid(key: &str, value: String, reason: &str) -> ConfigError {
