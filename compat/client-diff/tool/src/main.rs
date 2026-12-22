@@ -40,8 +40,11 @@ enum Command {
     /// the report and exits with 2
     Run(RunArguments),
 
-    /// Build the librdkafka driver alone, in the Rust image
-    BuildLibrdkafka,
+    /// Prepare one driver of drivers.json alone, in its image, as `run` does before its runs: build it, or install its packages
+    Prepare {
+        /// The driver's name in drivers.json, such as librdkafka or confluent
+        driver: String,
+    },
 
     /// Regenerate nisshi-sans-io/tests/it/assignor/java-assignments.txt by running Kafka's client assignors on compat/client-diff/assignor/cases.txt and on seeded random cases
     AssignorOracle,
@@ -139,10 +142,10 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Command::BuildLibrdkafka => match runner::build_librdkafka().await {
+        Command::Prepare { driver } => match runner::prepare(&driver).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("client-diff build-librdkafka: {error}");
+                eprintln!("client-diff prepare: {error}");
                 ExitCode::from(2)
             }
         },

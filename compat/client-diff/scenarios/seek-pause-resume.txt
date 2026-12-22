@@ -1,0 +1,43 @@
+# A consumer of a group assigns two partitions by hand, reads both, seeks back on one, pauses the
+# other while new records arrive, resumes it and seeks again. Every driver runs it: the first
+# seek comes after a poll, when librdkafka has started fetching. The producer adds records only
+# between the polls that read them, so a poll that returns many records at once can't meet a
+# later poll's count early.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false
+
+p topic t 2
+p produce t 0 3
+p produce t 1 3
+p barrier produced
+
+m1 barrier produced
+m1 start
+m1 assign t:0,t:1
+m1 poll records=6
+m1 position t:0
+m1 position t:1
+m1 seek t:0 1
+m1 poll records=8
+m1 position t:0
+m1 pause t:1
+m1 assignment
+m1 barrier paused
+
+p barrier paused
+p produce t 0 2
+p produce t 1 2
+p barrier produced-again
+
+m1 barrier produced-again
+m1 poll records=10
+m1 poll ms=1000
+m1 position t:0
+m1 position t:1
+m1 resume t:1
+m1 poll records=12
+m1 position t:1
+m1 seek t:1 0
+m1 poll records=17
+m1 position t:1
+m1 close

@@ -58,6 +58,11 @@ const ASYNC_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// the comparison.
 const RESERVED_CONFIGS: [&str; 3] = ["bootstrap.servers", "metadata.broker.list", "client.id"];
 
+/// How often librdkafka reports its statistics, in milliseconds. A poll for `positioned` reads each
+/// partition's fetch state from them, so it holds at most this long after librdkafka has the
+/// partition's fetch offset.
+const STATISTICS_INTERVAL_MS: &str = "100";
+
 /// The configuration keys whose values get the run's suffix, so that each run has its own group.
 const SUFFIXED_CONFIGS: [&str; 3] = ["group.id", "group.instance.id", "transactional.id"];
 
@@ -307,6 +312,9 @@ impl Run {
             };
             _ = config.set(key, value);
         }
+        if self.library == Library::Librdkafka {
+            _ = config.set("statistics.interval.ms", STATISTICS_INTERVAL_MS);
+        }
         Ok(config)
     }
 
@@ -385,9 +393,11 @@ fn java_exception_name(error: &KafkaError) -> Option<&'static str> {
     Some(match error.rdkafka_error_code()? {
         RDKafkaErrorCode::AutoOffsetReset => "NoOffsetForPartitionException",
         RDKafkaErrorCode::OffsetOutOfRange => "OffsetOutOfRangeException",
-        RDKafkaErrorCode::IllegalGeneration | RDKafkaErrorCode::UnknownMemberId => {
-            "CommitFailedException"
-        }
+        // librdkafka refuses to commit the partitions of a member that lost them, where Kafka
+        // refuses a commit of a member without a generation.
+        RDKafkaErrorCode::IllegalGeneration
+        | RDKafkaErrorCode::UnknownMemberId
+        | RDKafkaErrorCode::AssignmentLost => "CommitFailedException",
         RDKafkaErrorCode::RebalanceInProgress => "RebalanceInProgressException",
         RDKafkaErrorCode::FencedInstanceId => "FencedInstanceIdException",
         RDKafkaErrorCode::OperationTimedOut => "TimeoutException",
@@ -396,6 +406,7 @@ fn java_exception_name(error: &KafkaError) -> Option<&'static str> {
         RDKafkaErrorCode::State => "IllegalStateException",
         RDKafkaErrorCode::InvalidArgument => "IllegalArgumentException",
         RDKafkaErrorCode::UnknownGroup => "InvalidGroupIdException",
+        RDKafkaErrorCode::OffsetMetadataTooLarge => "OffsetMetadataTooLarge",
         _ => return None,
     })
 }
@@ -428,7 +439,34 @@ fn is_seek_in_wrong_state(error: &KafkaError) -> bool {
 /// errors from a poll that it recovers from by itself, such as a broker connection that
 /// dropped, and documents them as informational; the driver prints those as `poll-error`.
 fn raised_by_java_poll(error: &KafkaError) -> bool {
-    matches!(error, KafkaError::MessageConsumptionFatal(_)) || java_exception_name(error).is_some()
+    // Only a commit returns these, and a Java poll never throws their exceptions.
+    let commit_error = matches!(
+        error.rdkafka_error_code(),
+        Some(RDKafkaErrorCode::AssignmentLost | RDKafkaErrorCode::OffsetMetadataTooLarge)
+    );
+    matches!(error, KafkaError::MessageConsumptionFatal(_))
+        || (java_exception_name(error).is_some() && !commit_error)
+}
+
+/// Returns the metadata of `commit-sync P=OFFSET[,...] [metadata=TEXT|metadata-bytes=N]`: TEXT,
+/// N bytes of `m`, or none, which Kafka's consumer sends as an empty string and this driver
+/// leaves unset, as an application that sets no metadata does.
+fn commit_metadata(step: &[String]) -> StepResult<Option<String>> {
+    let Some(option) = step.get(2) else {
+        return Ok(None);
+    };
+    if let Some(text) = option.strip_prefix("metadata=") {
+        return Ok(Some(text.to_owned()));
+    }
+    if let Some(bytes) = option.strip_prefix("metadata-bytes=") {
+        let bytes = bytes
+            .parse()
+            .map_err(|_| scenario_error(format!("not a number of bytes: {option}")))?;
+        return Ok(Some("m".repeat(bytes)));
+    }
+    Err(scenario_error(format!(
+        "unknown commit-sync option {option}"
+    )))
 }
 
 /// Returns the offset that rdkafka reports, as a number, or its name for an offset without one,
@@ -452,6 +490,9 @@ struct ScenarioContext {
     /// The step that the member runs, which each callback prints as `during`, so that a
     /// comparison can check that a callback ran inside a call that polls.
     step: Mutex<String>,
+    /// The fetch state of each partition, keyed by topic and index, from librdkafka's last
+    /// statistics. A rebalance empties it. Always empty over `nisshi-rdkafka`.
+    fetch_states: Mutex<HashMap<(String, i32), String>>,
 }
 
 impl ScenarioContext {
@@ -472,6 +513,24 @@ impl ScenarioContext {
         step.clone_into(&mut self.step.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// Replaces the fetch state of each partition with `states`.
+    fn set_fetch_states(&self, states: impl IntoIterator<Item = ((String, i32), String)>) {
+        *self
+            .fetch_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = states.into_iter().collect();
+    }
+
+    /// Returns whether librdkafka's statistics report `partition` as fetching: librdkafka then
+    /// has the offset that it fetches from.
+    fn fetching(&self, partition: &Partition) -> bool {
+        self.fetch_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(partition.topic.clone(), partition.index))
+            .is_some_and(|state| state == "active")
+    }
+
     fn take_async_commit(&self) -> Option<Option<String>> {
         self.async_commit
             .lock()
@@ -488,10 +547,13 @@ impl ClientContext for ScenarioContext {
     fn error(&self, error: KafkaError, reason: &str) {
         eprintln!("{}: error {error:?}: {reason}", self.member);
     }
+
+    librdkafka_client_context!();
 }
 
 impl ConsumerContext for ScenarioContext {
     fn pre_rebalance(&self, base_consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        self.set_fetch_states([]);
         match rebalance {
             Rebalance::Revoke(partitions) if base_consumer.assignment_lost() => self.emit_callback(
                 "lost",
@@ -603,6 +665,7 @@ impl ConsumerActor {
                     commit_on_revoke: self.actor.commits_on_revoke(),
                     async_commit: Mutex::new(None),
                     step: Mutex::new("start".to_owned()),
+                    fetch_states: Mutex::new(HashMap::new()),
                 };
                 self.consumer = Some(
                     self.run
@@ -629,6 +692,7 @@ impl ConsumerActor {
             "commit-sync" => {
                 match step.get(1) {
                     Some(offsets) => {
+                        let metadata = commit_metadata(step)?;
                         let mut list = TopicPartitionList::new();
                         for entry in offsets.split(',') {
                             let (partition, offset) = entry.split_once('=').ok_or_else(|| {
@@ -638,7 +702,11 @@ impl ConsumerActor {
                             let offset = offset
                                 .parse()
                                 .map_err(|_| scenario_error(format!("not an offset: {entry}")))?;
-                            list.add_partition_offset(&topic, index, Offset::Offset(offset))?;
+                            let mut element = list.add_partition(&topic, index);
+                            element.set_offset(Offset::Offset(offset))?;
+                            if let Some(metadata) = &metadata {
+                                element.set_metadata(metadata);
+                            }
                         }
                         self.consumer()?.commit(&list, CommitMode::Sync)?;
                     }
@@ -663,22 +731,26 @@ impl ConsumerActor {
                 let committed = self
                     .consumer()?
                     .committed_offsets(partitions.clone(), DEFAULT_TIMEOUT)?;
-                let offsets = partitions
-                    .elements()
-                    .iter()
-                    .map(|element| {
-                        let offset = committed
-                            .find_partition(element.topic(), element.partition())
-                            .and_then(|element| element.offset().to_raw())
-                            .filter(|offset| *offset >= 0);
-                        (
-                            self.run
-                                .partition_name(element.topic(), element.partition()),
-                            offset,
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                self.emit("committed", json!({ "offsets": offsets }));
+                let mut offsets = BTreeMap::new();
+                let mut metadata = BTreeMap::new();
+                for element in partitions.elements() {
+                    let name = self
+                        .run
+                        .partition_name(element.topic(), element.partition());
+                    // A partition without a committed offset has no metadata either.
+                    let committed = committed
+                        .find_partition(element.topic(), element.partition())
+                        .and_then(|element| {
+                            let offset = element.offset().to_raw().filter(|offset| *offset >= 0)?;
+                            Some((offset, element.metadata().to_owned()))
+                        });
+                    _ = offsets.insert(name.clone(), committed.as_ref().map(|(offset, _)| *offset));
+                    _ = metadata.insert(name, committed.map(|(_, metadata)| metadata));
+                }
+                self.emit(
+                    "committed",
+                    json!({ "offsets": offsets, "metadata": metadata }),
+                );
             }
             "seek" => {
                 let Partition { topic, index } = self.run.partition(argument(step, 1)?)?;
@@ -818,8 +890,9 @@ impl ConsumerActor {
 
     /// Polls until the condition of `poll records=N|assigned=N|ms=N|positioned=P,... [timeout=MS]`
     /// holds: N records received since start, N partitions assigned, N milliseconds passed, or the
-    /// position of each partition P known. Over librdkafka, which knows a position only after it
-    /// returned a message of the partition, `positioned` holds once each P is assigned.
+    /// position of each partition P known. Over librdkafka, whose `position` knows a position
+    /// only after it returned a message of the partition, `positioned` holds once librdkafka's
+    /// statistics report each P as fetching.
     fn poll(&mut self, step: &[String]) -> StepResult {
         let until = argument(step, 1)?;
         let (condition, target) = until
@@ -879,18 +952,18 @@ impl ConsumerActor {
         Ok(())
     }
 
-    /// Returns whether the consumer knows the position of each of `partitions`. librdkafka knows
-    /// a position only after it returned a message of the partition, so over librdkafka the
-    /// condition holds once the partitions are assigned.
+    /// Returns whether the consumer knows the position of each of `partitions`. librdkafka's
+    /// `position` knows a position only after it returned a message of the partition, so over
+    /// librdkafka the condition holds once its statistics report each partition's `fetch_state`
+    /// as `active`: librdkafka then has the offset that it fetches from, after any lookup that
+    /// `auto.offset.reset` makes.
     fn positioned(&self, partitions: &[Partition]) -> StepResult<bool> {
         let consumer = self.consumer()?;
         if self.run.library == Library::Librdkafka {
-            let assignment = consumer.assignment()?;
-            return Ok(partitions.iter().all(|partition| {
-                assignment
-                    .find_partition(&partition.topic, partition.index)
-                    .is_some()
-            }));
+            let context = consumer.context();
+            return Ok(partitions
+                .iter()
+                .all(|partition| context.fetching(partition)));
         }
         let positions = consumer.position()?;
         Ok(partitions.iter().all(|partition| {

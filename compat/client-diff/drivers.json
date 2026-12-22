@@ -29,8 +29,23 @@
     },
     "librdkafka": {
       "place": "container",
-      "binary": "target/compat/client-diff/driver-rdkafka/debug/rdkafka-scenario",
+      "image": "rust",
+      "prepare": "cargo-build",
+      "source": "compat/client-diff/driver-rdkafka",
+      "binary": "target/compat/client-diff/librdkafka/target/debug/rdkafka-scenario",
       "key_prefix": "librdkafka:",
+      "ordered_requests": false,
+      "ordered_events": false,
+      "own_assignors": true,
+      "broker_traced": true
+    },
+    "confluent": {
+      "place": "container",
+      "image": "python",
+      "prepare": "pip-install",
+      "source": "compat/client-diff/driver-confluent",
+      "binary": "compat/client-diff/driver-confluent/scenario.py",
+      "key_prefix": "confluent:",
       "ordered_requests": false,
       "ordered_events": false,
       "own_assignors": true,
@@ -45,6 +60,9 @@
     "mixed": {"driver": "rust", "mixed": "java-leads"},
     "mixed-swapped": {"driver": "rust", "mixed": "other-leads"},
     "mixed-librdkafka": {"driver": "librdkafka", "mixed": "java-leads"},
-    "mixed-librdkafka-swapped": {"driver": "librdkafka", "mixed": "other-leads"}
+    "mixed-librdkafka-swapped": {"driver": "librdkafka", "mixed": "other-leads"},
+    "confluent": {"driver": "confluent", "mixed": null},
+    "mixed-confluent": {"driver": "confluent", "mixed": "java-leads"},
+    "mixed-confluent-swapped": {"driver": "confluent", "mixed": "other-leads"}
   }
 }

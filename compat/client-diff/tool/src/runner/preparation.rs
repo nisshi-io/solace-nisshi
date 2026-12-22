@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The steps before the first run: the jars, the drivers and the images.
+//! The steps before the first run: the jars, the Java driver and the images.
 
 use std::{fs, path::Path, time::Duration};
 
@@ -21,14 +21,11 @@ use sha2::{Digest as _, Sha256};
 use crate::runner::{
     self, Error, docker, process,
     settings::{
-        JAVA_IMAGE, KAFKA_CLIENTS_SHA256, KAFKA_VERSION, RUST_IMAGE, RUST_IMAGE_TOOLCHAIN,
-        SLF4J_API_SHA256, SLF4J_VERSION, Settings,
+        JAVA_IMAGE, KAFKA_CLIENTS_SHA256, KAFKA_VERSION, SLF4J_API_SHA256, SLF4J_VERSION, Settings,
     },
 };
 
 const FETCH_TIME: Duration = Duration::from_secs(300);
-const CARGO_FETCH_TIME: Duration = Duration::from_secs(600);
-const CARGO_BUILD_TIME: Duration = Duration::from_secs(900);
 const JAVAC_TIME: Duration = Duration::from_secs(300);
 
 /// Fetches `kafka-clients` and `slf4j-api` from Maven Central into the work folder, unless it
@@ -152,67 +149,11 @@ pub(crate) async fn compile_java_driver(settings: &Settings) -> Result<(), Error
 /// Returns the start of the `docker run` command of a build step: a container named
 /// `container`, which the run removes by name when the step fails or runs out of time, with an
 /// init process that passes a signal on to the build.
-fn build_container(container: &str) -> Vec<String> {
+pub(crate) fn build_container(container: &str) -> Vec<String> {
     ["run", "--rm", "--init", "--name", container]
         .into_iter()
         .map(str::to_owned)
         .collect()
-}
-
-/// Builds the librdkafka driver in the Rust image: a Cargo workspace of its own, so that
-/// rdkafka and the C toolchain stay out of Nisshi's. The container sees only the driver's
-/// source, read-only, and the target folder and Cargo's downloads, which stay between runs, so
-/// only the first build compiles librdkafka.
-pub(crate) async fn build_librdkafka(settings: &Settings) -> Result<(), Error> {
-    docker::pull_if_missing(RUST_IMAGE).await?;
-    let source = settings
-        .here
-        .join("driver-rdkafka")
-        .to_string_lossy()
-        .into_owned();
-    let target = settings.librdkafka_target();
-    let cargo_home = settings.work.join("cargo-home");
-    create_folder(&target)?;
-    create_folder(&cargo_home)?;
-    let (target, cargo_home) = (
-        target.to_string_lossy().into_owned(),
-        cargo_home.to_string_lossy().into_owned(),
-    );
-    let container = settings.container("build");
-    let mut cargo = build_container(&container);
-    cargo.extend(settings.docker_network.iter().cloned());
-    cargo.extend(settings.container_user.iter().cloned());
-    cargo.extend([
-        "-v".to_owned(),
-        format!("{source}:{source}:ro"),
-        "-v".to_owned(),
-        format!("{target}:{target}"),
-        "-v".to_owned(),
-        format!("{cargo_home}:{cargo_home}"),
-        "-w".to_owned(),
-        source,
-        "-e".to_owned(),
-        format!("CARGO_HOME={cargo_home}"),
-        "-e".to_owned(),
-        format!("CARGO_TARGET_DIR={target}"),
-        "-e".to_owned(),
-        format!("RUSTUP_TOOLCHAIN={RUST_IMAGE_TOOLCHAIN}"),
-        RUST_IMAGE.to_owned(),
-        "cargo".to_owned(),
-    ]);
-    let failure = format!(
-        "librdkafka driver build failed (not a client difference). To build it alone: \
-         `client-diff build-librdkafka`; to start over, remove {target} and {cargo_home}"
-    );
-    for (step, limit) in [("fetch", CARGO_FETCH_TIME), ("build", CARGO_BUILD_TIME)] {
-        let mut arguments = cargo.clone();
-        arguments.extend([step.to_owned(), "--locked".to_owned()]);
-        let built = process::check(process::command("docker", &arguments), limit, &failure).await;
-        // A `docker run` that ran out of time leaves its container running, and the build in
-        // it would hold Cargo's lock on the target folder.
-        runner::first_error(built, docker::remove(&[&container]).await)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn create_folder(path: &Path) -> Result<(), Error> {
