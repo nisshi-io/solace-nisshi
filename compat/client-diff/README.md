@@ -285,6 +285,10 @@ driver, and the other actors stop at their next barrier.
    compares a label.
 3. Run it against Kafka alone, `./target/debug/client-diff run kafka compat/client-diff/scenarios/<name>.txt`,
    then against Nisshi, and read each difference.
+4. Record it and add it to `kafka_scenarios!` in
+   `nisshi-broker/tests/it/consumer_scenario/kafka_recording.rs`, as
+   [Recordings](#recordings) describes. A scenario that runs `rust` against Nisshi fails
+   `every_scenario_is_compared` until it has a test there.
 
 ### Adding an expected difference
 
@@ -298,6 +302,36 @@ and the key of each repeat of the same error ends with its number, `:2` and so o
 line without a trailing `*` accepts one error. A failed run (`run:`), a group that did not
 consume each record once or did not print the Java run's assignments (`group:`), and a mixed
 group that differs in any of the ways below (`mixed:`) are never expected.
+
+## Recordings
+
+`recordings/kafka-3.9.1/<scenario>/` holds the `rust` run of each scenario against Kafka 3.9.1,
+as `client-diff run kafka` wrote it: `rust/` with the events, both recordings, `status`,
+`suffix` and `consumers`. Its `RECORDED` file names the SHA-256 of the scenario's text, the
+Kafka image, and the CI run and commit that recorded it. Every scenario has one, except one
+with `#! skip-run rust`.
+
+`nisshi-broker`'s test `consumer_scenario` runs each scenario that runs `rust` against Nisshi
+in its own process, on each group coordinator, and compares the run with the recording as
+`client-diff diff` compares a run against Nisshi with its Kafka run (`broker:rust:` keys). A
+line of `expected-diffs.txt` for the `nisshi` target accepts a difference there too. These tests
+run in the required `test` job and need no Docker.
+
+A recording is current only while its scenario's text has the hash in `RECORDED`, so any edit
+to a scenario, a comment included, fails `kafka_recordings::every_scenario_has_a_current_recording`
+in this crate and the scenario's test in `nisshi-broker`, until the scenario is recorded again.
+A recording of another Kafka image than the one `client-diff run` uses fails the same way. To
+record:
+
+- With Docker: `just compat-client-diff-record [SCENARIO...]` runs `java` and `rust` against
+  Kafka and records each scenario, or the ones named.
+- Without Docker: download the `compat-client-diff-results` artifact of the pull request's CI
+  run, which the `compat-client-diff` job uploads even when the tests fail, and run
+  `./target/debug/client-diff record ARTIFACT/kafka [SCENARIO...] --ci-run RUN_ID --head SHA`.
+  Record only from a run of the same `consumer_scenario` driver that the in-process tests use.
+
+`client-diff record` refuses a run of another text of the scenario, a run that failed, and a
+run whose poll did not hold.
 
 ## Output
 

@@ -834,6 +834,14 @@ compat-client-diff target="kafka" storage="memory://": (build "dev" "dynostore")
     cargo build -p nisshi-rdkafka --example rdkafka_scenario
     STORAGE_ENGINE='{{ storage }}' ./target/debug/client-diff run {{ target }}
 
+# record the given client-diff scenarios, or every one, against apache/kafka:3.9.1 into compat/client-diff/recordings/, which nisshi-broker's in-process scenario runs compare with (needs Docker)
+compat-client-diff-record *scenarios:
+    cargo build -p nisshi-client --example consumer_scenario
+    cargo build -p nisshi-client-diff
+    # A report with a client difference exits with 1 and still holds the runs to record.
+    RUNS=java,rust ./target/debug/client-diff run kafka {{ prepend("compat/client-diff/scenarios/", append(".txt", scenarios)) }} || [ $? -eq 1 ]
+    ./target/debug/client-diff record target/compat/client-diff/kafka {{ scenarios }} --ci-run local --head "$(git rev-parse HEAD)"
+
 # run the Kafka CLI smoke suite (nisshi-smoke-test) against postgres, sqlite, memory or s3 (needs Docker; starts its own broker and services); passes extra arguments to `cargo nextest run`
 [positional-arguments]
 smoke engine *nextest_args:

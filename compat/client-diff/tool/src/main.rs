@@ -19,6 +19,7 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 use clap::{Args, Parser, Subcommand};
 use nisshi_client_diff::{
     Report, ReportOptions,
+    recorded::{Recordings, Source},
     runner::{self, RunLog, RunOptions, Target},
 };
 use tracing_subscriber::EnvFilter;
@@ -55,6 +56,30 @@ enum Command {
     /// read, `drivers.json` is malformed, or report.txt can't be written. A malformed line of
     /// expected-diffs.txt is a problem of the report
     Diff(DiffArguments),
+
+    /// Copy the run `rust` of each scenario from the results of `run kafka` into compat/client-diff/recordings/, which nisshi-broker's in-process runs compare with, and write each one's RECORDED. Exits with 2 when a scenario's run is of another text of the scenario, failed, or has a poll that did not hold
+    Record(RecordArguments),
+}
+
+#[derive(Debug, Args)]
+struct RecordArguments {
+    /// The results of `run kafka`: target/compat/client-diff/kafka, or the kafka folder of a downloaded compat-client-diff-results artifact
+    results: PathBuf,
+
+    /// The scenarios to record; each scenario that runs `rust` and that RESULTS holds when none is given
+    scenarios: Vec<String>,
+
+    /// The id of the GitHub Actions run that produced RESULTS, or `local`
+    #[arg(long, value_name = "ID")]
+    ci_run: String,
+
+    /// The commit that the run ran
+    #[arg(long, value_name = "SHA")]
+    head: String,
+
+    /// The client diff folder, which holds scenarios/ and recordings/
+    #[arg(long, value_name = "PATH", default_value = "compat/client-diff")]
+    client_diff: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -123,14 +148,15 @@ async fn main() -> ExitCode {
     let command = Cli::parse().command;
     // The recordings, logs and reports hold what the clients sent, and stay readable only by
     // this user: each file and folder that this process creates gets this mode. The oracle
-    // writes a file of the repository instead, which keeps the usual mode.
+    // and `record` write files of the repository instead, which keep the usual mode.
     #[cfg(unix)]
-    if !matches!(command, Command::AssignorOracle) {
+    if !matches!(command, Command::AssignorOracle | Command::Record(_)) {
         use nix::sys::stat::{Mode, umask};
         _ = umask(Mode::from_bits_truncate(0o077));
     }
     match command {
         Command::Diff(arguments) => diff(arguments),
+        Command::Record(arguments) => record(&arguments),
         Command::Run(arguments) => run(arguments).await,
         Command::AssignorOracle => match runner::assignor_oracle().await {
             Ok(summary) => {
@@ -228,6 +254,27 @@ fn diff(arguments: DiffArguments) -> ExitCode {
         },
         Err(error) => {
             eprintln!("client-diff diff: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn record(arguments: &RecordArguments) -> ExitCode {
+    let source = Source {
+        ci_run: arguments.ci_run.clone(),
+        head: arguments.head.clone(),
+    };
+    match Recordings::new(&arguments.client_diff).record(
+        &arguments.results,
+        &arguments.scenarios,
+        &source,
+    ) {
+        Ok(recorded) => {
+            println!("client-diff record: recorded {}", recorded.join(", "));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("client-diff record: {error}");
             ExitCode::from(2)
         }
     }

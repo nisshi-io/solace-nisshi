@@ -1,0 +1,4 @@
+scenario-sha256 f4cd59ede4fd97fca08e82e19f193cc6c87e5f0a667379cefc4865acaa1533fa
+kafka-image apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
+ci-run 51136468379
+head 8c6364dbda9bdf612dfdd451ea318b07be2da148

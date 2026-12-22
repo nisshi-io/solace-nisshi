@@ -25,8 +25,8 @@ mod oracle;
 mod preparation;
 mod process;
 mod proxies;
-mod scenario_file;
-mod settings;
+pub(crate) mod scenario_file;
+pub(crate) mod settings;
 mod worktree_lock;
 
 use std::{
