@@ -470,6 +470,7 @@ queries! {
         consumer_offset_select::QUERY = "sql" / "consumer_offset_select.sql",
         consumer_offset_select_by_group::QUERY = "sql" / "consumer_offset_select_by_group.sql",
         header_fetch::QUERY = "sql" / "header_fetch.sql",
+        list_max_timestamp_offset::PG_QUERY = "pg" / "list_max_timestamp_offset.sql",
         list_max_timestamp_offset::QUERY = "sql" / "list_max_timestamp_offset.sql",
         list_offset::EARLIEST_QUERY = "sql" / "list_earliest_offset.sql",
         list_offset::LATEST_COMMITTED_QUERY = "sql" / "list_latest_offset_committed.sql",

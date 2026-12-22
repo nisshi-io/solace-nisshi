@@ -2203,7 +2203,7 @@ impl Postgres {
         let row = self
             .prepare_query_optional_row(
                 &tx,
-                list_max_timestamp_offset::QUERY,
+                list_max_timestamp_offset::PG_QUERY,
                 &[&self.cluster, &topition.topic(), &topition.partition()],
             )
             .await?;
@@ -14639,8 +14639,18 @@ pub(crate) mod tests {
                 let partition = Topition::new(&topic, 0);
                 let other = Topition::new(&topic, 1);
                 let now = now_ms()?;
-                produce_at(&storage, &partition, &[now - 2, now - 1]).await?;
+                produce_at(&storage, &partition, &[now, now - 1, now - 1]).await?;
                 produce_at(&storage, &other, &[now]).await?;
+
+                // DeleteRecords can advance the log start before it removes the old record.
+                // That leaves two records tied for the largest visible timestamp.
+                _ = storage
+                    .prepare_execute(
+                        &storage.connection().await?,
+                        sql::WATERMARK_UPDATE,
+                        &[&storage.cluster, &topic, &0i32, &1i64, &3i64],
+                    )
+                    .await?;
                 storage
                     .connection()
                     .await?
@@ -14655,9 +14665,11 @@ pub(crate) mod tests {
                     )
                     .await?;
                 assert_eq!(Some(1), answers[0].1.offset);
+                assert_eq!(Some(to_system_time(now - 1)?), answers[0].1.timestamp);
                 let after = record_scans(&storage).await?;
                 assert_eq!(before.sequential, after.sequential);
-                assert!(after.index > before.index);
+                assert_eq!(1, after.index - before.index);
+                assert_eq!(2, after.rows_fetched - before.rows_fetched);
                 Ok(())
             },
         )
@@ -14667,6 +14679,7 @@ pub(crate) mod tests {
     struct RecordScans {
         sequential: i64,
         index: i64,
+        rows_fetched: i64,
     }
 
     async fn record_scans(storage: &Postgres) -> Result<RecordScans> {
@@ -14674,13 +14687,17 @@ pub(crate) mod tests {
         connection
             .batch_execute("SELECT pg_stat_force_next_flush()")
             .await?;
-        let row = connection.query_one(
-            "SELECT seq_scan, idx_scan FROM pg_stat_user_tables WHERE relname = 'record_default'",
-            &[],
-        ).await?;
+        let row = connection
+            .query_one(
+                "SELECT seq_scan, idx_scan, idx_tup_fetch FROM pg_stat_user_tables \
+                 WHERE relname = 'record_default'",
+                &[],
+            )
+            .await?;
         Ok(RecordScans {
             sequential: row.try_get("seq_scan")?,
             index: row.try_get("idx_scan")?,
+            rows_fetched: row.try_get("idx_tup_fetch")?,
         })
     }
 
@@ -14702,22 +14719,24 @@ pub(crate) mod tests {
         tx.batch_execute("ANALYZE record;").await?;
         tx.batch_execute(MAX_TIMESTAMP_PLAN_SETTINGS).await?;
 
-        let sql = storage.sql_lookup(list_max_timestamp_offset::QUERY.key())?;
+        let sql = storage.sql_lookup(list_max_timestamp_offset::PG_QUERY.key())?;
         let arguments = format!("'{}', '{}', 0", storage.cluster, topition.topic());
 
         for (explain, plan) in generic_and_custom_plans(&tx, sql, &arguments).await? {
-            // The subquery uses the same primary key for a range. Only the outer lookup
-            // has an equality on offset_id.
-            assert!(
-                plan.windows(2)
-                    .any(|lines| lines[0].contains("record_default_pkey")
-                        && lines[1].contains("Index Cond:")
-                        && lines[1].contains("offset_id = ")),
+            assert_eq!(
+                1,
+                plan.iter()
+                    .filter(|line| line.contains("on record_default"))
+                    .count(),
                 "{explain}: {plan:#?}"
             );
             assert!(
-                plan.iter().all(|line| !line.contains("Seq Scan on record")
-                    && !line.contains("Bitmap Heap Scan on record")),
+                plan.windows(2).any(|lines| {
+                    lines[0].contains("Index Scan using record_default_pkey on record_default")
+                        && lines[1].contains("Index Cond:")
+                        && lines[1].contains("topition = ")
+                        && lines[1].contains("offset_id >= ")
+                }),
                 "{explain}: {plan:#?}"
             );
         }

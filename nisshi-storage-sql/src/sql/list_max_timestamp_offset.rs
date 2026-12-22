@@ -26,6 +26,9 @@ use super::{Query, driver::KafkaTimestamp};
 /// The query's name in the SQL cache.
 pub(crate) const QUERY: Query<Row> = Query::new("list_max_timestamp_offset.sql");
 
+/// The PostgreSQL query uses a lateral join to read the offset and timestamp in one scan.
+pub(crate) const PG_QUERY: Query<Row> = Query::new("pg/list_max_timestamp_offset.sql");
+
 sql_row! {
     /// The record with the largest timestamp of a partition that exists.
     #[derive(Clone, Debug, Eq, PartialEq)]
