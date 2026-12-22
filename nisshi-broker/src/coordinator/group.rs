@@ -13,10 +13,10 @@
 // limitations under the License.
 
 pub mod administrator;
-pub mod state_machine;
 
 use crate::Result;
 use async_trait::async_trait;
+pub use nisshi_coordinator::OffsetCommit;
 use nisshi_sans_io::{
     Body,
     join_group_request::JoinGroupRequestProtocol,
@@ -24,7 +24,6 @@ use nisshi_sans_io::{
     offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopic},
     sync_group_request::SyncGroupRequestAssignment,
 };
-pub use state_machine::OffsetCommit;
 use std::fmt::Debug;
 
 #[async_trait]

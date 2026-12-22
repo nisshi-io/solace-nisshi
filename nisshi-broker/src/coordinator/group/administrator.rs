@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Nisshi's group coordinator, [`Controller`], which runs the group state machine of
-//! [`state_machine`](super::state_machine) over storage. Each request reads the group, makes one
+//! [`nisshi_coordinator`] over storage. Each request reads the group, makes one
 //! step, and stores the result with a conditional write.
 
 use std::{
@@ -58,14 +58,13 @@ use tracing::{debug, error, info, instrument, warn};
 
 use crate::{Error, METER, Result};
 
-use super::{
-    Coordinator, OffsetCommit,
-    state_machine::response::{
-        heartbeat_response, join_error_response, offset_commit_response, sync_error_response,
-    },
+use nisshi_coordinator::response::{
+    heartbeat_response, join_error_response, offset_commit_response, sync_error_response,
 };
 
-pub use super::state_machine::{
+use super::{Coordinator, OffsetCommit};
+
+pub use nisshi_coordinator::{
     ExpireOutcome, Formed, Forming, Group, GroupCoordinatorConfig, Inner, JoinRequest, Member,
     Reply, SessionTimeout, SyncRequest, Wrapper,
 };

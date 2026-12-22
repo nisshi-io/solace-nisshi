@@ -45,6 +45,7 @@ indicatif.workspace = true
 jsonschema.workspace = true
 libc.workspace = true
 nisshi-auth.workspace = true
+nisshi-coordinator.workspace = true
 nisshi-model.workspace = true
 nisshi-otel.workspace = true
 nisshi-sans-io.workspace = true
