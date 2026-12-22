@@ -39,9 +39,7 @@ pub enum CertificateChainError {
 pub fn certificate_chain(
     pem: &[u8],
 ) -> Result<Vec<CertificateDer<'static>>, CertificateChainError> {
-    // We use `pem_reader_iter`, not `pem_slice_iter`, because it is the parser behind
-    // `pem_file_iter`. The contents of a file then read here as that function reads the file.
-    let chain = CertificateDer::pem_reader_iter(pem)
+    let chain = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, PemError>>()
         .map_err(CertificateChainError::Pem)?;
 
