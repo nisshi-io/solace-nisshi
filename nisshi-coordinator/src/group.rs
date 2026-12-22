@@ -546,6 +546,10 @@ impl Wrapper {
 
     /// Returns when `member_id` last made contact with the coordinator, or `None` if it isn't a
     /// member or the group stores no contact for it.
+    ///
+    /// The value is a wall-clock time, so that every broker that reads the group reads it the
+    /// same way. A coordinator times the session on its own monotonic clock, from the moment it
+    /// first reads this value, so that a step of the wall clock changes no session.
     pub fn last_contact(&self, member_id: &str) -> Option<SystemTime> {
         match self {
             Self::Forming(inner) => inner.members.get(member_id),

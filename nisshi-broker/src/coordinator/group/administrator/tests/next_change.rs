@@ -14,10 +14,17 @@
 
 use pretty_assertions::assert_eq;
 
-use super::{super::*, group};
+use super::{
+    super::*,
+    group,
+    join_group::GROUP,
+    session_expiry::{monotonic_at, read_at},
+};
 
 #[test]
 fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
+    let start = tokio::time::Instant::now();
+    let mut contacts = read_at(&group::formed("joined", &[("joined", 0)]), start);
     let group = group::forming(
         "joined",
         &[("joined", 0), ("absent", 15_000)],
@@ -25,9 +32,14 @@ fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
         None,
     );
 
-    let settled = group.settle_with_sessions("group", group::at(20_000));
+    contacts.observe(GROUP, &group, monotonic_at(start, 15_000));
+    let now = monotonic_at(start, 20_000);
+    let settled = settle_with_sessions(group, GROUP, group::at(20_000), &contacts, now);
 
-    assert_eq!(Some(group::at(25_000)), settled.next_change());
+    assert_eq!(
+        Some(monotonic_at(start, 25_000)),
+        next_change(&settled, GROUP, &contacts, group::at(20_000), now)
+    );
 }
 
 #[test]
@@ -39,12 +51,27 @@ fn a_group_with_every_join_parked_waits_for_the_join_deadline() {
         None,
     );
 
-    assert_eq!(Some(group::at(60_000)), group.next_change());
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
+    assert_eq!(
+        Some(monotonic_at(start, 60_000)),
+        next_change(&group, GROUP, &contacts, group::at(0), start)
+    );
 }
 
 #[test]
 fn a_stable_group_wakes_when_the_first_session_ends() {
     let group = group::formed("leader", &[("follower", 5_000), ("leader", 1_000)]);
 
-    assert_eq!(Some(group::at(11_000)), group.next_change());
+    let start = tokio::time::Instant::now();
+    let mut contacts = read_at(
+        &group::formed("leader", &[("leader", 1_000)]),
+        monotonic_at(start, 1_000),
+    );
+    let now = monotonic_at(start, 5_000);
+    contacts.observe(GROUP, &group, now);
+    assert_eq!(
+        Some(monotonic_at(start, 11_000)),
+        next_change(&group, GROUP, &contacts, group::at(5_000), now)
+    );
 }
