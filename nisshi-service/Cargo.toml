@@ -38,3 +38,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+opentelemetry_sdk.workspace = true
