@@ -47,8 +47,10 @@ const COVERAGE: &[(&str, &[Probe])] = &[
     ("::commit_restart", INITIAL_DELAY),
     ("::cooperative_join", DYNAMIC),
     ("::eager_takeover", DYNAMIC),
+    ("::max_poll_exceeded", INITIAL_DELAY),
     ("::offset_reset", INITIAL_DELAY),
     ("::static_restart", STATIC),
+    ("::subscription_change", INITIAL_DELAY),
     ("::heartbeats_through_a_storage_outage", DYNAMIC),
     ("::heartbeats_answered_load_in_progress", DYNAMIC),
     ("::silent_member_is_removed_at_its_session_timeout", DYNAMIC),
@@ -76,7 +78,7 @@ const STATIC: &[Probe] = &[
 /// Replays each group of `recording` against the state machine with `config`, runs the probes
 /// that [`COVERAGE`] lists for `test`, and writes what the replay did to `log`.
 ///
-/// A recording without a JoinGroup has no group to replay, and passes.
+/// A recording without a JoinGroup passes only if the scenario requires no probes.
 ///
 /// The replay assumes that the scenario ran on `Controller`, the only coordinator that the
 /// scenarios run on. A scenario run on another coordinator needs a way to skip this check.
@@ -86,12 +88,19 @@ pub(crate) fn check(
     test: &str,
     log: &Path,
 ) -> Result<()> {
+    let _span = tracing::info_span!(target: "consumer_replay", "replay", test).entered();
     let mut notes = Vec::new();
     let checked = check_groups(recording, config, test, &mut notes);
     if let Err(error) = &checked {
         notes.push(format!("failed: {error:#}"));
     }
-    fs::write(log, notes.join("\n") + "\n").with_context(|| format!("writing {log:?}"))?;
+    if let Err(error) = fs::write(log, notes.join("\n") + "\n") {
+        let failure = format!("writing the replay log for {test} at {log:?} failed: {error}");
+        return match checked {
+            Err(mismatch) => Err(mismatch.context(failure)),
+            Ok(()) => Err(error).context(failure),
+        };
+    }
     checked.with_context(|| format!("the replay of {test}; its log is {log:?}"))
 }
 
@@ -107,9 +116,12 @@ fn check_groups(
         .filter(|call| matches!(call.request, request::Request::Join(_)))
         .map(|call| call.request.group_id().to_owned())
         .collect::<BTreeSet<_>>();
+    let required = COVERAGE.iter().find(|(name, _)| test.ends_with(name));
     if groups.is_empty() {
         notes.push("no group traffic: nothing to replay".to_owned());
-        return Ok(());
+        if required.is_none() {
+            return Ok(());
+        }
     }
 
     let mut ran = BTreeSet::new();
@@ -133,7 +145,7 @@ fn check_groups(
         ran.extend(probed);
     }
 
-    let Some((_, required)) = COVERAGE.iter().find(|(name, _)| test.ends_with(name)) else {
+    let Some((_, required)) = required else {
         bail!("{test} sends group requests, but COVERAGE lists no probes for it");
     };
     let missing = required
@@ -153,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_recording_without_group_traffic_passes() -> Result<()> {
+    fn a_recording_without_group_traffic_still_needs_its_required_probes() -> Result<()> {
         let mut file = tempfile::NamedTempFile::new()?;
         writeln!(
             file,
@@ -164,16 +176,32 @@ mod tests {
             r#"{{"connection":1,"direction":"request","time_us":1,"api_key":18,"api_version":3,"correlation_id":1,"client_id":"c","body":{{"ApiVersionsRequest":{{}}}}}}"#
         )?;
         let log = tempfile::NamedTempFile::new()?;
-        check(
-            &Recording::read(file.path())?,
-            GroupCoordinatorConfig::default(),
-            "no_group",
-            log.path(),
-        )?;
+        let recording = Recording::read(file.path())?;
+        let config = GroupCoordinatorConfig::default();
+        check(&recording, config, "test::assign_seek_pause", log.path())?;
         assert_eq!(
             "no group traffic: nothing to replay\n",
             fs::read_to_string(log.path())?
         );
+        let missing = check(&recording, config, "test::auto_commit", log.path()).unwrap_err();
+        assert!(format!("{missing:#}").contains("InitialDelay"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_write_error_preserves_the_replay_failure() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let directory = tempfile::tempdir()?;
+        let error = check(
+            &Recording::read(file.path())?,
+            GroupCoordinatorConfig::default(),
+            "test::auto_commit",
+            directory.path(),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("writing the replay log"), "{message}");
+        assert!(message.contains("InitialDelay"), "{message}");
         Ok(())
     }
 }

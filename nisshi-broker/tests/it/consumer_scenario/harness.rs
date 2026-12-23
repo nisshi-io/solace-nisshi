@@ -74,7 +74,7 @@ pub(crate) struct Cluster {
     observations: Arc<Observations>,
     /// The proxy's recording, beside the test's log, so that a failed run keeps both.
     recording: PathBuf,
-    /// Whether the test read its recording through [`Cluster::recording`], which replays it.
+    /// Whether the replay finished and passed.
     replayed: bool,
 }
 
@@ -234,13 +234,6 @@ impl Cluster {
     /// Stops the proxy, which writes every request and response it has queued, replays the
     /// recording against the group state machine, and returns it.
     pub(crate) async fn recording(&mut self) -> Result<Recording> {
-        if !self.replayed {
-            self.replayed = true;
-            CLUSTERS.set(ClusterCounts {
-                replayed: CLUSTERS.get().replayed + 1,
-                ..CLUSTERS.get()
-            });
-        }
         self.proxy_cancellation.cancel();
         timeout(HANG_GUARD, &mut self.proxy)
             .await
@@ -256,6 +249,13 @@ impl Cluster {
             &test,
             &log_path("replay.log")?,
         )?;
+        if !self.replayed {
+            self.replayed = true;
+            CLUSTERS.set(ClusterCounts {
+                replayed: CLUSTERS.get().replayed + 1,
+                ..CLUSTERS.get()
+            });
+        }
         Ok(recording)
     }
 
@@ -278,6 +278,7 @@ fn log_to_file() -> Result<()> {
     let file = File::create(log_path("log")?)?;
     let filter = EnvFilter::from_default_env()
         .add_directive("nisshi_broker=debug".parse()?)
+        .add_directive("consumer_replay=info".parse()?)
         .add_directive("nisshi_client=debug".parse()?)
         .add_directive("nisshi_sans_io=debug".parse()?);
     tracing_subscriber::fmt()
@@ -466,6 +467,17 @@ mod tests {
                 .is_err_and(|error| error.to_string().contains("only 0 replayed")),
             "a test that never read its recording passed: {checked:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handled_recording_error_does_not_count_as_a_replay() -> Result<()> {
+        let mut cluster = Cluster::start(coordinator::controller()).await?;
+        let directory = tempfile::tempdir()?;
+        cluster.recording = directory.path().join("missing.jsonl");
+        assert!(cluster.recording().await.is_err());
+        let checked = check_replayed(Ok(()));
+        assert!(checked.is_err_and(|error| error.to_string().contains("only 0 replayed")));
         Ok(())
     }
 

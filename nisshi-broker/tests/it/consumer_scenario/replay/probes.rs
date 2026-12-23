@@ -29,7 +29,6 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use nisshi_broker::coordinator::group::administrator::{GroupCoordinatorConfig, Wrapper};
 use nisshi_sans_io::{ErrorCode, sync_group_request::SyncGroupRequestAssignment};
-use nisshi_storage::GroupDetail;
 
 use super::{
     engine::{self, Call, Replay},
@@ -164,22 +163,21 @@ impl Recorded<'_> {
         Ok(None)
     }
 
-    /// The members other than `victim` keep sending heartbeats, and `victim` sends nothing. The
-    /// group keeps `victim` until its session timeout after its last contact, and then removes it
-    /// and starts a rebalance.
+    /// Checks that the group removes `victim` one session timeout after a successful heartbeat
+    /// while the other members keep sending heartbeats.
     fn session(&self, mut replay: Replay, at: Duration, victim: &str) -> Result<()> {
-        let last_contact = GroupDetail::from(replay.group())
-            .members
-            .get(victim)
-            .and_then(|member| member.last_contact)
-            .map(|last_contact| replay.clock().since_start(last_contact))
-            .ok_or_else(|| anyhow!("{victim} has no last contact"))?;
+        let last_contact = at + BESIDE;
+        let answer = heartbeat(&mut replay, victim, last_contact)?;
+        ensure!(
+            answer.as_ref().map(Answer::error_code) == Some(ErrorCode::None),
+            "heartbeat from {victim} at {last_contact:?} failed: {answer:?}"
+        );
         let deadline = last_contact + self.session_timeout;
         let others = engine::members(replay.group())
             .into_iter()
             .filter(|member| member != victim)
             .collect::<Vec<_>>();
-        keep_alive(&mut replay, &others, at + BESIDE, deadline - BESIDE)?;
+        keep_alive(&mut replay, &others, last_contact, deadline - BESIDE)?;
 
         ensure!(
             replay.members_at(deadline - BESIDE).contains(victim),
@@ -197,16 +195,17 @@ impl Recorded<'_> {
         Ok(())
     }
 
-    /// A new member joins, which starts a rebalance, and each member but `victim` rejoins.
-    /// `victim` keeps sending heartbeats, so that its session does not end first. The join phase
-    /// ends at the rebalance timeout: a dynamic `victim` is removed, and a static one is kept
-    /// with its old subscription while the leader moves to a member that rejoined (Kafka 3.9.1
-    /// `GroupMetadata.scala` lines 290-308, `GroupCoordinator.scala` line 1540).
+    /// Checks the [join deadline] when `victim` keeps sending heartbeats but skips the rejoin.
+    /// Kafka 3.9.1 removes dynamic members that miss the deadline. It keeps a static member's
+    /// subscription and [elects a leader] among the members that rejoined.
+    ///
+    /// [join deadline]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1538-L1554
+    /// [elects a leader]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupMetadata.scala#L290-L310
     fn join(&self, mut replay: Replay, at: Duration, victim: &str, is_static: bool) -> Result<()> {
         let generation_id = replay.group().generation_id();
         let start = at + BESIDE;
         let members = engine::members(replay.group());
-        _ = self.add_member(&mut replay, start, victim)?;
+        let probe = self.add_member(&mut replay, start, victim)?;
         for member in members.iter().filter(|member| *member != victim) {
             rejoin(&mut replay, start, member)?;
         }
@@ -232,28 +231,29 @@ impl Recorded<'_> {
             after.join_phase().is_none() && after.generation_id() == generation_id + 1,
             "the join phase did not end with a new generation at its deadline at {deadline:?}"
         );
+        let mut expected = members;
+        _ = expected.insert(probe);
         if is_static {
-            ensure!(
-                engine::members(&after).contains(victim),
-                "the group removed the static member {victim} when the join phase ended"
-            );
             ensure!(
                 after.leader().is_some_and(|leader| leader != victim),
                 "the static member {victim} that did not rejoin is still the leader"
             );
         } else {
-            ensure!(
-                !engine::members(&after).contains(victim),
-                "the group kept {victim}, which did not rejoin, when the join phase ended"
-            );
+            _ = expected.remove(victim);
         }
+        let survivors = engine::members(&after);
+        ensure!(
+            survivors == expected,
+            "expected {expected:?} after the join deadline, found {survivors:?}"
+        );
         Ok(())
     }
 
-    /// A new member joins and every member rejoins, so the join phase ends at once. Every member
-    /// but `victim` syncs, the leader with an assignment for each member. Each member that the
-    /// group does not hold keeps sending heartbeats. `victim` is removed at the rebalance timeout
-    /// after the join phase ended, and a rebalance starts (Kafka 3.9.1 `DelayedSync`).
+    /// Checks the [sync deadline] when only `victim` skips the sync. Kafka 3.9.1 starts
+    /// [the timer] at the end of the join phase and removes only members still due to sync.
+    ///
+    /// [sync deadline]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1659-L1687
+    /// [the timer]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1630-L1636
     fn sync(&self, mut replay: Replay, at: Duration, victim: &str) -> Result<()> {
         let start = at + BESIDE;
         let members = engine::members(replay.group());
@@ -298,6 +298,7 @@ impl Recorded<'_> {
                 join.client_id.as_deref().unwrap_or(PROBE_CLIENT),
                 start,
                 Request::Sync(Sync {
+                    api_version: 5,
                     group_id: self.group_id.to_owned(),
                     generation_id,
                     member_id: member.clone(),
@@ -320,17 +321,17 @@ impl Recorded<'_> {
             "the group removed {victim} before the sync deadline at {deadline:?}"
         );
         let after = replay.group_at(deadline + BESIDE);
+        let mut expected = members;
+        _ = expected.insert(probe);
+        _ = expected.remove(victim);
+        let survivors = engine::members(&after);
         ensure!(
-            !engine::members(&after).contains(victim),
-            "the group kept {victim}, which never synced, after the sync deadline at {deadline:?}"
+            survivors == expected,
+            "expected {expected:?} after the sync deadline, found {survivors:?}"
         );
         ensure!(
             after.join_phase().is_some(),
             "the group started no rebalance when it removed {victim} at the sync deadline"
-        );
-        ensure!(
-            engine::members(&after).contains(&probe),
-            "the group removed the new member {probe}, which synced"
         );
         Ok(())
     }
@@ -459,22 +460,26 @@ fn keep_alive(
             if !engine::members(replay.group()).contains(member) {
                 continue;
             }
-            let instance = engine::instance_of(replay.group(), member)?;
-            let generation_id = replay.group().generation_id();
-            _ = replay.take(&Call::made_up(
-                member,
-                at,
-                Request::Heartbeat(Heartbeat {
-                    group_id: String::new(),
-                    generation_id,
-                    member_id: member.clone(),
-                    group_instance_id: instance,
-                }),
-            ))?;
+            _ = heartbeat(replay, member, at)?;
         }
         at += KEEP_ALIVE;
     }
     Ok(())
+}
+
+fn heartbeat(replay: &mut Replay, member: &str, at: Duration) -> Result<Option<Answer>> {
+    let instance = engine::instance_of(replay.group(), member)?;
+    let generation_id = replay.group().generation_id();
+    replay.take(&Call::made_up(
+        member,
+        at,
+        Request::Heartbeat(Heartbeat {
+            group_id: String::new(),
+            generation_id,
+            member_id: member.to_owned(),
+            group_instance_id: instance,
+        }),
+    ))
 }
 
 fn millis(milliseconds: i32) -> Result<Duration> {

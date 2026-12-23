@@ -129,7 +129,10 @@ pub(crate) fn calls(recording: &Recording) -> Result<Vec<Call>> {
         };
         let answer = answers.get(&(exchange.connection, exchange.correlation_id));
         let recorded = answer
-            .map(|answer| Answer::decode(exchange.api_key, answer.body()))
+            .map(|answer| {
+                Answer::decode(exchange.api_key, answer.body())
+                    .map(|answer| answer.for_version(exchange.api_version))
+            })
             .transpose()
             .with_context(|| format!("reading an answer to the request at {:?}", exchange.time))?;
         if recorded.as_ref().is_some_and(|answer| {
@@ -218,9 +221,8 @@ impl MemberIds {
             self.pair(recorded_id, replayed_id)?;
             self.pair(recorded_leader, replayed_leader)?;
             if recorded_members.len() == replayed_members.len() {
-                for ((recorded, _), (replayed, _)) in recorded_members.iter().zip(replayed_members)
-                {
-                    self.pair(recorded, replayed)?;
+                for (recorded, replayed) in recorded_members.iter().zip(replayed_members) {
+                    self.pair(&recorded.member_id, &replayed.member_id)?;
                 }
             }
         }
@@ -229,28 +231,24 @@ impl MemberIds {
 
     /// Returns `answer` with each replayed member id that a recorded id pairs with renamed to it.
     fn as_recorded(&self, answer: &Answer) -> Answer {
-        let rename = |id: &String| self.recorded.get(id).cloned().unwrap_or_else(|| id.clone());
-        match answer {
-            Answer::Join {
-                error_code,
-                generation_id,
-                protocol_name,
-                leader,
-                member_id,
-                members,
-            } => Answer::Join {
-                error_code: *error_code,
-                generation_id: *generation_id,
-                protocol_name: protocol_name.clone(),
-                leader: rename(leader),
-                member_id: rename(member_id),
-                members: members
-                    .iter()
-                    .map(|(id, instance)| (rename(id), instance.clone()))
-                    .collect(),
-            },
-            other => other.clone(),
+        let mut renamed = answer.clone();
+        if let Answer::Join {
+            leader,
+            member_id,
+            members,
+            ..
+        } = &mut renamed
+        {
+            for id in [leader, member_id]
+                .into_iter()
+                .chain(members.iter_mut().map(|member| &mut member.member_id))
+            {
+                if let Some(recorded) = self.recorded.get(id) {
+                    id.clone_from(recorded);
+                }
+            }
         }
+        renamed
     }
 }
 
@@ -312,10 +310,6 @@ impl Replay {
         self.compare = false;
     }
 
-    pub(crate) fn clock(&self) -> ReplayClock {
-        self.clock
-    }
-
     pub(crate) fn group(&self) -> &Wrapper {
         &self.group
     }
@@ -365,7 +359,7 @@ impl Replay {
         let mut previous: Option<(Self, &Call)> = None;
         while let Some(call) = calls.get(next) {
             let before = self.clone();
-            let Err(error) = self.take_at(call, call.sent) else {
+            let Err(error) = self.take(call) else {
                 previous = Some((before, call));
                 next += 1;
                 continue;
@@ -389,16 +383,16 @@ impl Replay {
         self.finish()
     }
 
-    /// Returns the replay after `call` taken before `previous`, both at the time of `call`, or
+    /// Returns the replay after `call` taken before `previous`, at their earliest common time, or
     /// `None` when that does not give the recorded answers, or when `call` arrived after
     /// `previous`'s processing window. A held request's window is [`PROCESSING_LIMIT`], because
     /// its recorded answer shows only the end of the hold.
     fn swapped(&self, previous: &Call, call: &Call) -> Option<Self> {
         let window = previous.processing_window().unwrap_or(PROCESSING_LIMIT);
-        if previous.connection == call.connection || call.sent > previous.sent + window {
+        let at = call.sent.max(self.now);
+        if previous.connection == call.connection || at > previous.sent + window {
             return None;
         }
-        let at = call.sent;
         let mut swapped = self.clone();
         (swapped.take_at(call, at).is_ok() && swapped.take_at(previous, at).is_ok()).then(|| {
             swapped.notes.push(format!(
@@ -413,41 +407,24 @@ impl Replay {
     /// Returns the replay after `call` taken again inside its processing window, and how many
     /// calls that took, or `None` when no retry gives the recorded answers.
     fn retried(&self, call: &Call, following: Option<&Call>) -> Option<(Self, usize)> {
-        let window = call.processing_window()?;
-        let deadline = steps::next_change(&self.group).map(|at| self.clock.since_start(at));
-
-        let mut times = vec![call.sent + window];
-        if let Some(deadline) = deadline
-            && deadline + window >= call.sent
-            && deadline <= call.sent + window
-        {
-            times.push(deadline.saturating_sub(AFTER_DEADLINE));
-        }
-        for at in times.into_iter().filter(|at| *at >= self.now) {
-            let mut retried = self.clone();
-            if retried.take_at(call, at).is_ok() {
-                retried.notes.push(format!(
-                    "retried {} at {at:?}, inside its {window:?} processing window",
-                    call.describe()
-                ));
-                return Some((retried, 1));
+        if let Some(window) = call.processing_window() {
+            let end = call.sent + window;
+            let before_deadline = steps::next_deadline(&self.group)
+                .map(|at| self.clock.since_start(at))
+                .filter(|deadline| *deadline <= end)
+                .and_then(|deadline| deadline.checked_sub(AFTER_DEADLINE));
+            for at in std::iter::once(end).chain(before_deadline) {
+                let mut retried = self.clone();
+                if retried.take_at(call, at).is_ok() {
+                    retried.notes.push(format!(
+                        "retried {} at {at:?}, inside its {window:?} processing window",
+                        call.describe()
+                    ));
+                    return Some((retried, 1));
+                }
             }
         }
-
-        let following = following?;
-        if following.connection != call.connection && following.sent <= call.sent + window {
-            let at = following.sent;
-            let mut retried = self.clone();
-            if retried.take_at(following, at).is_ok() && retried.take_at(call, at).is_ok() {
-                retried.notes.push(format!(
-                    "took {} before {}, both at {at:?}, inside a {window:?} processing window",
-                    following.describe(),
-                    call.describe()
-                ));
-                return Some((retried, 2));
-            }
-        }
-        None
+        self.swapped(call, following?).map(|swapped| (swapped, 2))
     }
 
     /// Waits for each request still held to get its recorded answer, and fails if one does not.
@@ -458,15 +435,22 @@ impl Replay {
         Ok(())
     }
 
-    /// Takes `call` at the time the proxy received it.
+    /// Takes `call` as soon as both the proxy and the replay are ready.
     pub(crate) fn take(&mut self, call: &Call) -> Result<Option<Answer>> {
-        self.take_at(call, call.sent)
+        self.take_at(call, call.sent.max(self.now))
     }
 
     /// Takes `call` at `at`: wakes the held requests at each deadline before `at`, runs the
     /// request, then wakes them again if the group changed. Returns the answer, or `None` when
     /// the state machine holds the request.
     fn take_at(&mut self, call: &Call, at: Duration) -> Result<Option<Answer>> {
+        ensure!(
+            at >= self.now && at >= call.sent && call.answered.is_none_or(|answer| at <= answer),
+            "cannot process {} at {at:?} with the clock at {:?} and recorded answer at {:?}",
+            call.describe(),
+            self.now,
+            call.answered
+        );
         self.advance(at)?;
         self.now = at;
         let request = call
@@ -499,13 +483,15 @@ impl Replay {
     pub(crate) fn advance(&mut self, to: Duration) -> Result<()> {
         let mut idle = 0;
         while self.holds_any() && idle < IDLE_DEADLINE_LIMIT {
-            let Some(deadline) = steps::next_change(&self.group) else {
+            let Some(deadline) = steps::next_deadline(&self.group) else {
                 break;
             };
-            let at = self
-                .clock
-                .since_start(deadline)
-                .max(self.now + AFTER_DEADLINE);
+            let deadline = self.clock.since_start(deadline);
+            let at = if deadline > self.now {
+                deadline
+            } else {
+                self.now + AFTER_DEADLINE
+            };
             let answered_by = self.held.iter().filter_map(|held| held.call.answered).min();
             if at >= to || answered_by.is_some_and(|answered_by| at > answered_by) {
                 break;
@@ -609,6 +595,11 @@ impl Replay {
             return Ok(());
         }
         let replayed = self.ids.as_recorded(answer);
+        let replayed = match request {
+            Request::Join(join) => replayed.for_version(join.api_version),
+            Request::Sync(sync) => replayed.for_version(sync.api_version),
+            _ => replayed,
+        };
         ensure!(
             *recorded == replayed,
             "{} was answered differently\n  recorded: {recorded:?}\n  replayed: {replayed:?}",
@@ -780,6 +771,7 @@ mod tests {
             "m1",
             Duration::from_secs(3) + AFTER_DEADLINE * 2,
             Request::Sync(Sync {
+                api_version: 5,
                 group_id: GROUP.to_owned(),
                 generation_id: 1,
                 member_id: member_id.clone(),
@@ -860,6 +852,110 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_leader_must_make_the_recorded_assignment_decision() -> Result<()> {
+        let (mut replay, _) = formed()?;
+        let mut restart = Call::made_up(
+            "m1",
+            LAST_CONTACT + AFTER_DEADLINE,
+            Request::Join(static_join()?),
+        );
+        let mut recorded = replay
+            .clone()
+            .take(&restart)?
+            .context("the restart was held")?;
+        restart.recorded = Some(recorded.clone());
+        replay.clone().run(std::slice::from_ref(&restart))?;
+
+        let Answer::Join {
+            skip_assignment, ..
+        } = &mut recorded
+        else {
+            bail!("unexpected restart answer: {recorded:?}");
+        };
+        assert!(*skip_assignment);
+        *skip_assignment = false;
+        restart.recorded = Some(recorded);
+        let error = replay.run(&[restart]).unwrap_err();
+        assert!(format!("{error:#}").contains("answered differently"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_heartbeat_sent_after_expiry_cannot_succeed_on_retry() -> Result<()> {
+        let (mut replay, member_id) = formed()?;
+        let late = LAST_CONTACT + SESSION_TIMEOUT + Duration::from_millis(2);
+        assert!(
+            replay
+                .run(&[heartbeat(&member_id, late, Some(ErrorCode::None))])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_cannot_move_a_later_request_past_its_recorded_answer() -> Result<()> {
+        let (mut replay, member_id) = formed()?;
+        let deadline = LAST_CONTACT + SESSION_TIMEOUT;
+        let earlier = heartbeat(
+            &member_id,
+            deadline - Duration::from_millis(2),
+            Some(ErrorCode::UnknownMemberId),
+        );
+        let later = Call {
+            connection: Some(2),
+            answered: Some(deadline),
+            ..heartbeat(
+                &member_id,
+                deadline - AFTER_DEADLINE,
+                Some(ErrorCode::UnknownMemberId),
+            )
+        };
+        assert!(replay.run(&[earlier, later]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_calls_can_share_the_time_of_a_retry() -> Result<()> {
+        let (mut replay, member_id) = formed()?;
+        let deadline = LAST_CONTACT + SESSION_TIMEOUT;
+        let earlier = heartbeat(
+            &member_id,
+            deadline - Duration::from_millis(2),
+            Some(ErrorCode::UnknownMemberId),
+        );
+        let later = heartbeat(
+            &member_id,
+            deadline - AFTER_DEADLINE,
+            Some(ErrorCode::UnknownMemberId),
+        );
+        let retried_at = earlier.answered;
+        replay.run(&[earlier, later])?;
+        assert_eq!(retried_at, Some(replay.now));
+        Ok(())
+    }
+
+    #[test]
+    fn a_join_wakes_at_a_deadline_less_than_a_millisecond_away() -> Result<()> {
+        let config = GroupCoordinatorConfig::default();
+        let deadline = config.initial_rebalance_delay;
+        let mut replay = Replay::new(GROUP, config);
+        let join = Call {
+            answered: Some(deadline + Duration::from_micros(500)),
+            ..Call::made_up("m1", Duration::ZERO, Request::Join(static_join()?))
+        };
+        _ = replay.take(&join)?;
+        _ = replay.take(&heartbeat(
+            "other",
+            deadline - Duration::from_micros(200),
+            None,
+        ))?;
+        replay.finish()?;
+        assert_eq!(deadline, replay.now);
+        assert!(!replay.holds_any());
+        Ok(())
+    }
+
+    #[test]
     fn a_deadline_moved_by_more_than_the_processing_window_fails() -> Result<()> {
         let (mut replay, member_id) = formed()?;
         let deadline = LAST_CONTACT + SESSION_TIMEOUT;
@@ -925,7 +1021,9 @@ mod tests {
             recorded: Some(Answer::Join {
                 error_code: ErrorCode::None,
                 generation_id: 1,
+                protocol_type: None,
                 protocol_name: None,
+                skip_assignment: false,
                 leader: String::new(),
                 member_id: String::new(),
                 members: Vec::new(),

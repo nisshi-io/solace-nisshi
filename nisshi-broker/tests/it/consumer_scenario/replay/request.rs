@@ -56,6 +56,7 @@ pub(crate) struct Join {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Sync {
+    pub(crate) api_version: i16,
     pub(crate) group_id: String,
     pub(crate) generation_id: i32,
     pub(crate) member_id: String,
@@ -126,6 +127,7 @@ impl Request {
                 })
             }
             SyncGroupRequest::KEY => Self::Sync(Sync {
+                api_version,
                 group_id: fields.string("group_id")?,
                 generation_id: fields.i32("generation_id")?,
                 member_id: fields.string("member_id")?,
@@ -233,6 +235,13 @@ impl Request {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct JoinMember {
+    pub(crate) member_id: String,
+    group_instance_id: Option<String>,
+    metadata: Bytes,
+}
+
 /// What a client learned from a coordinator answer, in a form that a recorded answer and a
 /// replayed one share.
 #[derive(Clone, Debug, PartialEq)]
@@ -240,14 +249,17 @@ pub(crate) enum Answer {
     Join {
         error_code: ErrorCode,
         generation_id: i32,
+        protocol_type: Option<String>,
         protocol_name: Option<String>,
+        skip_assignment: bool,
         leader: String,
         member_id: String,
-        /// The member id and instance id of each member, which only the leader receives.
-        members: Vec<(String, Option<String>)>,
+        members: Vec<JoinMember>,
     },
     Sync {
         error_code: ErrorCode,
+        protocol_type: Option<String>,
+        protocol_name: Option<String>,
         assignment: Bytes,
     },
     /// A Heartbeat, a LeaveGroup or an OffsetCommit, whose error codes are all that a client
@@ -263,7 +275,13 @@ impl Answer {
             JoinGroupRequest::KEY => Self::Join {
                 error_code: fields.error_code()?,
                 generation_id: fields.i32("generation_id")?,
+                protocol_type: fields.optional_string("protocol_type")?,
                 protocol_name: fields.optional_string("protocol_name")?,
+                skip_assignment: fields
+                    .get("skip_assignment")
+                    .map(|flag| serde_json::from_value(flag.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 leader: fields.string("leader")?,
                 member_id: fields.string("member_id")?,
                 members: fields
@@ -271,15 +289,18 @@ impl Answer {
                     .iter()
                     .map(|member| {
                         let member = Fields(member);
-                        Ok((
-                            member.string("member_id")?,
-                            member.optional_string("group_instance_id")?,
-                        ))
+                        Ok(JoinMember {
+                            member_id: member.string("member_id")?,
+                            group_instance_id: member.optional_string("group_instance_id")?,
+                            metadata: member.bytes("metadata")?,
+                        })
                     })
                     .collect::<Result<_>>()?,
             },
             SyncGroupRequest::KEY => Self::Sync {
                 error_code: fields.error_code()?,
+                protocol_type: fields.optional_string("protocol_type")?,
+                protocol_name: fields.optional_string("protocol_name")?,
                 assignment: fields.bytes("assignment")?,
             },
             HeartbeatRequest::KEY => Self::Codes(vec![fields.error_code()?]),
@@ -313,14 +334,20 @@ impl Answer {
         Ok(Self::Join {
             error_code: ErrorCode::try_from(answer.error_code)?,
             generation_id: answer.generation_id,
+            protocol_type: answer.protocol_type,
             protocol_name: answer.protocol_name,
+            skip_assignment: answer.skip_assignment.unwrap_or_default(),
             leader: answer.leader,
             member_id: answer.member_id,
             members: answer
                 .members
                 .unwrap_or_default()
                 .into_iter()
-                .map(|member| (member.member_id, member.group_instance_id))
+                .map(|member| JoinMember {
+                    member_id: member.member_id,
+                    group_instance_id: member.group_instance_id,
+                    metadata: member.metadata,
+                })
                 .collect(),
         })
     }
@@ -330,8 +357,45 @@ impl Answer {
         let answer = SyncGroupResponse::try_from(body)?;
         Ok(Self::Sync {
             error_code: ErrorCode::try_from(answer.error_code)?,
+            protocol_type: answer.protocol_type,
+            protocol_name: answer.protocol_name,
             assignment: answer.assignment,
         })
+    }
+
+    /// Keeps the fields the wire version carries. The coordinator fills in fields for newer
+    /// versions too, while the proxy sees only the encoded reply.
+    pub(crate) fn for_version(mut self, version: i16) -> Self {
+        match &mut self {
+            Self::Join {
+                protocol_type,
+                skip_assignment,
+                members,
+                ..
+            } => {
+                if version < 9 {
+                    *skip_assignment = false;
+                }
+                if version < 7 {
+                    *protocol_type = None;
+                }
+                if version < 5 {
+                    for member in members {
+                        member.group_instance_id = None;
+                    }
+                }
+            }
+            Self::Sync {
+                protocol_type,
+                protocol_name,
+                ..
+            } if version < 5 => {
+                *protocol_type = None;
+                *protocol_name = None;
+            }
+            _ => {}
+        }
+        self
     }
 
     /// Returns the answer of a replayed Heartbeat.
@@ -528,10 +592,16 @@ mod tests {
             Answer::Join {
                 error_code: ErrorCode::None,
                 generation_id: 1,
+                protocol_type: Some("consumer".to_owned()),
                 protocol_name: Some("range".to_owned()),
+                skip_assignment: false,
                 leader: "s1-z-1".to_owned(),
                 member_id: "s1-z-1".to_owned(),
-                members: vec![("s1-z-1".to_owned(), Some("s1-z".to_owned()))],
+                members: vec![JoinMember {
+                    member_id: "s1-z-1".to_owned(),
+                    group_instance_id: Some("s1-z".to_owned()),
+                    metadata: Bytes::from_static(&[0, 3, 0]),
+                }],
             },
             Answer::decode(JoinGroupRequest::KEY, &joined)?
         );
@@ -552,6 +622,56 @@ mod tests {
             Answer::Codes(vec![ErrorCode::None, ErrorCode::UnknownMemberId]),
             Answer::decode(LeaveGroupRequest::KEY, &left)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn join_compares_skip_assignment_only_when_the_client_can_see_it() -> Result<()> {
+        let recorded = Answer::decode(
+            JoinGroupRequest::KEY,
+            &json!({
+                "JoinGroupResponse": {"skip_assignment": true, "protocol_type": "consumer"}
+            }),
+        )?;
+        let replayed = Answer::join(
+            JoinGroupResponse::default()
+                .protocol_type(Some("consumer".to_owned()))
+                .skip_assignment(Some(false))
+                .generation_id(0)
+                .protocol_name(None)
+                .into(),
+        )?;
+        assert_ne!(
+            recorded.clone().for_version(9),
+            replayed.clone().for_version(9)
+        );
+        assert_eq!(
+            recorded.clone().for_version(8),
+            replayed.clone().for_version(8)
+        );
+        assert_eq!(recorded.for_version(6), replayed.for_version(6));
+        Ok(())
+    }
+
+    #[test]
+    fn sync_compares_the_protocol_starting_at_version_five() -> Result<()> {
+        let recorded = Answer::decode(
+            SyncGroupRequest::KEY,
+            &json!({
+                "SyncGroupResponse": {"protocol_type": "consumer", "protocol_name": "range"}
+            }),
+        )?;
+        let replayed = Answer::sync(
+            SyncGroupResponse::default()
+                .protocol_type(Some("consumer".to_owned()))
+                .protocol_name(Some("cooperative-sticky".to_owned()))
+                .into(),
+        )?;
+        assert_ne!(
+            recorded.clone().for_version(5),
+            replayed.clone().for_version(5)
+        );
+        assert_eq!(recorded.for_version(4), replayed.for_version(4));
         Ok(())
     }
 

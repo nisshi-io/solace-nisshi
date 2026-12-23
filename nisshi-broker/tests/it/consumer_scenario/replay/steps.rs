@@ -12,15 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Every call that the replay makes into the group state machine.
-//!
-//! The replay calls the state machine only through this file, so that a move of the state
-//! machine, or a change to its steps, changes this file and not the replay. A step runs as
-//! `Controller` runs it: the group settles at `now` first, then takes the request.
+//! Settles the group at the time of each request before applying it, as `Controller` does.
 
 use std::time::SystemTime;
 
-use futures::FutureExt as _;
 use nisshi_broker::coordinator::group::{
     OffsetCommit,
     administrator::{
@@ -43,8 +38,8 @@ pub(crate) fn settle_with_sessions(group: Wrapper, group_id: &str, now: SystemTi
     group.settle(group_id, now)
 }
 
-/// Returns the earliest time at which [`settle_with_sessions`] would change `group`.
-pub(crate) fn next_change(group: &Wrapper) -> Option<SystemTime> {
+/// Returns the earliest wake-up time. A session stays valid at its deadline.
+pub(crate) fn next_deadline(group: &Wrapper) -> Option<SystemTime> {
     group.next_deadline()
 }
 
@@ -55,11 +50,7 @@ pub(crate) fn join(
     request: &JoinRequest<'_>,
     config: GroupCoordinatorConfig,
 ) -> (Wrapper, Reply) {
-    ready(settle_with_sessions(group, group_id, now).join(
-        now,
-        request,
-        config.initial_rebalance_delay,
-    ))
+    settle_with_sessions(group, group_id, now).join(now, request, config.initial_rebalance_delay)
 }
 
 pub(crate) fn sync(
@@ -68,7 +59,7 @@ pub(crate) fn sync(
     now: SystemTime,
     request: &SyncRequest<'_>,
 ) -> (Wrapper, Reply) {
-    ready(settle_with_sessions(group, group_id, now).sync(now, request))
+    settle_with_sessions(group, group_id, now).sync(now, request)
 }
 
 pub(crate) fn heartbeat(
@@ -79,13 +70,13 @@ pub(crate) fn heartbeat(
     member_id: &str,
     group_instance_id: Option<&str>,
 ) -> (Wrapper, Body) {
-    ready(settle_with_sessions(group, group_id, now).heartbeat(
+    settle_with_sessions(group, group_id, now).heartbeat(
         now,
         group_id,
         generation_id,
         member_id,
         group_instance_id,
-    ))
+    )
 }
 
 pub(crate) fn leave(
@@ -95,7 +86,7 @@ pub(crate) fn leave(
     member_id: Option<&str>,
     members: Option<&[MemberIdentity]>,
 ) -> (Wrapper, Body) {
-    ready(settle_with_sessions(group, group_id, now).leave(now, group_id, member_id, members))
+    settle_with_sessions(group, group_id, now).leave(now, group_id, member_id, members)
 }
 
 pub(crate) fn commit(
@@ -104,11 +95,4 @@ pub(crate) fn commit(
     detail: &OffsetCommit<'_>,
 ) -> (Wrapper, Option<ErrorCode>) {
     settle_with_sessions(group, detail.group_id, now).check_offset_commit(now, detail)
-}
-
-/// Returns the output of a step. The steps are `async`, but none of them awaits, so each is
-/// ready when first polled.
-fn ready<T>(step: impl Future<Output = T>) -> T {
-    step.now_or_never()
-        .expect("a step of the group state machine never waits")
 }
