@@ -164,9 +164,9 @@ impl<G> OffsetForLeaderEpochService<G>
 where
     G: Storage,
 {
-    /// Starts offset reads as soon as a topic resolves. If metadata takes the whole deadline,
-    /// waiting for every topic would make the consumer retry even the partitions we can answer
-    /// ([`OffsetFetcherUtils.java`]).
+    /// Offset reads can start before all topics finish resolving. If metadata takes the whole
+    /// deadline, waiting for every topic would make the consumer retry even the partitions we
+    /// can answer ([`OffsetFetcherUtils.java`]).
     ///
     /// [`OffsetFetcherUtils.java`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/OffsetFetcherUtils.java#L366-L385
     async fn end_offsets(
@@ -201,6 +201,8 @@ where
                     };
 
                     tokio::task::consume_budget().await;
+                    // A client can send any index. Keep indexes the topic does not list out
+                    // of storage, even when the client also sent a stale epoch.
                     if let Some(error) = resolved.partition_error(partition) {
                         answers.push(failed(partition.partition, error));
                         continue;
@@ -221,6 +223,11 @@ where
                         (read, topition, outcome)
                     });
                 } else if let Some((topic_index, topic)) = unresolved.next() {
+                    if topic.partitions.as_deref().is_none_or(<[_]>::is_empty) {
+                        responses[topic_index].partitions = Some(Vec::new());
+                        tokio::task::consume_budget().await;
+                        continue;
+                    }
                     metadata.push(async move {
                         let read = ReadDeadline::new(StorageOperation::Metadata, deadline)
                             .run_until_deadline(
@@ -244,7 +251,8 @@ where
                     let affected = requested.iter().map(|partition| {
                         Topition::new(&topic.topic, partition.partition)
                     });
-                    let partition_count = reads.outcome(read, affected).and_then(|metadata| {
+                    let metadata = reads.outcome(StorageOperation::Metadata, read, affected);
+                    let partition_count = metadata.and_then(|metadata| {
                         match metadata.topics().first() {
                             Some(found) if found.error_code == i16::from(ErrorCode::None) => {
                                 Ok(found.partitions.as_deref().map_or(0, <[_]>::len))
@@ -259,7 +267,11 @@ where
                 else => break,
             };
 
-            let answer = match reads.outcome(outcome, std::iter::once(topition)) {
+            let answer = match reads.outcome(
+                StorageOperation::CurrentOffsetStage,
+                outcome,
+                std::iter::once(topition),
+            ) {
                 Ok(stage) => epoch_end_offset(read.partition, stage),
                 Err(error) => failed(read.partition.partition, error),
             };

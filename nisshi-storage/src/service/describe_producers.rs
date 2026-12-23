@@ -138,6 +138,7 @@ where
             let answer = match described {
                 Described::InvalidTopic => Err(ErrorCode::InvalidTopicException),
                 Described::Read(read) => request.outcome(
+                    StorageOperation::DescribeProducers,
                     read,
                     std::iter::once_with(|| Topition::new(topic, partition_index)),
                 ),

@@ -45,7 +45,8 @@ use crate::{
 };
 
 /// Each batch that Fetch returns has the partition's leader epoch, although its producer wrote
-/// epoch 5. A broker that only replaces the default epoch (-1) would return 5.
+/// epoch 5. On engines that store whole batches, replacing only the default epoch (-1)
+/// would leave epoch 5 intact.
 pub async fn fetch_returns_each_batch_at_the_leader_epoch<G>(
     cluster_id: impl Into<String>,
     broker_id: i32,

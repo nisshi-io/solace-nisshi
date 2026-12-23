@@ -156,7 +156,11 @@ where
         let mut responses = vec![Vec::new(); offsets.len()];
 
         while let Some((index, (topition, list_offset), answer)) = answers.next().await {
-            let answer = request.outcome(answer, std::iter::once_with(|| topition.clone()));
+            let answer = request.outcome(
+                StorageOperation::ListOffsets,
+                answer,
+                std::iter::once_with(|| topition.clone()),
+            );
             responses[index] = match answer {
                 // Kafka answers `Earliest` and `Latest` without a timestamp
                 // ([Partition.scala#L1617-L1619], [UnifiedLog.scala#L1325-L1336]),

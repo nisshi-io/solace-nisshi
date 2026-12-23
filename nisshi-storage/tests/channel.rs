@@ -350,6 +350,29 @@ async fn panicked_request_reaches_the_caller_as_a_permanent_error() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn queued_metadata_is_skipped_when_its_receiver_has_closed() -> Result<(), TestError> {
+    let (sender, receiver) = bounded_channel(1);
+    let (response, answered) = oneshot::channel();
+    let (started, observed) = oneshot::channel();
+    sender
+        .send(ChannelRequest {
+            request: Request::Metadata(None),
+            response,
+            started,
+        })
+        .await
+        .map_err(|_| TestError::Message("send failed".into()))?;
+    drop(answered);
+
+    let client = RequestChannelService::new(sender);
+    let server =
+        ChannelRequestLayer::new(CancellationToken::new()).into_layer(FlakyService::benign());
+    tokio::try_join!(server.serve(receiver), async move { client.ping().await })?;
+    assert_matches!(observed.await, Err(_));
+    Ok(())
+}
+
 /// The supervisor answers a fetch whose requester has stopped reading with no batches, without
 /// serving it.
 #[tokio::test]

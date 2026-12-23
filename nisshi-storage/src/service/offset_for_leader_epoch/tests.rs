@@ -23,7 +23,7 @@ use nisshi_sans_io::{
     offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
 };
 use rama::{Service as _, extensions::Extensions};
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant, sleep};
 
 use super::{OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService};
 use crate::{
@@ -80,7 +80,7 @@ storage_double!(Partitions {
         match (topition.topic(), topition.partition()) {
             ("t" | "other", 0) => Ok(CURRENT),
             ("t", 2) => Err(Error::Api(ErrorCode::KafkaStorageError)),
-            ("t", 9) => pending().await,
+            ("t" | "slow", 9) => pending().await,
             _ => Err(Error::Api(ErrorCode::UnknownTopicOrPartition)),
         }
     }
@@ -91,8 +91,11 @@ storage_double!(Partitions {
             topics => unimplemented!("{topics:?}"),
         };
 
+        if name == "slow" {
+            sleep(Duration::from_secs(2)).await;
+        }
         let topic = match name {
-            "t" | "other" => MetadataResponseTopic::default()
+            "t" | "other" | "slow" => MetadataResponseTopic::default()
                 .error_code(ErrorCode::None.into())
                 .name(Some(name.into()))
                 .partitions(Some(
@@ -360,10 +363,9 @@ async fn a_slow_partition_times_out_alone() -> Result<()> {
 async fn partitions_not_started_at_the_deadline_are_not_read() -> Result<()> {
     let storage = Partitions::default();
 
-    // Every partition is 9, which never answers, so each read that starts holds its place
-    // until the deadline.
-    let partitions = (0..OFFSET_FOR_LEADER_EPOCH_CONCURRENCY + 2)
+    let partitions = (0..OFFSET_FOR_LEADER_EPOCH_CONCURRENCY + 1)
         .map(|_| asked(9, Some(0), 0))
+        .chain([asked(0, Some(0), 0)])
         .collect::<Vec<_>>();
 
     let response = OffsetForLeaderEpochService {
@@ -372,16 +374,64 @@ async fn partitions_not_started_at_the_deadline_are_not_read() -> Result<()> {
     .serve(request(&[("t", &partitions)]))
     .await?;
 
-    assert!(
-        answered(&response)
-            .iter()
-            .all(|(_, _, error_code, _, _)| *error_code == ErrorCode::RequestTimedOut)
-    );
+    let expected = partitions
+        .iter()
+        .map(|asked| {
+            (
+                "t".into(),
+                asked.partition,
+                ErrorCode::RequestTimedOut,
+                -1,
+                -1,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expected, answered(&response));
     assert_eq!(
         OFFSET_FOR_LEADER_EPOCH_CONCURRENCY,
         storage.asked.lock().unwrap().len()
     );
 
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn metadata_and_offsets_share_the_five_second_deadline() -> Result<()> {
+    let storage = Partitions::default();
+    let started_at = Instant::now();
+    let response = OffsetForLeaderEpochService {
+        storage: storage.clone(),
+    }
+    .serve(request(&[("slow", &[asked(9, Some(0), 0)])]))
+    .await?;
+
+    assert_eq!(Duration::from_secs(5), started_at.elapsed());
+    assert_eq!(&[9], storage.asked.lock().unwrap().as_slice());
+    assert_eq!(
+        vec![("slow".into(), 9, ErrorCode::RequestTimedOut, -1, -1)],
+        answered(&response)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_topic_without_partitions_skips_metadata_and_keeps_its_place() -> Result<()> {
+    let started_at = Instant::now();
+    let response = OffsetForLeaderEpochService {
+        storage: Partitions::default(),
+    }
+    .serve(request(&[("stalled", &[]), ("t", &[asked(0, Some(0), 0)])]))
+    .await?;
+
+    assert_eq!(Duration::ZERO, started_at.elapsed());
+    let topics = response.topics.as_ref().unwrap();
+    assert_eq!(2, topics.len());
+    assert_eq!("stalled", topics[0].topic);
+    assert_eq!(Some(vec![]), topics[0].partitions);
+    assert_eq!(
+        vec![("t".into(), 0, ErrorCode::None, 0, 10)],
+        answered(&response)
+    );
     Ok(())
 }
 
@@ -448,6 +498,7 @@ async fn metadata_and_offsets_share_one_concurrency_limit() -> Result<()> {
     // Partition 9 holds its slot until the deadline, as does the stalled metadata read.
     let partitions = (0..OFFSET_FOR_LEADER_EPOCH_CONCURRENCY)
         .map(|_| asked(9, Some(0), 0))
+        .chain([asked(0, Some(0), 0)])
         .collect::<Vec<_>>();
 
     let response = OffsetForLeaderEpochService {
@@ -463,11 +514,17 @@ async fn metadata_and_offsets_share_one_concurrency_limit() -> Result<()> {
         OFFSET_FOR_LEADER_EPOCH_CONCURRENCY - 1,
         storage.asked.lock().unwrap().len()
     );
-    assert!(
-        answered(&response)
-            .iter()
-            .all(|(_, _, error_code, _, _)| *error_code == ErrorCode::RequestTimedOut)
-    );
+    let mut expected = vec![("stalled".into(), 0, ErrorCode::RequestTimedOut, -1, -1)];
+    expected.extend(partitions.iter().map(|asked| {
+        (
+            "t".into(),
+            asked.partition,
+            ErrorCode::RequestTimedOut,
+            -1,
+            -1,
+        )
+    }));
+    assert_eq!(expected, answered(&response));
     Ok(())
 }
 

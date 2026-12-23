@@ -24,7 +24,7 @@ use super::{
     },
     read_share::ClientIdentity,
 };
-use crate::{Error, Result, Topition, service};
+use crate::{Error, Result, StorageOperation, Topition, service};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ReadRequest {
@@ -75,7 +75,7 @@ impl<C: Copy> FailedPartitions<C> {
 pub(super) struct PartitionReads {
     request: ReadRequest,
     started_at: Instant,
-    failed: FailedPartitions<ErrorCode>,
+    failed: FailedPartitions<(StorageOperation, ErrorCode)>,
     first_error: Option<Error>,
     timed_out: FailedPartitions<TimedOut>,
     first_timeout: Option<TimedOut>,
@@ -107,6 +107,7 @@ impl PartitionReads {
     /// A failed metadata read counts once for every requested partition of its topic.
     pub(super) fn outcome<T>(
         &mut self,
+        operation: StorageOperation,
         read: Result<Result<T>, TimedOut>,
         partitions: impl ExactSizeIterator<Item = Topition> + Clone,
     ) -> Result<T, ErrorCode> {
@@ -116,12 +117,13 @@ impl PartitionReads {
                 let error_code = service::storage_error_code(&error);
                 debug!(
                     request = ?self.request,
+                    %operation,
                     topition = ?partitions.clone().next(),
                     ?error,
                     ?error_code,
                     "partition read failed"
                 );
-                self.failed.record(partitions, error_code);
+                self.failed.record(partitions, (operation, error_code));
                 _ = self.first_error.get_or_insert(error);
                 Err(error_code)
             }
@@ -209,10 +211,22 @@ mod tests {
 
     #[test]
     fn one_report_per_request_for_timeouts_and_one_for_storage_errors() {
-        for (request, failure_level) in [
-            (ReadRequest::ListOffsets, Level::ERROR),
-            (ReadRequest::DescribeProducers, Level::WARN),
-            (ReadRequest::OffsetForLeaderEpoch, Level::WARN),
+        for (request, operation, failure_level) in [
+            (
+                ReadRequest::ListOffsets,
+                StorageOperation::ListOffsets,
+                Level::ERROR,
+            ),
+            (
+                ReadRequest::DescribeProducers,
+                StorageOperation::DescribeProducers,
+                Level::WARN,
+            ),
+            (
+                ReadRequest::OffsetForLeaderEpoch,
+                StorageOperation::CurrentOffsetStage,
+                Level::WARN,
+            ),
         ] {
             let reports = Reports::default();
             let _guard = tracing::subscriber::set_default(
@@ -225,8 +239,9 @@ mod tests {
                 TimedOut::NotStarted,
                 TimedOut::Queued(ReadWait::EngineReadLimit),
             ] {
-                _ = reads.outcome::<()>(Err(reason), partition.clone());
+                _ = reads.outcome::<()>(operation, Err(reason), partition.clone());
                 _ = reads.outcome::<()>(
+                    operation,
                     Ok(Err(Error::Api(ErrorCode::KafkaStorageError))),
                     partition.clone(),
                 );
@@ -247,24 +262,40 @@ mod tests {
     fn failed_reads_keep_only_a_sample_and_the_first_cause() {
         let mut failures = PartitionReads::new(ReadRequest::OffsetForLeaderEpoch);
         let partitions = (0..20).map(|index| Topition::new("t", index));
-        let timed_out = failures.outcome::<()>(Err(TimedOut::Reading), partitions.clone());
+        let timed_out = failures.outcome::<()>(
+            StorageOperation::Metadata,
+            Err(TimedOut::Reading),
+            partitions.clone(),
+        );
         assert_eq!(Err(ErrorCode::RequestTimedOut), timed_out);
         let failed = failures.outcome::<()>(
+            StorageOperation::Metadata,
             Ok(Err(Error::Api(ErrorCode::KafkaStorageError))),
             partitions.clone(),
         );
         assert_eq!(Err(ErrorCode::KafkaStorageError), failed);
 
         let extra = std::iter::once(Topition::new("other", 0));
-        _ = failures.outcome::<()>(Err(TimedOut::NotStarted), extra.clone());
-        _ = failures.outcome::<()>(Ok(Err(Error::Api(ErrorCode::UnknownServerError))), extra);
+        _ = failures.outcome::<()>(
+            StorageOperation::Metadata,
+            Err(TimedOut::NotStarted),
+            extra.clone(),
+        );
+        _ = failures.outcome::<()>(
+            StorageOperation::Metadata,
+            Ok(Err(Error::Api(ErrorCode::UnknownServerError))),
+            extra,
+        );
 
         let sample = partitions.take(PARTITION_SAMPLE);
         assert_eq!(21, failures.failed.count);
         assert_eq!(
             sample
                 .clone()
-                .map(|partition| (partition, ErrorCode::KafkaStorageError))
+                .map(|partition| (
+                    partition,
+                    (StorageOperation::Metadata, ErrorCode::KafkaStorageError)
+                ))
                 .collect::<Vec<_>>(),
             failures.failed.sample
         );

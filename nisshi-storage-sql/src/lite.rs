@@ -1689,27 +1689,116 @@ impl Delegate {
             })
     }
 
-    async fn topic_with_key<'a>(&self, topic: &'a str) -> Result<(&'a str, Option<&'a str>)> {
-        if let Some((base, key)) = topic.split_once('/')
-            && self
-                .describe_config(base, ConfigResource::Topic, None)
-                .await
-                .map(|configs| {
-                    topic_config::lookup(
-                        configs
-                            .configs
-                            .as_deref()
-                            .unwrap_or_default()
-                            .iter()
-                            .filter_map(|config| {
-                                Some((config.name.as_str(), config.value.as_deref()?))
-                            }),
-                        topic_config::VIRTUAL,
-                    )
-                    .and_then(|value| bool::from_str(value).ok())
-                    .unwrap_or_default()
-                })?
-        {
+    async fn describe_config_on(
+        &self,
+        connection: Option<&PoolConnection>,
+        name: &str,
+        resource: ConfigResource,
+        keys: Option<&[String]>,
+    ) -> Result<DescribeConfigsResult> {
+        let start = SystemTime::now();
+
+        debug!(cluster = self.cluster, name, ?resource, ?keys);
+
+        // Two keyed reads can exhaust a two-connection pool if each needs a second checkout.
+        let owned;
+        let connection = match connection {
+            Some(connection) => connection,
+            None => {
+                owned = self.connection().await?;
+                &owned
+            }
+        };
+        let mut rows = connection
+            .query(sql::TOPIC_SELECT, (self.cluster.as_str(), name))
+            .await?;
+
+        if rows.next().await?.is_some() {
+            let mut rows = connection
+                .query_rows(
+                    topic_configuration_select::QUERY,
+                    (self.cluster.as_str(), name),
+                )
+                .await?;
+
+            let mut configs = vec![];
+
+            while let Some(topic_configuration_select::Row { name, value }) = rows.next().await? {
+                if keys.is_some_and(|keys| !keys.is_empty() && !keys.contains(&name)) {
+                    continue;
+                }
+
+                configs.push(
+                    DescribeConfigsResourceResult::default()
+                        .name(name)
+                        .value(Some(value.unwrap_or_default()))
+                        .read_only(false)
+                        .is_default(Some(false))
+                        .config_source(Some(ConfigSource::DynamicTopicConfig.into()))
+                        .is_sensitive(false)
+                        .synonyms(Some([].into()))
+                        .config_type(Some(ConfigType::String.into()))
+                        .documentation(Some("".into())),
+                );
+            }
+
+            let error_code = ErrorCode::None;
+
+            Ok(DescribeConfigsResult::default()
+                .error_code(error_code.into())
+                .error_message(Some(error_code.to_string()))
+                .resource_type(i8::from(resource))
+                .resource_name(name.into())
+                .configs(Some(configs)))
+            .inspect(|_| {
+                DELEGATE_REQUEST_DURATION.record(
+                    elapsed_millis(start),
+                    &[StorageOperation::DescribeConfig.attribute()],
+                )
+            })
+        } else {
+            let error_code = ErrorCode::UnknownTopicOrPartition;
+
+            Ok(DescribeConfigsResult::default()
+                .error_code(error_code.into())
+                .error_message(Some(error_code.to_string()))
+                .resource_type(i8::from(resource))
+                .resource_name(name.into())
+                .configs(Some([].into())))
+            .inspect(|_| {
+                DELEGATE_REQUEST_DURATION.record(
+                    elapsed_millis(start),
+                    &[StorageOperation::DescribeConfig.attribute()],
+                )
+            })
+        }
+    }
+
+    async fn topic_with_key<'a>(
+        &self,
+        topic: &'a str,
+        connection: Option<&PoolConnection>,
+    ) -> Result<(&'a str, Option<&'a str>)> {
+        let Some((base, key)) = topic.split_once('/') else {
+            return Ok((topic, None));
+        };
+
+        let configs = self
+            .describe_config_on(connection, base, ConfigResource::Topic, None)
+            .await?;
+        let is_virtual = topic_config::lookup(
+            configs
+                .configs
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|config| Some((config.name.as_str(), config.value.as_deref()?))),
+            topic_config::VIRTUAL,
+        )
+        .and_then(|value| bool::from_str(value).ok())
+        .unwrap_or_default();
+
+        if is_virtual {
             Ok((base, Some(key)))
         } else {
             Ok((topic, None))
@@ -1718,25 +1807,31 @@ impl Delegate {
 
     #[instrument(skip(self), ret)]
     async fn base_topic<'a>(&self, topic: &'a str) -> Result<&'a str> {
-        self.topic_with_key(topic).await.map(|(topic, _key)| topic)
+        self.topic_with_key(topic, None)
+            .await
+            .map(|(topic, _key)| topic)
     }
 
-    #[instrument(skip(self), ret)]
-    async fn virtual_topic_id(&self, topic: &str, key: &str) -> Result<Uuid> {
+    #[instrument(skip(self, connection), ret)]
+    async fn virtual_topic_id(
+        &self,
+        connection: &PoolConnection,
+        topic: &str,
+        key: &str,
+    ) -> Result<Uuid> {
         let uuid = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!("tag:nisshi.io,2026-04:virtual:{topic}:{key}",).as_bytes(),
         );
 
-        let c = self.connection().await.inspect_err(|err| error!(?err))?;
-
-        c.query_one(
-            virtual_topic_upsert::QUERY,
-            (self.cluster.as_str(), topic, key, uuid.to_string()),
-        )
-        .await
-        .map(|row| row.uuid)
-        .inspect(|vt| debug!(%vt))
+        connection
+            .query_one(
+                virtual_topic_upsert::QUERY,
+                (self.cluster.as_str(), topic, key, uuid.to_string()),
+            )
+            .await
+            .map(|row| row.uuid)
+            .inspect(|vt| debug!(%vt))
     }
 }
 
@@ -3386,7 +3481,7 @@ impl Storage for Delegate {
             debug!(?topition, offset, min_bytes, max_bytes, ?isolation_level);
 
             let (base_topic, key_filter): (&str, Option<&str>) =
-                self.topic_with_key(topition.topic()).await?;
+                self.topic_with_key(topition.topic(), None).await?;
 
             let offset_stage = self.offset_stage(topition).await?;
 
@@ -3524,14 +3619,11 @@ impl Storage for Delegate {
 
         let c = self.connection().await?;
 
+        let (base_topic, _) = self.topic_with_key(topition.topic(), Some(&c)).await?;
         let watermark_select::Row { low, high, stable } = c
             .query_one(
                 watermark_select::QUERY,
-                (
-                    self.cluster.as_str(),
-                    self.base_topic(topition.topic()).await?,
-                    topition.partition(),
-                ),
+                (self.cluster.as_str(), base_topic, topition.partition()),
             )
             .await
             .inspect_err(|err| error!(?topition, ?err))?;
@@ -3956,12 +4048,12 @@ impl Storage for Delegate {
                     responses.push(match topic {
                         TopicId::Name(name) => {
                             let (base_topic, key) = self
-                                .topic_with_key(name.as_str())
+                                .topic_with_key(name.as_str(), Some(&c))
                                 .await
                                 .inspect(|(base_topic, key)| debug!(base_topic, key))?;
 
                             let vtid = if let Some(key) = key {
-                                self.virtual_topic_id(base_topic, key)
+                                self.virtual_topic_id(&c, base_topic, key)
                                     .await
                                     .map(|uuid| uuid.into_bytes())
                                     .map(Some)
@@ -4203,75 +4295,7 @@ impl Storage for Delegate {
         resource: ConfigResource,
         keys: Option<&[String]>,
     ) -> Result<DescribeConfigsResult> {
-        let start = SystemTime::now();
-
-        debug!(cluster = self.cluster, name, ?resource, ?keys);
-
-        let c = self.connection().await?;
-
-        let mut rows = c
-            .query(sql::TOPIC_SELECT, (self.cluster.as_str(), name))
-            .await?;
-
-        if rows.next().await?.is_some() {
-            let mut rows = c
-                .query_rows(
-                    topic_configuration_select::QUERY,
-                    (self.cluster.as_str(), name),
-                )
-                .await?;
-
-            let mut configs = vec![];
-
-            while let Some(topic_configuration_select::Row { name, value }) = rows.next().await? {
-                if keys.is_some_and(|keys| !keys.is_empty() && !keys.contains(&name)) {
-                    continue;
-                }
-
-                configs.push(
-                    DescribeConfigsResourceResult::default()
-                        .name(name)
-                        .value(Some(value.unwrap_or_default()))
-                        .read_only(false)
-                        .is_default(Some(false))
-                        .config_source(Some(ConfigSource::DynamicTopicConfig.into()))
-                        .is_sensitive(false)
-                        .synonyms(Some([].into()))
-                        .config_type(Some(ConfigType::String.into()))
-                        .documentation(Some("".into())),
-                );
-            }
-
-            let error_code = ErrorCode::None;
-
-            Ok(DescribeConfigsResult::default()
-                .error_code(error_code.into())
-                .error_message(Some(error_code.to_string()))
-                .resource_type(i8::from(resource))
-                .resource_name(name.into())
-                .configs(Some(configs)))
-            .inspect(|_| {
-                DELEGATE_REQUEST_DURATION.record(
-                    elapsed_millis(start),
-                    &[StorageOperation::DescribeConfig.attribute()],
-                )
-            })
-        } else {
-            let error_code = ErrorCode::UnknownTopicOrPartition;
-
-            Ok(DescribeConfigsResult::default()
-                .error_code(error_code.into())
-                .error_message(Some(error_code.to_string()))
-                .resource_type(i8::from(resource))
-                .resource_name(name.into())
-                .configs(Some([].into())))
-            .inspect(|_| {
-                DELEGATE_REQUEST_DURATION.record(
-                    elapsed_millis(start),
-                    &[StorageOperation::DescribeConfig.attribute()],
-                )
-            })
-        }
+        self.describe_config_on(None, name, resource, keys).await
     }
 
     async fn describe_topic_partitions(
@@ -5608,6 +5632,7 @@ mod tests {
     use super::*;
     use nisshi_storage::fetched::FetchUntilLimit as _;
 
+    mod metadata;
     mod offset_commit_in_generation;
     mod offset_fetch;
 
@@ -6456,6 +6481,32 @@ mod tests {
         };
 
         Ok((temp_dir, engine, produced, fetched))
+    }
+
+    async fn keyed_topic_with_two_connections()
+    -> Result<(tempfile::TempDir, Delegate, Topition, Topition)> {
+        let (directory, engine, base, keyed) = fetch_engine_with_topic(true).await?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        let storage = Delegate {
+            cluster: engine.cluster_id().await?,
+            node: engine.node().await?,
+            advertised_listener: engine.advertised_listener().await?,
+            pool: Pool::builder(ConnectionManager {
+                db: Arc::new(Mutex::new(db)),
+                busy_timeout: Duration::from_millis(100),
+            })
+            .max_size(2)
+            .build()?,
+            schemas: None,
+            lake: None,
+            vacuum_into: None,
+            maintenance: Arc::new(Semaphore::new(1)),
+            compaction: CompactionMode::default(),
+        };
+        assert_eq!(2, storage.pool.status().max_size);
+        Ok((directory, storage, base, keyed))
     }
 
     /// Stores `count` records, 1,000 to a batch because a batch of headers can exceed the

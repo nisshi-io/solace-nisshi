@@ -1362,6 +1362,10 @@ where
                         break;
                     };
 
+                    if matches!(&request, Request::Metadata(_)) && tx.is_closed() {
+                        continue;
+                    }
+
                     // A fetch whose requester has stopped reading is answered with no batches
                     // instead of being served. The requester stops reading at the read's deadline,
                     // or when its client goes away, so serving the fetch would only delay the

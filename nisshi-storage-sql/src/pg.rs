@@ -1695,7 +1695,7 @@ async fn settled_outside_a_transaction(connection: &Object) -> Result<bool, toki
 /// the connection to its pool once that statement has ended, so the pool
 /// opens no more server connections than its maximum size.
 ///
-/// The connection and `permits` are held until the statement has ended,
+/// The connection and any read permits are held until the statement has ended,
 /// whether or not the cancel request reached the server, so the statement
 /// counts against the limit that `permits` come from
 /// ([`ReadLimits::list_offsets`] or [`ReadLimits::fetch`]), and against its
@@ -1722,7 +1722,7 @@ async fn cancel_and_return(
     connection: Object,
     cancel: Option<CancelRequests>,
     bound: Duration,
-    permits: ReadPermits,
+    permits: Option<ReadPermits>,
 ) {
     let _permits = permits;
     let settle_by = Instant::now() + bound;
@@ -1934,7 +1934,7 @@ impl Postgres {
     }
 
     /// Checks out a connection for a read that a caller may drop
-    /// mid-statement, holding the read's `permits`.
+    /// mid-statement. Metadata reads use the pool without taking read permits.
     ///
     /// Dropping the guard before [`Abandonable::release`] asks the server to
     /// cancel the statement, so it stops instead of running until
@@ -1943,7 +1943,7 @@ impl Postgres {
     /// in `nisshi_sql_statements_abandoned` under `operation`.
     async fn abandonable_connection(
         &self,
-        permits: ReadPermits,
+        permits: Option<ReadPermits>,
         operation: StorageOperation,
     ) -> Result<Abandonable<Manager, impl FnOnce(Object) + use<>>> {
         let cancel = self.cancel.clone();
@@ -4018,18 +4018,19 @@ impl Postgres {
 
         // If each metadata lookup holds one connection and waits for another, a full
         // pool cannot make progress.
-        let owned;
-        let connection = match connection {
-            Some(connection) => connection,
+        let configs = match connection {
+            Some(connection) => self.all_topic_configs(connection, base).await?,
             None => {
-                owned = self.connection().await?;
-                &owned
+                let connection = self
+                    .abandonable_connection(None, StorageOperation::DescribeConfig)
+                    .queued_for(ReadWait::EngineConnectionPool)
+                    .await?;
+                let configs = self.all_topic_configs(connection.object()?, base).await;
+                connection.release();
+                configs?
             }
-        };
-        let configs = self
-            .all_topic_configs(connection, base)
-            .await?
-            .unwrap_or_default();
+        }
+        .unwrap_or_default();
         let is_virtual = topic_config::lookup(
             configs
                 .iter()
@@ -4090,6 +4091,290 @@ fn group_detail_with_version(
 }
 
 impl Postgres {
+    async fn metadata_on(
+        &self,
+        connection: &Object,
+        topics: Option<&[TopicId]>,
+    ) -> Result<MetadataResponse> {
+        let brokers = vec![
+            MetadataResponseBroker::default()
+                .node_id(self.node)
+                .host(
+                    self.advertised_listener
+                        .host_str()
+                        .unwrap_or("0.0.0.0")
+                        .into(),
+                )
+                .port(self.advertised_listener.port().unwrap_or(9092).into())
+                .rack(None),
+        ];
+
+        debug!(?brokers);
+
+        let responses = match topics {
+            Some(topics) => {
+                let mut responses = vec![];
+
+                for topic in topics {
+                    responses.push(match topic {
+                        TopicId::Name(name) => {
+                            let (base_topic, key) = self
+                                .topic_with_key(name.as_str(), Some(connection))
+                                .await
+                                .inspect(|(base_topic, key)| debug!(base_topic, key))?;
+
+                            let vtid = if let Some(key) = key {
+                                self.virtual_topic_id(connection, base_topic, key)
+                                    .await
+                                    .map(|uuid| uuid.into_bytes())
+                                    .map(Some)
+                            } else {
+                                Ok(None)
+                            }?;
+
+                            let selected = self
+                                .prepare_query_optional_row(
+                                    connection,
+                                    topic_select_name::QUERY,
+                                    &[&self.cluster, &base_topic],
+                                )
+                                .await;
+
+                            match selected {
+                                Ok(Some(topic_select_name::Row {
+                                    uuid,
+                                    is_internal,
+                                    partitions,
+                                    replication_factor,
+                                    ..
+                                })) => {
+                                    let error_code = ErrorCode::None.into();
+                                    let topic_id = vtid.or(Some(uuid.into_bytes()));
+                                    let is_internal = Some(is_internal);
+
+                                    debug!(
+                                        ?error_code,
+                                        ?topic_id,
+                                        ?name,
+                                        ?is_internal,
+                                        ?partitions,
+                                        ?replication_factor
+                                    );
+
+                                    let mut rng = rng();
+                                    let mut broker_ids: Vec<_> =
+                                        brokers.iter().map(|broker| broker.node_id).collect();
+                                    broker_ids.shuffle(&mut rng);
+
+                                    let partitions = Some(nisshi_storage::assign_replicas(
+                                        &broker_ids,
+                                        partitions,
+                                        replication_factor,
+                                        error_code,
+                                        nisshi_storage::LEADER_EPOCH,
+                                    )?);
+
+                                    MetadataResponseTopic::default()
+                                        .error_code(error_code)
+                                        .name(Some(name.to_owned()))
+                                        .topic_id(topic_id)
+                                        .is_internal(is_internal)
+                                        .partitions(partitions)
+                                        .topic_authorized_operations(Some(-2147483648))
+                                }
+
+                                Ok(None) => MetadataResponseTopic::default()
+                                    .error_code(ErrorCode::UnknownTopicOrPartition.into())
+                                    .name(Some(name.into()))
+                                    .topic_id(Some(NULL_TOPIC_ID))
+                                    .is_internal(Some(false))
+                                    .partitions(Some([].into()))
+                                    .topic_authorized_operations(Some(-2147483648)),
+
+                                // A row that can't be read fails the whole request, not only this topic.
+                                Err(reason) if sql::is_column_error(&reason) => return Err(reason),
+
+                                Err(reason) => {
+                                    error!(?reason, ?topic);
+                                    MetadataResponseTopic::default()
+                                        .error_code(ErrorCode::UnknownTopicOrPartition.into())
+                                        .name(Some(name.into()))
+                                        .topic_id(Some(NULL_TOPIC_ID))
+                                        .is_internal(Some(false))
+                                        .partitions(Some([].into()))
+                                        .topic_authorized_operations(Some(-2147483648))
+                                }
+                            }
+                        }
+                        TopicId::Id(id) => {
+                            debug!(?id);
+                            let selected = self
+                                .prepare_query_optional_row(
+                                    connection,
+                                    topic_select_uuid::PG_QUERY,
+                                    &[&self.cluster, &id],
+                                )
+                                .await;
+
+                            match selected {
+                                Ok(Some(topic_select_uuid::Row {
+                                    uuid,
+                                    name,
+                                    is_internal,
+                                    partitions,
+                                    replication_factor,
+                                })) => {
+                                    let error_code = ErrorCode::None.into();
+                                    let topic_id = Some(uuid.into_bytes());
+                                    let name = Some(name);
+                                    let is_internal = Some(is_internal);
+
+                                    debug!(
+                                        ?error_code,
+                                        ?topic_id,
+                                        ?name,
+                                        ?is_internal,
+                                        ?partitions,
+                                        ?replication_factor
+                                    );
+
+                                    let mut rng = rng();
+                                    let mut broker_ids: Vec<_> =
+                                        brokers.iter().map(|broker| broker.node_id).collect();
+                                    broker_ids.shuffle(&mut rng);
+
+                                    let partitions = Some(nisshi_storage::assign_replicas(
+                                        &broker_ids,
+                                        partitions,
+                                        replication_factor,
+                                        error_code,
+                                        nisshi_storage::LEADER_EPOCH,
+                                    )?);
+
+                                    MetadataResponseTopic::default()
+                                        .error_code(error_code)
+                                        .name(name)
+                                        .topic_id(topic_id)
+                                        .is_internal(is_internal)
+                                        .partitions(partitions)
+                                        .topic_authorized_operations(Some(-2147483648))
+                                }
+                                Ok(None) => MetadataResponseTopic::default()
+                                    .error_code(ErrorCode::UnknownTopicOrPartition.into())
+                                    .name(None)
+                                    .topic_id(Some(id.into_bytes()))
+                                    .is_internal(Some(false))
+                                    .partitions(Some([].into()))
+                                    .topic_authorized_operations(Some(-2147483648)),
+                                // A row that can't be read fails the whole request, not only this topic.
+                                Err(reason) if sql::is_column_error(&reason) => return Err(reason),
+
+                                Err(reason) => {
+                                    error!(?reason, ?topic, topic_id = %id, "topic ID query failed, answering UNKNOWN_TOPIC_OR_PARTITION");
+                                    MetadataResponseTopic::default()
+                                        .error_code(
+                                            nisshi_storage::topic_id_query_error_code(&reason)
+                                                .into(),
+                                        )
+                                        .name(None)
+                                        .topic_id(Some(id.into_bytes()))
+                                        .is_internal(Some(false))
+                                        .partitions(Some([].into()))
+                                        .topic_authorized_operations(Some(-2147483648))
+                                }
+                            }
+                        }
+                    });
+                }
+
+                responses
+            }
+
+            None => {
+                let mut responses = vec![];
+
+                match self
+                    .prepare_query_result(connection, topic_by_cluster::QUERY, &[&self.cluster])
+                    .await
+                {
+                    Ok((reader, rows)) => {
+                        for row in &rows {
+                            let topic_by_cluster::Row {
+                                uuid,
+                                name,
+                                is_internal,
+                                partitions,
+                                replication_factor,
+                            } = reader.read(row)?;
+
+                            let error_code = ErrorCode::None.into();
+                            let topic_id = Some(uuid.into_bytes());
+                            let name = Some(name);
+                            let is_internal = Some(is_internal);
+
+                            debug!(
+                                ?error_code,
+                                ?topic_id,
+                                ?name,
+                                ?is_internal,
+                                ?partitions,
+                                ?replication_factor
+                            );
+
+                            let mut rng = rng();
+                            let mut broker_ids: Vec<_> =
+                                brokers.iter().map(|broker| broker.node_id).collect();
+                            broker_ids.shuffle(&mut rng);
+
+                            let partitions = Some(nisshi_storage::assign_replicas(
+                                &broker_ids,
+                                partitions,
+                                replication_factor,
+                                error_code,
+                                nisshi_storage::LEADER_EPOCH,
+                            )?);
+
+                            responses.push(
+                                MetadataResponseTopic::default()
+                                    .error_code(error_code)
+                                    .name(name)
+                                    .topic_id(topic_id)
+                                    .is_internal(is_internal)
+                                    .partitions(partitions)
+                                    .topic_authorized_operations(Some(-2147483648)),
+                            );
+                        }
+                    }
+
+                    // A row that can't be read fails the whole request, not only this topic.
+                    Err(reason) if sql::is_column_error(&reason) => return Err(reason),
+
+                    Err(reason) => {
+                        error!(?reason);
+                        responses.push(
+                            MetadataResponseTopic::default()
+                                .error_code(ErrorCode::UnknownTopicOrPartition.into())
+                                .name(None)
+                                .topic_id(Some(NULL_TOPIC_ID))
+                                .is_internal(Some(false))
+                                .partitions(Some([].into()))
+                                .topic_authorized_operations(Some(-2147483648)),
+                        );
+                    }
+                }
+
+                responses
+            }
+        };
+
+        Ok(MetadataResponse {
+            cluster: Some(self.cluster.clone()),
+            controller: Some(self.node),
+            brokers,
+            topics: responses,
+        })
+    }
+
     /// Writes `deflated` to `topition` in one transaction, with `inflated` as its decoded records,
     /// or with the records that this decodes from `deflated` when the caller passed none. Both
     /// produce methods call this, so that each produce decodes and writes in one place.
@@ -4498,7 +4783,7 @@ impl Storage for Postgres {
 
         let permits = self.fetch_read_permits().await?;
         let mut connection = self
-            .abandonable_connection(permits, StorageOperation::Fetch)
+            .abandonable_connection(Some(permits), StorageOperation::Fetch)
             .queued_for(ReadWait::EngineConnectionPool)
             .await?;
 
@@ -4548,7 +4833,7 @@ impl Storage for Postgres {
 
         let permits = self.fetch_read_permits().await?;
         let connection = self
-            .abandonable_connection(permits, StorageOperation::OffsetStage)
+            .abandonable_connection(Some(permits), StorageOperation::OffsetStage)
             .queued_for(ReadWait::EngineConnectionPool)
             .await?;
         let offset_stage = self
@@ -4778,7 +5063,7 @@ impl Storage for Postgres {
 
         let permits = self.list_offsets_read_permits().await?;
         let connection = self
-            .abandonable_connection(permits, StorageOperation::ListOffsets)
+            .abandonable_connection(Some(permits), StorageOperation::ListOffsets)
             .queued_for(ReadWait::EngineConnectionPool)
             .await?;
         let responses = self
@@ -4793,285 +5078,14 @@ impl Storage for Postgres {
     async fn metadata(&self, topics: Option<&[TopicId]>) -> Result<MetadataResponse> {
         debug!(cluster = self.cluster, ?topics);
 
-        let c = self.connection().await.inspect_err(|err| error!(?err))?;
+        let connection = self
+            .abandonable_connection(None, StorageOperation::Metadata)
+            .queued_for(ReadWait::EngineConnectionPool)
+            .await?;
+        let metadata = self.metadata_on(connection.object()?, topics).await;
+        connection.release();
 
-        let brokers = vec![
-            MetadataResponseBroker::default()
-                .node_id(self.node)
-                .host(
-                    self.advertised_listener
-                        .host_str()
-                        .unwrap_or("0.0.0.0")
-                        .into(),
-                )
-                .port(self.advertised_listener.port().unwrap_or(9092).into())
-                .rack(None),
-        ];
-
-        debug!(?brokers);
-
-        let responses = match topics {
-            Some(topics) => {
-                let mut responses = vec![];
-
-                for topic in topics {
-                    responses.push(match topic {
-                        TopicId::Name(name) => {
-                            let (base_topic, key) = self
-                                .topic_with_key(name.as_str(), Some(&c))
-                                .await
-                                .inspect(|(base_topic, key)| debug!(base_topic, key))?;
-
-                            let vtid = if let Some(key) = key {
-                                self.virtual_topic_id(&c, base_topic, key)
-                                    .await
-                                    .map(|uuid| uuid.into_bytes())
-                                    .map(Some)
-                            } else {
-                                Ok(None)
-                            }?;
-
-                            let selected = self
-                                .prepare_query_optional_row(
-                                    &c,
-                                    topic_select_name::QUERY,
-                                    &[&self.cluster, &base_topic],
-                                )
-                                .await;
-
-                            match selected {
-                                Ok(Some(topic_select_name::Row {
-                                    uuid,
-                                    is_internal,
-                                    partitions,
-                                    replication_factor,
-                                    ..
-                                })) => {
-                                    let error_code = ErrorCode::None.into();
-                                    let topic_id = vtid.or(Some(uuid.into_bytes()));
-                                    let is_internal = Some(is_internal);
-
-                                    debug!(
-                                        ?error_code,
-                                        ?topic_id,
-                                        ?name,
-                                        ?is_internal,
-                                        ?partitions,
-                                        ?replication_factor
-                                    );
-
-                                    let mut rng = rng();
-                                    let mut broker_ids: Vec<_> =
-                                        brokers.iter().map(|broker| broker.node_id).collect();
-                                    broker_ids.shuffle(&mut rng);
-
-                                    let partitions = Some(nisshi_storage::assign_replicas(
-                                        &broker_ids,
-                                        partitions,
-                                        replication_factor,
-                                        error_code,
-                                        nisshi_storage::LEADER_EPOCH,
-                                    )?);
-
-                                    MetadataResponseTopic::default()
-                                        .error_code(error_code)
-                                        .name(Some(name.to_owned()))
-                                        .topic_id(topic_id)
-                                        .is_internal(is_internal)
-                                        .partitions(partitions)
-                                        .topic_authorized_operations(Some(-2147483648))
-                                }
-
-                                Ok(None) => MetadataResponseTopic::default()
-                                    .error_code(ErrorCode::UnknownTopicOrPartition.into())
-                                    .name(Some(name.into()))
-                                    .topic_id(Some(NULL_TOPIC_ID))
-                                    .is_internal(Some(false))
-                                    .partitions(Some([].into()))
-                                    .topic_authorized_operations(Some(-2147483648)),
-
-                                // A row that can't be read fails the whole request, not only this topic.
-                                Err(reason) if sql::is_column_error(&reason) => return Err(reason),
-
-                                Err(reason) => {
-                                    error!(?reason, ?topic);
-                                    MetadataResponseTopic::default()
-                                        .error_code(ErrorCode::UnknownTopicOrPartition.into())
-                                        .name(Some(name.into()))
-                                        .topic_id(Some(NULL_TOPIC_ID))
-                                        .is_internal(Some(false))
-                                        .partitions(Some([].into()))
-                                        .topic_authorized_operations(Some(-2147483648))
-                                }
-                            }
-                        }
-                        TopicId::Id(id) => {
-                            debug!(?id);
-                            let selected = self
-                                .prepare_query_optional_row(
-                                    &c,
-                                    topic_select_uuid::PG_QUERY,
-                                    &[&self.cluster, &id],
-                                )
-                                .await;
-
-                            match selected {
-                                Ok(Some(topic_select_uuid::Row {
-                                    uuid,
-                                    name,
-                                    is_internal,
-                                    partitions,
-                                    replication_factor,
-                                })) => {
-                                    let error_code = ErrorCode::None.into();
-                                    let topic_id = Some(uuid.into_bytes());
-                                    let name = Some(name);
-                                    let is_internal = Some(is_internal);
-
-                                    debug!(
-                                        ?error_code,
-                                        ?topic_id,
-                                        ?name,
-                                        ?is_internal,
-                                        ?partitions,
-                                        ?replication_factor
-                                    );
-
-                                    let mut rng = rng();
-                                    let mut broker_ids: Vec<_> =
-                                        brokers.iter().map(|broker| broker.node_id).collect();
-                                    broker_ids.shuffle(&mut rng);
-
-                                    let partitions = Some(nisshi_storage::assign_replicas(
-                                        &broker_ids,
-                                        partitions,
-                                        replication_factor,
-                                        error_code,
-                                        nisshi_storage::LEADER_EPOCH,
-                                    )?);
-
-                                    MetadataResponseTopic::default()
-                                        .error_code(error_code)
-                                        .name(name)
-                                        .topic_id(topic_id)
-                                        .is_internal(is_internal)
-                                        .partitions(partitions)
-                                        .topic_authorized_operations(Some(-2147483648))
-                                }
-                                Ok(None) => MetadataResponseTopic::default()
-                                    .error_code(ErrorCode::UnknownTopicOrPartition.into())
-                                    .name(None)
-                                    .topic_id(Some(id.into_bytes()))
-                                    .is_internal(Some(false))
-                                    .partitions(Some([].into()))
-                                    .topic_authorized_operations(Some(-2147483648)),
-                                // A row that can't be read fails the whole request, not only this topic.
-                                Err(reason) if sql::is_column_error(&reason) => return Err(reason),
-
-                                Err(reason) => {
-                                    error!(?reason, ?topic, topic_id = %id, "topic ID query failed, answering UNKNOWN_TOPIC_OR_PARTITION");
-                                    MetadataResponseTopic::default()
-                                        .error_code(
-                                            nisshi_storage::topic_id_query_error_code(&reason)
-                                                .into(),
-                                        )
-                                        .name(None)
-                                        .topic_id(Some(id.into_bytes()))
-                                        .is_internal(Some(false))
-                                        .partitions(Some([].into()))
-                                        .topic_authorized_operations(Some(-2147483648))
-                                }
-                            }
-                        }
-                    });
-                }
-
-                responses
-            }
-
-            None => {
-                let mut responses = vec![];
-
-                match self
-                    .prepare_query_result(&c, topic_by_cluster::QUERY, &[&self.cluster])
-                    .await
-                {
-                    Ok((reader, rows)) => {
-                        for row in &rows {
-                            let topic_by_cluster::Row {
-                                uuid,
-                                name,
-                                is_internal,
-                                partitions,
-                                replication_factor,
-                            } = reader.read(row)?;
-
-                            let error_code = ErrorCode::None.into();
-                            let topic_id = Some(uuid.into_bytes());
-                            let name = Some(name);
-                            let is_internal = Some(is_internal);
-
-                            debug!(
-                                ?error_code,
-                                ?topic_id,
-                                ?name,
-                                ?is_internal,
-                                ?partitions,
-                                ?replication_factor
-                            );
-
-                            let mut rng = rng();
-                            let mut broker_ids: Vec<_> =
-                                brokers.iter().map(|broker| broker.node_id).collect();
-                            broker_ids.shuffle(&mut rng);
-
-                            let partitions = Some(nisshi_storage::assign_replicas(
-                                &broker_ids,
-                                partitions,
-                                replication_factor,
-                                error_code,
-                                nisshi_storage::LEADER_EPOCH,
-                            )?);
-
-                            responses.push(
-                                MetadataResponseTopic::default()
-                                    .error_code(error_code)
-                                    .name(name)
-                                    .topic_id(topic_id)
-                                    .is_internal(is_internal)
-                                    .partitions(partitions)
-                                    .topic_authorized_operations(Some(-2147483648)),
-                            );
-                        }
-                    }
-
-                    // A row that can't be read fails the whole request, not only this topic.
-                    Err(reason) if sql::is_column_error(&reason) => return Err(reason),
-
-                    Err(reason) => {
-                        error!(?reason);
-                        responses.push(
-                            MetadataResponseTopic::default()
-                                .error_code(ErrorCode::UnknownTopicOrPartition.into())
-                                .name(None)
-                                .topic_id(Some(NULL_TOPIC_ID))
-                                .is_internal(Some(false))
-                                .partitions(Some([].into()))
-                                .topic_authorized_operations(Some(-2147483648)),
-                        );
-                    }
-                }
-
-                responses
-            }
-        };
-
-        Ok(MetadataResponse {
-            cluster: Some(self.cluster.clone()),
-            controller: Some(self.node),
-            brokers,
-            topics: responses,
-        })
+        metadata
     }
 
     #[instrument(skip_all)]
@@ -7849,7 +7863,7 @@ pub(crate) mod tests {
 
         let permits = storage.list_offsets_read_permits().await?;
         let connection = storage
-            .abandonable_connection(permits, StorageOperation::Fetch)
+            .abandonable_connection(Some(permits), StorageOperation::Fetch)
             .await?;
         assert_eq!(
             ReadLimits::default().list_offsets - 1,
@@ -7968,7 +7982,7 @@ pub(crate) mod tests {
         let sleep = format!("SELECT pg_sleep(30) /* {marker} */");
 
         let connection = storage
-            .abandonable_connection(permits, StorageOperation::Fetch)
+            .abandonable_connection(Some(permits), StorageOperation::Fetch)
             .await?;
 
         assert!(
@@ -8249,7 +8263,7 @@ pub(crate) mod tests {
         for read in [open, failed] {
             let permits = storage.fetch_read_permits().await?;
             let connection = storage
-                .abandonable_connection(permits, StorageOperation::Fetch)
+                .abandonable_connection(Some(permits), StorageOperation::Fetch)
                 .await?;
             let backend = connection
                 .object()?
@@ -8938,7 +8952,7 @@ pub(crate) mod tests {
 
             assert!(
                 storage
-                    .abandonable_connection(permits, StorageOperation::Fetch)
+                    .abandonable_connection(Some(permits), StorageOperation::Fetch)
                     .await
                     .is_err()
             );
