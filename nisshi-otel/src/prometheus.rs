@@ -73,9 +73,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Returns current measurements in the Prometheus text format. If instruments of
-    /// different types map to one Prometheus name, the reader drops the conflicting
-    /// instrument and logs a `MetricValidationFailed` warning.
+    /// Returns current measurements in the Prometheus text format. If two instruments
+    /// map to the same Prometheus name with different Prometheus metric types, the
+    /// reader drops the conflicting instrument and logs a `MetricValidationFailed`
+    /// warning.
     ///
     /// Rendering blocks the calling thread and runs observable instrument callbacks
     /// there. Call it off the async worker threads. Each reader collects one scrape
