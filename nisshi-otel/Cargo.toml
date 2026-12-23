@@ -14,14 +14,21 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+prometheus = ["dep:opentelemetry-prometheus", "dep:prometheus"]
+
 [dependencies]
 opentelemetry-otlp.workspace = true
+opentelemetry-prometheus = { workspace = true, optional = true }
 opentelemetry-semantic-conventions.workspace = true
 opentelemetry.workspace = true
-opentelemetry_sdk.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
+prometheus = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+opentelemetry-proto.workspace = true
+prost.workspace = true
 temp-env.workspace = true

@@ -125,9 +125,12 @@ updates:
           - "parquet"
       # The opentelemetry crates and tracing-opentelemetry share trait
       # types, and each release depends on one matching set of versions.
+      # opentelemetry-prometheus takes a Registry from prometheus, so
+      # both crates must use the same version of prometheus.
       opentelemetry:
         patterns:
           - "opentelemetry*"
+          - "prometheus"
           - "tracing-opentelemetry"
       protobuf:
         patterns: ["protobuf*"]
