@@ -185,8 +185,8 @@ pub struct Postgres {
     /// connections, while another client waits for them, see
     /// [`ReadLimits::fetch_per_client`].
     fetch_reads_per_client: usize,
-    /// How long an abandoned statement's connection stays out of the pool
-    /// before it is closed, see [`cancel_and_return`].
+    /// Time from the start of [`cancel_and_return`] to the deadline for
+    /// checking whether the pool can reuse the connection.
     abandoned_statement_bound: Duration,
     schemas: Option<Registry>,
     lake: Option<House>,
@@ -583,12 +583,9 @@ const LIST_OFFSETS_READS_PER_CONNECTION: usize = LIST_OFFSETS_CONCURRENCY;
 /// one connection hold more.
 const FETCH_READS_PER_CONNECTION: usize = 2;
 
-/// How much longer than its connection's `statement_timeout` an abandoned
-/// statement is waited for before its connection is closed, see
-/// [`cancel_and_return`].
-///
-/// The server ends the statement itself at `statement_timeout`, and this
-/// margin gives its answer time to arrive.
+/// Extra time in the deadline for [`cancel_and_return`] to check the
+/// connection. This gives the server's answer time to arrive if it ends
+/// the abandoned statement at `statement_timeout`.
 const ABANDONED_STATEMENT_MARGIN: Duration = Duration::from_secs(5);
 
 /// The statements that create the schema of [`SCHEMA_VERSION`].
@@ -1691,32 +1688,30 @@ async fn settled_outside_a_transaction(connection: &Object) -> Result<bool, toki
     })
 }
 
-/// Cancels the statement running on an abandoned `connection`, and returns
-/// the connection to its pool once that statement has ended, so the pool
-/// opens no more server connections than its maximum size.
+/// Tries to cancel the statement on an abandoned `connection` and returns
+/// the connection to its pool only if it is safe to reuse.
 ///
-/// The connection and any read permits are held until the statement has ended,
-/// whether or not the cancel request reached the server, so the statement
-/// counts against the limit that `permits` come from
-/// ([`ReadLimits::list_offsets`] or [`ReadLimits::fetch`]), and against its
-/// connection's share of that limit, meanwhile. The share keeps a connection
-/// whose reads are abandoned in a row from holding the whole limit. A cancel
-/// request that misses its statement (a host other than the one running the
-/// statement, or a proxy that does not forward it) then shows as reads that
-/// wait for a permit, under the `queued` stage, rather than as server
-/// connections beyond the pool.
+/// Cleanup holds the connection and any read permits until it returns or
+/// closes the connection. Each permit still counts against its limit
+/// ([`ReadLimits::list_offsets`] or [`ReadLimits::fetch`]) and the client
+/// connection's share of that limit. The share keeps one connection from
+/// holding the whole limit when it abandons several reads in a row. If
+/// another host or a proxy fails to forward the cancel request, other reads
+/// wait for permits in the `queued` stage instead of opening connections
+/// beyond the pool limit.
 ///
 /// The connection goes back to the pool only when [`SETTLE_QUERY`] shows it
 /// outside any transaction block. The connection is closed and taken out of
 /// the pool instead, and the pool opens a replacement, when that query
 /// fails, shows a transaction block, or has not answered within `bound`. A
 /// connection inside a block would fail every statement of the next caller
-/// that checks it out. The bound sits past the connection's
-/// `statement_timeout`
-/// ([`ABANDONED_STATEMENT_MARGIN`]), at which the server ends the statement
-/// itself unless an operator has disabled the timeout. deadpool-postgres
-/// closes a dropped connection's socket at once, and a backend notices a
-/// closed socket only when it next sends a result, so a statement still
+/// that checks it out. The deadline for the check runs from the start of
+/// cleanup and allows `statement_timeout` plus [`ABANDONED_STATEMENT_MARGIN`],
+/// or 35 seconds if the timeout is disabled. Sending the cancel request can
+/// take longer because it has its own timeout.
+///
+/// deadpool-postgres closes a dropped connection's socket at once. The
+/// backend notices only when it next sends a result, so a statement still
 /// running then keeps its backend until it ends.
 async fn cancel_and_return(
     connection: Object,
@@ -1937,9 +1932,8 @@ impl Postgres {
     /// mid-statement. Metadata reads use the pool without taking read permits.
     ///
     /// Dropping the guard before [`Abandonable::release`] asks the server to
-    /// cancel the statement, so it stops instead of running until
-    /// `statement_timeout`, and keeps the connection and the permits until
-    /// the statement has ended, see [`cancel_and_return`]. The drop counts
+    /// cancel the statement. [`cancel_and_return`] holds the connection and
+    /// any read permits until cleanup finishes. The drop counts
     /// in `nisshi_sql_statements_abandoned` under `operation`.
     async fn abandonable_connection(
         &self,

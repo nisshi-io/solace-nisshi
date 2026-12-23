@@ -141,7 +141,10 @@ async fn cancelled_metadata_releases_both_connections_before_the_lock_clears() -
             Ok::<_, Error>(())
         };
         tokio::select! {
-            _ = reads => panic!("the locked upserts finished"),
+            lookups = reads => {
+                _ = lookups?;
+                panic!("the locked upserts finished");
+            }
             waited = timeout(Duration::from_secs(5), blocked) =>
                 waited.expect("both upserts should wait for the row lock")?,
         }
