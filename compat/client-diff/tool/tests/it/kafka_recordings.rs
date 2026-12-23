@@ -288,7 +288,9 @@ fn a_recording_cannot_omit_a_consumer() {
     .unwrap();
     let report = recorded.compare(&recorded.golden.events("nisshi", "rust"));
     assert!(!report.passed);
-    assert!(report.lines.join("\n").contains("Kafka consumers"));
+    let message = report.lines.join("\n");
+    assert!(message.contains("Kafka consumers"), "{message}");
+    assert!(!message.contains("expected-diffs.txt"), "{message}");
 }
 
 #[test]
@@ -338,33 +340,51 @@ fn a_run_with_another_outcome_fails() {
         .unwrap();
     _ = events.remove(revoked);
     let report = recorded.compare(&events);
-    assert!(!report.passed, "{}", report.lines.join("\n"));
+    let message = report.lines.join("\n");
+    assert!(!report.passed, "{message}");
+    let work = recorded.root.path().join("work");
+    assert!(
+        message.contains(&format!("Compared runs in {}", work.display())),
+        "{message}"
+    );
+    for target in ["kafka", "nisshi"] {
+        assert!(
+            work.join(target)
+                .join(SCENARIO)
+                .join("rust/events.jsonl")
+                .is_file()
+        );
+    }
+    assert!(message.contains("expected-diffs.txt"), "{message}");
     assert!(
         report
             .lines
             .iter()
             .any(|line| line.starts_with("  UNEXPECTED broker:rust:outcome:m1:")),
-        "{}",
-        report.lines.join("\n")
+        "{message}"
     );
 }
 
 #[test]
 fn a_run_with_a_changed_scenario_fails() {
     let recorded = Recorded::new();
+    let events = recorded.golden.events("nisshi", "rust");
+    assert!(recorded.compare(&events).passed);
     let mut text = fs::read_to_string(recorded.scenario_file()).unwrap();
     text.push_str("# edited\n");
     fs::write(recorded.scenario_file(), text).unwrap();
 
-    let events = recorded.golden.events("nisshi", "rust");
     let report = recorded.compare(&events);
     assert!(!report.passed);
+    let message = report.lines.join("\n");
+    assert!(message.contains("record it again"), "{message}");
+    assert!(!message.contains("Compared runs"), "{message}");
+    assert!(!message.contains("expected-diffs.txt"), "{message}");
     assert!(
         report.lines[0].starts_with(&format!(
             "{SCENARIO}: the scenario changed since its recording"
         )),
-        "{}",
-        report.lines.join("\n")
+        "{message}"
     );
 }
 
@@ -379,13 +399,15 @@ fn a_run_whose_poll_did_not_hold_fails() {
     poll["met"] = Value::Bool(false);
     let report = recorded.compare(&events);
     assert!(!report.passed);
+    let message = report.lines.join("\n");
+    assert!(message.contains("Compared runs"), "{message}");
+    assert!(!message.contains("expected-diffs.txt"), "{message}");
     assert!(
         report
             .lines
             .iter()
             .any(|line| line.starts_with("  UNEXPECTED run:rust:m1:unmet")),
-        "{}",
-        report.lines.join("\n")
+        "{message}"
     );
 }
 

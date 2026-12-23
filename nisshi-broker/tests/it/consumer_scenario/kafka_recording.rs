@@ -111,8 +111,8 @@ mod comparison {
         refused_syncs,
     };
 
-    /// Compares the completed run with Kafka. A failed comparison keeps both runs beside
-    /// the test log in a folder whose name ends in `.run`.
+    /// Compares the completed run with Kafka. If the recording is current, the comparison
+    /// keeps both runs beside the test log in a folder whose name ends in `.run`.
     pub(super) async fn compare(
         name: &str,
         scenario: ScenarioRun,
@@ -138,14 +138,7 @@ mod comparison {
             },
             &work,
         )?;
-        ensure!(
-            report.passed,
-            "{}\nCompared runs in {}\nKafka recording in {}\nFix the difference or list it in \
-         expected-diffs.txt with a row in FINDINGS.md.",
-            report.lines.join("\n"),
-            work.display(),
-            recordings.folder(name).display()
-        );
+        ensure!(report.passed, "{}", report.lines.join("\n"));
         Ok(Compared {
             recording,
             scenario,

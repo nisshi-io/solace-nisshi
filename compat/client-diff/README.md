@@ -318,8 +318,9 @@ accepts a difference here too. The tests run in the required `test` job without 
 
 For `cooperative-join` only, the in-process comparison checks callbacks, polls and other
 steps as separate ordered sequences. A poll can finish before the second rebalance ends.
-If a follower's sync fails with `REBALANCE_IN_PROGRESS` after another member rejoins, the
-comparison omits the empty `assigned` callback for that member and generation on Kafka.
+If a follower's sync fails with `REBALANCE_IN_PROGRESS` after another member starts to rejoin,
+the comparison skips the follower's empty `assigned` callback for that generation in the
+Kafka recording.
 When m2 misses the revocation of `t-5` in generation 4, the group can need a sixth generation.
 The comparison checks each member's sync responses for generations 4 to 6. If m3 syncs
 in generation 5, it receives `t-2` then and `t-5` in generation 6. If the coordinator

@@ -21,7 +21,7 @@ use std::{
 use crate::{
     Drivers, Error,
     difference::Difference,
-    expected::{ExpectedDifference, Findings, NEVER_EXPECTED},
+    expected::{ExpectedDifference, Findings},
     files, scenario,
 };
 
@@ -247,12 +247,12 @@ impl Report {
         let mut unexpected = 0;
         for difference in differences {
             let key = &difference.key;
-            let matched = if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
-                None
-            } else {
+            let matched = if ExpectedDifference::allows_key(key) {
                 expected
                     .iter_mut()
                     .find(|entry| entry.matches(target, scenario, key))
+            } else {
+                None
             };
             match matched {
                 Some(entry) => {

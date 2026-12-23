@@ -23,7 +23,7 @@ use crate::{Error, files, glob};
 /// a run that failed, a group that did not consume each record once or did not print the Java
 /// run's assignments, and a mixed run whose member failed otherwise than in the run of its own
 /// driver.
-pub(crate) const NEVER_EXPECTED: [&str; 3] = ["run:", "mixed:", "group:"];
+const NEVER_EXPECTED: [&str; 3] = ["run:", "mixed:", "group:"];
 
 /// The first cell of each row of the tables of `FINDINGS.md` that have a `Classification`
 /// column, other than a header row, under each `## ` heading, by the heading. The other tables
@@ -105,6 +105,10 @@ pub(crate) struct ExpectedDifference {
 }
 
 impl ExpectedDifference {
+    pub(crate) fn allows_key(key: &str) -> bool {
+        !NEVER_EXPECTED.iter().any(|start| key.starts_with(start))
+    }
+
     /// Reads `expected-diffs.txt`, and returns its lines and a problem for each line that is
     /// wrong. A line that cites a row that `findings` lacks still expects its difference.
     pub(crate) fn read_all(
@@ -134,7 +138,7 @@ impl ExpectedDifference {
                 ));
                 continue;
             }
-            if NEVER_EXPECTED.iter().any(|start| key.starts_with(start)) {
+            if !Self::allows_key(key) {
                 problems.push(format!(
                     "{}:{number}: a key that starts with ('run:', 'mixed:', 'group:') can't be expected",
                     path.display()

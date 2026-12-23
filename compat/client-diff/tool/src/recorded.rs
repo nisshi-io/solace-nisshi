@@ -70,7 +70,8 @@ pub struct Source {
     pub head: String,
 }
 
-/// A follower's `SyncGroup` refused with `REBALANCE_IN_PROGRESS` after another member rejoined.
+/// Identifies the follower and generation when the coordinator refuses a `SyncGroup`
+/// with `REBALANCE_IN_PROGRESS` after another member starts to rejoin.
 #[derive(Clone, Copy, Debug)]
 pub struct RefusedSync<'a> {
     pub member: &'a str,
@@ -301,7 +302,8 @@ impl Recordings {
 
     /// Compares `run`, a run of `scenario` against Nisshi in another process, with the
     /// scenario's recording, as `client-diff diff` compares a run against Nisshi with the same
-    /// run against Kafka. Writes both runs into `work`, which it empties first.
+    /// run against Kafka. If the recording is current, empties `work` and writes both runs
+    /// there. Otherwise leaves `work` untouched.
     ///
     /// The report fails when the recording is not current, when the run has no Kafka run to
     /// compare with, and for each difference that no line of `expected-diffs.txt` for the
@@ -369,7 +371,29 @@ impl Recordings {
             &comparison.differences,
             &mut expected,
         );
-        Ok(Report::finish(scenario, lines, unexpected, problems, ""))
+        let mut report = Report::finish(scenario, lines, unexpected, problems, "");
+        if !report.passed {
+            report
+                .lines
+                .push(format!("Compared runs in {}", work.display()));
+            report.lines.push(format!(
+                "Kafka recording in {}",
+                self.folder(scenario).display()
+            ));
+        }
+        if unexpected > 0
+            && comparison
+                .differences
+                .iter()
+                .all(|difference| ExpectedDifference::allows_key(&difference.key))
+        {
+            report.lines.push(
+                "Fix unexpected differences or list them in expected-diffs.txt with a row in \
+                 FINDINGS.md."
+                    .to_owned(),
+            );
+        }
+        Ok(report)
     }
 }
 
