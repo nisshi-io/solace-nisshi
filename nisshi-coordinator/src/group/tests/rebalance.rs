@@ -71,6 +71,16 @@ fn error_code(code: i16) -> ErrorCode {
     ErrorCode::try_from(code).expect("an error code")
 }
 
+/// Returns each wait of `group` whose stored deadline is at or before `now`.
+fn due(group: &Wrapper, now: SystemTime) -> PassedDeadlines {
+    group
+        .deadlines(now, &GroupCoordinatorConfig::default())
+        .into_iter()
+        .filter(|stored| stored.at <= now)
+        .map(|stored| (stored.deadline, stored.at))
+        .collect()
+}
+
 fn held(member_id: &str) -> Reply {
     Reply::Held {
         member_id: member_id.to_owned(),
@@ -98,8 +108,25 @@ impl Harness {
         self.group.as_ref().expect("a group")
     }
 
+    /// Settles the group as a caller whose clock reads `now` does, when the wall clock and the
+    /// monotonic clock run in step: each wait whose stored deadline is at or before `now` has
+    /// passed. A change can start a wait whose deadline is also due, such as the next delay of
+    /// an empty group's join phase, so this settles again until no wait is due.
     fn settled(&mut self, now: SystemTime) -> Wrapper {
-        self.group.take().expect("a group").settle(GROUP, now)
+        let mut group = self.group.take().expect("a group");
+
+        loop {
+            let passed = due(&group, now);
+            if passed == PassedDeadlines::default() {
+                return group;
+            }
+
+            let settled = group.clone().settle(GROUP, now, &passed);
+            if settled == group {
+                return settled;
+            }
+            group = settled;
+        }
     }
 
     fn settle(&mut self, now: SystemTime) {
@@ -107,11 +134,12 @@ impl Harness {
     }
 
     fn expire(&mut self, now: SystemTime, member_id: &str) -> ExpireOutcome {
+        let passed = due(self.group(), now);
         let (group, expiry) = self
             .group
             .take()
             .expect("a group")
-            .expire_member(now, member_id);
+            .expire_member(now, member_id, &passed);
         self.group = Some(group);
         expiry
     }
@@ -413,7 +441,11 @@ fn a_restored_extension_flag_cannot_delay_a_later_generation() {
     delay.new_member_added = true;
     let restored = Wrapper::from_group_detail(stored);
     assert_eq!(2, restored.generation_id());
-    assert_eq!(3, restored.settle(GROUP, at(13_000)).generation_id());
+    let passed = due(&restored, at(13_000));
+    assert_eq!(
+        3,
+        restored.settle(GROUP, at(13_000), &passed).generation_id()
+    );
 }
 
 /// Kafka 3.9.1's default coordinator extends the initial delay for new members only at
@@ -1337,40 +1369,4 @@ fn dynamic_member_of_version_3_joins_without_member_id_required() -> Result<()> 
     assert!(member_id.starts_with("client-"));
     assert_eq!(BTreeSet::from([member_id]), harness.member_ids());
     Ok(())
-}
-
-#[test]
-fn next_deadline_is_the_earliest_change_that_settling_makes() {
-    let deadline = |join_phase: Option<JoinPhase>, pending_sync: Option<PendingSync>| {
-        let mut group = Inner::new();
-        group.state.join_phase = join_phase;
-        group.pending_sync = pending_sync;
-        _ = group
-            .pending_members
-            .insert("pending".to_owned(), at(50_000));
-        group.next_deadline()
-    };
-
-    assert_eq!(Some(at(50_000)), deadline(None, None));
-    assert_eq!(
-        Some(at(20_000)),
-        deadline(
-            Some(JoinPhase {
-                deadline: at(20_000),
-                joined: BTreeSet::new(),
-                initial_delay: None,
-            }),
-            None,
-        )
-    );
-    assert_eq!(
-        Some(at(30_000)),
-        deadline(
-            None,
-            Some(PendingSync {
-                deadline: at(30_000),
-                members: BTreeSet::new(),
-            }),
-        )
-    );
 }

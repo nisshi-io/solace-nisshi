@@ -74,9 +74,11 @@ pub use nisshi_coordinator::{
 };
 
 mod contacts;
+mod deadlines;
 mod subscription;
 
 use contacts::Contacts;
+use deadlines::Deadlines;
 use subscription::{ChangeMap, Subscription};
 
 /// [Kafka] starts a read for every group and answers in request order. Limit concurrent reads
@@ -139,7 +141,7 @@ pub struct Controller<O> {
     /// Wakes the requests that this coordinator holds for a group, after each change that it
     /// stores for the group.
     changes: ChangeMap,
-    contacts: Arc<Mutex<Contacts>>,
+    first_reads: Arc<Mutex<FirstReads>>,
 }
 
 impl<O> Controller<O>
@@ -152,7 +154,7 @@ where
             config,
             wrappers: Arc::new(Mutex::new(BTreeMap::new())),
             changes: Arc::new(Mutex::new(BTreeMap::new())),
-            contacts: Arc::new(Mutex::new(Contacts::default())),
+            first_reads: Arc::new(Mutex::new(FirstReads::new(config))),
         }
     }
 
@@ -210,11 +212,15 @@ where
             .map_err(Into::into)
     }
 
-    /// Caches the group as this coordinator learned it, and records its members' contacts.
+    /// Caches the group as this coordinator learned it, and records its members' contacts and its
+    /// deadlines.
     fn cache(&self, group_id: &str, group: Wrapper, version: Option<Version>) -> Result<()> {
-        self.contacts
-            .lock()?
-            .observe(group_id, &group, tokio::time::Instant::now());
+        self.first_reads.lock()?.observe(
+            group_id,
+            &group,
+            SystemTime::now(),
+            tokio::time::Instant::now(),
+        );
 
         self.wrappers
             .lock()
@@ -321,11 +327,9 @@ where
     ) -> Result<()> {
         let monotonic_now = tokio::time::Instant::now();
         let until_deadline = self
-            .contacts
+            .first_reads
             .lock()
-            .map(|contacts| {
-                next_change(group, group_id, &contacts, SystemTime::now(), monotonic_now)
-            })?
+            .map(|reads| next_change(group, group_id, &reads, SystemTime::now(), monotonic_now))?
             .map(|deadline| deadline.saturating_duration_since(monotonic_now))
             .unwrap_or(self.config.poll_interval);
 
@@ -337,24 +341,24 @@ where
         Ok(())
     }
 
-    /// Settles a group using the contacts recorded when the coordinator cached it.
-    /// If the cached copy is stale, reading it must not overwrite newer contacts.
+    /// Settles a group using the contacts and deadlines recorded when the coordinator cached it.
+    /// If the cached copy is stale, reading it must not overwrite newer ones.
     fn settled(
         &self,
         group: Wrapper,
         group_id: &str,
         now: SystemTime,
     ) -> Result<(Wrapper, Vec<ExpiredSession>)> {
-        self.contacts
+        self.first_reads
             .lock()
-            .map(|contacts| {
-                settle_with_sessions(group, group_id, now, &contacts, tokio::time::Instant::now())
+            .map(|reads| {
+                settle_with_sessions(group, group_id, now, &reads, tokio::time::Instant::now())
             })
             .map_err(Into::into)
     }
 
-    /// Settles a group read directly from storage. Keep its stored contacts even if settling
-    /// removes a member, or the next read will restart that member's session.
+    /// Settles a group read directly from storage. Keep its stored contacts and deadlines even if
+    /// settling removes a member or a wait, or the next read will restart it.
     fn settle_stored(
         &self,
         group_id: &str,
@@ -362,10 +366,10 @@ where
         now: SystemTime,
     ) -> Result<Wrapper> {
         let group = Wrapper::from_group_detail(detail);
-        let mut contacts = self.contacts.lock()?;
+        let mut reads = self.first_reads.lock()?;
         let monotonic_now = tokio::time::Instant::now();
-        contacts.observe(group_id, &group, monotonic_now);
-        let (settled, _) = settle_with_sessions(group, group_id, now, &contacts, monotonic_now);
+        reads.observe(group_id, &group, now, monotonic_now);
+        let (settled, _) = settle_with_sessions(group, group_id, now, &reads, monotonic_now);
         Ok(settled)
     }
 
@@ -423,14 +427,56 @@ impl ExpiredSession {
     }
 }
 
+/// What this coordinator has read of each group: the members' stored contacts and the group's
+/// stored deadlines, each with the instant at which it first read them.
+#[derive(Debug)]
+struct FirstReads {
+    contacts: Contacts,
+    deadlines: Deadlines,
+}
+
+impl FirstReads {
+    fn new(config: GroupCoordinatorConfig) -> Self {
+        Self {
+            contacts: Contacts::default(),
+            deadlines: Deadlines::new(config),
+        }
+    }
+
+    /// Records the contacts and the deadlines that `group` stores, as read at `now` on the wall
+    /// clock and at `monotonic_now`.
+    fn observe(
+        &mut self,
+        group_id: &str,
+        group: &Wrapper,
+        now: SystemTime,
+        monotonic_now: tokio::time::Instant,
+    ) {
+        self.contacts.observe(group_id, group, monotonic_now);
+        self.deadlines.observe(group_id, group, now, monotonic_now);
+    }
+
+    /// Forgets what this coordinator has read of `group_id`.
+    fn forget(&mut self, group_id: &str) {
+        self.contacts.forget(group_id);
+        self.deadlines.forget(group_id);
+    }
+
+    /// Forgets what this coordinator has read of each group for which `keep` returns false.
+    fn retain_groups(&mut self, keep: impl Fn(&str) -> bool) {
+        self.contacts.retain_groups(&keep);
+        self.deadlines.retain_groups(&keep);
+    }
+}
+
 /// Expires members at their own session deadlines, unless they are waiting in a join or sync.
 /// A session ends at the deadline, as in Kafka's [`TimingWheel`], or immediately if the group
 /// has no contact for the member.
 /// Expiry precedes group deadlines because ending a join phase restarts sessions.
 /// Only a successful write confirms the returned removals.
 ///
-/// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
-/// pending member deadlines still use the wall clock (SOL-162350).
+/// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`], and so do the group's
+/// waits ([`Deadlines`]).
 ///
 /// If this coordinator reads a stored contact for the first time, it counts that read as
 /// contact from the member. After a restart, each member gets a full session from that read,
@@ -443,7 +489,7 @@ fn settle_with_sessions(
     group: Wrapper,
     group_id: &str,
     now: SystemTime,
-    contacts: &Contacts,
+    reads: &FirstReads,
     monotonic_now: tokio::time::Instant,
 ) -> (Wrapper, Vec<ExpiredSession>) {
     let generation_id = group.generation_id();
@@ -452,7 +498,10 @@ fn settle_with_sessions(
         .into_iter()
         .filter(|member_id| !group.is_parked(member_id))
         .filter_map(|member_id| {
-            let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
+            let deadline =
+                reads
+                    .contacts
+                    .session_deadline(group_id, &group, &member_id, monotonic_now);
             if deadline.is_some_and(|deadline| monotonic_now < deadline) {
                 return None;
             }
@@ -469,23 +518,27 @@ fn settle_with_sessions(
             })
         })
         .collect::<Vec<_>>();
+    let passed = reads.deadlines.passed(group_id, &group, now, monotonic_now);
     let (group, expiry) = group.expire_members(
         now,
         expired.iter().map(|session| session.member_id.as_str()),
+        &passed,
     );
     let removed = match expiry {
         ExpireOutcome::Removed => expired,
         _ => Vec::new(),
     };
-    (group.settle(group_id, now), removed)
+    let passed = reads.deadlines.passed(group_id, &group, now, monotonic_now);
+    (group.settle(group_id, now, &passed), removed)
 }
 
-/// Returns the next session or group deadline on the monotonic clock. If a member is
-/// waiting in a join or sync, its session cannot expire.
+/// Returns the next session end or the end of the group's next wait, both on the monotonic
+/// clock. If a member is waiting in a join or sync, its session cannot expire. `now` gives an
+/// unread pending member id its length.
 fn next_change(
     group: &Wrapper,
     group_id: &str,
-    contacts: &Contacts,
+    reads: &FirstReads,
     now: SystemTime,
     monotonic_now: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
@@ -494,14 +547,15 @@ fn next_change(
         .iter()
         .filter(|member_id| !group.is_parked(member_id))
         .map(|member_id| {
-            contacts
+            reads
+                .contacts
                 .session_deadline(group_id, group, member_id, monotonic_now)
                 .unwrap_or(monotonic_now)
         })
         .chain(
-            group
-                .next_deadline()
-                .map(|deadline| monotonic_now + deadline.duration_since(now).unwrap_or_default()),
+            reads
+                .deadlines
+                .next_end(group_id, group, now, monotonic_now),
         )
         .min()
 }
@@ -1162,12 +1216,12 @@ where
                         .lock()
                         .map_err(Error::from)
                         .and_then(|mut wrappers| {
-                            let mut contacts = self.contacts.lock()?;
+                            let mut reads = self.first_reads.lock()?;
 
                             for result in &deleted {
                                 if result.error_code == i16::from(ErrorCode::None) {
                                     _ = wrappers.remove(&result.group_id);
-                                    contacts.forget(&result.group_id);
+                                    reads.forget(&result.group_id);
                                 }
                             }
 
@@ -1224,9 +1278,9 @@ where
                     .map(|group| group.name.clone())
                     .collect::<BTreeSet<_>>();
 
-                self.contacts
+                self.first_reads
                     .lock()
-                    .map(|mut contacts| contacts.retain_groups(|name| names.contains(name)))?;
+                    .map(|mut reads| reads.retain_groups(|name| names.contains(name)))?;
 
                 Ok(self.settled_groups(groups)?)
             }
@@ -1790,6 +1844,7 @@ fn offset_fetch_error_response(
 mod tests {
     use super::*;
 
+    mod deadline_clock;
     mod group;
     mod join;
     pub(super) mod join_group;

@@ -233,7 +233,7 @@ async fn heartbeat_logs_only_the_two_removals_and_keeps_the_member_waiting_in_jo
         .await
         .expect("create group");
 
-    // The first read starts all three sessions. Only the join deadline uses wall time.
+    // The first read starts all three sessions.
     _ = controller.stored_group(GROUP).await?;
     tokio::time::advance(Duration::from_secs(11)).await;
 

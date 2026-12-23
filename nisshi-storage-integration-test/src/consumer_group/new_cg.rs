@@ -123,7 +123,8 @@ pub async fn one_consumer_session_delay_after_initial_join(
 
     let c0_member_id = c0_next_action.member_id.clone();
 
-    // allow the session expire
+    // wait half the session timeout, which the pending member id outlasts: the coordinator
+    // forgets it only after the whole session timeout of its join, on the monotonic clock
     //
     // Pause the clock only for this deliberate jump. A paused tokio runtime auto-advances to
     // the next pending timer whenever it has nothing runnable, and the Postgres backend parks
@@ -133,7 +134,7 @@ pub async fn one_consumer_session_delay_after_initial_join(
     // unaffected because in-flight `spawn_blocking` work inhibits auto-advance.
     pause();
     yield_now().await;
-    advance(c0.session_timeout()?).await;
+    advance(c0.session_timeout()? / 2).await;
     yield_now().await;
     resume();
 

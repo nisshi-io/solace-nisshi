@@ -25,8 +25,16 @@
 //!    If other writers can update the group, make the write conditional on the version you
 //!    read. If the version changed, reload the group and read the clock again before retrying.
 //!
-//! Set the timer for [`Wrapper::next_change`]. When it fires, call
-//! [`Wrapper::settle_with_sessions`] with the current time and store any changes.
+//! For stored wall times, set the timer for [`Wrapper::next_change`].
+//! To time sessions and waits on a monotonic clock, use [`Wrapper::expire_members`] and
+//! [`Wrapper::settle`] in place of [`Wrapper::settle_with_sessions`].
+//! [`Wrapper::deadlines`] lists the group's waits, without sessions. Time each wait on a
+//! monotonic clock for its length from when you first read its stored value, because the stored
+//! value is a wall-clock time that only identifies the wait. Pass each wait that has lasted its
+//! length to [`Wrapper::expire_members`] and [`Wrapper::settle`]. Set the timer for the earlier of
+//! the first wait's end and the next session end. Exclude [parked members](Wrapper::is_parked)
+//! because their sessions cannot expire. When the timer fires, repeat expiry and settling and
+//! store any changes.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at
 //! 3.9.1), the coordinator of every Kafka 4 broker. For the initial rebalance delay Nisshi
@@ -47,6 +55,9 @@ pub mod response;
 mod session_timeout;
 
 pub use config::GroupCoordinatorConfig;
-pub use group::{ExpireOutcome, Formed, Forming, Group, Inner, Member, Reply, Wrapper};
+pub use group::{
+    Deadline, ExpireOutcome, Formed, Forming, Group, Inner, Member, PassedDeadlines, Reply,
+    StoredDeadline, Wrapper,
+};
 pub use request::{JoinRequest, OffsetCommit, SyncRequest};
 pub use session_timeout::SessionTimeout;

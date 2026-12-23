@@ -80,6 +80,7 @@ use nisshi_broker::coordinator::group::{
         SyncRequest, Wrapper,
     },
 };
+use nisshi_coordinator::{Deadline, PassedDeadlines};
 use nisshi_sans_io::{
     Body, ErrorCode, HeartbeatResponse, LeaveGroupResponse,
     join_group_request::JoinGroupRequestProtocol, leave_group_request::MemberIdentity,
@@ -239,7 +240,9 @@ fn create_group_with_pending_members(storage: &ArcDynStorage, group_id: &str) {
     _ = future::block_on(storage.update_group(group_id, detail, None)).expect("create the group");
 }
 
-/// Ends the join phase by applying the group's deadlines. It doesn't expire sessions.
+/// Ends the group's join phase, as requests do once the coordinator has timed out the phase and
+/// the pending member ids, and each further delay of the initial rebalance. It doesn't expire
+/// sessions.
 fn end_join_phase(
     storage: &ArcDynStorage,
     group_id: &str,
@@ -249,8 +252,17 @@ fn end_join_phase(
         .expect("read the group")
         .expect("the group");
 
-    let ended = Wrapper::from_group_detail(detail)
-        .settle(group_id, SystemTime::now() + Duration::from_secs(3_600));
+    let mut ended = Wrapper::from_group_detail(detail);
+    while ended.join_phase().is_some() {
+        let now = SystemTime::now();
+        let passed = ended
+            .deadlines(now, &GroupCoordinatorConfig::default())
+            .into_iter()
+            .filter(|stored| stored.deadline != Deadline::Sync)
+            .map(|stored| (stored.deadline, stored.at))
+            .collect::<PassedDeadlines>();
+        ended = ended.settle(group_id, now, &passed);
+    }
 
     let version =
         future::block_on(storage.update_group(group_id, GroupDetail::from(&ended), Some(version)))
