@@ -86,7 +86,10 @@ impl Harness {
     }
 
     fn settled(&mut self, now: SystemTime) -> Wrapper {
-        self.group.take().expect("a group").settle(GROUP, now)
+        self.group
+            .take()
+            .expect("a group")
+            .settle_with_sessions(GROUP, now)
     }
 
     fn settle(&mut self, now: SystemTime) {
@@ -107,7 +110,11 @@ impl Harness {
             client_id: Some(CLIENT_ID),
             client_host: Some(CLIENT_HOST),
             group_id: GROUP,
-            session_timeout_ms: SESSION_TIMEOUT_MS,
+            session_timeout: SessionTimeout::new(
+                SESSION_TIMEOUT_MS,
+                &GroupCoordinatorConfig::DEFAULT,
+            )
+            .expect("valid session timeout"),
             rebalance_timeout_ms: self.rebalance_timeout_ms,
             member_id,
             group_instance_id,

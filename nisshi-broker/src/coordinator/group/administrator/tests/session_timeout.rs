@@ -40,11 +40,17 @@ fn default_bounds_are_kafkas_6_seconds_to_30_minutes_both_included() {
     let config = GroupCoordinatorConfig::default();
 
     for refused in [i32::MIN, -1, 0, 1, 5_999, 1_800_001, i32::MAX] {
-        assert!(!config.accepts_session_timeout(refused), "{refused}");
+        assert_eq!(
+            Err(ErrorCode::InvalidSessionTimeout),
+            SessionTimeout::new(refused, &config),
+            "{refused}"
+        );
     }
 
     for accepted in [6_000, 45_000, 1_800_000] {
-        assert!(config.accepts_session_timeout(accepted), "{accepted}");
+        let timeout = SessionTimeout::new(accepted, &config).expect("valid session timeout");
+        assert_eq!(accepted, timeout.as_millis());
+        assert_eq!(Duration::from_millis(accepted as u64), timeout.duration());
     }
 }
 
