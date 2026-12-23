@@ -26,13 +26,15 @@ use nisshi_broker::{
     coordinator::group::{Coordinator, administrator::Controller},
 };
 use nisshi_sans_io::{
-    DescribeGroupsRequest, DescribeGroupsResponse, ErrorCode, RequestInput,
+    DescribeGroupsRequest, DescribeGroupsResponse, ErrorCode, JoinGroupResponse, RequestInput,
     create_topics_request::CreatableTopic,
     describe_groups_response::{DescribedGroup, DescribedGroupMember},
+    join_group_request::JoinGroupRequestProtocol,
     join_group_response::JoinGroupResponseMember,
+    sync_group_request::SyncGroupRequestAssignment,
 };
 use nisshi_storage::{
-    DescribeGroupsService, GroupDetail, GroupMember, GroupRebalance, GroupState,
+    DescribeGroupsService, GroupDetail, GroupMember, GroupRebalance, GroupState, JoinPhase,
     OffsetCommitRequest, PendingSync, Storage, Topition,
 };
 use rama::{Service, extensions::Extensions};
@@ -293,6 +295,30 @@ impl TestMember {
         )
     }
 
+    async fn rejoin(
+        &self,
+        controller: &mut Controller<impl Storage + Clone>,
+        group_id: &str,
+        session_timeout_ms: i32,
+    ) -> Result<JoinGroupResponse> {
+        let protocols = [JoinGroupRequestProtocol::default()
+            .name("range".into())
+            .metadata(self.metadata.clone())];
+        group::join_group(
+            controller,
+            Some(self.client_id),
+            group_id,
+            session_timeout_ms,
+            Some(300_000),
+            &self.member_id,
+            self.group_instance_id,
+            "consumer",
+            Some(&protocols),
+            None,
+        )
+        .await
+    }
+
     /// Returns the member as `DescribeGroups` reports it in a `Stable` group.
     fn described(&self) -> DescribedGroupMember {
         DescribedGroupMember::default()
@@ -303,6 +329,100 @@ impl TestMember {
             .member_metadata(self.metadata.clone())
             .member_assignment(self.assignment.clone())
     }
+}
+
+pub async fn each_member_lapses_on_its_own_session_timeout(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let short = TestMember::new("short", "/192.0.2.1");
+    let long = TestMember::new("long", "/192.0.2.2");
+    // A regular rebalance waits for both known members even if storage takes longer
+    // than the initial delay of an empty group.
+    let detail = GroupDetail {
+        members: [short.stored(), long.stored()].into(),
+        generation_id: 1,
+        rebalance_timeout_ms: Some(300_000),
+        state: GroupState::Forming {
+            protocol_type: Some("consumer".into()),
+            protocol_name: Some("range".into()),
+            leader: Some(short.member_id.clone()),
+        },
+        rebalance: Box::new(GroupRebalance {
+            join_phase: Some(JoinPhase {
+                deadline: SystemTime::now() + Duration::from_secs(300),
+                joined: Default::default(),
+                initial_delay: None,
+            }),
+            ..GroupRebalance::default()
+        }),
+        ..GroupDetail::default()
+    };
+    _ = storage
+        .update_group(&group_id, detail, None)
+        .await
+        .map_err(|error| Error::Message(format!("update_group: {error:?}")))?;
+
+    let mut controller = Controller::with_storage(storage.clone())?;
+    let mut peer = controller.clone();
+    let (leader, follower) = tokio::try_join!(
+        short.rejoin(&mut controller, &group_id, 10_000),
+        long.rejoin(&mut peer, &group_id, 45_000)
+    )?;
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(leader.error_code)?);
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(follower.error_code)?);
+    assert_eq!(2, leader.generation_id);
+    assert_eq!(leader.generation_id, follower.generation_id);
+    assert_eq!(short.member_id, leader.leader);
+
+    let assignments = [&short, &long].map(|member| {
+        SyncGroupRequestAssignment::default()
+            .member_id(member.member_id.clone())
+            .assignment(member.assignment.clone())
+    });
+    for (joined, assignments) in [(&leader, assignments.as_slice()), (&follower, &[][..])] {
+        let sync = group::sync_group(
+            &mut controller,
+            &group_id,
+            joined.generation_id,
+            &joined.member_id,
+            None,
+            "consumer",
+            "range",
+            assignments,
+        )
+        .await?;
+        assert_eq!(ErrorCode::None, ErrorCode::try_from(sync.error_code)?);
+    }
+
+    let (stored, _) = storage
+        .group_with_version(&group_id)
+        .await?
+        .ok_or_else(|| Error::Message("the synced group is missing".into()))?;
+    assert_eq!(
+        Some(10_000),
+        stored.members[&short.member_id].session_timeout_ms
+    );
+    assert_eq!(
+        Some(45_000),
+        stored.members[&long.member_id].session_timeout_ms
+    );
+
+    let group_ids = [group_id];
+    let groups = describe_with(&controller, &group_ids, false).await?;
+    assert_eq!(1, groups.len());
+    assert_eq!("Stable", groups[0].group_state);
+    assert_eq!(2, groups[0].members.as_deref().unwrap_or_default().len());
+
+    group::advance_past_session(Duration::from_secs(10)).await;
+
+    let groups = describe_with(&controller, &group_ids, false).await?;
+    assert_eq!(1, groups.len());
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(groups[0].error_code)?);
+    let remaining = groups[0].members.as_deref().unwrap_or_default();
+    assert_eq!(1, remaining.len());
+    assert_eq!(long.member_id, remaining[0].member_id);
+    Ok(())
 }
 
 /// The parts of a `DescribeGroups` answer that show who reads which partitions.

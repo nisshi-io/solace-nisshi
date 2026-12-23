@@ -1448,10 +1448,10 @@ pub struct GroupMember {
     /// joins again.
     #[serde(default)]
     pub client_host: String,
-    /// The session timeout that the member asked for in the `JoinGroup` from which the
-    /// coordinator last added or updated it. It is `None` for a member whose stored group lacks
-    /// the field, which the coordinator times on [`GroupDetail::session_timeout_ms`] until the
-    /// member joins again.
+    /// The session timeout in milliseconds from the last `JoinGroup` to add or update the
+    /// member. If the stored member lacks this field, [`GroupDetail::session_timeout_ms`]
+    /// applies until a `JoinGroup` adds or updates the member. A stable follower can rejoin
+    /// with unchanged metadata and keep its stored record.
     #[serde(default)]
     pub session_timeout_ms: Option<i32>,
 }
@@ -1618,7 +1618,7 @@ pub struct InitialDelay {
     pub delay_ms: u64,
     /// How much longer than the deadline the phase may still be extended.
     pub remaining_ms: u64,
-    /// Whether a new member joined during the delay that ends at the deadline.
+    /// Whether another new member joined during this delay at generation zero.
     pub new_member_added: bool,
 }
 
