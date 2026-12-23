@@ -162,10 +162,10 @@ example if the minimum exceeds the maximum. The range must include at least one 
 of milliseconds from 1 through 2,147,483,647. The consumer must request a positive timeout
 even when the minimum is zero.
 
-The first member of an empty group sets the session timeout for the whole group. Until the group
-is empty again, every member uses that timeout, even if it asks for a shorter or longer one.
-When the broker stores the first join, it logs "a joining member set the group's session timeout"
-at INFO. Look for `session_timeout_ms` on that line along with the member and client details.
+Each member uses the session timeout it requests when it joins. The first member of an empty
+group sets the fallback for members without a stored timeout. When the broker stores that first
+join, it logs "a joining member set the group's session timeout" at INFO. The `session_timeout_ms`
+field on that line shows the fallback.
 
 Static membership (`group.instance.id`, KIP-345) works as in Kafka: a consumer that restarts with
 the same instance ID takes its place back in a stable group without a rebalance.

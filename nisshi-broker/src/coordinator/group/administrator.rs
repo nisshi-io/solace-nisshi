@@ -120,10 +120,10 @@ struct HeldJoin {
 }
 
 impl HeldJoin {
-    /// Returns whether the cached group has reached this join phase or a later generation.
-    /// A concurrent request can cache an older group after the join commits.
+    /// Returns whether the cache includes this join. A late write can cache a deleted
+    /// group with a higher generation and a different member id for the same instance.
     fn can_resume_from(&self, cached: &Wrapper) -> bool {
-        cached.generation_id() > self.generation_id
+        (cached.generation_id() > self.generation_id && cached.contains_member(&self.member_id))
             || (cached.generation_id() == self.generation_id
                 && cached
                     .join_phase()

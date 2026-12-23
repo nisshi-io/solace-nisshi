@@ -331,7 +331,7 @@ impl TestMember {
     }
 }
 
-pub async fn each_member_lapses_on_its_own_session_timeout(
+pub async fn describe_groups_keeps_the_longer_session_when_the_shorter_one_expires(
     storage: impl Storage + Clone,
 ) -> Result<()> {
     let group_id = random::alphanumeric_string(15);

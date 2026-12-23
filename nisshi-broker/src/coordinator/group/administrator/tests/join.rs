@@ -125,22 +125,16 @@ async fn rejoin(
     session_timeout_ms: i32,
     metadata: &'static [u8],
 ) -> Result<JoinGroupResponse> {
-    let body = controller
-        .join(
-            LATEST_JOIN_GROUP_VERSION,
-            Some(CLIENT_ID),
-            Some(CLIENT_HOST),
-            GROUP,
-            session_timeout_ms,
-            Some(REBALANCE_TIMEOUT_MS),
-            member_id,
-            None,
-            PROTOCOL_TYPE,
-            Some(&join_group::protocols(metadata)),
-            None,
-        )
-        .await?;
-    Ok(JoinGroupResponse::try_from(body)?)
+    join_group::join_with_metadata(
+        controller,
+        LATEST_JOIN_GROUP_VERSION,
+        session_timeout_ms,
+        REBALANCE_TIMEOUT_MS,
+        member_id,
+        None,
+        metadata,
+    )
+    .await
 }
 
 async fn two_member_group() -> Result<ArcDynStorage> {
@@ -265,5 +259,70 @@ async fn held_join_ignores_a_late_cache_update_from_before_the_rebalance() -> Re
     assert_eq!(ErrorCode::None, error_code(follower.error_code));
     assert_eq!(2, leader.generation_id);
     assert_eq!(leader.generation_id, follower.generation_id);
+    Ok(())
+}
+
+#[test]
+fn held_join_requires_its_member_in_the_cached_join_phase() {
+    let cached = super::group::forming(
+        "leader",
+        &[("leader", 0), ("second", 0), ("third", 0)],
+        super::group::join_phase(super::group::at(20_000), &["leader"]),
+        None,
+    );
+    let held = HeldJoin {
+        member_id: "second".to_owned(),
+        generation_id: cached.generation_id(),
+        since: Instant::now(),
+    };
+    assert!(!held.can_resume_from(&cached));
+    assert!(
+        HeldJoin {
+            member_id: "leader".to_owned(),
+            ..held
+        }
+        .can_resume_from(&cached)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_cache_update_for_a_deleted_group_cannot_fence_a_new_static_member() -> Result<()> {
+    let previous = join_group::controller_without_delay().await?;
+    let old =
+        join_group::join_member(&previous, 5, SESSION_TIMEOUT_MS, "", Some("instance")).await?;
+    assert_eq!(ErrorCode::None, error_code(old.error_code));
+    let (deleted, version) = previous.stored_group(GROUP).await?;
+
+    // Fresh storage represents the same group id after deletion.
+    let controller = Controller::with_storage(join_group::null_storage().await?)?;
+    let join = join_group::join_member(&controller, 5, SESSION_TIMEOUT_MS, "", Some("instance"));
+    tokio::pin!(join);
+    assert!(futures::poll!(&mut join).is_pending());
+    let (current, current_version) = controller.stored_group(GROUP).await?;
+    let held = HeldJoin {
+        member_id: current.leader().expect("new leader").to_owned(),
+        generation_id: current.generation_id(),
+        since: Instant::now(),
+    };
+    assert_ne!(old.member_id, held.member_id);
+    assert!(deleted.generation_id() > held.generation_id);
+    assert!(!held.can_resume_from(&deleted));
+
+    controller.cache(GROUP, deleted, version)?;
+    controller.wake_waiters(GROUP)?;
+    assert!(futures::poll!(&mut join).is_pending());
+
+    // Settling at the stored deadline avoids waiting for the wall clock.
+    let deadline = current.join_phase().expect("initial delay").deadline;
+    let completed = current.settle(GROUP, deadline);
+    assert!(held.can_resume_from(&completed));
+    assert!(
+        controller
+            .store_group(GROUP, &completed, current_version, "join")
+            .await?
+    );
+    let joined = join.await?;
+    assert_eq!(ErrorCode::None, error_code(joined.error_code));
+    assert_eq!(held.member_id, joined.member_id);
     Ok(())
 }
