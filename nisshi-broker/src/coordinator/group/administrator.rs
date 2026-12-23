@@ -113,6 +113,24 @@ enum Source {
     Storage,
 }
 
+struct HeldJoin {
+    member_id: String,
+    generation_id: i32,
+    since: Instant,
+}
+
+impl HeldJoin {
+    /// Returns whether the cached group has reached this join phase or a later generation.
+    /// A concurrent request can cache an older group after the join commits.
+    fn can_resume_from(&self, cached: &Wrapper) -> bool {
+        cached.generation_id() > self.generation_id
+            || (cached.generation_id() == self.generation_id
+                && cached
+                    .join_phase()
+                    .is_some_and(|phase| phase.joined.contains(&self.member_id)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Controller<O> {
     storage: O,
@@ -559,8 +577,7 @@ where
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join")]);
 
         let answered: Result<Body> = async {
-            let mut member_id = member_id.to_owned();
-            let mut held_since = None;
+            let mut held_join: Option<HeldJoin> = None;
             let subscription = self.subscribe(group_id)?;
             let mut max_age = Duration::ZERO;
 
@@ -573,27 +590,37 @@ where
                 tokio::pin!(changed);
                 _ = changed.as_mut().enable();
 
-                let (stored, version, _) = self.recent_group(group_id, max_age).await?;
+                let (stored, version, source) = self.recent_group(group_id, max_age).await?;
+                if source == Source::Cache
+                    && let Some(held) = &held_join
+                    && !held.can_resume_from(&stored)
+                {
+                    max_age = Duration::ZERO;
+                    continue;
+                }
+
                 let now = SystemTime::now();
-
-                let request = JoinRequest {
-                    api_version,
-                    client_id,
-                    client_host,
-                    group_id,
-                    session_timeout,
-                    rebalance_timeout_ms: rebalance_timeout_ms.unwrap_or(session_timeout_ms),
-                    member_id: &member_id,
-                    group_instance_id,
-                    protocol_type,
-                    protocols,
-                    reason,
-                };
-
                 let (settled, expired) = self.settled(stored.clone(), group_id, now)?;
                 let was_without_protocol = settled.protocol_name().is_none();
-
-                let (updated, reply) = settled.join(now, &request, self.config.initial_rebalance_delay);
+                let (updated, reply) = if let Some(held) = &held_join {
+                    let reply = settled.resume_join(&held.member_id, group_instance_id);
+                    (settled, reply)
+                } else {
+                    let request = JoinRequest {
+                        api_version,
+                        client_id,
+                        client_host,
+                        group_id,
+                        session_timeout,
+                        rebalance_timeout_ms: rebalance_timeout_ms.unwrap_or(session_timeout_ms),
+                        member_id,
+                        group_instance_id,
+                        protocol_type,
+                        protocols,
+                        reason,
+                    };
+                    settled.join(now, &request, self.config.initial_rebalance_delay)
+                };
 
                 debug!(%updated, ?version, ?reply);
 
@@ -626,7 +653,7 @@ where
                     Reply::Held { member_id: held } => {
                         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join_held")]);
 
-                        if member_id != held || held_since.is_none() {
+                        let accepted = held_join.get_or_insert_with(|| {
                             info!(
                                 group_id,
                                 member_id = held,
@@ -634,20 +661,25 @@ where
                                 deadline = ?updated.join_phase().map(|join_phase| join_phase.deadline),
                                 "holding the join until the join phase ends"
                             );
-                        }
+                            HeldJoin {
+                                member_id: held,
+                                generation_id: updated.generation_id(),
+                                since: Instant::now(),
+                            }
+                        });
 
-                        let held_since = *held_since.get_or_insert_with(Instant::now);
-
-                        if held_since.elapsed() > updated.hold_limit(rebalance_timeout_ms) {
+                        if accepted.since.elapsed() > updated.hold_limit(rebalance_timeout_ms) {
                             warn!(
                                 group_id,
-                                member_id = held,
+                                member_id = accepted.member_id,
                                 "the join phase didn't end in time"
                             );
-                            return Ok(response::join_error(&held, ErrorCode::RebalanceInProgress));
+                            return Ok(response::join_error(
+                                &accepted.member_id,
+                                ErrorCode::RebalanceInProgress,
+                            ));
                         }
 
-                        member_id = held;
                         self.wait_for_change(changed, group_id, &updated).await?;
                         max_age = self.config.poll_interval;
                     }

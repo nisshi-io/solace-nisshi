@@ -19,7 +19,8 @@
 //!
 //! 1. Call [`Wrapper::settle_with_sessions`] to expire lapsed sessions together before
 //!    applying the group's deadlines. Ending a join phase can restart other sessions.
-//! 2. Call the [`Group`] method for the request.
+//! 2. Call the [`Group`] method for the request. If a join is already stored and waiting
+//!    for a reply, call [`Wrapper::resume_join`] instead.
 //! 3. Store the group if it changed, including changes from expiry and settling.
 //!    If other writers can update the group, make the write conditional on the version you
 //!    read. If the version changed, reload the group and read the clock again before retrying.
@@ -28,11 +29,13 @@
 //! [`Wrapper::settle_with_sessions`] with the current time and store any changes.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at
-//! 3.9.1), the coordinator of every Kafka 4 broker. A Kafka 3.9.1 broker runs its Scala
-//! `GroupCoordinator` by default, which differs in when it extends the initial delay.
+//! 3.9.1), the coordinator of every Kafka 4 broker. For the initial rebalance delay Nisshi
+//! follows [`GroupCoordinator`], the default in Kafka 3.9.1. Only a new member joining
+//! during the delay at generation zero can extend it.
 //! [`Forming`] covers Kafka's Empty, PreparingRebalance and CompletingRebalance states.
 //! [`Formed`] is Stable.
 //!
+//! [`GroupCoordinator`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1329-L1331
 //! [`GroupMetadataManager`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]

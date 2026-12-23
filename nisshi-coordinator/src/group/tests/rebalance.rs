@@ -451,11 +451,8 @@ fn rejoin_that_starts_a_rebalance_takes_the_new_session_timeout() -> Result<()> 
     Ok(())
 }
 
-/// The coordinator runs a held join again with the same request each time it wakes, and stores
-/// the group whenever the run changes it. So a repeat of a held join, later, must leave the group
-/// as it was, and a repeat with another session timeout must change only that timeout.
 #[test]
-fn repeated_held_join_changes_only_the_session_timeout() -> Result<()> {
+fn a_second_join_with_the_same_metadata_changes_only_the_session_timeout() -> Result<()> {
     let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]);
     let leader = &members[0];
@@ -475,6 +472,64 @@ fn repeated_held_join_changes_only_the_session_timeout() -> Result<()> {
     assert_eq!(
         held_group.last_contact(leader),
         harness.group().last_contact(leader)
+    );
+    Ok(())
+}
+
+#[test]
+fn resuming_a_join_rechecks_the_static_instance_and_member_id() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(0, &["leader", "follower"]);
+    let old_id = &members[0];
+    assert_eq!(
+        held(old_id),
+        harness.join_as(
+            at(7_000),
+            LATEST_JOIN_GROUP_VERSION,
+            old_id,
+            Some("leader"),
+            b"m"
+        )
+    );
+    let replacement = harness.add_static_member(at(8_000), "leader");
+    assert_ne!(old_id, &replacement);
+
+    let fenced = harness.group().resume_join(old_id, Some("leader"));
+    assert_eq!(
+        ErrorCode::FencedInstanceId,
+        error_code(join_response(&fenced).error_code)
+    );
+    let missing = harness.group().resume_join(old_id, None);
+    assert_eq!(
+        ErrorCode::UnknownMemberId,
+        error_code(join_response(&missing).error_code)
+    );
+    Ok(())
+}
+
+#[test]
+fn resuming_a_join_does_not_enroll_the_member_in_a_later_rebalance() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(2, &[]);
+    let (leader, follower) = (&members[0], &members[1]);
+    assert_eq!(held(leader), harness.join(at(7_000), leader));
+    _ = harness.join(at(8_000), follower);
+    _ = harness.sync_all(at(9_000));
+    assert_eq!(
+        held(follower),
+        harness.join_as(
+            at(10_000),
+            LATEST_JOIN_GROUP_VERSION,
+            follower,
+            None,
+            b"new"
+        )
+    );
+
+    let resumed = harness.group().resume_join(leader, None);
+    assert_eq!(
+        ErrorCode::RebalanceInProgress,
+        error_code(join_response(&resumed).error_code)
     );
     Ok(())
 }

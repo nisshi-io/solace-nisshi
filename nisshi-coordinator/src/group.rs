@@ -63,8 +63,9 @@ pub enum Reply {
     /// The response to send now.
     Ready(Body),
 
-    /// The coordinator holds the request until the group's phase changes, and then runs it again
-    /// for `member_id`. A `JoinGroup` without a member id gets one here.
+    /// The coordinator waits for the group's phase to change. After storing the group,
+    /// use [`Wrapper::resume_join`] for a held join or repeat [`Group::sync`] for a held sync.
+    /// A `JoinGroup` without a member id gets one here.
     Held { member_id: String },
 }
 
@@ -513,6 +514,36 @@ impl Wrapper {
             })
             .chain(self.next_deadline())
             .min()
+    }
+
+    /// Returns the reply for an accepted join without applying its request again.
+    ///
+    /// Kafka [replaces the waiting callback] when another join updates the member.
+    /// Nisshi brokers can hold both requests on separate connections, so each reads
+    /// the current membership. Replaying the older request could undo the update
+    /// or start a new rebalance after the leader has synced.
+    ///
+    /// [replaces the waiting callback]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupMetadata.scala#L518-L535
+    pub fn resume_join(&self, member_id: &str, group_instance_id: Option<&str>) -> Reply {
+        match self {
+            Self::Forming(inner) => {
+                if let Err(error) = inner.validate_member(member_id, group_instance_id) {
+                    return join_error(member_id, error);
+                }
+                if let Some(phase) = &inner.state.join_phase
+                    && !phase.joined.contains(member_id)
+                {
+                    return join_error(member_id, ErrorCode::RebalanceInProgress);
+                }
+                inner.reply_to_joined(member_id)
+            }
+            Self::Formed(inner) => {
+                if let Err(error) = inner.validate_member(member_id, group_instance_id) {
+                    return join_error(member_id, error);
+                }
+                Reply::Ready(inner.join_response(member_id, &inner.state.leader, false))
+            }
+        }
     }
 
     /// Makes each change that the group's deadlines cause by `now`: the coordinator forgets each
@@ -1425,14 +1456,11 @@ impl Inner<Forming> {
         }
     }
 
-    /// Ends the join phase if its deadline has passed. The join phase of an empty group gets
-    /// another delay instead if a new member joined during the last one and the rebalance timeout
-    /// allows it, as Kafka's [`tryCompleteInitialRebalanceElseSchedule`] does.
+    /// Ends the join phase at its deadline. If another new member joined during the delay
+    /// at generation zero, the group gets another delay within the rebalance timeout.
     ///
     /// A request can read the group after more than one deadline has passed, so the coordinator
     /// handles each of them in turn.
-    ///
-    /// [`tryCompleteInitialRebalanceElseSchedule`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4696
     fn end_join_phase_after_deadline(&mut self, now: SystemTime) {
         while let Some(join_phase) = self.state.join_phase.as_mut()
             && join_phase.deadline <= now
@@ -1656,8 +1684,8 @@ impl Inner<Forming> {
             && self.has_joined_with(member_id, metadata);
 
         if is_waiting {
-            // A held join runs again with the same request until the join phase ends. Only the
-            // session timeout is recorded here, so that a repeat leaves the group unchanged.
+            // The member is parked until the join phase ends, so a duplicate join can
+            // change its session timeout without restarting its session.
             if let Some(member) = self.members.get_mut(member_id) {
                 member.session_timeout_ms = Some(request.session_timeout.as_millis());
             }
