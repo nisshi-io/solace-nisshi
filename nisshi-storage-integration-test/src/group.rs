@@ -37,12 +37,16 @@ use nisshi_service::{BytesFrameLayer, FrameBytesLayer, FrameRouteService};
 use nisshi_storage::Storage;
 use rama::{Layer as _, Service};
 
-/// Advances the monotonic clock past a session timeout between requests. Resume the clock
-/// with the offset intact so Tokio does not jump to a timeout while waiting for storage I/O.
-pub(crate) async fn advance_past_session(session_timeout: Duration) {
+/// Advances the monotonic clock between requests. Resume the clock with the offset
+/// intact so Tokio does not jump to a timeout while waiting for storage I/O.
+pub(crate) async fn advance_clock(elapsed: Duration) {
     tokio::time::pause();
-    tokio::time::advance(session_timeout + Duration::from_millis(1)).await;
+    tokio::time::advance(elapsed).await;
     tokio::time::resume();
+}
+
+pub(crate) async fn advance_past_session(session_timeout: Duration) {
+    advance_clock(session_timeout + Duration::from_millis(1)).await;
 }
 
 /// Sends a `JoinGroup` request to the coordinator and returns its response.

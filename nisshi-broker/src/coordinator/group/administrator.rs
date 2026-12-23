@@ -391,17 +391,29 @@ fn expire_lapsed_sessions(
         let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
         if deadline.is_none_or(|deadline| monotonic_now > deadline) {
             let session_timeout = group.session_timeout();
+            let generation_id = group.generation_id();
+            let last_contact = group.last_contact(&member_id);
             let expiry;
             (group, expiry) = group.expire_member(now, &member_id);
             if let ExpireOutcome::Removed { .. } = expiry {
                 let elapsed_since_first_read = deadline
                     .map(|deadline| monotonic_now.duration_since(deadline - session_timeout));
+                let wall_clock_contact_age =
+                    last_contact.map(|contact| now.duration_since(contact).unwrap_or_default());
+                let reason = if deadline.is_some() {
+                    "session_timeout"
+                } else {
+                    "missing_contact"
+                };
                 info!(
                     group_id,
                     member_id,
+                    generation_id,
+                    reason,
                     ?elapsed_since_first_read,
+                    ?wall_clock_contact_age,
                     ?session_timeout,
-                    "removed after its session timeout"
+                    "removed member on session expiry"
                 );
             }
         }

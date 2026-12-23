@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The bounds of the session timeout that a `JoinGroup` may ask for, and the event that the
-//! coordinator logs when a join sets the session timeout of a group.
+//! The bounds of the session timeout that a `JoinGroup` may ask for, and the events that the
+//! coordinator logs when a join sets the timeout or a session expires.
 
 use std::assert_matches;
 
@@ -111,8 +111,12 @@ impl SessionTimeoutEvents {
     }
 
     #[track_caller]
-    fn assert_only_event(&self, member_id: &str, session_timeout_ms: i32) {
-        let recorded = self.recorded();
+    fn assert_only_timeout_set(&self, member_id: &str, session_timeout_ms: i32) {
+        let recorded = self
+            .recorded()
+            .into_iter()
+            .filter(|event| event.fields["message"] == GROUP_SESSION_TIMEOUT_SET)
+            .collect::<Vec<_>>();
         assert_eq!(1, recorded.len(), "{recorded:?}");
         let event = &recorded[0];
         assert_eq!(Level::INFO, event.level);
@@ -143,7 +147,9 @@ impl<S: Subscriber> Layer<S> for SessionTimeoutEvents {
         let mut fields = Fields(BTreeMap::new());
         event.record(&mut fields);
 
-        if fields.0.get("message").map(String::as_str) == Some(GROUP_SESSION_TIMEOUT_SET) {
+        if fields.0.get("message").map(String::as_str) == Some(GROUP_SESSION_TIMEOUT_SET)
+            || fields.0.contains_key("session_timeout")
+        {
             self.0
                 .lock()
                 .expect("the lock is not poisoned")
@@ -152,6 +158,52 @@ impl<S: Subscriber> Layer<S> for SessionTimeoutEvents {
                     fields: fields.0,
                 });
         }
+    }
+}
+
+#[test]
+fn each_removal_logs_both_clocks_and_the_reason_once() {
+    for (last_contact, reason, elapsed, age) in [
+        (
+            Some(group::at(0)),
+            "session_timeout",
+            "Some(11s)",
+            "Some(60s)",
+        ),
+        (None, "missing_contact", "None", "None"),
+    ] {
+        let mut detail = GroupDetail::from(&group::formed("leader", &[("leader", 0)]));
+        detail
+            .members
+            .get_mut("leader")
+            .expect("leader")
+            .last_contact = last_contact;
+        let group = Wrapper::from_group_detail(detail);
+        let start = tokio::time::Instant::now();
+        let contacts = session_expiry::read_at(&group, start);
+        let events = SessionTimeoutEvents::default();
+        let _guard = events.capture();
+
+        let settled = settle_with_sessions(
+            group,
+            GROUP,
+            group::at(60_000),
+            &contacts,
+            start + Duration::from_secs(11),
+        );
+
+        assert!(settled.member_ids().is_empty());
+        let recorded = events.recorded();
+        assert_eq!(1, recorded.len(), "{recorded:?}");
+        let event = &recorded[0];
+        assert_eq!(Level::INFO, event.level);
+        assert_eq!(GROUP, event.fields["group_id"]);
+        assert_eq!("leader", event.fields["member_id"]);
+        assert_eq!("1", event.fields["generation_id"]);
+        assert_eq!(reason, event.fields["reason"]);
+        assert_eq!(elapsed, event.fields["elapsed_since_first_read"]);
+        assert_eq!(age, event.fields["wall_clock_contact_age"]);
+        assert_eq!("10s", event.fields["session_timeout"]);
     }
 }
 
@@ -195,7 +247,7 @@ async fn the_join_that_forms_a_group_logs_the_session_timeout_and_its_member() -
             .await?;
     assert_eq!(i16::from(ErrorCode::None), again.error_code);
 
-    events.assert_only_event(&first.member_id, 6_000);
+    events.assert_only_timeout_set(&first.member_id, 6_000);
     let fields = &events.recorded()[0].fields;
     assert_eq!(CLIENT_ID, fields["client_id"]);
     assert_eq!(CLIENT_HOST, fields["client_host"]);
@@ -215,7 +267,7 @@ async fn version_four_logs_the_timeout_only_when_the_pending_member_joins() -> R
 
     let joined = join_group::join_member(&controller, 4, 45_000, &pending.member_id, None).await?;
     assert_eq!(i16::from(ErrorCode::None), joined.error_code);
-    events.assert_only_event(&pending.member_id, 45_000);
+    events.assert_only_timeout_set(&pending.member_id, 45_000);
     Ok(())
 }
 
@@ -234,41 +286,27 @@ async fn a_held_join_logs_the_timeout_before_the_group_finishes_forming() -> Res
         .await?
         .expect("stored group");
     let member_id = detail.members.keys().next().expect("joining member");
-    events.assert_only_event(member_id, 6_000);
+    events.assert_only_timeout_set(member_id, 6_000);
     let response = held.await?;
     assert_eq!(i16::from(ErrorCode::None), response.error_code);
-    events.assert_only_event(&response.member_id, 6_000);
+    events.assert_only_timeout_set(&response.member_id, 6_000);
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_join_that_expires_the_last_member_logs_the_new_timeout() -> Result<()> {
     let controller = join_group::controller_without_delay().await?;
     let first = join_group::join(&controller, 6_000, "").await?;
     assert_eq!(i16::from(ErrorCode::None), first.error_code);
 
     // The group still has a protocol in storage. The next join removes the expired member.
-    let (mut detail, version) = controller
-        .storage
-        .group_with_version(GROUP)
-        .await?
-        .expect("stored group");
-    detail
-        .members
-        .get_mut(&first.member_id)
-        .expect("first member")
-        .last_contact = Some(SystemTime::UNIX_EPOCH);
-    _ = controller
-        .storage
-        .update_group(GROUP, detail, Some(version))
-        .await
-        .expect("expire member");
+    tokio::time::advance(Duration::from_millis(6_001)).await;
 
     let events = SessionTimeoutEvents::default();
     let _guard = events.capture();
     let joined = join_group::join(&controller, 45_000, "").await?;
     assert_eq!(i16::from(ErrorCode::None), joined.error_code);
-    events.assert_only_event(&joined.member_id, 45_000);
+    events.assert_only_timeout_set(&joined.member_id, 45_000);
     Ok(())
 }
 
@@ -315,7 +353,7 @@ async fn only_the_broker_that_wins_the_first_store_logs_the_session_timeout() ->
 
     let (retried, winning_member) = tokio::try_join!(losing_join, serve_requests)?;
     assert_eq!(i16::from(ErrorCode::None), retried.error_code);
-    events.assert_only_event(&winning_member, 6_000);
+    events.assert_only_timeout_set(&winning_member, 6_000);
     let (detail, _) = winner
         .storage
         .group_with_version(GROUP)
