@@ -456,6 +456,35 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_certificate_is_reported_before_a_missing_passphrase_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate = directory.path().join("missing-cert.pem");
+        let passphrase = directory.path().join("missing-passphrase");
+
+        let error = build(
+            &[
+                "--tls-cert-file",
+                certificate.to_str().unwrap(),
+                "--tls-key-file",
+                certificate.to_str().unwrap(),
+                "--tls-key-passphrase-file",
+                passphrase.to_str().unwrap(),
+            ],
+            None,
+        )
+        .expect_err("both files are missing");
+
+        assert!(
+            matches!(
+                error,
+                Error::TlsCertificate { option: "--tls-cert-file", ref path, .. }
+                    if *path == certificate
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn a_file_that_is_not_what_the_option_names_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("ca.pem");

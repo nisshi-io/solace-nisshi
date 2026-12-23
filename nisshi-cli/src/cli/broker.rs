@@ -947,22 +947,21 @@ mod tests {
         );
     }
 
-    // `openssl` wrote these keys and this certificate, which come from the tests of
-    // `nisshi-pem`. `FIXTURE_PASSPHRASE` is the passphrase of each key. None of the keys
-    // protects anything. `with_single_cert` does not check validity dates, so an expired
-    // certificate still passes.
+    // `openssl` wrote these keys and this certificate. `FIXTURE_PASSPHRASE` is the passphrase of
+    // each key. None of the keys protects anything. `with_single_cert` does not check validity
+    // dates, so an expired certificate still passes.
     const FIXTURE_PASSPHRASE: &[u8] = b"correct-horse";
 
     const EC_KEY_LEGACY_ENCRYPTED: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-legacy-encrypted.pem");
+        include_str!("../../tests/fixtures/tls/ec-key-legacy-encrypted.pem");
 
-    const RSA_CERT: &str = include_str!("../../../nisshi-pem/tests/fixtures/rsa-cert.pem");
+    const RSA_CERT: &str = include_str!("../../tests/fixtures/tls/rsa-cert.pem");
 
     const RSA_KEY_ENCRYPTED_AES: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-aes.pem");
+        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-aes.pem");
 
     const RSA_KEY_ENCRYPTED_SHA1_PRF: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/rsa-key-pkcs8-sha1-prf.pem");
+        include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-sha1-prf.pem");
 
     /// Writes `contents` next to the generated PEM files and returns its path.
     fn write(pem: &Pem, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
@@ -1121,6 +1120,24 @@ mod tests {
 
         assert!(
             matches!(err, Error::TlsKeyPassphraseFile { ref path, .. } if *path == missing),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_certificate_is_reported_before_a_missing_passphrase_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate = directory.path().join("missing-cert.pem");
+        let passphrase = directory.path().join("missing-passphrase");
+
+        let err = server_config(&certificate, &certificate, Some(&passphrase))
+            .expect_err("both files are missing");
+
+        assert!(
+            matches!(
+                err,
+                Error::TlsCertificate { option: "--cert", ref path, .. } if *path == certificate
+            ),
             "{err:?}"
         );
     }

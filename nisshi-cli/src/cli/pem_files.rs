@@ -14,7 +14,11 @@
 
 //! Reads the PEM and passphrase files that the TLS options name. Each error names the file.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs::File,
+    io::{self, Read as _},
+    path::Path,
+};
 
 use nisshi_pem::{CertificateChainError, KeyEncryption, PrivateKeyError};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::Error as TlsPkiPemError};
@@ -77,6 +81,37 @@ impl KeyOptions {
     }
 }
 
+/// The most that we read of a PEM or passphrase file, so that an option which names a huge file by
+/// mistake ends in an error and not in a process that runs out of memory. The number is somewhat
+/// arbitrary: far above any real certificate bundle, and small enough to load by mistake.
+const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Returns the contents of `filename`, which can be at most [`MAX_FILE_SIZE`] bytes.
+///
+/// The limit is here and not in `nisshi_pem`, which is given contents that are already in memory.
+fn contents(filename: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+    let file = File::open(filename)?;
+
+    // Only `contents` is wiped. A vector that grows leaves its old allocation behind, and
+    // `read_to_end` reads into a buffer of its own first when the vector has little room. So we
+    // reserve room for the largest file, not for the size that the file reports: a pipe reports 0.
+    let capacity = usize::try_from(MAX_FILE_SIZE + 1).map_err(io::Error::other)?;
+    let mut contents = Zeroizing::new(Vec::with_capacity(capacity));
+
+    let read = file.take(MAX_FILE_SIZE + 1).read_to_end(&mut contents)?;
+    if u64::try_from(read).map_err(io::Error::other)? > MAX_FILE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "the file is larger than {} MiB",
+                MAX_FILE_SIZE / 1024 / 1024
+            ),
+        ));
+    }
+
+    Ok(contents)
+}
+
 /// Reads PEM certificates from `filename`, which the user gave as `option`.
 pub(super) fn certificate_chain(
     filename: &Path,
@@ -84,8 +119,7 @@ pub(super) fn certificate_chain(
 ) -> Result<Vec<CertificateDer<'static>>> {
     // The file can also hold the private key, when one bundle is given for both options, so
     // we wipe our copy of it.
-    fs::read(filename)
-        .map(Zeroizing::new)
+    contents(filename)
         .map_err(TlsPkiPemError::Io)
         .and_then(|pem| {
             nisshi_pem::certificate_chain(&pem).map_err(|error| match error {
@@ -105,13 +139,11 @@ pub(super) fn certificate_chain(
 
 /// Returns the contents of the passphrase file `filename`, which the user gave as `option`.
 fn passphrase_file_contents(filename: &Path, option: &'static str) -> Result<Zeroizing<Vec<u8>>> {
-    fs::read(filename)
-        .map(Zeroizing::new)
-        .map_err(|cause| Error::TlsKeyPassphraseFile {
-            option,
-            path: filename.to_path_buf(),
-            cause,
-        })
+    contents(filename).map_err(|cause| Error::TlsKeyPassphraseFile {
+        option,
+        path: filename.to_path_buf(),
+        cause,
+    })
 }
 
 /// Reads the private key from `filename`, and decrypts it with the passphrase in
@@ -128,13 +160,11 @@ pub(super) fn private_key(
         .as_ref()
         .and_then(|contents| nisshi_pem::passphrase(contents));
 
-    let pem = fs::read(filename)
-        .map(Zeroizing::new)
-        .map_err(|cause| Error::TlsPrivateKey {
-            option: options.key,
-            path: filename.to_path_buf(),
-            cause: TlsPkiPemError::Io(cause),
-        })?;
+    let pem = contents(filename).map_err(|cause| Error::TlsPrivateKey {
+        option: options.key,
+        path: filename.to_path_buf(),
+        cause: TlsPkiPemError::Io(cause),
+    })?;
 
     let (key, encryption) = nisshi_pem::private_key(&pem, passphrase)
         .map_err(|cause| options.error(cause, filename))?;
@@ -153,7 +183,7 @@ pub(super) fn private_key(
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches,
+        assert_matches, fs,
         path::PathBuf,
         sync::{Arc, Mutex},
     };
@@ -178,9 +208,10 @@ mod tests {
 
     const PASSPHRASE: &str = "correct-horse";
 
-    /// A P-256 key that `PASSPHRASE` decrypts.
-    const ENCRYPTED_KEY: &str =
-        include_str!("../../../nisshi-pem/tests/fixtures/ec-key-pkcs8-encrypted.pem");
+    /// An RSA key that `openssl` encrypted, and that `PASSPHRASE` decrypts.
+    const ENCRYPTED_KEY: &str = include_str!("../../tests/fixtures/tls/rsa-key-pkcs8-aes.pem");
+
+    const LATIN1_COMMENT: &[u8] = b"Cl\xE9 priv\xE9e\n";
 
     /// The message of each WARN event, in the order of the events.
     #[derive(Clone, Default)]
@@ -310,11 +341,65 @@ mod tests {
 
     #[test]
     fn text_before_the_key_does_not_have_to_be_utf8() {
-        let latin1_comment = b"Cl\xE9 priv\xE9e\n";
-        let (_directory, path) =
-            key_file([&latin1_comment[..], unencrypted_key().as_bytes()].concat());
+        let (_directory, path) = key_file([LATIN1_COMMENT, unencrypted_key().as_bytes()].concat());
 
         _ = private_key(&path, None, KEY_OPTIONS).expect("a key after a Latin-1 comment");
+    }
+
+    #[test]
+    fn text_around_an_encrypted_key_does_not_have_to_be_utf8() {
+        let (directory, path) =
+            key_file([LATIN1_COMMENT, ENCRYPTED_KEY.as_bytes(), LATIN1_COMMENT].concat());
+        let passphrase = passphrase_file(&directory, PASSPHRASE);
+
+        _ = private_key(&path, Some(&passphrase), KEY_OPTIONS)
+            .expect("an encrypted key between Latin-1 comments");
+    }
+
+    /// Creates a file of `size` zero bytes in `directory`, and returns its path.
+    fn file_of_size(directory: &TempDir, size: u64) -> PathBuf {
+        let path = directory.path().join("sized");
+        File::create(&path).unwrap().set_len(size).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_file_of_the_largest_size_is_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = file_of_size(&directory, MAX_FILE_SIZE);
+
+        assert_eq!(MAX_FILE_SIZE, contents(&path).unwrap().len() as u64);
+    }
+
+    #[test]
+    fn a_file_over_the_largest_size_is_refused_with_its_name_and_option() {
+        let (directory, key) = key_file(ENCRYPTED_KEY);
+        let large = file_of_size(&directory, MAX_FILE_SIZE + 1);
+
+        assert_matches!(
+            certificate_chain(&large, "--cert"),
+            Err(Error::TlsCertificate {
+                option: "--cert",
+                path,
+                cause: TlsPkiPemError::Io(cause),
+            }) if path == large && cause.kind() == io::ErrorKind::FileTooLarge
+        );
+        assert_matches!(
+            private_key(&large, None, KEY_OPTIONS),
+            Err(Error::TlsPrivateKey {
+                option: "--key",
+                path,
+                cause: TlsPkiPemError::Io(cause),
+            }) if path == large && cause.kind() == io::ErrorKind::FileTooLarge
+        );
+        assert_matches!(
+            private_key(&key, Some(&large), KEY_OPTIONS),
+            Err(Error::TlsKeyPassphraseFile {
+                option: "--key-passphrase-file",
+                path,
+                cause,
+            }) if path == large && cause.kind() == io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]
@@ -330,6 +415,8 @@ mod tests {
             &error,
             Error::TlsKeyUnreadableEncrypted { option: "--key", path: named, .. } if *named == path
         );
-        assert!(!error.to_string().contains("passphrase"), "{error}");
+        // The path can hold any word, because the environment names the temporary directory.
+        let message = error.to_string().replace(path.to_str().unwrap(), "");
+        assert!(!message.contains("passphrase"), "{message}");
     }
 }
