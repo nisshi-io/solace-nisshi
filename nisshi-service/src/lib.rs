@@ -536,7 +536,8 @@ pub(crate) static API_ERROR_CODES: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
         .u64_counter("nisshi_api_error_codes")
         .with_description(
-            "The number of Kafka error codes in Produce and Fetch responses, per partition, NONE included",
+            "Kafka results per Produce and Fetch partition, plus one overall result per Fetch \
+             response, including successes (None)",
         )
         .build()
 });

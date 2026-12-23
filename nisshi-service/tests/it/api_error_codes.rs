@@ -19,7 +19,7 @@
 //! first instrument is created. nextest runs each test in a process of its own, so that holds
 //! here. `cargo test` would share one process across the whole `it` binary.
 
-use std::collections::BTreeMap;
+use std::{assert_matches, collections::BTreeMap};
 
 use anyhow::Result;
 use nisshi_sans_io::{
@@ -33,7 +33,7 @@ use nisshi_service::{
     BytesFrameLayer, BytesLayer, FrameBytesLayer, FrameRouteService, RequestFrameLayer,
     RequestLayer, ResponseService, routable_max_version,
 };
-use opentelemetry::global;
+use opentelemetry::{Value, global};
 use opentelemetry_sdk::metrics::{
     InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
     data::{AggregatedMetrics, MetricData},
@@ -44,6 +44,7 @@ use uuid::Uuid;
 use crate::common::{Error, init_tracing};
 
 const API_ERROR_CODES: &str = "nisshi_api_error_codes";
+const API_ERRORS: &str = "nisshi_api_errors";
 const API_REQUESTS: &str = "nisshi_api_requests";
 
 /// One exported data point of a u64 sum: its attributes as text, and its value.
@@ -86,7 +87,12 @@ fn points(
             (
                 point
                     .attributes()
-                    .map(|attribute| (attribute.key.to_string(), attribute.value.to_string()))
+                    .map(|attribute| {
+                        if attribute.key.as_str() == "api_key" {
+                            assert_matches!(&attribute.value, Value::I64(_));
+                        }
+                        (attribute.key.to_string(), attribute.value.to_string())
+                    })
                     .collect(),
                 point.value(),
             )
@@ -110,7 +116,7 @@ async fn exchange<Q>(
     response: Q::Response,
     extensions: Extensions,
     suppress: bool,
-) -> Result<Q::Response>
+) -> Result<Q::Response, Error>
 where
     Q: Request + TryFrom<Body, Error = SansIoError> + Clone + Send + Sync + 'static,
     Q::Response: TryFrom<Body, Error = SansIoError> + Clone + Send + Sync + 'static,
@@ -135,12 +141,12 @@ where
     )
         .into_layer(frame_route);
 
-    Ok(service
+    service
         .serve(RequestInput {
             request,
             extensions,
         })
-        .await?)
+        .await
 }
 
 fn produce_request() -> ProduceRequest {
@@ -163,18 +169,26 @@ fn produce_partition(index: i32, error_code: ErrorCode) -> PartitionProduceRespo
 /// A Produce response with two partitions answered `KAFKA_STORAGE_ERROR` and one answered
 /// `NONE`.
 fn produce_response() -> ProduceResponse {
+    produce_response_with_partitions(vec![
+        produce_partition(0, ErrorCode::KafkaStorageError),
+        produce_partition(1, ErrorCode::None),
+        produce_partition(2, ErrorCode::KafkaStorageError),
+    ])
+}
+
+fn successful_produce_response() -> ProduceResponse {
+    produce_response_with_partitions(vec![
+        produce_partition(0, ErrorCode::None),
+        produce_partition(1, ErrorCode::None),
+    ])
+}
+
+fn produce_response_with_partitions(partitions: Vec<PartitionProduceResponse>) -> ProduceResponse {
     ProduceResponse::default()
         .responses(Some(
             [TopicProduceResponse::default()
                 .name("orders".into())
-                .partition_responses(Some(
-                    [
-                        produce_partition(0, ErrorCode::KafkaStorageError),
-                        produce_partition(1, ErrorCode::None),
-                        produce_partition(2, ErrorCode::KafkaStorageError),
-                    ]
-                    .into(),
-                ))]
+                .partition_responses(Some(partitions))]
             .into(),
         ))
         .throttle_time_ms(Some(0))
@@ -223,21 +237,56 @@ async fn produce_leaves_the_existing_request_metrics_unchanged() -> Result<()> {
     )
     .await?;
 
-    let api_version = routable_max_version(ProduceRequest::KEY).unwrap_or_default();
-
     assert_eq!(
-        vec![(
-            BTreeMap::from([
-                ("api_key".to_owned(), ProduceRequest::KEY.to_string()),
-                ("api_version".to_owned(), api_version.to_string()),
-            ]),
-            1
-        )],
+        vec![(produce_request_attributes(), 1)],
         points(&provider, &exporter, API_REQUESTS)?
     );
     assert_eq!(
         Vec::<Point>::new(),
-        points(&provider, &exporter, "nisshi_api_errors")?
+        points(&provider, &exporter, API_ERRORS)?
+    );
+
+    Ok(())
+}
+
+fn produce_request_attributes() -> BTreeMap<String, String> {
+    let api_version = routable_max_version(ProduceRequest::KEY).unwrap_or_default();
+    BTreeMap::from([
+        ("api_key".to_owned(), ProduceRequest::KEY.to_string()),
+        ("api_version".to_owned(), api_version.to_string()),
+    ])
+}
+
+#[tokio::test]
+async fn failed_produce_response_encoding_counts_only_an_api_error() -> Result<()> {
+    let _guard = init_tracing()?;
+    let (provider, exporter) = install_meter_provider();
+
+    let response = exchange(
+        produce_request(),
+        // Produce requires a throttle time from v1 onward.
+        produce_response().throttle_time_ms(None),
+        Extensions::default(),
+        false,
+    )
+    .await;
+
+    assert_matches!(
+        response,
+        Err(Error::Protocol(SansIoError::MandatoryFieldUnset { field, .. }))
+            if field.ends_with("throttle_time_ms")
+    );
+    assert_eq!(
+        vec![(produce_request_attributes(), 1)],
+        points(&provider, &exporter, API_ERRORS)?
+    );
+    assert_eq!(
+        Vec::<Point>::new(),
+        points(&provider, &exporter, API_REQUESTS)?
+    );
+    assert_eq!(
+        Vec::<Point>::new(),
+        points(&provider, &exporter, API_ERROR_CODES)?
     );
 
     Ok(())
@@ -312,6 +361,31 @@ async fn fetch_counts_its_top_level_code_and_each_partition() -> Result<()> {
 }
 
 #[tokio::test]
+async fn fetch_without_partitions_counts_its_top_level_failure() -> Result<()> {
+    let _guard = init_tracing()?;
+    let (provider, exporter) = install_meter_provider();
+
+    let response = FetchResponse::default()
+        .throttle_time_ms(Some(0))
+        .error_code(Some(ErrorCode::InvalidRequest.into()))
+        .session_id(Some(0))
+        .responses(Some([].into()))
+        .node_endpoints(Some([].into()));
+
+    _ = exchange(fetch_request(), response, Extensions::default(), false).await?;
+
+    assert_eq!(
+        vec![(
+            error_code_attributes(FetchRequest::KEY, "InvalidRequest"),
+            1
+        )],
+        points(&provider, &exporter, API_ERROR_CODES)?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn another_api_adds_no_error_codes() -> Result<()> {
     let _guard = init_tracing()?;
     let (provider, exporter) = install_meter_provider();
@@ -358,7 +432,7 @@ async fn suppressed_acks_zero_response_adds_no_error_codes() -> Result<()> {
 
     _ = exchange(
         produce_request().acks(0),
-        produce_response(),
+        successful_produce_response(),
         extensions_with_marker(),
         true,
     )
@@ -388,13 +462,16 @@ async fn unmarked_response_with_the_marker_present_adds_error_codes() -> Result<
 
     _ = exchange(
         produce_request(),
-        produce_response(),
+        successful_produce_response(),
         extensions_with_marker(),
         false,
     )
     .await?;
 
-    assert_eq!(2, points(&provider, &exporter, API_ERROR_CODES)?.len());
+    assert_eq!(
+        vec![(error_code_attributes(ProduceRequest::KEY, "None"), 2)],
+        points(&provider, &exporter, API_ERROR_CODES)?
+    );
 
     Ok(())
 }
