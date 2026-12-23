@@ -20,10 +20,10 @@ use std::{
     path::Path,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    Drivers, Error,
+    Drivers, Error, consumer_protocol,
     difference::Difference,
     drivers::{self, Driver, Mix},
     files,
@@ -191,6 +191,9 @@ pub(crate) fn compare(
                 // Its callbacks can then follow the next step's output.
                 driver.ordered_events = false;
                 omit_refused_assignments(&mut kafka, refusals)?;
+                if split_handoff(run, refusals)? {
+                    expect_sixth_generation(&mut kafka)?;
+                }
             }
             _ = kafka_compared.insert(name.clone());
             compare_with_kafka(
@@ -243,6 +246,99 @@ fn omit_refused_assignments(kafka: &mut Run, refusals: &[RefusedSync<'_>]) -> Re
                     .iter()
                     .any(|sync| sync.member == member && Some(sync.generation) == generation)
         });
+    }
+    Ok(())
+}
+
+/// Checks for a split handoff after m2 misses the revocation of `t-5`. Only `t-2` can move
+/// to m3 until m2 revokes `t-5` in generation 5 and rejoins.
+fn split_handoff(run: &Run, refusals: &[RefusedSync<'_>]) -> Result<bool, Error> {
+    const REBALANCE_IN_PROGRESS: i64 = 27;
+    if !refusals
+        .iter()
+        .any(|sync| sync.member == "m2" && sync.generation == 4)
+    {
+        return Ok(false);
+    }
+    for (member, assignments) in [
+        ("m1", [&[0, 1][..], &[0, 1], &[0, 1]]),
+        ("m2", [&[], &[3, 4], &[3, 4]]),
+        ("m3", [&[], &[2], &[2, 5]]),
+    ] {
+        let syncs = run.requests(member)?;
+        let mut syncs = syncs.iter().filter(|request| {
+            request.api == "SyncGroup"
+                && request.body["generation_id"]
+                    .as_i64()
+                    .is_some_and(|generation| generation >= 4)
+        });
+        for (generation, partitions) in (4..=6).zip(assignments) {
+            let Some(response) = syncs
+                .next()
+                .filter(|sync| sync.body["generation_id"] == generation)
+                .and_then(|sync| sync.response)
+            else {
+                return Ok(false);
+            };
+            if refusals
+                .iter()
+                .any(|refused| refused.member == member && refused.generation == generation)
+            {
+                // Only m2 and m3 can miss generation 4 while m1 rejoins.
+                if generation != 4
+                    || member == "m1"
+                    || response["error_code"] != REBALANCE_IN_PROGRESS
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if response["error_code"] != 0 {
+                return Ok(false);
+            }
+            let assignment = consumer_protocol::assignment(&response["assignment"])?;
+            let expected = if partitions.is_empty() {
+                json!([])
+            } else {
+                json!([{"topic": "t", "partitions": partitions}])
+            };
+            if run.normal(&assignment["assigned_partitions"]) != expected {
+                return Ok(false);
+            }
+        }
+        if syncs.next().is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Adds the expected callbacks for generation 6. [`onPartitionsAssigned`] reports
+/// only new partitions, even when the member gains none.
+///
+/// [`onPartitionsAssigned`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L378-L425
+fn expect_sixth_generation(kafka: &mut Run) -> Result<(), Error> {
+    for member in ["m1", "m2", "m3"] {
+        let index = kafka
+            .events
+            .iter()
+            .rposition(|event| event["member"] == member && event["event"] == "assigned")
+            .ok_or_else(|| Error::Format(format!("missing Kafka assignment for {member}")))?;
+        let mut sixth = kafka.events[index].clone();
+        if member == "m3" {
+            if sixth["partitions"] != json!(["t-2", "t-5"]) {
+                return Err(Error::Format(
+                    "expected Kafka to assign t-2 and t-5 together to m3".into(),
+                ));
+            }
+            kafka.events[index]["partitions"] = json!(["t-2"]);
+            sixth["partitions"] = json!(["t-5"]);
+        } else if sixth["partitions"] != json!([]) {
+            return Err(Error::Format(format!(
+                "expected an empty Kafka assignment for {member}"
+            )));
+        }
+        kafka.events.insert(index + 1, sixth);
     }
     Ok(())
 }

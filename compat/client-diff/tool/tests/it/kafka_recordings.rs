@@ -21,7 +21,7 @@ use std::{
 };
 
 use nisshi_client_diff::recorded::{InProcessRun, Recordings, RefusedSync, Source};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::fixture::{GoldenCopy, SCENARIO};
@@ -404,14 +404,29 @@ fn compare_cooperative(
 ) -> nisshi_client_diff::Report {
     let recordings = Recordings::new(&client_diff());
     let run = recordings.folder("cooperative-join").join("rust");
+    compare_cooperative_with_trace(
+        events,
+        refused_syncs,
+        &run.join("trace-host.jsonl"),
+        fs::read_to_string(run.join("suffix")).unwrap().trim(),
+    )
+}
+
+fn compare_cooperative_with_trace(
+    events: &[Value],
+    refused_syncs: &[RefusedSync<'_>],
+    trace: &Path,
+    suffix: &str,
+) -> nisshi_client_diff::Report {
+    let recordings = Recordings::new(&client_diff());
     let work = tempfile::tempdir().unwrap();
     recordings
         .compare(
             "cooperative-join",
             &InProcessRun {
                 events,
-                trace: &run.join("trace-host.jsonl"),
-                suffix: fs::read_to_string(run.join("suffix")).unwrap().trim(),
+                trace,
+                suffix,
                 consumers: &["m1".into(), "m2".into(), "m3".into()],
                 refused_syncs,
             },
@@ -480,4 +495,123 @@ fn a_refused_sync_excuses_only_its_own_empty_assignment() {
         .unwrap();
     _ = events.remove(another);
     assert!(!compare_cooperative(&events, &refused).passed);
+}
+
+/// Records the syncs when m1 rejoins before m2 can revoke `t-5`.
+fn six_generations(trace: &Path, m3_in_fifth: &str) {
+    let mut lines = vec![json!({"format": 1, "recording": "six"})];
+    for (generation, member, partitions) in [
+        (1, "m1", Some("012345")),
+        (2, "m1", Some("012")),
+        (2, "m2", Some("")),
+        (3, "m1", Some("012")),
+        (3, "m2", Some("345")),
+        (4, "m1", Some("01")),
+        (4, "m2", None),
+        (4, "m3", Some("")),
+        (5, "m1", Some("01")),
+        (5, "m2", Some("34")),
+        (5, "m3", Some(m3_in_fifth)),
+        (6, "m1", Some("01")),
+        (6, "m2", Some("34")),
+        (6, "m3", Some("25")),
+    ] {
+        let mut line = json!({
+            "connection": 1, "client_id": member, "correlation_id": lines.len(),
+            "time_us": lines.len(), "api_key": 14, "api_version": 5, "direction": "request",
+            "body": {"SyncGroupRequest": {"generation_id": generation}},
+        });
+        lines.push(line.clone());
+        line["direction"] = json!("response");
+        line["body"] = if let Some(partitions) = partitions {
+            // The proxy records `ConsumerProtocolAssignment` v3 as hex. The topic is `t-x`.
+            let hex = if partitions.is_empty() {
+                "000300000000ffffffff".to_owned()
+            } else {
+                let indexes = partitions
+                    .chars()
+                    .map(|index| format!("0000000{index}"))
+                    .collect::<String>();
+                format!(
+                    "0003000000010003742d78{:08x}{indexes}ffffffff",
+                    partitions.len()
+                )
+            };
+            json!({"SyncGroupResponse": {"error_code": 0, "assignment": {"hex": hex}}})
+        } else {
+            json!({"SyncGroupResponse": {"error_code": 27}})
+        };
+        lines.push(line);
+    }
+    fs::write(
+        trace,
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_missed_revocation_splits_only_the_assignments_confirmed_by_the_trace() {
+    let mut events = cooperative_events();
+    let handoff = events
+        .iter()
+        .position(|event| {
+            event["member"] == "m3"
+                && event["event"] == "assigned"
+                && event["partitions"] == json!(["t-2", "t-5"])
+        })
+        .unwrap();
+    events[handoff]["partitions"] = json!(["t-2"]);
+    events.insert(
+        handoff + 1,
+        json!({"member": "m3", "event": "assigned", "partitions": ["t-5"]}),
+    );
+    // m2 misses generation 4, so only m1 needs an extra empty callback.
+    events.insert(
+        handoff,
+        json!({"member": "m1", "event": "assigned", "partitions": []}),
+    );
+
+    let work = tempfile::tempdir().unwrap();
+    let trace = work.path().join("trace.jsonl");
+    six_generations(&trace, "2");
+    let refused = [RefusedSync {
+        member: "m2",
+        generation: 4,
+    }];
+    let report = compare_cooperative_with_trace(&events, &refused, &trace, "x");
+    assert!(report.passed, "{}", report.lines.join("\n"));
+    assert!(!compare_cooperative(&events, &refused).passed);
+    assert!(!compare_cooperative_with_trace(&events, &[], &trace, "x").passed);
+
+    // A sixth generation alone cannot explain the split if m3 received both at once.
+    six_generations(&trace, "25");
+    assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
+    six_generations(&trace, "2");
+
+    events.swap(handoff + 1, handoff + 2);
+    assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
+    events.swap(handoff + 1, handoff + 2);
+    events[handoff + 2]["partitions"] = json!(["t-2"]);
+    assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
+    events[handoff + 2]["partitions"] = json!(["t-5"]);
+    for member in ["m1", "m2"] {
+        let mut missing = events.clone();
+        let sixth = missing
+            .iter()
+            .rposition(|event| event["member"] == member && event["event"] == "assigned")
+            .unwrap();
+        _ = missing.remove(sixth);
+        assert!(!compare_cooperative_with_trace(&missing, &refused, &trace, "x").passed);
+    }
+
+    let revoke = events
+        .iter_mut()
+        .find(|event| event["member"] == "m2" && event["event"] == "revoked")
+        .unwrap();
+    revoke["partitions"] = json!(["t-4"]);
+    assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
 }
