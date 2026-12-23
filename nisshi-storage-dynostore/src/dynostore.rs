@@ -3067,8 +3067,7 @@ impl DynoStore {
 
         // The log start is read after the commit, not taken from the read
         // before the backfill, so that a lookup never filters with a log
-        // start older than its index. Nothing moves the log start today;
-        // DeleteRecords will.
+        // start older than its index.
         let low = self
             .watermark_for(topition)?
             .with(&self.object_store, |w| Ok(w.low.unwrap_or(0)))
@@ -4173,6 +4172,10 @@ impl DynoStore {
 
 #[async_trait]
 impl Storage for DynoStore {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     async fn register_broker(&self, _broker_registration: BrokerRegistrationRequest) -> Result<()> {
         Ok(())
     }

@@ -4107,6 +4107,10 @@ impl Postgres {
 
 #[async_trait]
 impl Storage for Postgres {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     #[instrument(skip_all)]
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         debug!(cluster = self.cluster, ?broker_registration);

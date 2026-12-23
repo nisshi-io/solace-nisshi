@@ -35,7 +35,7 @@ async fn create_topic<G>(
     cluster_id: impl Into<String>,
     broker_id: i32,
     storage: &G,
-    configs: &[(&str, &str)],
+    configs: &[CreatableTopicConfig],
 ) -> Result<String>
 where
     G: Storage + Clone,
@@ -57,16 +57,7 @@ where
                         .num_partitions(2)
                         .replication_factor(1)
                         .assignments(Some([].into()))
-                        .configs(Some(
-                            configs
-                                .iter()
-                                .map(|(name, value)| {
-                                    CreatableTopicConfig::default()
-                                        .name((*name).into())
-                                        .value(Some((*value).into()))
-                                })
-                                .collect(),
-                        )),
+                        .configs(Some(configs.to_vec())),
                 ])),
             extensions: Extensions::default(),
         })

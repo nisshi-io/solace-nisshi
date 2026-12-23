@@ -1415,6 +1415,10 @@ impl Engine {
 
 #[async_trait]
 impl Storage for Engine {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     /// A Turso connection has no busy handler, so a write that finds another
     /// connection's write lock held fails at once with `Busy`. The factory puts a
     /// `nisshi_storage::SemaphoreProxy` in front of the engine, which runs one write at a time,

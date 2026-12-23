@@ -130,6 +130,10 @@ impl<G> Storage for LatencyIntroducingStorage<G>
 where
     G: Storage + Clone,
 {
+    fn supports_max_timestamp(&self) -> bool {
+        self.storage.supports_max_timestamp()
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         self.introduce_latency().await?;
 

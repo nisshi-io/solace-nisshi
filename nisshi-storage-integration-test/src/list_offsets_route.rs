@@ -65,6 +65,21 @@ impl Answer {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lookup {
+    pub(crate) partition: i32,
+    pub(crate) timestamp: i64,
+}
+
+impl From<(i32, i64)> for Lookup {
+    fn from((partition, timestamp): (i32, i64)) -> Self {
+        Self {
+            partition,
+            timestamp,
+        }
+    }
+}
+
 /// Sends one ListOffsets request at `api_version` through the ListOffsets route on `storage`, for
 /// each partition of `topic` and timestamp in `lookups`, and returns the answer of each, in the
 /// order of `lookups`.
@@ -73,7 +88,7 @@ pub(crate) async fn list_offsets<G>(
     api_version: i16,
     isolation_level: IsolationLevel,
     topic: &str,
-    lookups: &[(i32, i64)],
+    lookups: &[impl Copy + Into<Lookup>],
 ) -> Result<Vec<Answer>>
 where
     G: Storage + Clone,
@@ -98,12 +113,14 @@ where
                     .partitions(Some(
                         lookups
                             .iter()
-                            .map(|(partition, timestamp)| {
+                            .copied()
+                            .map(|lookup| {
+                                let lookup: Lookup = lookup.into();
                                 ListOffsetsPartition::default()
-                                    .partition_index(*partition)
+                                    .partition_index(lookup.partition)
                                     .current_leader_epoch(Some(-1))
                                     .max_num_offsets(Some(1))
-                                    .timestamp(*timestamp)
+                                    .timestamp(lookup.timestamp)
                             })
                             .collect(),
                     )),
@@ -131,10 +148,12 @@ where
 
     lookups
         .iter()
-        .map(|(partition, _)| {
+        .copied()
+        .map(|lookup| {
+            let Lookup { partition, .. } = lookup.into();
             let answered = partitions
                 .iter()
-                .find(|answered| answered.partition_index == *partition)
+                .find(|answered| answered.partition_index == partition)
                 .ok_or_else(|| Error::Message(format!("partition {partition} is unanswered")))?;
 
             Ok(Answer {

@@ -45,17 +45,40 @@ pub(crate) type TcpRouteFrame =
 /// record with the largest timestamp.
 const LIST_OFFSETS_WITHOUT_MAX_TIMESTAMP: RangeInclusive<i16> = 0..=6;
 
-/// Returns the broker's routes, changed by `extend_routes`, before `build` adds `ApiVersions`.
-///
-/// Pass the capabilities of the factory that built `storage`. Without
-/// [`StorageCapabilities::max_timestamp_lookup`], ListOffsets serves versions 0 to 6.
-/// The cap applies before `extend_routes`, so that an extension that answers the lookup in place
-/// of the engine can set a wider range with [`FrameRouteBuilder::with_versions`].
+/// Builds the same routes as [`routes_for_storage`]. The capabilities argument remains for
+/// compatibility. Only the built engine determines the ListOffsets versions.
 #[allow(clippy::too_many_arguments)]
 pub fn routes<C, S>(
     coordinator: C,
     storage: S,
-    capabilities: StorageCapabilities,
+    _capabilities: StorageCapabilities,
+    schemas: Option<Registry>,
+    topic_creation: TopicCreationConfig,
+    auto_create_refusals: AutoCreateRefusals,
+    known_topics: KnownTopics,
+    extend_routes: Option<&ExtendRoutes<C, S>>,
+) -> Result<FrameRouteBuilder<Error>, Error>
+where
+    S: Storage + Clone,
+    C: Coordinator,
+{
+    routes_for_storage(
+        coordinator,
+        storage,
+        schemas,
+        topic_creation,
+        auto_create_refusals,
+        known_topics,
+        extend_routes,
+    )
+}
+
+/// Returns the broker's routes before `build` adds `ApiVersions`. If the engine cannot answer
+/// the maximum timestamp lookup, ListOffsets serves versions 0 to 6. An extension that answers
+/// the lookup itself can set a wider range with [`FrameRouteBuilder::with_versions`].
+pub fn routes_for_storage<C, S>(
+    coordinator: C,
+    storage: S,
     schemas: Option<Registry>,
     topic_creation: TopicCreationConfig,
     auto_create_refusals: AutoCreateRefusals,
@@ -83,7 +106,7 @@ where
     .and_then(|builder| txn_offset_commit::fence_txn_offset_commit(builder, coordinator.clone()))
     .and_then(auth::services)
     .and_then(|builder| {
-        if capabilities.max_timestamp_lookup {
+        if extend_storage.supports_max_timestamp() {
             Ok(builder)
         } else {
             builder
@@ -98,13 +121,12 @@ where
 }
 
 /// Returns the service for one connection: the broker's [`routes`], built, behind the layers
-/// that read frames from TCP. Pass the capabilities of the factory that built `storage`.
+/// that read frames from TCP.
 #[allow(clippy::too_many_arguments)]
 pub fn services<C, S>(
     cluster_id: &str,
     coordinator: C,
     storage: S,
-    capabilities: StorageCapabilities,
     schemas: Option<Registry>,
     topic_creation: TopicCreationConfig,
     auto_create_refusals: AutoCreateRefusals,
@@ -116,10 +138,9 @@ where
     S: Storage + Clone,
     C: Coordinator,
 {
-    routes(
+    routes_for_storage(
         coordinator,
         storage,
-        capabilities,
         schemas,
         topic_creation,
         auto_create_refusals,

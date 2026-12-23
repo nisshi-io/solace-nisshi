@@ -29,7 +29,11 @@ use nisshi_sans_io::{
     ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Frame, FrameInput, Header,
     ListOffsetsRequest,
 };
-use nisshi_storage::{AutoCreateRefusals, KnownTopics, StorageCapabilities, TopicCreationConfig};
+use nisshi_storage::{
+    ArcDynStorage, AutoCreateRefusals, KnownTopics, LatencyIntroducingStorage,
+    ProduceRequestBatcher, RequestChannelService, SemaphoreProxy, StorageCapabilities,
+    TopicCreationConfig, bounded_channel,
+};
 use rama::{Service as _, extensions::Extensions};
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
@@ -76,9 +80,9 @@ async fn engine_with_the_max_timestamp_lookup_gets_every_version() -> Result<()>
     .await?
 }
 
-/// The recording factory's engine reports no capability.
+/// The factory declares no capabilities but returns the in-memory engine.
 #[tokio::test]
-async fn engine_without_the_max_timestamp_lookup_gets_versions_up_to_6() -> Result<()> {
+async fn built_engine_sets_versions_even_when_factory_reports_no_capabilities() -> Result<()> {
     let _guard = init_tracing()?;
 
     timeout(TEST_TIMEOUT, async {
@@ -86,7 +90,7 @@ async fn engine_without_the_max_timestamp_lookup_gets_versions_up_to_6() -> Resu
         let (builder, addr) = test_broker::builder(vec![Arc::new(factory)], "embedded://").await?;
 
         assert_eq!(
-            Some((0, 6)),
+            Some((0, 9)),
             advertised_list_offsets_versions(builder, addr).await?
         );
 
@@ -101,49 +105,37 @@ async fn engine_without_the_max_timestamp_lookup_gets_versions_up_to_6() -> Resu
 async fn extension_can_set_a_wider_range_than_the_engines_cap() -> Result<()> {
     let _guard = init_tracing()?;
 
-    timeout(TEST_TIMEOUT, async {
-        let factory = RecordingFactory::new("embedded");
-        let (builder, addr) = test_broker::builder(vec![Arc::new(factory)], "embedded://").await?;
-
-        let builder = builder.extend_routes(ExtendRoutes::new(|builder, _, _| {
-            builder
-                .with_versions(ListOffsetsRequest::KEY, 0..=9)
-                .map_err(Into::into)
-        }));
-
-        assert_eq!(
-            Some((0, 9)),
-            advertised_list_offsets_versions(builder, addr).await?
-        );
-
-        Ok(())
-    })
-    .await?
+    let (sender, _receiver) = bounded_channel(1);
+    let storage: ArcDynStorage = Arc::new(RequestChannelService::new(sender));
+    assert_eq!(
+        Some((0, 6)),
+        routed_list_offsets_versions(storage.clone(), None).await?
+    );
+    let extension = ExtendRoutes::new(|builder, _, _| {
+        builder
+            .with_versions(ListOffsetsRequest::KEY, 0..=9)
+            .map_err(Into::into)
+    });
+    assert_eq!(
+        Some((0, 9)),
+        routed_list_offsets_versions(storage, Some(&extension)).await?
+    );
+    Ok(())
 }
 
-/// The ListOffsets versions that the routes of the in-memory engine advertise, when the caller
-/// says that the engine has `capabilities`.
 async fn routed_list_offsets_versions(
-    capabilities: StorageCapabilities,
+    storage: ArcDynStorage,
+    extension: Option<&ExtendRoutes<Controller<ArcDynStorage>, ArcDynStorage>>,
 ) -> Result<Option<(i16, i16)>> {
-    let storage = common::storage_container(
-        StorageType::InMemory,
-        Uuid::now_v7().to_string(),
-        111,
-        "tcp://localhost:9092".parse()?,
-        None,
-    )
-    .await?;
-
     let route = routes(
         Controller::with_storage(storage.clone())?,
         storage,
-        capabilities,
+        StorageCapabilities::default(),
         None,
         TopicCreationConfig::default(),
         AutoCreateRefusals::default(),
         KnownTopics::default(),
-        None,
+        extension,
     )?
     .build()
     .map_err(Error::from)?;
@@ -178,18 +170,22 @@ async fn routed_list_offsets_versions(
 async fn routes_serve_the_versions_of_the_engines_capabilities() -> Result<()> {
     let _guard = init_tracing()?;
 
-    assert_eq!(
-        Some((0, 6)),
-        routed_list_offsets_versions(StorageCapabilities::default()).await?
-    );
+    let storage = common::storage_container(
+        StorageType::InMemory,
+        Uuid::now_v7().to_string(),
+        111,
+        "tcp://localhost:9092".parse()?,
+        None,
+    )
+    .await?;
+
+    let storage = ProduceRequestBatcher::new(storage);
+    let storage = SemaphoreProxy::new(storage);
+    let storage = LatencyIntroducingStorage::new(storage);
+    let storage: ArcDynStorage = Arc::new(Box::new(storage));
     assert_eq!(
         Some((0, 9)),
-        routed_list_offsets_versions(StorageCapabilities {
-            max_timestamp_lookup: true,
-            ..StorageCapabilities::default()
-        })
-        .await?
+        routed_list_offsets_versions(storage, None).await?
     );
-
     Ok(())
 }

@@ -43,8 +43,7 @@ use nisshi_schema::{
 use nisshi_service::{PeerAddressExtension, ProgressBarExtension, ShutdownExtension};
 use nisshi_storage::{
     ArcDynStorage, ArcDynStorageFactory, AutoCreateRefusals, BrokerRegistrationRequest,
-    KnownTopics, Storage, StorageCapabilities, StorageContainer, TopicCreationConfig,
-    wait_for_detached_writes,
+    KnownTopics, Storage, StorageContainer, TopicCreationConfig, wait_for_detached_writes,
 };
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use rama::{Service, ServiceInput, extensions::Extensions, tcp::TcpStream};
@@ -304,9 +303,6 @@ pub struct Broker<G = Controller<ArcDynStorage>, S = ArcDynStorage> {
     known_topics: KnownTopics,
     extend_routes: Option<ExtendRoutes<G, S>>,
 
-    /// What the storage engine can do, which sets the versions that the routes serve.
-    storage_capabilities: StorageCapabilities,
-
     sasl_config: Option<Arc<SASLConfig>>,
     tls_server_config: Option<Arc<ServerConfig>>,
     silent: bool,
@@ -352,7 +348,6 @@ where
             self.cluster_id.as_str(),
             self.groups.clone(),
             self.storage.clone(),
-            self.storage_capabilities,
             self.schemas.clone(),
             self.topic_creation,
             self.auto_create_refusals.clone(),
@@ -1424,17 +1419,16 @@ where
             .silent(self.settings.silent)
             .user_credentials_required(self.settings.authentication);
 
-        let storage_capabilities = builder.capabilities()?;
-        if !storage_capabilities.max_timestamp_lookup {
-            info!(
-                "storage cannot look up the maximum timestamp, capping built-in ListOffsets at version 6"
-            );
-        }
-
         let storage = builder
             .build()
             .await
             .map(|storage| Arc::new(storage) as ArcDynStorage)?;
+
+        if !storage.supports_max_timestamp() {
+            info!(
+                "storage cannot look up the maximum timestamp, capping built-in ListOffsets at version 6"
+            );
+        }
 
         let groups = (self.coordinator.0)(storage.clone(), self.settings.group_coordinator);
 
@@ -1468,7 +1462,6 @@ where
             auto_create_refusals: AutoCreateRefusals::default(),
             known_topics: KnownTopics::default(),
             extend_routes: self.extend_routes,
-            storage_capabilities,
             sasl_config,
             tls_server_config: self.settings.tls_server_config.map(Arc::new),
 

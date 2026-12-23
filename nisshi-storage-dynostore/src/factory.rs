@@ -59,7 +59,6 @@ impl StorageFactory for MemoryEngineFactory {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: false,
-            max_timestamp_lookup: true,
         }
     }
 
@@ -99,7 +98,6 @@ impl StorageFactory for S3OptimisticConcurrencyEngineFactory {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: false,
-            max_timestamp_lookup: true,
         }
     }
 
@@ -206,7 +204,6 @@ impl StorageFactory for GoogleCloudStorageEngineFactory {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: false,
-            max_timestamp_lookup: true,
         }
     }
 

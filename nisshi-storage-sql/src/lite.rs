@@ -2047,6 +2047,10 @@ impl Engine {
 
 #[async_trait]
 impl Storage for Engine {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     #[instrument(skip_all)]
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         let start = SystemTime::now();
@@ -3002,6 +3006,10 @@ impl Delegate {
 
 #[async_trait]
 impl Storage for Delegate {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         let start = SystemTime::now();
 

@@ -2111,11 +2111,6 @@ pub struct StorageCapabilities {
     /// [`Storage::upsert_user_scram_credential`] and [`Storage::delete_user_scram_credential`]
     /// instead of reporting success.
     pub user_credentials: bool,
-
-    /// Whether the engine answers [`ListOffset::MaxTimestamp`]. A client asks for that lookup
-    /// only at ListOffsets version 7 and later, so a broker on an engine that can't advertises
-    /// ListOffsets up to version 6.
-    pub max_timestamp_lookup: bool,
 }
 
 /// A storage engine's factory.
@@ -2153,6 +2148,12 @@ fn _assert_storage_factory_trait_object(_s: &dyn StorageFactory) {}
 /// The Core storage abstraction. All storage engines implement this type.
 #[async_trait]
 pub trait Storage: Debug + Send + Sync + 'static {
+    /// Whether the engine answers [`ListOffset::MaxTimestamp`]. The broker caps ListOffsets at
+    /// version 6 when this returns false. Wrappers must forward this to the engine they wrap.
+    fn supports_max_timestamp(&self) -> bool {
+        false
+    }
+
     /// On startup a broker will register with storage.
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()>;
 
@@ -2415,9 +2416,8 @@ pub trait Storage: Debug + Send + Sync + 'static {
     /// Kafka can answer a deleted record still in a log segment ([UnifiedLog.scala#L1379-L1390]).
     /// Nisshi excludes it because a client cannot fetch an offset below the log start.
     ///
-    /// The factory sets [`StorageCapabilities::max_timestamp_lookup`] to true when the engine
-    /// supports this lookup. Otherwise it sets the flag to false, the engine answers
-    /// [`ErrorCode::UnsupportedVersion`], and the broker caps ListOffsets at version 6.
+    /// An engine that supports this lookup returns true from [`Storage::supports_max_timestamp`].
+    /// Other engines answer [`ErrorCode::UnsupportedVersion`].
     ///
     /// [UnifiedLog.scala#L1379-L1390]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1379-L1390
     async fn list_offsets(
@@ -2704,6 +2704,10 @@ impl<T> Storage for Arc<T>
 where
     T: Storage + ?Sized,
 {
+    fn supports_max_timestamp(&self) -> bool {
+        self.as_ref().supports_max_timestamp()
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         self.as_ref().register_broker(broker_registration).await
     }
@@ -3044,6 +3048,10 @@ impl<T> Storage for Box<T>
 where
     T: Storage + ?Sized,
 {
+    fn supports_max_timestamp(&self) -> bool {
+        self.as_ref().supports_max_timestamp()
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         self.as_ref().register_broker(broker_registration).await
     }
@@ -3639,12 +3647,6 @@ impl From<Builder<i32, String, Url, Url>> for StorageFactoryConfiguration {
 }
 
 impl Builder<i32, String, Url, Url> {
-    /// Returns the capabilities of the engine that [`build`](Builder::build) builds. It fails
-    /// as `build` does when no factory matches the storage URL.
-    pub fn capabilities(&self) -> Result<StorageCapabilities> {
-        self.factory().map(|factory| factory.capabilities())
-    }
-
     /// Returns the first added factory whose scheme matches the scheme of the storage URL.
     fn factory(&self) -> Result<ArcDynStorageFactory> {
         // The build fails on a factory whose scheme does not compile, instead of skipping it. A

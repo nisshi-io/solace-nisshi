@@ -15,7 +15,7 @@
 //! ListOffsets lookups that need no record with a maximum timestamp.
 
 use super::{an_hour_ago, batch, create_topic, produce};
-use crate::list_offsets_route::{Answer, list_offsets};
+use crate::list_offsets_route::{Answer, Lookup, list_offsets};
 use nisshi_broker::Result;
 use nisshi_sans_io::{Compression, ErrorCode, IsolationLevel, ListOffset};
 use nisshi_storage::Storage;
@@ -46,7 +46,10 @@ where
             8,
             IsolationLevel::ReadUncommitted,
             &topic,
-            &[(0, ListOffset::EARLIEST_LOCAL_TIMESTAMP)],
+            &[Lookup {
+                partition: 0,
+                timestamp: ListOffset::EARLIEST_LOCAL_TIMESTAMP
+            }],
         )
         .await?
     );
@@ -58,7 +61,10 @@ where
             9,
             IsolationLevel::ReadUncommitted,
             &topic,
-            &[(0, ListOffset::LATEST_TIERED_TIMESTAMP)],
+            &[Lookup {
+                partition: 0,
+                timestamp: ListOffset::LATEST_TIERED_TIMESTAMP
+            }],
         )
         .await?
     );
@@ -89,10 +95,27 @@ where
     let latest = Answer::found(0, -1);
     let unsupported = Answer::error(ErrorCode::UnsupportedVersion);
 
-    for (api_version, timestamp) in [
-        (6, ListOffset::MAX_TIMESTAMP),
-        (7, ListOffset::EARLIEST_LOCAL_TIMESTAMP),
-        (8, ListOffset::LATEST_TIERED_TIMESTAMP),
+    struct Case {
+        api_version: i16,
+        timestamp: i64,
+    }
+
+    for Case {
+        api_version,
+        timestamp,
+    } in [
+        Case {
+            api_version: 6,
+            timestamp: ListOffset::MAX_TIMESTAMP,
+        },
+        Case {
+            api_version: 7,
+            timestamp: ListOffset::EARLIEST_LOCAL_TIMESTAMP,
+        },
+        Case {
+            api_version: 8,
+            timestamp: ListOffset::LATEST_TIERED_TIMESTAMP,
+        },
     ] {
         assert_eq!(
             vec![unsupported, latest],
@@ -101,7 +124,16 @@ where
                 api_version,
                 IsolationLevel::ReadUncommitted,
                 &topic,
-                &[(0, timestamp), (1, -1)],
+                &[
+                    Lookup {
+                        partition: 0,
+                        timestamp
+                    },
+                    Lookup {
+                        partition: 1,
+                        timestamp: -1
+                    }
+                ],
             )
             .await?,
             "v{api_version} {timestamp}"

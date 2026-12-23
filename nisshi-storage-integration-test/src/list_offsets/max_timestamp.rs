@@ -21,6 +21,7 @@ use nisshi_broker::{Error, Result};
 use nisshi_sans_io::{
     Compression, DeleteRecordsRequest, ErrorCode, FetchRequest, IsolationLevel, ListOffset,
     NULL_TOPIC_ID, RequestInput,
+    create_topics_request::CreatableTopicConfig,
     delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic},
     fetch_request::{FetchPartition, FetchTopic},
     record::inflated,
@@ -32,7 +33,7 @@ use rama::{Layer as _, Service as _, extensions::Extensions};
 
 use crate::{
     list_offsets::{an_hour_ago, batch, create_topic, produce},
-    list_offsets_route::{Answer, list_offsets},
+    list_offsets_route::{Answer, Lookup, list_offsets},
 };
 
 /// The first version that has `-3`, the version that has `-4` too, and the version that has all
@@ -123,7 +124,10 @@ where
                 api_version,
                 IsolationLevel::ReadUncommitted,
                 topic,
-                &[(0, ListOffset::MAX_TIMESTAMP)],
+                &[Lookup {
+                    partition: 0,
+                    timestamp: ListOffset::MAX_TIMESTAMP,
+                }],
             )
             .await?,
         );
@@ -254,7 +258,9 @@ where
         cluster_id,
         broker_id,
         &storage,
-        &[(message_timestamp_type::KEY, "LogAppendTime")],
+        &[CreatableTopicConfig::default()
+            .name(message_timestamp_type::KEY.into())
+            .value(Some("LogAppendTime".into()))],
     )
     .await?;
     let time = an_hour_ago()?;
@@ -419,7 +425,10 @@ where
             7,
             IsolationLevel::ReadUncommitted,
             &topic,
-            &[(2, ListOffset::MAX_TIMESTAMP)],
+            &[Lookup {
+                partition: 2,
+                timestamp: ListOffset::MAX_TIMESTAMP
+            }],
         )
         .await?
     );

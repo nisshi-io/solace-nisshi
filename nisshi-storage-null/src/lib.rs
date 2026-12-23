@@ -134,6 +134,10 @@ fn unknown_topic(name: Option<String>, topic_id: [u8; 16]) -> MetadataResponseTo
 
 #[async_trait]
 impl Storage for Engine {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     #[instrument(skip_all)]
     async fn register_broker(&self, _broker_registration: BrokerRegistrationRequest) -> Result<()> {
         Ok(())

@@ -49,7 +49,6 @@ impl StorageFactory for LimboFactory {
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             user_credentials: false,
-            max_timestamp_lookup: true,
         }
     }
 

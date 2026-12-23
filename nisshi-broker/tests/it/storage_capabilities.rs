@@ -70,7 +70,7 @@ async fn assert_flag_matches_storage(factory: ArcDynStorageFactory, url: Url) ->
         register_broker(cluster, NODE_ID, &storage).await?;
     }
 
-    assert!(capabilities.max_timestamp_lookup);
+    assert!(storage.supports_max_timestamp());
     let partition = Topition::new("missing", 0);
     let answers = storage
         .list_offsets(
@@ -170,23 +170,4 @@ async fn turso() -> Result<()> {
     ))?;
 
     assert_flag_matches_storage(Arc::new(nisshi_storage_sql::LimboEngineFactory), url).await
-}
-
-#[cfg(feature = "dynostore")]
-#[test]
-fn object_store_factories_advertise_max_timestamp() {
-    use nisshi_storage::StorageFactory as _;
-    use nisshi_storage_dynostore::{
-        GoogleCloudStorageEngineFactory, S3OptimisticConcurrencyEngineFactory,
-    };
-    assert!(
-        S3OptimisticConcurrencyEngineFactory
-            .capabilities()
-            .max_timestamp_lookup
-    );
-    assert!(
-        GoogleCloudStorageEngineFactory
-            .capabilities()
-            .max_timestamp_lookup
-    );
 }
