@@ -32,3 +32,4 @@ url.workspace = true
 opentelemetry-proto.workspace = true
 prost.workspace = true
 temp-env.workspace = true
+tracing-subscriber.workspace = true
