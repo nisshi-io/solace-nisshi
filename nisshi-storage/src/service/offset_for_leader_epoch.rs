@@ -21,16 +21,14 @@ use nisshi_sans_io::{
     offset_for_leader_epoch_response::{EpochEndOffset, OffsetForLeaderTopicResult},
 };
 use rama::Service;
-use tokio::time::Instant;
-use tracing::{debug, instrument, warn};
+use tracing::instrument;
 
 use crate::{
     Error, LEADER_EPOCH, OffsetStage, Result, Storage, StorageOperation, TopicId, Topition,
     service::{
-        PARTITION_SAMPLE,
-        read_deadline::{OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, ReadDeadline, TimedOut},
-        read_share::{ClientIdentity, FetchReadShare},
-        storage_error_code,
+        partition_reads::{PartitionReads, ReadRequest},
+        read_deadline::ReadDeadline,
+        read_share::FetchReadShare,
     },
 };
 
@@ -162,78 +160,6 @@ impl ResolvedTopic {
     }
 }
 
-#[derive(Default)]
-struct FailedPartitions {
-    count: usize,
-    sample: Vec<Topition>,
-}
-
-impl FailedPartitions {
-    fn record(&mut self, partitions: impl ExactSizeIterator<Item = Topition>) {
-        self.count += partitions.len();
-        self.sample
-            .extend(partitions.take(PARTITION_SAMPLE - self.sample.len()));
-    }
-}
-
-#[derive(Default)]
-struct ReadFailures {
-    failed: FailedPartitions,
-    first_error: Option<Error>,
-    timed_out: FailedPartitions,
-    first_timeout: Option<TimedOut>,
-}
-
-impl ReadFailures {
-    fn outcome<T>(
-        &mut self,
-        read: Result<Result<T>, TimedOut>,
-        partitions: impl ExactSizeIterator<Item = Topition>,
-    ) -> Result<T, ErrorCode> {
-        match read {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(error)) => {
-                let error_code = storage_error_code(&error);
-                debug!(?error, ?error_code, "offset for leader epoch");
-                self.failed.record(partitions);
-                _ = self.first_error.get_or_insert(error);
-                Err(error_code)
-            }
-            Err(reason) => {
-                self.timed_out.record(partitions);
-                _ = self.first_timeout.get_or_insert(reason);
-                Err(ErrorCode::RequestTimedOut)
-            }
-        }
-    }
-
-    fn warn(&self, partitions: usize, started_at: Instant) {
-        if let Some(first_timeout) = &self.first_timeout {
-            let client = ClientIdentity::current();
-            warn!(
-                client_id = ?client.as_ref().and_then(ClientIdentity::client_id),
-                principal = ?client.as_ref().and_then(ClientIdentity::principal),
-                deadline = ?OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE,
-                elapsed = ?started_at.elapsed(),
-                timed_out = self.timed_out.count,
-                partitions,
-                sample = ?self.timed_out.sample,
-                ?first_timeout,
-                "offset for leader epoch timed out reading metadata or offsets"
-            );
-        }
-        if let Some(first_error) = &self.first_error {
-            warn!(
-                failed = self.failed.count,
-                partitions,
-                sample = ?self.failed.sample,
-                ?first_error,
-                "offset for leader epoch failed to read metadata or offsets"
-            );
-        }
-    }
-}
-
 impl<G> OffsetForLeaderEpochService<G>
 where
     G: Storage,
@@ -247,15 +173,14 @@ where
         &self,
         topics: &[OffsetForLeaderTopic],
     ) -> Vec<OffsetForLeaderTopicResult> {
-        let started_at = Instant::now();
-        let deadline = started_at + OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE;
+        let mut reads = PartitionReads::new(ReadRequest::OffsetForLeaderEpoch);
+        let deadline = reads.deadline();
         let mut responses = topics
             .iter()
             .map(|topic| OffsetForLeaderTopicResult::default().topic(topic.topic.clone()))
             .collect::<Vec<_>>();
 
         let mut partitions = 0;
-        let mut failures = ReadFailures::default();
         let mut unresolved = topics.iter().enumerate();
         let mut queued = VecDeque::<ResolvedTopic>::new();
         let mut metadata = FuturesUnordered::new();
@@ -319,7 +244,7 @@ where
                     let affected = requested.iter().map(|partition| {
                         Topition::new(&topic.topic, partition.partition)
                     });
-                    let partition_count = failures.outcome(read, affected).and_then(|metadata| {
+                    let partition_count = reads.outcome(read, affected).and_then(|metadata| {
                         match metadata.topics().first() {
                             Some(found) if found.error_code == i16::from(ErrorCode::None) => {
                                 Ok(found.partitions.as_deref().map_or(0, <[_]>::len))
@@ -334,7 +259,7 @@ where
                 else => break,
             };
 
-            let answer = match failures.outcome(outcome, std::iter::once(topition)) {
+            let answer = match reads.outcome(outcome, std::iter::once(topition)) {
                 Ok(stage) => epoch_end_offset(read.partition, stage),
                 Err(error) => failed(read.partition.partition, error),
             };
@@ -343,7 +268,7 @@ where
                 .get_or_insert_default()[read.partition_index] = answer;
         }
 
-        failures.warn(partitions, started_at);
+        reads.report(partitions);
         responses
     }
 }

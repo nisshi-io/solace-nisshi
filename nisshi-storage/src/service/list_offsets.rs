@@ -21,16 +21,14 @@ use nisshi_sans_io::{
     list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse},
 };
 use rama::Service;
-use tokio::time::Instant;
-use tracing::{debug, error, instrument, warn};
+use tracing::{debug, instrument, warn};
 
 use crate::{
     Error, LEADER_EPOCH, ListOffsetResponse, Result, Storage, StorageOperation, Topition,
     service::{
-        PARTITION_SAMPLE,
-        read_deadline::{LIST_OFFSETS_READ_DEADLINE, ReadDeadline},
-        read_share::{ClientIdentity, ListOffsetsReadShare},
-        storage_error_code,
+        partition_reads::{PartitionReads, ReadRequest},
+        read_deadline::ReadDeadline,
+        read_share::ListOffsetsReadShare,
     },
 };
 
@@ -126,15 +124,15 @@ where
     /// unanswered at the deadline gets `REQUEST_TIMED_OUT`, which clients
     /// retry, so one slow partition neither delays the others nor holds the
     /// request past the client's own timeout. A storage error answers in its
-    /// own partition (see [`storage_error_code`]), and the other
+    /// own partition (see [`super::storage_error_code`]), and the other
     /// partitions still answer.
     async fn list_offsets(
         &self,
         isolation_level: IsolationLevel,
         offsets: &[(Topition, ListOffset)],
     ) -> Vec<(Topition, ListOffsetResponse)> {
-        let started_at = Instant::now();
-        let deadline = started_at + LIST_OFFSETS_READ_DEADLINE;
+        let mut request = PartitionReads::new(ReadRequest::ListOffsets);
+        let deadline = request.deadline();
 
         // The reads are built up front (but not started) rather than in a
         // `StreamExt::map` closure, whose lifetimes keep `serve` from being `Send`.
@@ -156,11 +154,9 @@ where
         let mut answers = stream::iter(reads).buffer_unordered(LIST_OFFSETS_CONCURRENCY);
 
         let mut responses = vec![Vec::new(); offsets.len()];
-        let mut timed_out = Vec::new();
-        let mut failed = Vec::new();
-        let mut first_error = None;
 
         while let Some((index, (topition, list_offset), answer)) = answers.next().await {
+            let answer = request.outcome(answer, std::iter::once_with(|| topition.clone()));
             responses[index] = match answer {
                 // Kafka answers `Earliest` and `Latest` without a timestamp
                 // ([Partition.scala#L1617-L1619], [UnifiedLog.scala#L1325-L1336]),
@@ -169,9 +165,7 @@ where
                 //
                 // [Partition.scala#L1617-L1619]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/cluster/Partition.scala#L1617-L1619
                 // [UnifiedLog.scala#L1325-L1336]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1325-L1336
-                Ok(Ok(answer))
-                    if matches!(list_offset, ListOffset::Earliest | ListOffset::Latest) =>
-                {
+                Ok(answer) if matches!(list_offset, ListOffset::Earliest | ListOffset::Latest) => {
                     answer
                         .into_iter()
                         .map(|(topition, response)| {
@@ -186,24 +180,7 @@ where
                         .collect()
                 }
 
-                Ok(Ok(answer)) => answer,
-
-                Ok(Err(error)) => {
-                    let error_code = storage_error_code(&error);
-                    debug!(?error, ?topition, ?error_code, "list offsets");
-
-                    failed.push((topition, error_code));
-                    _ = first_error.get_or_insert(error);
-
-                    vec![(
-                        topition.clone(),
-                        ListOffsetResponse {
-                            error_code,
-                            timestamp: None,
-                            offset: Some(-1),
-                        },
-                    )]
-                }
+                Ok(answer) => answer,
 
                 // Nisshi answers `REQUEST_TIMED_OUT` for a partition that it has not read by the
                 // deadline. Kafka 3.9.1 reads each partition without a time limit, so it never
@@ -215,61 +192,18 @@ where
                 //
                 // [OffsetFetcherUtils.java#L170-L174]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/OffsetFetcherUtils.java#L170-L174
                 // [DelayedRemoteListOffsets.scala]: https://github.com/apache/kafka/blob/4.0.0/core/src/main/scala/kafka/server/DelayedRemoteListOffsets.scala#L144-L149
-                Err(reason) => {
-                    timed_out.push((topition, reason));
-
-                    vec![(
-                        topition.clone(),
-                        ListOffsetResponse {
-                            error_code: ErrorCode::RequestTimedOut,
-                            timestamp: None,
-                            offset: Some(-1),
-                        },
-                    )]
-                }
+                Err(error_code) => vec![(
+                    topition.clone(),
+                    ListOffsetResponse {
+                        error_code,
+                        timestamp: None,
+                        offset: Some(-1),
+                    },
+                )],
             };
         }
 
-        if !timed_out.is_empty() {
-            let count = |stage: &str| {
-                timed_out
-                    .iter()
-                    .filter(|(_, reason)| reason.stage() == stage)
-                    .count()
-            };
-
-            // A client at its share is named in the log, not in the metric, because a client
-            // chooses its `client_id`. See the same line in `fetch.rs`.
-            let client = ClientIdentity::current();
-
-            warn!(
-                client_id = ?client.as_ref().and_then(ClientIdentity::client_id),
-                principal = ?client.as_ref().and_then(ClientIdentity::principal),
-                deadline = ?LIST_OFFSETS_READ_DEADLINE,
-                elapsed = ?started_at.elapsed(),
-                timed_out = timed_out.len(),
-                partitions = offsets.len(),
-                reading = count("reading"),
-                queued = count("queued"),
-                not_started = count("not_started"),
-                sample = ?&timed_out[..timed_out.len().min(PARTITION_SAMPLE)],
-                "list offsets answered REQUEST_TIMED_OUT for partitions unread at the deadline"
-            );
-        }
-
-        // One line per request, not per partition, so an unavailable storage
-        // engine can't flood the log with a line for every partition of every
-        // retry; each partition is at `debug!` above.
-        if let Some(first_error) = first_error {
-            error!(
-                failed = failed.len(),
-                partitions = offsets.len(),
-                sample = ?&failed[..failed.len().min(PARTITION_SAMPLE)],
-                ?first_error,
-                "list offsets answered an error for partitions whose storage read failed"
-            );
-        }
-
+        request.report(offsets.len());
         responses.into_iter().flatten().collect()
     }
 }

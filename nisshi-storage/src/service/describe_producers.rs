@@ -20,15 +20,13 @@ use nisshi_sans_io::{
     topic::is_valid_topic_name,
 };
 use rama::Service;
-use tokio::time::Instant;
-use tracing::{debug, instrument, warn};
+use tracing::instrument;
 
 use crate::{
     Error, Result, Storage, StorageOperation, Topition,
     service::{
-        PARTITION_SAMPLE,
-        read_deadline::{DESCRIBE_PRODUCERS_READ_DEADLINE, ReadDeadline, TimedOut},
-        storage_error_code,
+        partition_reads::{PartitionReads, ReadRequest},
+        read_deadline::{ReadDeadline, TimedOut},
     },
 };
 
@@ -84,8 +82,8 @@ where
     /// [`DESCRIBE_PRODUCERS_CONCURRENCY`] at once, and returns the answers in the order of the
     /// request.
     async fn describe_producers(&self, topics: &[TopicRequest]) -> Vec<TopicResponse> {
-        let started_at = Instant::now();
-        let deadline = started_at + DESCRIBE_PRODUCERS_READ_DEADLINE;
+        let mut request = PartitionReads::new(ReadRequest::DescribeProducers);
+        let deadline = request.deadline();
 
         // The reads are built up front (but not started) rather than in a `StreamExt::map`
         // closure, whose lifetimes keep `serve` from being `Send`.
@@ -131,46 +129,26 @@ where
             .collect::<Vec<_>>();
 
         let mut partitions = 0;
-        let mut timed_out = Vec::new();
-        let mut failed = Vec::new();
 
         while let Some((topic_index, partition_index, described)) = answers.next().await {
             let topic = &topics[topic_index].name;
             let partition = PartitionResponse::default().partition_index(partition_index);
             partitions += 1;
 
-            let partition = match described {
-                Described::InvalidTopic => partition
-                    .error_code(ErrorCode::InvalidTopicException.into())
-                    .active_producers(Some([].into())),
-
-                Described::Read(Ok(Ok(producers))) => partition
+            let answer = match described {
+                Described::InvalidTopic => Err(ErrorCode::InvalidTopicException),
+                Described::Read(read) => request.outcome(
+                    read,
+                    std::iter::once_with(|| Topition::new(topic, partition_index)),
+                ),
+            };
+            let partition = match answer {
+                Ok(producers) => partition
                     .error_code(ErrorCode::None.into())
                     .active_producers(Some(producers)),
-
-                Described::Read(Ok(Err(error))) => {
-                    let topition = Topition::new(topic, partition_index);
-                    let error_code = storage_error_code(&error);
-
-                    // Each partition is at `debug!`, and one line per request follows the loop:
-                    // an engine that keeps no producer state fails every partition of every
-                    // request.
-                    debug!(?error, ?topition, ?error_code, "describe producers");
-
-                    failed.push((topition, error));
-
-                    partition
-                        .error_code(error_code.into())
-                        .active_producers(Some([].into()))
-                }
-
-                Described::Read(Err(reason)) => {
-                    timed_out.push((Topition::new(topic, partition_index), reason));
-
-                    partition
-                        .error_code(ErrorCode::RequestTimedOut.into())
-                        .active_producers(Some([].into()))
-                }
+                Err(error) => partition
+                    .error_code(error.into())
+                    .active_producers(Some(Vec::new())),
             };
 
             responses[topic_index]
@@ -179,31 +157,7 @@ where
                 .push(partition);
         }
 
-        if !timed_out.is_empty() {
-            warn!(
-                deadline = ?DESCRIBE_PRODUCERS_READ_DEADLINE,
-                elapsed = ?started_at.elapsed(),
-                timed_out = timed_out.len(),
-                partitions,
-                sample = ?&timed_out[..timed_out.len().min(PARTITION_SAMPLE)],
-                "describe producers answered REQUEST_TIMED_OUT for partitions unread at the deadline"
-            );
-        }
-
-        if let Some((_, first_error)) = failed.first() {
-            warn!(
-                failed = failed.len(),
-                partitions,
-                sample = ?failed
-                    .iter()
-                    .take(PARTITION_SAMPLE)
-                    .map(|(topition, _)| topition)
-                    .collect::<Vec<_>>(),
-                ?first_error,
-                "describe producers answered an error for partitions whose producers could not be read"
-            );
-        }
-
+        request.report(partitions);
         responses
     }
 }

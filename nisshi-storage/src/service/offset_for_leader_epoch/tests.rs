@@ -25,12 +25,9 @@ use nisshi_sans_io::{
 use rama::{Service as _, extensions::Extensions};
 use tokio::time::Instant;
 
-use super::{
-    OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService, PARTITION_SAMPLE,
-    ReadFailures, TimedOut,
-};
+use super::{OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService};
 use crate::{
-    ByteLimit, Error, OffsetStage, Result, Topition,
+    ByteLimit, Error, OffsetStage, Result,
     service::{read_deadline::OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE, read_share::FetchReadShare},
     storage_double::storage_double,
 };
@@ -474,30 +471,25 @@ async fn metadata_and_offsets_share_one_concurrency_limit() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn failed_reads_keep_only_a_sample_and_the_first_cause() {
-    let mut failures = ReadFailures::default();
-    let partitions = (0..20).map(|index| Topition::new("t", index));
-    let timed_out = failures.outcome::<()>(Err(TimedOut::Reading), partitions.clone());
-    assert_eq!(Err(ErrorCode::RequestTimedOut), timed_out);
-    let failed = failures.outcome::<()>(
-        Ok(Err(Error::Api(ErrorCode::KafkaStorageError))),
-        partitions.clone(),
-    );
-    assert_eq!(Err(ErrorCode::KafkaStorageError), failed);
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_request_releases_the_fetch_permit() {
+    let service = OffsetForLeaderEpochService {
+        storage: Partitions {
+            fetch_permits: Some(1),
+            ..Partitions::default()
+        },
+    };
+    let input = request(&[("t", &[asked(9, Some(0), 0)])]);
+    let share = FetchReadShare::of(&input.extensions);
+    let mut stalled = Box::pin(service.serve(input));
+    assert!(futures::poll!(&mut stalled).is_pending());
+    assert_eq!(&[9], service.storage.asked.lock().unwrap().as_slice());
 
-    let extra = std::iter::once(Topition::new("other", 0));
-    _ = failures.outcome::<()>(Err(TimedOut::NotStarted), extra.clone());
-    _ = failures.outcome::<()>(Ok(Err(Error::Api(ErrorCode::UnknownServerError))), extra);
-
-    let sample = partitions.take(PARTITION_SAMPLE).collect::<Vec<_>>();
-    assert_eq!(21, failures.failed.count);
-    assert_eq!(sample, failures.failed.sample);
-    assert_eq!(21, failures.timed_out.count);
-    assert_eq!(sample, failures.timed_out.sample);
-    std::assert_matches!(failures.first_timeout, Some(TimedOut::Reading));
+    let mut permit = Box::pin(share.scope(FetchReadShare::acquire(1)));
+    assert!(futures::poll!(&mut permit).is_pending());
+    drop(stalled);
     std::assert_matches!(
-        failures.first_error,
-        Some(Error::Api(ErrorCode::KafkaStorageError))
+        futures::poll!(&mut permit),
+        std::task::Poll::Ready(Ok(Some(_)))
     );
 }

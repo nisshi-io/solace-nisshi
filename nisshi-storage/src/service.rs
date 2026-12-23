@@ -42,6 +42,7 @@ mod list_offsets;
 mod list_partition_reassignments;
 mod metadata;
 mod offset_for_leader_epoch;
+mod partition_reads;
 mod produce;
 #[cfg(test)]
 mod produce_all;
