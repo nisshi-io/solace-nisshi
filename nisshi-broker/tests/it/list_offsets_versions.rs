@@ -31,8 +31,8 @@ use nisshi_sans_io::{
 };
 use nisshi_storage::{
     ArcDynStorage, AutoCreateRefusals, KnownTopics, LatencyIntroducingStorage,
-    ProduceRequestBatcher, RequestChannelService, SemaphoreProxy, StorageCapabilities,
-    TopicCreationConfig, bounded_channel,
+    ProduceRequestBatcher, RequestChannelService, SemaphoreProxy, TopicCreationConfig,
+    bounded_channel,
 };
 use rama::{Service as _, extensions::Extensions};
 use tokio::time::{Instant, timeout};
@@ -130,7 +130,6 @@ async fn routed_list_offsets_versions(
     let route = routes(
         Controller::with_storage(storage.clone())?,
         storage,
-        StorageCapabilities::default(),
         None,
         TopicCreationConfig::default(),
         AutoCreateRefusals::default(),

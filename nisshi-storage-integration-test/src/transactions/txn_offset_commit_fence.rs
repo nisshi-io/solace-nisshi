@@ -33,8 +33,7 @@ use nisshi_sans_io::{
 };
 use nisshi_service::{FrameRequestLayer, FrameRouteService, ResponseService};
 use nisshi_storage::{
-    ArcDynStorage, AutoCreateRefusals, KnownTopics, Storage, StorageCapabilities,
-    TopicCreationConfig, Topition,
+    ArcDynStorage, AutoCreateRefusals, KnownTopics, Storage, TopicCreationConfig, Topition,
 };
 use rama::{
     Layer as _, Service as _, extensions::Extensions, layer::MapErrLayer, service::BoxService,
@@ -130,7 +129,6 @@ impl Fixture {
         let route = service::routes(
             broker.clone(),
             storage.clone(),
-            StorageCapabilities::default(),
             None,
             TopicCreationConfig::default(),
             AutoCreateRefusals::default(),
