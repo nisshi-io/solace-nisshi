@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use nisshi_sans_io::ErrorCode;
 
-use super::{GroupCoordinatorConfig, positive_millis};
+use super::{GroupCoordinatorConfig, group};
 
 /// A session timeout that the coordinator accepts for a join.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +34,7 @@ impl SessionTimeout {
         session_timeout_ms: i32,
         config: &GroupCoordinatorConfig,
     ) -> Result<Self, ErrorCode> {
-        positive_millis(session_timeout_ms)
+        group::positive_millis(session_timeout_ms)
             .filter(|timeout| {
                 (config.min_session_timeout..=config.max_session_timeout).contains(timeout)
             })

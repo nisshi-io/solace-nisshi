@@ -6003,6 +6003,7 @@ dependencies = [
  "libc",
  "nisshi-auth",
  "nisshi-client",
+ "nisshi-coordinator",
  "nisshi-model",
  "nisshi-otel",
  "nisshi-rdkafka",
@@ -6160,6 +6161,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "nisshi-coordinator"
+version = "0.9.2"
+dependencies = [
+ "bytes",
+ "nisshi-sans-io",
+ "nisshi-storage",
+ "pretty_assertions",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

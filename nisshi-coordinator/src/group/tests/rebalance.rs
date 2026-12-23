@@ -19,15 +19,18 @@ use std::assert_matches;
 
 use nisshi_sans_io::{
     heartbeat_response::HeartbeatResponse, join_group_response::JoinGroupResponse,
-    sync_group_response::SyncGroupResponse,
+    sync_group_request::SyncGroupRequestAssignment, sync_group_response::SyncGroupResponse,
 };
 use nisshi_storage::GroupMember;
 use pretty_assertions::assert_eq;
 
-use super::{
-    tests::join_group::{self, CLIENT_HOST, CLIENT_ID, GROUP, PROTOCOL_TYPE},
-    *,
-};
+use super::super::super::{GroupCoordinatorConfig, SessionTimeout};
+use super::{super::*, Result};
+
+const GROUP: &str = "group";
+const PROTOCOL_TYPE: &str = "consumer";
+const CLIENT_ID: &str = "client";
+const CLIENT_HOST: &str = "/192.0.2.7";
 
 const SESSION_TIMEOUT_MS: i32 = 45_000;
 const REBALANCE_TIMEOUT_MS: i32 = 20_000;
@@ -37,6 +40,14 @@ const LATEST_JOIN_GROUP_VERSION: i16 = 9;
 /// Returns the time `millis` after the start of a test.
 fn at(millis: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis)
+}
+
+fn protocols(metadata: &'static [u8]) -> Vec<JoinGroupRequestProtocol> {
+    vec![
+        JoinGroupRequestProtocol::default()
+            .name("range".into())
+            .metadata(Bytes::from_static(metadata)),
+    ]
 }
 
 #[track_caller]
@@ -60,14 +71,23 @@ fn error_code(code: i16) -> ErrorCode {
     ErrorCode::try_from(code).expect("an error code")
 }
 
+fn removed(member_ids: &[&str]) -> ExpireOutcome {
+    ExpireOutcome::Removed {
+        member_ids: member_ids
+            .iter()
+            .map(|member_id| (*member_id).to_owned())
+            .collect(),
+    }
+}
+
 fn held(member_id: &str) -> Reply {
     Reply::Held {
         member_id: member_id.to_owned(),
     }
 }
 
-/// A group that each method settles at the given time and then sends a request to, as
-/// [`Controller`] does.
+/// Settles the group before each request at the time the test supplies.
+/// The test calls [`Harness::expire`] separately when a session lapses.
 struct Harness {
     group: Option<Wrapper>,
     rebalance_timeout_ms: i32,
@@ -86,14 +106,21 @@ impl Harness {
     }
 
     fn settled(&mut self, now: SystemTime) -> Wrapper {
-        self.group
-            .take()
-            .expect("a group")
-            .settle_with_sessions(GROUP, now)
+        self.group.take().expect("a group").settle(GROUP, now)
     }
 
     fn settle(&mut self, now: SystemTime) {
         self.group = Some(self.settled(now));
+    }
+
+    fn expire(&mut self, now: SystemTime, member_id: &str) -> ExpireOutcome {
+        let (group, expiry) = self
+            .group
+            .take()
+            .expect("a group")
+            .expire_member(now, member_id);
+        self.group = Some(group);
+        expiry
     }
 
     fn join_as(
@@ -104,7 +131,7 @@ impl Harness {
         group_instance_id: Option<&str>,
         metadata: &'static [u8],
     ) -> Reply {
-        let protocols = join_group::protocols(metadata);
+        let protocols = protocols(metadata);
         let request = JoinRequest {
             api_version,
             client_id: Some(CLIENT_ID),
@@ -227,11 +254,7 @@ impl Harness {
     }
 
     fn member_ids(&self) -> BTreeSet<String> {
-        self.group()
-            .members()
-            .into_iter()
-            .map(|member| member.member_id)
-            .collect()
+        self.group().member_ids().into_iter().collect()
     }
 
     fn assignment(member_id: &str) -> Bytes {
@@ -477,6 +500,7 @@ fn member_whose_session_expires_during_a_rebalance_is_removed_and_the_rebalance_
     harness.settle(at(51_000));
     assert!(harness.is_preparing_rebalance());
 
+    assert_eq!(removed(&[crashed]), harness.expire(at(51_001), crashed));
     harness.settle(at(51_001));
     assert!(!harness.member_ids().contains(crashed));
     assert_eq!(2, harness.group().generation_id());
@@ -772,6 +796,7 @@ fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
     // The leader heartbeats while it computes the assignment, and the follower can't, because
     // its sync is held.
     assert_eq!(ErrorCode::None, harness.heartbeat(at(40_000), &leader, 1));
+    assert_eq!(ExpireOutcome::Parked, harness.expire(at(51_101), &follower));
 
     let assignments = [&leader, &follower].map(|member_id| {
         SyncGroupRequestAssignment::default()
@@ -780,6 +805,7 @@ fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
     });
     _ = harness.sync(at(56_000), &leader, 1, &assignments);
     assert!(harness.is_stable());
+    assert_eq!(Some(at(56_000)), harness.group().last_contact(&follower));
 
     let reply = harness.sync(at(56_100), &follower, 1, &[]);
     assert_eq!(
@@ -792,18 +818,23 @@ fn followers_waiting_for_a_slow_leader_keep_their_sessions() -> Result<()> {
 #[test]
 fn followers_waiting_for_a_leader_that_never_syncs_survive_the_next_rebalance() -> Result<()> {
     let mut harness = Harness::new();
-    let (_, followers) = followers_waiting_for_the_leader(&mut harness);
+    let (leader, followers) = followers_waiting_for_the_leader(&mut harness);
 
     // The leader never sends SyncGroup, so its session expires 45 s after the join phase ended,
     // and the group rebalances. The followers' syncs are still held, so they haven't heard of the
     // rebalance yet, and they can't heartbeat.
+    assert_eq!(removed(&[&leader]), harness.expire(at(51_001), &leader));
     harness.settle(at(51_001));
     assert!(harness.is_preparing_rebalance());
     assert_eq!(followers, harness.member_ids());
 
     // A request just after the followers' last contact plus their session timeout must not remove
     // them: each still has a SyncGroup in progress, which Kafka answers at once with
-    // REBALANCE_IN_PROGRESS.
+    // REBALANCE_IN_PROGRESS. The rebalance restarted their sessions, so a caller that judges
+    // them by their last contact doesn't expire them.
+    for follower in &followers {
+        assert_eq!(Some(at(51_001)), harness.group().last_contact(follower));
+    }
     harness.settle(at(51_200));
     assert_eq!(followers, harness.member_ids());
 
@@ -857,6 +888,9 @@ fn followers_waiting_for_a_leader_that_leaves_survive_the_next_rebalance() -> Re
     assert_eq!(ErrorCode::None, harness.heartbeat(at(40_000), &leader, 1));
     harness.leave(at(60_000), &leader);
     assert!(harness.is_preparing_rebalance());
+    for follower in &followers {
+        assert_eq!(Some(at(60_000)), harness.group().last_contact(follower));
+    }
 
     harness.settle(at(60_100));
     assert_eq!(followers, harness.member_ids());
@@ -879,6 +913,9 @@ fn followers_waiting_for_a_leader_that_misses_the_sync_deadline_survive_the_next
     }
     harness.settle(at(306_001));
     assert!(harness.is_preparing_rebalance());
+    for follower in &followers {
+        assert_eq!(Some(at(306_001)), harness.group().last_contact(follower));
+    }
     assert_eq!(followers, harness.member_ids());
 
     harness.settle(at(306_100));
@@ -901,6 +938,7 @@ fn joined_member_outlasts_its_session_timeout_in_a_long_join_phase() -> Result<(
 
     // The leader's last contact was its join at 10 s, and its session timeout is 45 s, but it
     // waits in the join phase, so its session doesn't expire.
+    assert_eq!(ExpireOutcome::Parked, harness.expire(at(56_000), leader));
     harness.settle(at(56_000));
     assert!(harness.member_ids().contains(leader));
     assert!(harness.is_preparing_rebalance());
@@ -934,6 +972,12 @@ fn group_whose_members_expire_while_awaiting_the_assignment_becomes_empty() -> R
 
     // Neither member syncs nor heartbeats, so both sessions expire 45 s after the join phase
     // ended.
+    for member_id in harness.member_ids() {
+        assert_eq!(
+            removed(&[&member_id]),
+            harness.expire(at(51_001), &member_id)
+        );
+    }
     harness.settle(at(51_001));
     assert!(harness.member_ids().is_empty());
     assert!(!harness.is_preparing_rebalance());
@@ -952,9 +996,11 @@ fn pending_member_id_that_expires_while_awaiting_the_assignment_does_not_rebalan
 
     _ = harness.new_member_id(at(7_000));
 
-    for member_id in [&leader, &follower] {
-        assert_eq!(ErrorCode::None, harness.heartbeat(at(30_000), member_id, 1));
-        assert_eq!(ErrorCode::None, harness.heartbeat(at(50_000), member_id, 1));
+    for now in [at(30_000), at(50_000)] {
+        for member_id in [&leader, &follower] {
+            assert_eq!(ErrorCode::None, harness.heartbeat(now, member_id, 1));
+            assert_eq!(Some(now), harness.group().last_contact(member_id));
+        }
     }
 
     harness.settle(at(52_001));
@@ -1115,93 +1161,6 @@ fn dynamic_member_of_version_3_joins_without_member_id_required() -> Result<()> 
 
     assert!(member_id.starts_with("client-"));
     assert_eq!(BTreeSet::from([member_id]), harness.member_ids());
-    Ok(())
-}
-
-#[tokio::test]
-async fn version_0_join_uses_the_session_timeout_as_the_rebalance_timeout() -> Result<()> {
-    let storage = join_group::null_storage().await?;
-    let controller = Controller::new(
-        storage.clone(),
-        GroupCoordinatorConfig {
-            initial_rebalance_delay: Duration::from_millis(10),
-            poll_interval: Duration::from_millis(10),
-            ..GroupCoordinatorConfig::default()
-        },
-    );
-
-    let protocols = join_group::protocols(b"m");
-    let body = controller
-        .join(
-            0,
-            Some(CLIENT_ID),
-            Some(CLIENT_HOST),
-            GROUP,
-            SESSION_TIMEOUT_MS,
-            None,
-            "",
-            None,
-            PROTOCOL_TYPE,
-            Some(&protocols),
-            None,
-        )
-        .await?;
-
-    let response = JoinGroupResponse::try_from(body)?;
-    assert_eq!(ErrorCode::None, error_code(response.error_code));
-    assert_eq!(response.member_id, response.leader);
-
-    let (detail, _) = storage
-        .group_with_version(GROUP)
-        .await?
-        .expect("the stored group");
-    assert_eq!(Some(SESSION_TIMEOUT_MS), detail.rebalance_timeout_ms);
-    Ok(())
-}
-
-/// `DescribeGroups` reports each member's client id and host from the stored group, so the
-/// coordinator must store them when the member joins.
-#[tokio::test]
-async fn join_stores_the_member_client_id_and_host() -> Result<()> {
-    let storage = join_group::null_storage().await?;
-    let controller = Controller::new(
-        storage.clone(),
-        GroupCoordinatorConfig {
-            initial_rebalance_delay: Duration::from_millis(10),
-            poll_interval: Duration::from_millis(10),
-            ..GroupCoordinatorConfig::default()
-        },
-    );
-
-    let protocols = join_group::protocols(b"m");
-    let body = controller
-        .join(
-            LATEST_JOIN_GROUP_VERSION,
-            Some(CLIENT_ID),
-            Some(CLIENT_HOST),
-            GROUP,
-            SESSION_TIMEOUT_MS,
-            Some(REBALANCE_TIMEOUT_MS),
-            "",
-            Some("instance"),
-            PROTOCOL_TYPE,
-            Some(&protocols),
-            None,
-        )
-        .await?;
-
-    let response = JoinGroupResponse::try_from(body)?;
-    assert_eq!(ErrorCode::None, error_code(response.error_code));
-
-    let (detail, _) = storage
-        .group_with_version(GROUP)
-        .await?
-        .expect("the stored group");
-    let member = &detail.members[&response.member_id];
-    assert_eq!(
-        (CLIENT_ID, CLIENT_HOST),
-        (member.client_id.as_str(), member.client_host.as_str())
-    );
     Ok(())
 }
 

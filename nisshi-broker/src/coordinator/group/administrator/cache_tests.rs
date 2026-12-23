@@ -15,6 +15,7 @@
 //! The coordinator keeps no state for a group id that a client sends and that storage does not
 //! hold, because a client chooses the id and the coordinator never evicts what it keeps.
 
+use nisshi_sans_io::join_group_response::JoinGroupResponse;
 use nisshi_storage::ArcDynStorage;
 use pretty_assertions::assert_eq;
 

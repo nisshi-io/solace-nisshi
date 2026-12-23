@@ -1168,7 +1168,7 @@ jobs:
       KAFKA_IMAGE: ${{matrix.kafka}}
       POSTGRES_IMAGE: postgres:18
       RUST_BACKTRACE: 1
-      RUST_LOG: warn,nisshi_broker=debug,nisshi_storage=debug,nisshi_schema=debug
+      RUST_LOG: warn,nisshi_broker=debug,nisshi_coordinator=debug,nisshi_storage=debug,nisshi_schema=debug
       STORAGE: ${{matrix.storage}}
     steps:
       # The leg name is set first, so the results upload has a name even when
@@ -1252,7 +1252,7 @@ jobs:
       KAFKA_IMAGE: apache/kafka:3.7.2
       POSTGRES_IMAGE: postgres:18
       RUST_BACKTRACE: 1
-      RUST_LOG: warn,nisshi_broker=debug,nisshi_storage=debug,nisshi_schema=debug
+      RUST_LOG: warn,nisshi_broker=debug,nisshi_coordinator=debug,nisshi_storage=debug,nisshi_schema=debug
       STORAGE: ${{matrix.storage}}
     steps:
       # The leg name is set first, so the results upload has a name even when
