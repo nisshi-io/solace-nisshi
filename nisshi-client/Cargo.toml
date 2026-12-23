@@ -4,7 +4,22 @@ description = "A Service/Layer based Kafka client"
 authors.workspace = true
 edition.workspace = true
 homepage.workspace = true
-include.workspace = true
+# The scenario driver requires the unpublished interpreter.
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "benches/*.rs",
+    "build.rs",
+    "examples/*.rs",
+    "!examples/consumer_scenario.rs",
+    "message/*.json",
+    "src/**/*.avsc",
+    "src/**/*.json",
+    "src/**/*.proto",
+    "src/**/*.rs",
+    "src/**/*.sql",
+    "tests",
+]
 keywords.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -42,5 +57,6 @@ workspace = true
 [dev-dependencies]
 clap.workspace = true
 dotenv.workspace = true
+# Path only, so that `cargo publish` leaves it out: the interpreter is not published.
+nisshi-client-scenario = { path = "../compat/client-diff/interpreter" }
 rcgen.workspace = true
-serde_json.workspace = true

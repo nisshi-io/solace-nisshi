@@ -1,0 +1,23 @@
+[package]
+name = "nisshi-client-scenario"
+description = "Runs the actors of a client-diff scenario with nisshi-client's Consumer"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+nisshi-client.workspace = true
+nisshi-sans-io.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

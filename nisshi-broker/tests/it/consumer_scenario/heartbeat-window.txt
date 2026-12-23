@@ -1,0 +1,58 @@
+# Two members of a stable group. The test fails their heartbeats from the barrier `stable` to
+# the barrier `healed`, which it holds until each member's next heartbeat succeeds. Each member
+# keeps its partition, and no member rejoins. Neither closes before both have printed their
+# assignment, because a close moves the other's partitions.
+#
+# Each member reads a record of its partition before the barrier `stable`, so that it knows its
+# position and sends no OffsetFetch in the window: only its heartbeats reach the coordinator.
+#
+# The window, a 2000 ms poll, is longer than the heartbeat interval, so that each member gets a
+# failed heartbeat, and shorter than the session timeout less one interval (2000 ms < 6000 ms -
+# 200 ms), so that neither the member nor the coordinator ends the session. The backoff is flat
+# at 100 ms, so that the test can bound the requests that each member sends in the window.
+producer p
+consumer m1 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 heartbeat.interval.ms=200 retry.backoff.ms=100 retry.backoff.max.ms=100
+consumer m2 group.id=g auto.offset.reset=earliest enable.auto.commit=false session.timeout.ms=6000 heartbeat.interval.ms=200 retry.backoff.ms=100 retry.backoff.max.ms=100
+
+p topic t 2
+p barrier ready
+
+m1 barrier ready
+m1 start
+m1 subscribe t
+m1 poll assigned=2
+m1 barrier m1-alone
+
+m2 barrier m1-alone
+m2 start
+m2 subscribe t
+m2 poll assigned=1
+m2 barrier both poll
+m1 poll assigned=1
+m1 barrier both poll
+
+p barrier both
+p produce t 0 1
+p produce t 1 1
+p barrier produced
+
+m1 barrier produced poll
+m1 poll records=1
+m1 barrier stable poll
+m2 barrier produced poll
+m2 poll records=1
+m2 barrier stable poll
+
+m1 assignment stable
+m2 assignment stable
+m1 poll ms=2000
+m2 poll ms=2000
+m1 barrier healed poll
+m2 barrier healed poll
+
+m1 assignment healed
+m2 assignment healed
+m1 barrier printed poll
+m2 barrier printed poll
+m1 close
+m2 close

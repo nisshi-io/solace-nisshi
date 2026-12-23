@@ -33,9 +33,8 @@ use syn::{
 /// comment. A longer name counts because a missed file passes silently, and a false match only
 /// asks for the file to be listed.
 ///
-/// When a helper in `common` builds an engine, add its name here. This test reads only the files
-/// directly in `tests/it`, so it finds a call of the helper, and it does not find the engine that
-/// the helper builds.
+/// When a helper in `common` builds an engine, add its name here. Shared helpers count
+/// only where a test calls them.
 const ENGINE_NAMES: &[&str] = &[
     "StorageType",
     "storage_container",
@@ -205,6 +204,7 @@ const NO_SHARED_CASE: &[&str] = &[
     "classic_group_member",
     "client_consumer",
     "client_consumer_listener",
+    "consumer_scenario",
     "produce_acks_zero",
     "rdkafka_consumer",
     "rdkafka_consumer_throughput",
@@ -322,7 +322,24 @@ impl<'ast> Visit<'ast> for EngineFinder {
     }
 }
 
-/// Returns the name of each file in `tests/it` that builds a concrete engine.
+/// Counts a nested module under its top-level test, even when only a helper builds the engine.
+fn module_builds_engine(path: &Path) -> io::Result<bool> {
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            if module_builds_engine(&entry?.path())? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if path.extension().is_none_or(|extension| extension != "rs") {
+        return Ok(false);
+    }
+    builds_engine(&fs::read_to_string(path)?)
+        .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))
+}
+
+/// Returns the name of each test module in `tests/it` that builds a concrete engine.
 fn engine_building_files() -> io::Result<BTreeSet<String>> {
     let mut files = BTreeSet::new();
 
@@ -332,18 +349,12 @@ fn engine_building_files() -> io::Result<BTreeSet<String>> {
             continue;
         };
 
-        if path.extension().is_none_or(|extension| extension != "rs") || stem == "main" {
+        // Shared helpers count at their call sites. This file holds the engine names.
+        if matches!(stem, "main" | "common" | "engine_building_files") {
             continue;
         }
 
-        // This file holds every name in the lists above, but it does not build an engine.
-        if stem == "engine_building_files" {
-            continue;
-        }
-
-        if builds_engine(&fs::read_to_string(&path)?)
-            .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?
-        {
+        if module_builds_engine(&path)? {
             _ = files.insert(stem.to_owned());
         }
     }

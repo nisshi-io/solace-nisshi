@@ -30,6 +30,7 @@ pub mod classic_group_member;
 pub mod client_consumer;
 pub mod client_consumer_listener;
 pub mod connection_drain;
+pub mod consumer_scenario;
 pub mod create_topics;
 pub mod create_topics_validate_only;
 pub mod decode_error_log;

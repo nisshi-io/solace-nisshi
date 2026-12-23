@@ -17,6 +17,7 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod outage_storage;
 pub(crate) mod recording_factory;
 pub(crate) mod test_broker;
 pub(crate) mod wire;

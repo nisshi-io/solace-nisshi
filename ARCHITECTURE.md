@@ -67,6 +67,7 @@ writes it to the socket.
 | Tests | `nisshi-smoke-test` | Runs the Apache Kafka command line tools against a broker |
 | | `nisshi-storage-integration-test` | Tests of the broker on a storage engine that the caller passes in. Not API-stable |
 | | `nisshi-fuzz-harness` | The checks that the fuzz targets and their tests share |
+| | `nisshi-client-scenario` | Runs the scenarios of `compat/client-diff` with `nisshi-client`'s consumer, including in `nisshi-broker`'s tests. Not published |
 | | `fuzz` | cargo-fuzz targets for the codec and the storage handlers |
 
 ## Wire protocol
