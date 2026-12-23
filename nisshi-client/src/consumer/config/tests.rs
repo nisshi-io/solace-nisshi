@@ -599,9 +599,31 @@ fn an_encrypted_keystore_key_is_refused_as_encrypted() -> Result<(), rcgen::Erro
     .expect_err("the consumer takes no key passphrase");
 
     assert_eq!(
-        "Invalid value [hidden] for configuration ssl.keystore.key: the private key is \
-            encrypted, and no passphrase was given",
+        "Invalid value [hidden] for configuration ssl.keystore.key: the client \
+            supports only private keys that are not encrypted",
         error.to_string()
+    );
+    Ok(())
+}
+
+/// The unencrypted key matches the certificate, so the settings would be valid if the consumer
+/// used it and skipped the encrypted one.
+#[test]
+fn a_keystore_key_with_an_encrypted_key_after_the_unencrypted_one_is_refused()
+-> Result<(), rcgen::Error> {
+    let (certificate, key) = pem_certificate()?;
+    let mixed = format!(
+        "{key}-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n"
+    );
+
+    assert_eq!(
+        "ssl.keystore.key",
+        invalid_key(&[
+            ("security.protocol", "SSL"),
+            ("ssl.keystore.type", "PEM"),
+            ("ssl.keystore.certificate.chain", &certificate),
+            ("ssl.keystore.key", &mixed),
+        ])
     );
     Ok(())
 }

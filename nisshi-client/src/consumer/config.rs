@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use nisshi_pem::PrivateKeyError;
 use nisshi_sans_io::{
     IsolationLevel,
     consumer::{
@@ -102,6 +103,9 @@ const ASSIGNOR_CLASSES: [(&str, Assignor); 4] = [
 ///
 /// [`Topic`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/internals/Topic.java#L50-L63
 const MAX_GROUP_INSTANCE_ID_LENGTH: usize = 249;
+
+/// Why an encrypted `ssl.keystore.key` and any `ssl.key.password` are refused.
+const ONLY_UNENCRYPTED_KEYS: &str = "the client supports only private keys that are not encrypted";
 
 impl Settings {
     /// Returns the settings of `entries`, keyed by Kafka's configuration keys.
@@ -620,7 +624,7 @@ impl Entries {
             return Err(ConfigError::InvalidValue {
                 key: "ssl.key.password".into(),
                 value: "[hidden]".into(),
-                reason: "the client supports only private keys that are not encrypted".into(),
+                reason: ONLY_UNENCRYPTED_KEYS.into(),
             });
         }
 
@@ -907,7 +911,11 @@ fn private_key(key: &str, pem: &str) -> Result<PrivateKeyDer<'static>, ConfigErr
         .map_err(|error| ConfigError::InvalidValue {
             key: key.into(),
             value: "[hidden]".into(),
-            reason: error.to_string(),
+            reason: match error {
+                // The library's message asks for a passphrase, which this client can't take.
+                PrivateKeyError::PassphraseRequired => ONLY_UNENCRYPTED_KEYS.into(),
+                other => other.to_string(),
+            },
         })
 }
 
