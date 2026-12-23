@@ -28,8 +28,8 @@ use nisshi_sans_io::{
     create_topics_request::CreatableTopic, join_group_response::JoinGroupResponseMember,
 };
 use nisshi_storage::{
-    GroupDetail, GroupMember, GroupRebalance, GroupState, JoinPhase, ListGroupsService,
-    OffsetCommitRequest, PendingSync, Storage, Topition,
+    GroupDetail, GroupMember, GroupRebalance, GroupState, InitialDelay, JoinPhase,
+    ListGroupsService, OffsetCommitRequest, PendingSync, Storage, Topition,
 };
 use rama::{Service, extensions::Extensions};
 use rand::{prelude::*, rng};
@@ -419,8 +419,7 @@ pub async fn group_whose_sessions_expired_is_listed_as_empty(
 /// the phase before it reports the group's state, so the group is listed as `Empty`.
 ///
 /// A broker times the phase on its monotonic clock, from its first read of the stored deadline,
-/// for the group's rebalance timeout. A group stored without a session or rebalance timeout gets
-/// 45 s.
+/// for the length of the phase, here the initial rebalance delay.
 pub async fn group_past_its_join_deadline_is_listed_as_empty(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -432,7 +431,11 @@ pub async fn group_past_its_join_deadline_is_listed_as_empty(
                 join_phase: Some(JoinPhase {
                     deadline: SystemTime::now() - Duration::from_secs(1),
                     joined: BTreeSet::new(),
-                    initial_delay: None,
+                    initial_delay: Some(InitialDelay {
+                        delay_ms: 3_000,
+                        remaining_ms: 0,
+                        new_member_added: false,
+                    }),
                 }),
                 ..GroupRebalance::default()
             }),
@@ -448,7 +451,7 @@ pub async fn group_past_its_join_deadline_is_listed_as_empty(
     // The paused clock moves the broker's monotonic clock past the phase, with no request in
     // flight, and the resumed clock keeps the offset.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::time::advance(Duration::from_secs(3)).await;
     tokio::time::resume();
 
     let listed = listed_state_by(&controller, None).await?;
