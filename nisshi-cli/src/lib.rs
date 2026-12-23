@@ -119,8 +119,8 @@ pub enum Error {
         path.display()
     )]
     TlsKeyPassphraseRequired { option: &'static str, path: PathBuf },
-    /// The encrypted key could not be parsed, so the passphrase was not tried. `option` is the
-    /// flag that named the key.
+    /// The encrypted key is malformed, or its encryption is invalid or not identified. The
+    /// passphrase is not at fault. `option` is the flag that named the key.
     #[error(
         "TLS private key {} could not be loaded: {cause}. The encrypted key is malformed, or its \
             encryption is not supported ({option}).",

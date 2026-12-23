@@ -16,7 +16,7 @@ use std::assert_matches;
 
 use nisshi_pem::{KeyEncryption, PrivateKeyError, certificate_chain, private_key};
 use pkcs8::{
-    PrivateKeyInfoRef,
+    PrivateKeyInfoRef, SecretDocument,
     der::pem::{LineEnding, encode_string},
 };
 use rcgen::KeyPair;
@@ -156,6 +156,25 @@ fn an_encrypted_key_that_is_not_utf8_is_unreadable() {
 
     assert_matches!(
         private_key(&pem, Some(FIXTURE_PASSPHRASE)),
+        Err(PrivateKeyError::UnreadableEncryptedKey(_))
+    );
+}
+
+/// The passphrase is right, so the error must not blame it.
+#[test]
+fn an_encrypted_key_with_an_invalid_scrypt_cost_is_unreadable() {
+    // The cost as a DER INTEGER: 16384 in the fixture. A scrypt cost must be a power of two.
+    const COST: [u8; 4] = [0x02, 0x02, 0x40, 0x00];
+    const INVALID_COST: [u8; 4] = [0x02, 0x02, 0x40, 0x01];
+
+    let (label, document) = SecretDocument::from_pem(RSA_KEY_ENCRYPTED_SCRYPT).unwrap();
+    let mut der = document.as_bytes().to_vec();
+    let cost = der.windows(COST.len()).position(|w| w == COST).unwrap();
+    der[cost..cost + COST.len()].copy_from_slice(&INVALID_COST);
+    let pem = encode_string(label, LineEnding::LF, &der).unwrap();
+
+    assert_matches!(
+        private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)),
         Err(PrivateKeyError::UnreadableEncryptedKey(_))
     );
 }

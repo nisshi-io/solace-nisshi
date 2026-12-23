@@ -59,13 +59,12 @@ pub enum PrivateKeyError {
     #[error("the private key is encrypted, and no passphrase was given")]
     PassphraseRequired,
 
-    /// The encrypted key could not be parsed, so the passphrase was not tried. The key is
-    /// malformed, or it has an encryption that this crate does not identify.
+    /// The encrypted key is malformed, its encryption parameters are invalid, or it has an
+    /// encryption that this crate does not identify. The passphrase is not at fault.
     #[error("the encrypted private key is malformed, or its encryption is not supported: {0}")]
     UnreadableEncryptedKey(pkcs8::Error),
 
-    /// The passphrase did not decrypt the key, or the key's encryption parameters or encrypted
-    /// data are invalid.
+    /// The passphrase did not decrypt the key, or the encrypted data is invalid.
     #[error("the private key could not be decrypted: {0}")]
     Decrypt(pkcs8::Error),
 
@@ -149,7 +148,7 @@ fn decrypt_pkcs8(
     let decrypted = EncryptedPrivateKeyInfoRef::try_from(encrypted.as_bytes())
         .map_err(|cause| unsupported_encryption_or(PrivateKeyError::UnreadableEncryptedKey, cause))?
         .decrypt(passphrase)
-        .map_err(|cause| unsupported_encryption_or(PrivateKeyError::Decrypt, cause))?;
+        .map_err(|cause| unsupported_encryption_or(decryption_error, cause))?;
 
     // `decrypted` is zeroized on drop. The copy in the `PrivateKeyDer` is not, because
     // `PrivatePkcs8KeyDer` does not zeroize on drop. An unencrypted key from `from_pem_slice`
@@ -162,6 +161,17 @@ fn encrypted_pkcs8_document(section: &[u8]) -> pkcs8::Result<SecretDocument> {
     let (label, encrypted) = SecretDocument::from_pem(section)?;
     EncryptedPrivateKeyInfoRef::validate_pem_label(label)?;
     Ok(encrypted)
+}
+
+/// Returns the error for a decryption that failed with `cause`. The parser accepts encryption
+/// parameters with invalid values, so only the decryption reports them.
+fn decryption_error(cause: pkcs8::Error) -> PrivateKeyError {
+    match cause {
+        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::AlgorithmParametersInvalid { .. }) => {
+            PrivateKeyError::UnreadableEncryptedKey(cause)
+        }
+        _ => PrivateKeyError::Decrypt(cause),
+    }
 }
 
 /// Returns [`PrivateKeyError::UnsupportedEncryption`] if `cause` names an algorithm that is not
