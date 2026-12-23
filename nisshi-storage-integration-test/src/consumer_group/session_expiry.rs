@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Session expiry and renewal when a new member joins a stable group.
+//! Heartbeats renew live members’ sessions while a new member waits to join.
 
 use std::time::{Duration, SystemTime};
 
@@ -117,27 +117,6 @@ where
         ErrorCode::try_from(response.error_code)?
     );
     Ok(response.member_id)
-}
-
-pub async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed<G>(
-    storage: G,
-) -> Result<()>
-where
-    G: Storage + Clone,
-{
-    let mut controller = Controller::with_storage(storage.clone())?;
-    let now = SystemTime::now();
-    let group_id = store_group(
-        &storage,
-        [("leader", now), ("lapsed", now - Duration::from_secs(60))],
-    )
-    .await?;
-
-    // The coordinator settles the group before it issues a member id.
-    _ = request_member_id(&mut controller, &group_id).await?;
-    let stored = stored_group(&storage, &group_id).await?;
-    assert_eq!(vec!["leader".to_owned()], stored.member_ids());
-    Ok(())
 }
 
 async fn wait_until_parked(

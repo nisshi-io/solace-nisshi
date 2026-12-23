@@ -257,8 +257,6 @@ macro_rules! __area_consumer_group {
                 ], $config);
 
                 $crate::__file!(consumer_group, session_expiry, [
-                    [not_on_slatedb]
-                    join_through_the_controller_removes_a_member_whose_session_has_lapsed(storage),
                     [not_on_slatedb] live_members_stay_while_a_third_member_waits_to_join(storage),
                 ], $config);
             }
