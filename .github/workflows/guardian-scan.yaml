@@ -403,7 +403,7 @@ jobs:
           poll-timeout: "1200"
           upload-logs: "true"
       - name: Guardian vulnerability gate
-        uses: SolaceDev/solace-public-workflows/guardian-vulnerability-gate@5a7b42c8eaeb1bcec89fa6246ccd0e581ccefb4c # main 2026-11-11, untagged
+        uses: SolaceDev/solace-public-workflows/guardian-vulnerability-gate@369109961c0318bc2d3f81198d8b316e32c664f6 # main 2026-11-11, untagged
         with:
           guardian-url: ${{ secrets.GUARDIAN_URL }}
           guardian-key: ${{ secrets.GUARDIAN_API_TOKEN }}
