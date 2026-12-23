@@ -17,12 +17,16 @@
 //!
 //! For each request, use the same time for all the steps below.
 //!
-//! 1. Call [`Group::expire_member`] for each member whose session has lapsed. Check each session
-//!    on the group returned by the previous step, because an expiry can restart other sessions.
+//! 1. Call [`Group::expire_member`] for each member whose session has lapsed. A session lapses
+//!    if [`Wrapper::last_contact`] returns `None` or if the time since that contact exceeds
+//!    [`Wrapper::session_timeout`]. Check each session on the current group because expiring
+//!    one session can restart others.
 //! 2. Call [`Wrapper::settle`] to apply the group's deadlines. A rejoin alone does not end the
 //!    initial delay.
 //! 3. Call the [`Group`] method for the request.
 //! 4. Store the group if it changed, including changes from expiry and settling.
+//!    If other writers can update the group, make the write conditional on the version you
+//!    read. If the version changed, repeat the steps on the newer group.
 //!
 //! [`Wrapper::next_deadline`] excludes sessions. Set the timer for the earlier of that deadline
 //! and the next session end. Exclude [parked members](Wrapper::is_parked) because their sessions
