@@ -198,6 +198,12 @@ Four broker options affect groups:
   group can still appear as `Stable` for a full session timeout after that first read. Listing
   or describing a group does not save the removal of expired members. Another broker may
   therefore need to wait again.
+- Each broker times a join phase, the wait for SyncGroup and a pending member id on its own
+  monotonic clock, as Kafka does, so a step of the system clock does not end them. A broker that
+  has not read a rebalance before, such as one that has just restarted, gives a join phase or a
+  SyncGroup wait its whole rebalance timeout from when it first reads it, and a pending member id
+  the time its expiry has left. If the broker that started a rebalance stops serving the group, a
+  phase can last up to almost twice the rebalance timeout.
 - The librdkafka and franz-go test suites in CI find three differences from Kafka, which the
   [Kafka clients tested](compatibility.md#kafka-clients-tested) section lists: members of groups
   that rebalance at the same time can get UNKNOWN_MEMBER_ID; a consumer that exceeds
