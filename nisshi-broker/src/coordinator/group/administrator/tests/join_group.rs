@@ -71,6 +71,27 @@ pub(super) async fn join_member(
     member_id: &str,
     group_instance_id: Option<&str>,
 ) -> Result<JoinGroupResponse> {
+    join_with_metadata(
+        controller,
+        api_version,
+        session_timeout_ms,
+        300_000,
+        member_id,
+        group_instance_id,
+        b"",
+    )
+    .await
+}
+
+pub(super) async fn join_with_metadata(
+    controller: &Controller<impl Storage + Clone>,
+    api_version: i16,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+    member_id: &str,
+    group_instance_id: Option<&str>,
+    metadata: &'static [u8],
+) -> Result<JoinGroupResponse> {
     let body = controller
         .join(
             api_version,
@@ -78,11 +99,11 @@ pub(super) async fn join_member(
             Some(CLIENT_HOST),
             GROUP,
             session_timeout_ms,
-            Some(300_000),
+            Some(rebalance_timeout_ms),
             member_id,
             group_instance_id,
             PROTOCOL_TYPE,
-            Some(&protocols(b"")),
+            Some(&protocols(metadata)),
             None,
         )
         .await?;

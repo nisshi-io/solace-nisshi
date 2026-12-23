@@ -392,6 +392,30 @@ fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() -> Resul
     Ok(())
 }
 
+#[test]
+fn a_restored_extension_flag_cannot_delay_a_later_generation() {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(1, &[]);
+    harness.leave(at(7_000), &members[0]);
+    _ = harness.add_member(at(10_000));
+    _ = harness.add_member(at(11_000));
+
+    let mut stored = GroupDetail::from(harness.group());
+    let delay = stored
+        .rebalance
+        .join_phase
+        .as_mut()
+        .expect("join phase")
+        .initial_delay
+        .as_mut()
+        .expect("initial delay");
+    assert!(delay.remaining_ms >= delay.delay_ms);
+    delay.new_member_added = true;
+    let restored = Wrapper::from_group_detail(stored);
+    assert_eq!(2, restored.generation_id());
+    assert_eq!(3, restored.settle(GROUP, at(13_000)).generation_id());
+}
+
 /// Kafka 3.9.1's default coordinator extends the initial delay for new members only at
 /// generation 0.
 #[test]
@@ -452,7 +476,8 @@ fn rejoin_that_starts_a_rebalance_takes_the_new_session_timeout() -> Result<()> 
 }
 
 #[test]
-fn a_second_join_with_the_same_metadata_changes_only_the_session_timeout() -> Result<()> {
+fn rejoining_with_the_same_metadata_updates_the_timeout_without_refreshing_last_contact()
+-> Result<()> {
     let mut harness = Harness::new();
     let members = harness.stable_group(2, &[]);
     let leader = &members[0];
@@ -494,16 +519,29 @@ fn resuming_a_join_rechecks_the_static_instance_and_member_id() -> Result<()> {
     let replacement = harness.add_static_member(at(8_000), "leader");
     assert_ne!(old_id, &replacement);
 
-    let fenced = harness.group().resume_join(old_id, Some("leader"));
-    assert_eq!(
-        ErrorCode::FencedInstanceId,
-        error_code(join_response(&fenced).error_code)
+    let check_replacement = |group: &Wrapper| {
+        let fenced = group.resume_join(old_id, Some("leader"));
+        assert_eq!(
+            ErrorCode::FencedInstanceId,
+            error_code(join_response(&fenced).error_code)
+        );
+        let missing = group.resume_join(old_id, None);
+        assert_eq!(
+            ErrorCode::UnknownMemberId,
+            error_code(join_response(&missing).error_code)
+        );
+    };
+    check_replacement(harness.group());
+
+    _ = harness.join_as(
+        at(9_000),
+        LATEST_JOIN_GROUP_VERSION,
+        &members[1],
+        Some("follower"),
+        b"m",
     );
-    let missing = harness.group().resume_join(old_id, None);
-    assert_eq!(
-        ErrorCode::UnknownMemberId,
-        error_code(join_response(&missing).error_code)
-    );
+    assert!(harness.sync_all(at(10_000)).contains(&replacement));
+    check_replacement(harness.group());
     Ok(())
 }
 
@@ -696,6 +734,7 @@ fn follower_rejoin_with_the_same_metadata_in_a_stable_group_is_answered_at_once(
     let members = harness.stable_group(2, &[]);
     let before = harness.group().clone();
 
+    harness.session_timeout_ms = 20_000;
     let response = join_response(&harness.join(at(10_000), &members[1]));
     assert_eq!(ErrorCode::None, error_code(response.error_code));
     assert_eq!(1, response.generation_id);

@@ -168,6 +168,11 @@ async fn only_the_stored_batch_logs_each_removal_with_its_own_clocks() -> Result
     let mut detail = GroupDetail::from(&group::formed("leader", &[("leader", 0), ("missing", 0)]));
     detail
         .members
+        .get_mut("leader")
+        .expect("member")
+        .session_timeout_ms = Some(8_000);
+    detail
+        .members
         .get_mut("missing")
         .expect("member")
         .last_contact = None;
@@ -193,9 +198,9 @@ async fn only_the_stored_batch_logs_each_removal_with_its_own_clocks() -> Result
     );
     let recorded = events.recorded();
     assert_eq!(2, recorded.len(), "{recorded:?}");
-    for (member, reason, elapsed, age) in [
-        ("leader", "session_timeout", "Some(11s)", "Some(60s)"),
-        ("missing", "missing_contact", "None", "None"),
+    for (member, reason, elapsed, age, timeout) in [
+        ("leader", "session_timeout", "Some(11s)", "Some(60s)", "8s"),
+        ("missing", "missing_contact", "None", "None", "10s"),
     ] {
         let event = recorded
             .iter()
@@ -208,7 +213,7 @@ async fn only_the_stored_batch_logs_each_removal_with_its_own_clocks() -> Result
         assert_eq!(reason, event.fields["reason"]);
         assert_eq!(elapsed, event.fields["elapsed_since_first_read"]);
         assert_eq!(age, event.fields["wall_clock_contact_age"]);
-        assert_eq!("10s", event.fields["session_timeout"]);
+        assert_eq!(timeout, event.fields["session_timeout"]);
     }
     Ok(())
 }

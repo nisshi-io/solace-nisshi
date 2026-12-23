@@ -615,6 +615,13 @@ impl Wrapper {
         }
     }
 
+    pub fn contains_member(&self, member_id: &str) -> bool {
+        match self {
+            Self::Forming(inner) => inner.members.contains_key(member_id),
+            Self::Formed(inner) => inner.members.contains_key(member_id),
+        }
+    }
+
     /// Returns the id of each member of the group.
     pub fn member_ids(&self) -> Vec<String> {
         match self {
@@ -1465,7 +1472,9 @@ impl Inner<Forming> {
         while let Some(join_phase) = self.state.join_phase.as_mut()
             && join_phase.deadline <= now
         {
-            if let Some(initial_delay) = join_phase.initial_delay.as_mut()
+            // Older brokers can store the extension flag at any generation.
+            if self.generation_id == 0
+                && let Some(initial_delay) = join_phase.initial_delay.as_mut()
                 && initial_delay.new_member_added
                 && initial_delay.remaining_ms > 0
             {

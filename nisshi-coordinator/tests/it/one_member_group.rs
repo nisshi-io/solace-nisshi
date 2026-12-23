@@ -96,13 +96,9 @@ fn one_member_joins_syncs_and_heartbeats_on_the_callers_clock() -> Result<(), ni
     let deadline = group.next_deadline().expect("the end of the initial delay");
     assert_eq!(at(0) + config.initial_rebalance_delay, deadline);
 
-    // At the deadline the join phase ends, and the held join, run again, gets generation 1.
+    // The coordinator has accepted the join, so the member need not send another request.
     let group = group.settle(GROUP, deadline);
-    let (group, reply) = group.join(
-        deadline,
-        &join_request(&member_id, &protocols),
-        config.initial_rebalance_delay,
-    );
+    let reply = group.resume_join(&member_id, None);
     let joined = JoinGroupResponse::try_from(ready(reply))?;
     assert_eq!(
         (i16::from(ErrorCode::None), 1, member_id.as_str()),
