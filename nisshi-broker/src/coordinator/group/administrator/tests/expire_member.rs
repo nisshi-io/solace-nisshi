@@ -20,15 +20,6 @@ use super::{super::*, group};
 
 const GROUP: &str = "group";
 
-fn removed(member_ids: &[&str]) -> ExpireOutcome {
-    ExpireOutcome::Removed {
-        member_ids: member_ids
-            .iter()
-            .map(|member_id| (*member_id).to_owned())
-            .collect(),
-    }
-}
-
 #[test]
 fn member_whose_join_is_parked_is_not_expired() {
     let group = Wrapper::Forming(group::forming(
@@ -111,7 +102,7 @@ fn expiring_a_member_of_a_stable_group_starts_a_rebalance() {
 
     let (expired, expiry) = group.expire_member(group::at(20_000), "follower");
 
-    assert_eq!(removed(&["follower"]), expiry);
+    assert_eq!(ExpireOutcome::Removed, expiry);
     assert_eq!(vec!["leader".to_owned()], expired.member_ids());
     assert_eq!(
         Some(group::at(20_000) + Duration::from_millis(60_000)),
@@ -129,12 +120,12 @@ fn expiring_a_member_of_a_stable_group_also_removes_those_past_the_sync_deadline
 
     let (expired, expiry) = group.expire_member(group::at(20_000), "expired");
 
-    assert_eq!(removed(&["expired", "unsynced"]), expiry);
+    assert_eq!(ExpireOutcome::Removed, expiry);
     assert_eq!(vec!["leader".to_owned()], expired.member_ids());
 }
 
 #[test]
-fn expiring_the_leader_reports_its_id_and_keeps_the_join_open_for_a_pending_id() {
+fn expiring_the_leader_keeps_the_join_open_for_a_pending_id() {
     let mut group = group::forming(
         "absent",
         &[("absent", 0), ("joined", 0)],
@@ -147,7 +138,7 @@ fn expiring_the_leader_reports_its_id_and_keeps_the_join_open_for_a_pending_id()
 
     let (group, expiry) = Wrapper::Forming(group).expire_member(group::at(20_000), "absent");
 
-    assert_eq!(removed(&["absent"]), expiry);
+    assert_eq!(ExpireOutcome::Removed, expiry);
     assert_eq!(Some("joined"), group.leader());
     assert_eq!(
         Some(group::at(60_000)),
@@ -167,7 +158,7 @@ fn expiry_while_waiting_for_the_leader_keeps_other_members_past_the_sync_deadlin
 
     let (group, expiry) = group.expire_member(group::at(20_000), "leader");
 
-    assert_eq!(removed(&["leader"]), expiry);
+    assert_eq!(ExpireOutcome::Removed, expiry);
     assert_eq!(Some(group::at(20_000)), group.last_contact("synced"));
     assert_eq!(Some(group::at(15_000)), group.last_contact("unsynced"));
     assert!(group.join_phase().is_some());
@@ -190,7 +181,6 @@ fn settle_leaves_sessions_to_the_expire_member_step() {
 
 #[test]
 fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
-    // "joined" comes after "absent" so the session check sees the new generation.
     let group = Wrapper::Forming(group::forming(
         "joined",
         &[("absent", 0), ("joined", 0)],
@@ -207,7 +197,6 @@ fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
 
 #[test]
 fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
-    // "synced" comes after "late" so the session check sees the new join phase.
     let group = Wrapper::Forming(group::forming(
         "late",
         &[("late", 0), ("synced", 0)],
@@ -260,4 +249,27 @@ fn a_member_without_a_last_contact_expires_at_once() {
     assert_eq!(Some(group::at(10_000)), group.next_change());
     let settled = group.settle_with_sessions(GROUP, group::at(0));
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
+}
+
+#[test]
+fn expiring_five_thousand_absent_members_replaces_the_leader_and_completes_one_join() {
+    let ids: Vec<_> = (0..10_000)
+        .map(|index| format!("member-{index:04}"))
+        .collect();
+    let contacts: Vec<_> = ids.iter().map(|id| (id.as_str(), 0)).collect();
+    let joined: Vec<_> = ids[..5_000].iter().map(String::as_str).collect();
+    let group = Wrapper::Forming(group::forming(
+        &ids[5_000],
+        &contacts,
+        group::join_phase(group::at(60_000), &joined),
+        None,
+    ));
+
+    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
+
+    assert_eq!(joined, settled.member_ids());
+    assert_eq!(Some(joined[0]), settled.leader());
+    assert_eq!(2, settled.generation_id());
+    assert_eq!(None, settled.join_phase());
+    assert_eq!(Some(group::at(20_000)), settled.last_contact(joined[0]));
 }

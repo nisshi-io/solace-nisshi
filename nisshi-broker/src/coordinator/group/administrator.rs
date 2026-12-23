@@ -205,11 +205,9 @@ pub enum Reply {
 }
 
 /// What [`Group::expire_member`] did with the member that it was asked to expire.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExpireOutcome {
-    /// The group removed the member. In a stable group, `member_ids` also includes
-    /// each other member who missed the sync deadline.
-    Removed { member_ids: Vec<String> },
+    Removed,
 
     /// The member waits in a join phase or for the leader's assignment, so its session can't
     /// expire. Kafka treats such a member as heartbeating, because a client doesn't heartbeat while
@@ -608,6 +606,44 @@ impl Wrapper {
         }
     }
 
+    /// Expires sessions before settling the group's deadlines. Ending a join phase restarts
+    /// every remaining session, even if a static member didn't rejoin.
+    #[instrument(skip(self, now))]
+    fn settle_with_sessions(self, group_id: &str, now: SystemTime) -> Self {
+        self.expire_lapsed_sessions(now).settle(group_id, now)
+    }
+
+    fn expire_lapsed_sessions(self, now: SystemTime) -> Self {
+        let session_timeout = self.session_timeout();
+        let mut member_ids = self.member_ids();
+        member_ids.retain(|member_id| {
+            self.last_contact(member_id).is_none_or(|last_contact| {
+                now.duration_since(last_contact).unwrap_or_default() > session_timeout
+            })
+        });
+
+        let expired = member_ids.iter().map(String::as_str);
+        match self {
+            Self::Forming(inner) => Self::Forming(inner.expire_members(now, expired).0),
+            Self::Formed(inner) => inner.expire_members(now, expired).0,
+        }
+    }
+
+    /// Returns the next deadline for the group or a member whose request isn't parked.
+    /// If a member has no last contact, it has no deadline. Unless its request is parked,
+    /// [settlement](Self::settle_with_sessions) removes it at once.
+    fn next_change(&self) -> Option<SystemTime> {
+        let session_timeout = self.session_timeout();
+
+        self.member_ids()
+            .iter()
+            .filter(|member_id| !self.is_parked(member_id))
+            .filter_map(|member_id| self.last_contact(member_id))
+            .map(|last_contact| last_contact + session_timeout)
+            .chain(self.next_deadline())
+            .min()
+    }
+
     /// Makes each change that the group's deadlines cause by `now`: the coordinator forgets each
     /// pending member id whose deadline has passed, ends a join phase whose deadline has passed,
     /// and removes each member that has not sent `SyncGroup` by the sync deadline.
@@ -630,9 +666,7 @@ impl Wrapper {
                     }
 
                     inner.end_join_phase_after_deadline(now);
-                } else if was_completing_rebalance
-                    && !inner.remove_members_pending_sync(now).is_empty()
-                {
+                } else if was_completing_rebalance && inner.remove_members_pending_sync(now) {
                     inner.rebalance_after_removal(now);
                 }
 
@@ -642,7 +676,7 @@ impl Wrapper {
             Self::Formed(mut inner) => {
                 _ = inner.forget_pending_members(now);
 
-                if inner.remove_members_pending_sync(now).is_empty() {
+                if !inner.remove_members_pending_sync(now) {
                     Self::Formed(inner)
                 } else {
                     inner.rebalance_after_removal(now)
@@ -1010,50 +1044,6 @@ where
             () = changed => {}
             () = sleep(until_deadline.min(self.config.poll_interval)) => {}
         }
-    }
-}
-
-/// The broker decides when a member's session expires. The group decides whether
-/// [expiry](Group::expire_member) removes the member.
-trait MemberSessions {
-    /// Expires sessions before settling the group's deadlines. Ending a join phase restarts
-    /// every remaining session, even if a static member didn't rejoin.
-    fn settle_with_sessions(self, group_id: &str, now: SystemTime) -> Self;
-
-    /// Returns the next deadline for the group or a member whose request isn't parked.
-    /// If a member has no last contact, it has no deadline. Unless its request is parked,
-    /// [settlement](Self::settle_with_sessions) removes it at once.
-    fn next_change(&self) -> Option<SystemTime>;
-}
-
-impl MemberSessions for Wrapper {
-    #[instrument(skip(self, now))]
-    fn settle_with_sessions(mut self, group_id: &str, now: SystemTime) -> Self {
-        for member_id in self.member_ids() {
-            // Check each last contact on the current group because an expiry can restart
-            // other sessions.
-            let session_expired = self.last_contact(&member_id).is_none_or(|last_contact| {
-                now.duration_since(last_contact).unwrap_or_default() > self.session_timeout()
-            });
-
-            if session_expired {
-                (self, _) = self.expire_member(now, &member_id);
-            }
-        }
-
-        self.settle(group_id, now)
-    }
-
-    fn next_change(&self) -> Option<SystemTime> {
-        let session_timeout = self.session_timeout();
-
-        self.member_ids()
-            .iter()
-            .filter(|member_id| !self.is_parked(member_id))
-            .filter_map(|member_id| self.last_contact(member_id))
-            .map(|last_contact| last_contact + session_timeout)
-            .chain(self.next_deadline())
-            .min()
     }
 }
 
@@ -2464,25 +2454,24 @@ where
     }
 
     /// Removes each member that has not sent `SyncGroup` by the sync deadline, static members
-    /// too, as Kafka's [`expirePendingSync`] does. Returns the ids of the members it removed.
+    /// too, as Kafka's [`expirePendingSync`] does. Returns whether it removed any member.
     ///
     /// [`expirePendingSync`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4854
-    fn remove_members_pending_sync(&mut self, now: SystemTime) -> Vec<String> {
+    fn remove_members_pending_sync(&mut self, now: SystemTime) -> bool {
         match self.pending_sync.take() {
             Some(pending_sync) if pending_sync.deadline <= now => {
                 info!(members = ?pending_sync.members, "removed members that didn't sync");
 
-                pending_sync
-                    .members
-                    .iter()
-                    .filter(|member_id| self.members.remove(*member_id).is_some())
-                    .cloned()
-                    .collect()
+                let before = self.members.len();
+                for member_id in &pending_sync.members {
+                    _ = self.members.remove(member_id);
+                }
+                self.members.len() != before
             }
 
             pending_sync => {
                 self.pending_sync = pending_sync;
-                Vec::new()
+                false
             }
         }
     }
@@ -2656,9 +2645,36 @@ impl Inner<Forming> {
         }
     }
 
+    fn expire_members<'a>(
+        mut self,
+        now: SystemTime,
+        member_ids: impl IntoIterator<Item = &'a str>,
+    ) -> (Self, ExpireOutcome) {
+        let mut outcome = ExpireOutcome::NotAMember;
+        for member_id in member_ids {
+            if !self.members.contains_key(member_id) {
+                continue;
+            }
+            if self.is_parked(member_id) {
+                tracing::trace!(member_id, "kept a parked member after its session timeout");
+                if outcome == ExpireOutcome::NotAMember {
+                    outcome = ExpireOutcome::Parked;
+                }
+            } else {
+                _ = self.remove_expired_member(now, member_id);
+                outcome = ExpireOutcome::Removed;
+            }
+        }
+
+        // Rebalancing can unpark members and restart their sessions. Decide which
+        // members to keep while the whole group is still in the same phase.
+        if outcome == ExpireOutcome::Removed {
+            self.rebalance_after_removal(now);
+        }
+        (self, outcome)
+    }
+
     fn rebalance_after_removal(&mut self, now: SystemTime) {
-        // During a join phase only absent members can expire. Filtering the joined set
-        // after each expiry would make a batch of expiries quadratic.
         self.replace_missing_leader();
         if self.state.join_phase.is_none() {
             self.prepare_rebalance(now);
@@ -2784,8 +2800,6 @@ impl Inner<Forming> {
     fn all_members_joined(&self) -> bool {
         self.pending_members.is_empty()
             && self.state.join_phase.as_ref().is_some_and(|join_phase| {
-                // Many sessions can expire in one read. Avoid scanning the group after each
-                // removal while there are still more members than joins.
                 self.members.len() <= join_phase.joined.len()
                     && self
                         .members
@@ -3116,6 +3130,25 @@ impl Inner<Formed> {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    fn expire_members<'a>(
+        mut self,
+        now: SystemTime,
+        member_ids: impl IntoIterator<Item = &'a str>,
+    ) -> (Wrapper, ExpireOutcome) {
+        let mut removed = false;
+        for member_id in member_ids {
+            removed |= self.remove_expired_member(now, member_id);
+        }
+        if !removed {
+            return (self.into(), ExpireOutcome::NotAMember);
+        }
+
+        // Starting a rebalance clears the sync deadline. Remove members who missed it
+        // before they can enter the new join phase.
+        _ = self.remove_members_pending_sync(now);
+        (self.rebalance_after_removal(now), ExpireOutcome::Removed)
     }
 
     fn rebalance_after_removal(self, now: SystemTime) -> Wrapper {
@@ -3584,25 +3617,8 @@ impl Group for Inner<Forming> {
         (self, error_code)
     }
 
-    fn expire_member(
-        mut self,
-        now: SystemTime,
-        member_id: &str,
-    ) -> (Self::ExpireState, ExpireOutcome) {
-        if !self.members.contains_key(member_id) {
-            return (self, ExpireOutcome::NotAMember);
-        }
-
-        if self.is_parked(member_id) {
-            tracing::trace!(member_id, "kept a parked member after its session timeout");
-            return (self, ExpireOutcome::Parked);
-        }
-
-        _ = self.remove_expired_member(now, member_id);
-        self.rebalance_after_removal(now);
-
-        let member_ids = vec![member_id.to_owned()];
-        (self, ExpireOutcome::Removed { member_ids })
+    fn expire_member(self, now: SystemTime, member_id: &str) -> (Self::ExpireState, ExpireOutcome) {
+        self.expire_members(now, [member_id])
     }
 }
 
@@ -3838,25 +3854,8 @@ impl Group for Inner<Formed> {
         (self, error_code)
     }
 
-    fn expire_member(
-        mut self,
-        now: SystemTime,
-        member_id: &str,
-    ) -> (Self::ExpireState, ExpireOutcome) {
-        if !self.remove_expired_member(now, member_id) {
-            return (self.into(), ExpireOutcome::NotAMember);
-        }
-
-        // The rebalance that the removal starts ends the wait for each pending `SyncGroup`, so
-        // the members that missed the sync deadline are removed first, or they would stay in the
-        // join phase.
-        let mut member_ids = vec![member_id.to_owned()];
-        member_ids.extend(self.remove_members_pending_sync(now));
-
-        (
-            self.rebalance_after_removal(now),
-            ExpireOutcome::Removed { member_ids },
-        )
+    fn expire_member(self, now: SystemTime, member_id: &str) -> (Self::ExpireState, ExpireOutcome) {
+        self.expire_members(now, [member_id])
     }
 }
 
