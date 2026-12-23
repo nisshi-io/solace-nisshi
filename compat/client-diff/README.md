@@ -321,9 +321,11 @@ steps as separate ordered sequences. A poll can finish before the second rebalan
 If a follower's sync fails with `REBALANCE_IN_PROGRESS` after another member rejoins, the
 comparison omits the empty `assigned` callback for that member and generation on Kafka.
 When m2 misses the revocation of `t-5` in generation 4, the group can need a sixth generation.
-Only if the sync responses confirm the handoff does the comparison expect m3 to receive
-`t-2` and then `t-5` in separate callbacks. It also requires an empty `assigned` callback
-from m1 and m2 in generation 6.
+The comparison checks each member's sync responses for generations 4 to 6. If m3 syncs
+in generation 5, it receives `t-2` then and `t-5` in generation 6. If the coordinator
+refuses m3's sync in generation 5 when m2 rejoins, m3 receives both partitions together
+in generation 6. In either case, m1 and m2 must each report an empty `assigned` callback
+in generation 6.
 
 Any edit to a recorded scenario, even a comment, changes its hash. The check
 `kafka_recordings::every_scenario_has_a_current_recording` and the scenario's broker test,

@@ -191,8 +191,19 @@ pub(crate) fn compare(
                 // Its callbacks can then follow the next step's output.
                 driver.ordered_events = false;
                 omit_refused_assignments(&mut kafka, refusals)?;
-                if split_handoff(run, refusals)? {
-                    expect_sixth_generation(&mut kafka)?;
+                if refusals
+                    .iter()
+                    .any(|sync| sync.member == "m2" && sync.generation == 4)
+                {
+                    match confirmed_handoff(run, refusals)? {
+                        Some(handoff) => expect_sixth_generation(&mut kafka, handoff)?,
+                        None => differences.push(Difference {
+                            key: format!("run:{name}:unconfirmed-handoff"),
+                            detail: "SyncGroup responses for generations 4 to 6 do not confirm \
+                                     the handoff after m2 missed generation 4"
+                                .into(),
+                        }),
+                    }
                 }
             }
             _ = kafka_compared.insert(name.clone());
@@ -250,16 +261,16 @@ fn omit_refused_assignments(kafka: &mut Run, refusals: &[RefusedSync<'_>]) -> Re
     Ok(())
 }
 
-/// Checks for a split handoff after m2 misses the revocation of `t-5`. Only `t-2` can move
-/// to m3 until m2 revokes `t-5` in generation 5 and rejoins.
-fn split_handoff(run: &Run, refusals: &[RefusedSync<'_>]) -> Result<bool, Error> {
+enum Handoff {
+    Split,
+    Together,
+}
+
+/// Checks how m3 receives the partitions after m2 misses the revocation of `t-5`.
+/// Only `t-2` can move until m2 revokes `t-5` in generation 5 and rejoins.
+fn confirmed_handoff(run: &Run, refusals: &[RefusedSync<'_>]) -> Result<Option<Handoff>, Error> {
     const REBALANCE_IN_PROGRESS: i64 = 27;
-    if !refusals
-        .iter()
-        .any(|sync| sync.member == "m2" && sync.generation == 4)
-    {
-        return Ok(false);
-    }
+    let mut handoff = Handoff::Split;
     for (member, assignments) in [
         ("m1", [&[0, 1][..], &[0, 1], &[0, 1]]),
         ("m2", [&[], &[3, 4], &[3, 4]]),
@@ -278,23 +289,24 @@ fn split_handoff(run: &Run, refusals: &[RefusedSync<'_>]) -> Result<bool, Error>
                 .filter(|sync| sync.body["generation_id"] == generation)
                 .and_then(|sync| sync.response)
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if refusals
                 .iter()
                 .any(|refused| refused.member == member && refused.generation == generation)
             {
-                // Only m2 and m3 can miss generation 4 while m1 rejoins.
-                if generation != 4
-                    || member == "m1"
-                    || response["error_code"] != REBALANCE_IN_PROGRESS
-                {
-                    return Ok(false);
+                if response["error_code"] != REBALANCE_IN_PROGRESS {
+                    return Ok(None);
+                }
+                match (member, generation) {
+                    ("m2" | "m3", 4) => (),
+                    ("m3", 5) => handoff = Handoff::Together,
+                    _ => return Ok(None),
                 }
                 continue;
             }
             if response["error_code"] != 0 {
-                return Ok(false);
+                return Ok(None);
             }
             let assignment = consumer_protocol::assignment(&response["assignment"])?;
             let expected = if partitions.is_empty() {
@@ -303,21 +315,21 @@ fn split_handoff(run: &Run, refusals: &[RefusedSync<'_>]) -> Result<bool, Error>
                 json!([{"topic": "t", "partitions": partitions}])
             };
             if run.normal(&assignment["assigned_partitions"]) != expected {
-                return Ok(false);
+                return Ok(None);
             }
         }
         if syncs.next().is_some() {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(handoff))
 }
 
 /// Adds the expected callbacks for generation 6. [`onPartitionsAssigned`] reports
 /// only new partitions, even when the member gains none.
 ///
 /// [`onPartitionsAssigned`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L378-L425
-fn expect_sixth_generation(kafka: &mut Run) -> Result<(), Error> {
+fn expect_sixth_generation(kafka: &mut Run, handoff: Handoff) -> Result<(), Error> {
     for member in ["m1", "m2", "m3"] {
         let index = kafka
             .events
@@ -330,6 +342,10 @@ fn expect_sixth_generation(kafka: &mut Run) -> Result<(), Error> {
                 return Err(Error::Format(
                     "expected Kafka to assign t-2 and t-5 together to m3".into(),
                 ));
+            }
+            // If m3 missed generation 5, Kafka's combined callback already matches generation 6.
+            if let Handoff::Together = handoff {
+                continue;
             }
             kafka.events[index]["partitions"] = json!(["t-2"]);
             sixth["partitions"] = json!(["t-5"]);

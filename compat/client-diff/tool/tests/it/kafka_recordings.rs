@@ -498,7 +498,7 @@ fn a_refused_sync_excuses_only_its_own_empty_assignment() {
 }
 
 /// Records the syncs when m1 rejoins before m2 can revoke `t-5`.
-fn six_generations(trace: &Path, m3_in_fifth: &str) {
+fn six_generations(trace: &Path, m3_in_fifth: Option<&str>) {
     let mut lines = vec![json!({"format": 1, "recording": "six"})];
     for (generation, member, partitions) in [
         (1, "m1", Some("012345")),
@@ -511,7 +511,7 @@ fn six_generations(trace: &Path, m3_in_fifth: &str) {
         (4, "m3", Some("")),
         (5, "m1", Some("01")),
         (5, "m2", Some("34")),
-        (5, "m3", Some(m3_in_fifth)),
+        (5, "m3", m3_in_fifth),
         (6, "m1", Some("01")),
         (6, "m2", Some("34")),
         (6, "m3", Some("25")),
@@ -553,6 +553,14 @@ fn six_generations(trace: &Path, m3_in_fifth: &str) {
     .unwrap();
 }
 
+fn remove_last_assignment(events: &mut Vec<Value>, member: &str) {
+    let assignment = events
+        .iter()
+        .rposition(|event| event["member"] == member && event["event"] == "assigned")
+        .unwrap();
+    _ = events.remove(assignment);
+}
+
 #[test]
 fn a_missed_revocation_splits_only_the_assignments_confirmed_by_the_trace() {
     let mut events = cooperative_events();
@@ -577,7 +585,7 @@ fn a_missed_revocation_splits_only_the_assignments_confirmed_by_the_trace() {
 
     let work = tempfile::tempdir().unwrap();
     let trace = work.path().join("trace.jsonl");
-    six_generations(&trace, "2");
+    six_generations(&trace, Some("2"));
     let refused = [RefusedSync {
         member: "m2",
         generation: 4,
@@ -588,9 +596,9 @@ fn a_missed_revocation_splits_only_the_assignments_confirmed_by_the_trace() {
     assert!(!compare_cooperative_with_trace(&events, &[], &trace, "x").passed);
 
     // A sixth generation alone cannot explain the split if m3 received both at once.
-    six_generations(&trace, "25");
+    six_generations(&trace, Some("25"));
     assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
-    six_generations(&trace, "2");
+    six_generations(&trace, Some("2"));
 
     events.swap(handoff + 1, handoff + 2);
     assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
@@ -600,11 +608,7 @@ fn a_missed_revocation_splits_only_the_assignments_confirmed_by_the_trace() {
     events[handoff + 2]["partitions"] = json!(["t-5"]);
     for member in ["m1", "m2"] {
         let mut missing = events.clone();
-        let sixth = missing
-            .iter()
-            .rposition(|event| event["member"] == member && event["event"] == "assigned")
-            .unwrap();
-        _ = missing.remove(sixth);
+        remove_last_assignment(&mut missing, member);
         assert!(!compare_cooperative_with_trace(&missing, &refused, &trace, "x").passed);
     }
 
@@ -613,5 +617,61 @@ fn a_missed_revocation_splits_only_the_assignments_confirmed_by_the_trace() {
         .find(|event| event["member"] == "m2" && event["event"] == "revoked")
         .unwrap();
     revoke["partitions"] = json!(["t-4"]);
+    assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
+}
+
+#[test]
+fn a_second_refusal_delays_both_partitions_until_the_sixth_generation() {
+    let mut events = cooperative_events();
+    let handoff = events
+        .iter()
+        .rposition(|event| event["member"] == "m3" && event["event"] == "assigned")
+        .unwrap();
+    // Only m1 completes all six syncs. m2 and m3 each miss one callback.
+    events.insert(
+        handoff,
+        json!({"member": "m1", "event": "assigned", "partitions": []}),
+    );
+    let refused = [
+        RefusedSync {
+            member: "m2",
+            generation: 4,
+        },
+        RefusedSync {
+            member: "m3",
+            generation: 5,
+        },
+    ];
+    let work = tempfile::tempdir().unwrap();
+    let trace = work.path().join("trace.jsonl");
+    six_generations(&trace, None);
+    let report = compare_cooperative_with_trace(&events, &refused, &trace, "x");
+    assert!(report.passed, "{}", report.lines.join("\n"));
+
+    for incomplete in [&refused[..1], &refused[1..]] {
+        assert!(!compare_cooperative_with_trace(&events, incomplete, &trace, "x").passed);
+    }
+    for member in ["m1", "m2", "m3"] {
+        let mut missing = events.clone();
+        remove_last_assignment(&mut missing, member);
+        assert!(!compare_cooperative_with_trace(&missing, &refused, &trace, "x").passed);
+    }
+    let mut split = events.clone();
+    split[handoff + 1]["partitions"] = json!(["t-2"]);
+    split.insert(
+        handoff + 2,
+        json!({"member": "m3", "event": "assigned", "partitions": ["t-5"]}),
+    );
+    assert!(!compare_cooperative_with_trace(&split, &refused, &trace, "x").passed);
+
+    six_generations(&trace, Some("2"));
+    assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
+    assert!(!compare_cooperative_with_trace(&events, &refused[..1], &trace, "x").passed);
+    assert!(!compare_cooperative(&events, &refused).passed);
+
+    // A conflicting trace must still fail if both extra callbacks are missing.
+    for member in ["m1", "m2"] {
+        remove_last_assignment(&mut events, member);
+    }
     assert!(!compare_cooperative_with_trace(&events, &refused, &trace, "x").passed);
 }
