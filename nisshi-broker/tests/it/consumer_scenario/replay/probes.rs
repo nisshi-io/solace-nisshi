@@ -166,7 +166,7 @@ impl Recorded<'_> {
     /// Checks that the group removes `victim` one session timeout after a successful heartbeat
     /// while the other members keep sending heartbeats.
     fn session(&self, mut replay: Replay, at: Duration, victim: &str) -> Result<()> {
-        let last_contact = at + BESIDE;
+        let last_contact = at + KEEP_ALIVE;
         let answer = heartbeat(&mut replay, victim, last_contact)?;
         ensure!(
             answer.as_ref().map(Answer::error_code) == Some(ErrorCode::None),

@@ -349,10 +349,10 @@ impl Replay {
     /// recording.
     ///
     /// When an answer differs, the replay tries the request again before it fails, each time
-    /// inside a processing window (see [`PROCESSING_LIMIT`]): at the other end of the request's
-    /// own window, or just before a deadline that falls within it; or swapped with the request
-    /// before or after it on another connection, when the two windows overlap, both at the later
-    /// time. It takes at most one swap for each difference, and notes each retry that it takes.
+    /// inside a processing window (see [`PROCESSING_LIMIT`]). It retries at the earlier of this
+    /// request's answer and the next request's answer, or just before a deadline inside that
+    /// window. It may swap the request with a neighbour on another connection when their windows
+    /// overlap. It takes at most one swap for each difference and notes each retry it takes.
     pub(crate) fn run(&mut self, calls: &[Call]) -> Result<()> {
         let mut next = 0;
         // The replay before the last call that it took on its own, and that call.
@@ -408,7 +408,9 @@ impl Replay {
     /// calls that took, or `None` when no retry gives the recorded answers.
     fn retried(&self, call: &Call, following: Option<&Call>) -> Option<(Self, usize)> {
         if let Some(window) = call.processing_window() {
-            let end = call.sent + window;
+            let end = following
+                .and_then(|next| next.answered)
+                .map_or(call.sent + window, |answer| answer.min(call.sent + window));
             let before_deadline = steps::next_deadline(&self.group)
                 .map(|at| self.clock.since_start(at))
                 .filter(|deadline| *deadline <= end)
@@ -911,6 +913,41 @@ mod tests {
             )
         };
         assert!(replay.run(&[earlier, later]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_can_share_the_earlier_answer_of_the_next_heartbeat() -> Result<()> {
+        let (mut replay, member_id) = formed()?;
+        let deadline = LAST_CONTACT + SESSION_TIMEOUT;
+        let earlier = heartbeat(
+            &member_id,
+            deadline - Duration::from_millis(2),
+            Some(ErrorCode::UnknownMemberId),
+        );
+        let answered = deadline + Duration::from_millis(2);
+        let later = Call {
+            connection: Some(2),
+            answered: Some(answered),
+            ..heartbeat(
+                &member_id,
+                deadline - AFTER_DEADLINE,
+                Some(ErrorCode::UnknownMemberId),
+            )
+        };
+        replay.run(&[earlier, later])?;
+        assert_eq!(answered, replay.now);
+        Ok(())
+    }
+
+    #[test]
+    fn a_successful_heartbeat_keeps_the_leader_past_the_old_deadline() -> Result<()> {
+        let (mut replay, member_id) = formed()?;
+        let sent = LAST_CONTACT + Duration::from_secs(1);
+        let check = sent + SESSION_TIMEOUT - AFTER_DEADLINE;
+        assert!(!replay.members_at(check).contains(&member_id));
+        replay.run(&[heartbeat(&member_id, sent, Some(ErrorCode::None))])?;
+        assert!(replay.members_at(check).contains(&member_id));
         Ok(())
     }
 
