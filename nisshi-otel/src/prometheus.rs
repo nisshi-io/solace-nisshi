@@ -52,17 +52,19 @@ pub struct ReaderBuilder {
 }
 
 impl ReaderBuilder {
-    /// Copies the named resource attributes onto every series as labels. The arguments are
-    /// resource attribute keys, such as `service.instance.id`, not label names. The label
-    /// takes the key with each character other than an ASCII letter, digit or `:` replaced
-    /// by `_`, so `service.instance.id` renders as `service_instance_id`. A label name such as
-    /// `service_instance_id` matches no attribute, and nothing reports it.
+    /// Copies the resource attributes with these keys onto every series as labels. A key
+    /// such as `service.instance.id` renders as the label `service_instance_id`: each
+    /// character other than an ASCII letter, digit or `:` becomes `_`. Pass the attribute
+    /// key, because the label form matches no attribute and nothing reports it.
     ///
     /// A key the resource lacks adds no label. If a series already has a label with the
     /// rendered name, the series gets one label whose value joins both values with `;`. A
     /// later call replaces the keys of an earlier one. Without a call, series carry only
     /// their own labels. `target_info` carries every resource attribute either way.
-    pub fn with_resource_labels<K: Into<Key>>(self, keys: impl IntoIterator<Item = K>) -> Self {
+    pub fn with_resource_attributes_as_labels<K: Into<Key>>(
+        self,
+        keys: impl IntoIterator<Item = K>,
+    ) -> Self {
         Self {
             exporter: self
                 .exporter
@@ -74,11 +76,12 @@ impl ReaderBuilder {
     /// neither uses the `prometheus` crate's process-wide default registry, so a scrape shows
     /// only the instruments of the provider that holds its reader.
     ///
-    /// Series carry no `otel_scope_*` labels, so the meter that created an instrument does not
-    /// show in the scrape. Give each instrument a name that no other meter of the provider
-    /// uses. Two meters that record one name with one label set render two identical series,
-    /// which Prometheus cannot tell apart, and the renderer logs a warning the first time it
-    /// sees each such name.
+    /// Series do not carry `otel_scope_*` labels, so the scrape does not show which meter
+    /// created an instrument. Give each instrument a name that renders to a Prometheus name
+    /// no other instrument of the provider renders to, in any meter. `request.duration` and
+    /// `request_duration` with one unit render to the same name, and so do two attribute keys
+    /// such as `a.b` and `a_b`. Two series with one name and one label set cannot be told
+    /// apart, and [`Renderer::render`] logs a warning about them.
     pub fn build(self) -> Result<Reader> {
         let registry = Registry::new();
 
@@ -93,7 +96,7 @@ impl ReaderBuilder {
             exporter,
             renderer: Renderer {
                 registry,
-                duplicated_names: Arc::default(),
+                warned_names: Arc::default(),
             },
         })
     }
@@ -103,9 +106,9 @@ impl ReaderBuilder {
 #[derive(Clone, Debug)]
 pub struct Renderer {
     registry: Registry,
-    /// Family names already reported by [`Self::warn_on_duplicate_series`], so that a
-    /// scrape every few seconds logs each one once.
-    duplicated_names: Arc<Mutex<HashSet<String>>>,
+    /// Metric names that [`Self::warn_on_duplicate_series`] has logged, shared by every clone
+    /// so that a reader logs each name once.
+    warned_names: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Renderer {
@@ -128,6 +131,10 @@ impl Renderer {
     /// renderer returns empty text. If the resource has at least one attribute, a
     /// successful render includes `target_info`, so respond to empty text with an
     /// HTTP error status.
+    ///
+    /// The first render that finds two series with one metric name and one label set logs a
+    /// warning with that name in its `metric` field. Later renders of that reader do not log
+    /// it again, so look for it after the first scrape. The scrape still shows both series.
     pub fn render(&self) -> Result<String> {
         let families = self.registry.gather();
         self.warn_on_duplicate_series(&families);
@@ -137,9 +144,9 @@ impl Renderer {
             .map_err(|error| Error::Prometheus(Arc::new(error)))
     }
 
-    /// `Registry::gather` merges families of one name without checking their label sets, so
-    /// two meters that record one instrument name with one label set give two identical
-    /// series, and a counter then reads wrong with no error.
+    /// Logs a warning, once per metric name, when a family holds two series with the same
+    /// labels. [`Registry::gather`] merges the families of one name without comparing their
+    /// label sets, so without this check a counter reads wrong and nothing reports it.
     fn warn_on_duplicate_series(&self, families: &[MetricFamily]) {
         for family in families {
             let mut label_sets = HashSet::with_capacity(family.get_metric().len());
@@ -154,15 +161,15 @@ impl Renderer {
 
             if duplicated
                 && self
-                    .duplicated_names
+                    .warned_names
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(family.name().to_owned())
             {
                 warn!(
                     metric = family.name(),
-                    "two meters record this metric with the same labels, so the scrape shows \
-                     identical series. Give the instruments distinct names"
+                    "two series of this metric have the same labels, so the scrape cannot tell \
+                     them apart. Two instruments, or two attribute keys, render to this name"
                 );
             }
         }

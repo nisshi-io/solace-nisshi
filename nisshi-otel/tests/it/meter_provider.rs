@@ -150,6 +150,7 @@ fn assert_records_exported(requests: &Requests) {
         .flat_map(|scope| scope.metrics.iter().map(move |metric| (scope, metric)))
         .find(|(_, metric)| metric.name == "records")
         .unwrap();
+    // OTLP keeps the scope. Only the Prometheus reader drops it.
     assert_eq!("nisshi-test", scope.scope.as_ref().unwrap().name);
     let Some(metric::Data::Sum(sum)) = &counter.data else {
         panic!("expected a sum for records, got {:?}", counter.data);

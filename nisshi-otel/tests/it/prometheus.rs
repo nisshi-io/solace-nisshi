@@ -124,13 +124,14 @@ fn renders_only_the_chosen_resource_attributes_on_each_series() {
     let resource = Resource::builder_empty()
         .with_service_name("svc-a")
         .with_attributes([
+            // Not chosen, so only target_info carries it.
             KeyValue::new("service.version", "1.2.3"),
             KeyValue::new("service.instance.id", "pod-0"),
             KeyValue::new("deployment.role", "broker"),
         ])
         .build();
     let reader = Reader::builder()
-        .with_resource_labels(["service.instance.id", "deployment.role"])
+        .with_resource_attributes_as_labels(["service.instance.id", "deployment.role"])
         .build()
         .unwrap();
     let (provider, renderer) = provider_and_renderer_with(resource, reader);
@@ -149,6 +150,8 @@ fn renders_only_the_chosen_resource_attributes_on_each_series() {
         .with_description("Request latency")
         .with_boundaries(vec![10.0, 100.0])
         .build();
+    // One value per bucket boundary and two in the middle bucket, so the cumulative
+    // counts differ from bucket to bucket.
     for latency in [5.0, 42.0, 42.0, 500.0] {
         histogram.record(latency, &labels);
     }
@@ -185,7 +188,8 @@ fn render_records(reader: Reader) -> String {
 #[test]
 fn a_chosen_key_that_the_resource_lacks_adds_no_label() {
     let reader = Reader::builder()
-        .with_resource_labels(["absent.key", "service.instance.id"])
+        // The label form of a key matches no attribute.
+        .with_resource_attributes_as_labels(["absent.key", "service_name", "service.instance.id"])
         .build()
         .unwrap();
 
@@ -201,10 +205,32 @@ target_info{service_instance_id="pod-0",service_name="svc-a"} 1
 }
 
 #[test]
+fn a_series_label_with_a_chosen_name_joins_both_values() {
+    let reader = Reader::builder()
+        .with_resource_attributes_as_labels(["service.instance.id"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    provider
+        .meter("nisshi-test")
+        .u64_counter("records")
+        .build()
+        .add(5, &[KeyValue::new("service.instance.id", "pod-9")]);
+
+    let text = renderer.render().unwrap();
+
+    assert!(
+        text.lines()
+            .any(|line| line == r#"records_total{service_instance_id="pod-9;pod-0"} 5"#),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_later_choice_of_resource_labels_replaces_an_earlier_one() {
     let reader = Reader::builder()
-        .with_resource_labels(["service.name"])
-        .with_resource_labels(["service.instance.id"])
+        .with_resource_attributes_as_labels(["service.name"])
+        .with_resource_attributes_as_labels(["service.instance.id"])
         .build()
         .unwrap();
 
@@ -251,7 +277,7 @@ impl<S: Subscriber> Layer<S> for ReaderWarnings {
 }
 
 #[test]
-fn two_meters_with_one_instrument_name_log_one_warning() {
+fn two_meters_with_one_instrument_name_warn_once_across_renders() {
     let warnings = ReaderWarnings::default();
     let _guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
@@ -264,13 +290,13 @@ fn two_meters_with_one_instrument_name_log_one_warning() {
             .build()
             .add(1, &[]);
     }
-    provider
-        .meter("nisshi-a")
-        .u64_counter("unique")
-        .build()
-        .add(1, &[]);
+    // Two label sets of one instrument are distinct series and must not warn.
+    let unique = provider.meter("nisshi-a").u64_counter("unique").build();
+    unique.add(1, &[KeyValue::new("topic", "a")]);
+    unique.add(1, &[KeyValue::new("topic", "b")]);
 
     let text = renderer.render().unwrap();
+    // A second render must not warn again.
     _ = renderer.render().unwrap();
 
     assert_eq!(
@@ -284,6 +310,27 @@ fn two_meters_with_one_instrument_name_log_one_warning() {
     assert_eq!(1, recorded.len(), "{recorded:?}");
     assert_eq!(
         Some("records_total"),
+        recorded[0].get("metric").map(String::as_str)
+    );
+}
+
+#[test]
+fn two_instrument_names_of_one_meter_that_render_alike_log_a_warning() {
+    let warnings = ReaderWarnings::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let (provider, renderer) = provider_and_renderer();
+    let meter = provider.meter("nisshi-test");
+
+    for name in ["request.count", "request_count"] {
+        meter.u64_counter(name).build().add(1, &[]);
+    }
+    _ = renderer.render().unwrap();
+
+    let recorded = warnings.recorded();
+    assert_eq!(1, recorded.len(), "{recorded:?}");
+    assert_eq!(
+        Some("request_count_total"),
         recorded[0].get("metric").map(String::as_str)
     );
 }
