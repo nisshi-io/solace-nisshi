@@ -208,9 +208,10 @@ fn check_records(scenario: &ScenarioRun, expected: usize) -> Result<()> {
     Ok(())
 }
 
-/// Returns the number of refused SyncGroup requests. The test fails unless every refusal
-/// is a `REBALANCE_IN_PROGRESS` reply to a follower after another member sends a new
-/// JoinGroup request. The follower may already be waiting for its assignment.
+/// Returns the number of refused SyncGroup requests. Returns an error unless each
+/// refusal is a `REBALANCE_IN_PROGRESS` reply to a follower. Another member of that
+/// generation must have sent a new JoinGroup request before the reply. The follower
+/// may already be waiting for its assignment.
 fn refused_syncs(recording: &Recording) -> Result<usize> {
     let mut refused = 0;
     let members = ["m1", "m2", "m3"];
