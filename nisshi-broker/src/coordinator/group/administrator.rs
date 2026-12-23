@@ -383,6 +383,13 @@ fn expire_lapsed_sessions(
     contacts: &Contacts,
     monotonic_now: tokio::time::Instant,
 ) -> Wrapper {
+    struct ExpiredSession {
+        member_id: String,
+        deadline: Option<tokio::time::Instant>,
+        last_contact: Option<SystemTime>,
+    }
+
+    let generation_id = group.generation_id();
     let session_timeout = group.session_timeout();
     let expired = group
         .member_ids()
@@ -392,20 +399,42 @@ fn expire_lapsed_sessions(
             let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
             deadline
                 .is_none_or(|deadline| monotonic_now > deadline)
-                .then_some((member_id, deadline))
+                .then(|| ExpiredSession {
+                    last_contact: group.last_contact(&member_id),
+                    member_id,
+                    deadline,
+                })
         })
         .collect::<Vec<_>>();
-    let (group, expiry) = group.expire_members(now, expired.iter().map(|(id, _)| id.as_str()));
+    let (group, expiry) = group.expire_members(
+        now,
+        expired.iter().map(|session| session.member_id.as_str()),
+    );
     if expiry == ExpireOutcome::Removed {
-        for (member_id, deadline) in expired {
+        for ExpiredSession {
+            member_id,
+            deadline,
+            last_contact,
+        } in expired
+        {
             let elapsed_since_first_read =
                 deadline.map(|deadline| monotonic_now.duration_since(deadline - session_timeout));
+            let wall_clock_contact_age =
+                last_contact.map(|contact| now.duration_since(contact).unwrap_or_default());
+            let reason = if deadline.is_some() {
+                "session_timeout"
+            } else {
+                "missing_contact"
+            };
             info!(
                 group_id,
                 member_id,
+                generation_id,
+                reason,
                 ?elapsed_since_first_read,
+                ?wall_clock_contact_age,
                 ?session_timeout,
-                "removed after its session timeout"
+                "removed member on session expiry"
             );
         }
     }

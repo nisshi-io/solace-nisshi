@@ -1074,26 +1074,6 @@ where
         }
     }
 
-    /// Removes `member_id` after its session timeout and returns whether it was a member.
-    fn remove_expired_member(&mut self, now: SystemTime, member_id: &str) -> bool {
-        let session_timeout = self.session_timeout();
-
-        self.members.remove(member_id).is_some_and(|member| {
-            let wall_clock_contact_age = member
-                .last_contact
-                .map(|last_contact| now.duration_since(last_contact).unwrap_or_default());
-
-            info!(
-                member_id,
-                generation_id = self.generation_id,
-                ?wall_clock_contact_age,
-                ?session_timeout,
-                "removed after its session timeout"
-            );
-            true
-        })
-    }
-
     /// Answers a member that is leaving, and removes it or its pending member id. Returns whether
     /// the leave was valid.
     fn remove_leaving(
@@ -1257,7 +1237,7 @@ impl Inner<Forming> {
                     outcome = ExpireOutcome::Parked;
                 }
             } else {
-                _ = self.remove_expired_member(now, member_id);
+                _ = self.members.remove(member_id);
                 outcome = ExpireOutcome::Removed;
             }
         }
@@ -1735,7 +1715,7 @@ impl Inner<Formed> {
     ) -> (Wrapper, ExpireOutcome) {
         let mut removed = false;
         for member_id in member_ids {
-            removed |= self.remove_expired_member(now, member_id);
+            removed |= self.members.remove(member_id).is_some();
         }
         if !removed {
             return (self.into(), ExpireOutcome::NotAMember);
