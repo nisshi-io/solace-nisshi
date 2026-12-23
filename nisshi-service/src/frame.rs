@@ -25,8 +25,8 @@ use bytes::{BufMut as _, Bytes, BytesMut};
 use nisshi_auth::AuthenticationExtension;
 use nisshi_sans_io::{
     ApiKey, ApiVersionsRequest, Body, BodyInput, BytesInput, ErrorCode, Frame, FrameInput, Header,
-    Request, RequestInput, Response, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SaslHandshakeRequest,
+    ProduceRequest, Request, RequestInput, Response, SaslAuthenticateRequest,
+    SaslAuthenticateResponse, SaslHandshakeRequest, SuppressResponseExtension,
 };
 use nisshi_storage::read_share::ClientIdentity;
 use opentelemetry::KeyValue;
@@ -35,7 +35,9 @@ use rsasl::config::SASLConfig;
 use tokio::task::spawn_blocking;
 use tracing::{debug, error, instrument};
 
-use crate::{API_ERRORS, API_REQUESTS, PeerAddressExtension, ProgressBarExtension};
+use crate::{
+    API_ERRORS, API_REQUESTS, PeerAddressExtension, ProgressBarExtension, error_counts::ErrorCounts,
+};
 
 /// A [Matcher] of [`Request`]s using their [API key][`ApiKey`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -460,6 +462,11 @@ where
             .get_ref::<PeerAddressExtension>()
             .map(PeerAddressExtension::client_host);
 
+        // The inner service marks an `acks=0` response for suppression in the store that these
+        // `Extensions` share with it, so a clone reads the mark after the inner service returns.
+        // Only a Produce response can be suppressed, so no other API pays for the clone.
+        let response_extensions = (api_key == ProduceRequest::KEY).then(|| extensions.clone());
+
         let Frame { body, .. } = {
             self.inner
                 .serve(FrameInput {
@@ -544,6 +551,8 @@ where
                 body => body,
             };
 
+            let error_counts = ErrorCounts::of(&body);
+
             spawn_blocking(move || {
                 Frame::response(
                     Header::Response { correlation_id },
@@ -556,6 +565,18 @@ where
             .inspect(|response| {
                 debug!(len = response.len());
                 API_REQUESTS.add(1, &attributes);
+
+                // Kafka sends no response to a successful `acks=0` Produce, and counts no error
+                // code for it ([KafkaApis.scala#L701-L718]).
+                //
+                // [KafkaApis.scala#L701-L718]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/server/KafkaApis.scala#L701-L718
+                if let Some(error_counts) = error_counts.as_ref()
+                    && !response_extensions
+                        .as_ref()
+                        .is_some_and(SuppressResponseExtension::is_marked)
+                {
+                    error_counts.record(api_key);
+                }
             })
             .inspect_err(|err| {
                 error!(

@@ -34,6 +34,24 @@ inherited variable or set `OTEL_SERVICE_NAME=nisshi-broker`. Rolling back
 reverts to `nisshi-broker` regardless of these variables. On shutdown the
 broker now flushes pending metrics before exiting.
 
+## Produce and Fetch results
+
+`nisshi_api_error_codes` counts results by numeric `api_key` and the text label
+`error_code`. Filter on `error_code="None"` for successes or, for example,
+`error_code="KafkaStorageError"` for storage errors. An unknown code appears
+as its decimal number.
+
+- Produce (`api_key=0`) adds one result per partition. An `acks=0` request adds
+  no results. On success the broker suppresses the response. On failure it
+  closes the connection.
+- Fetch (`api_key=1`) adds one result per partition and one for the whole
+  response. If the only partition fails and the overall result succeeds, the
+  counter adds one failure and one `None`. A dashboard would show 50% of
+  results failed even though 100% of partitions failed.
+
+If the broker cannot encode the response, it increments `nisshi_api_errors`
+and leaves `nisshi_api_requests` and `nisshi_api_error_codes` unchanged.
+
 ## Produce deadline
 
 A Produce request that waits for an answer has a deadline, see the Produce row of

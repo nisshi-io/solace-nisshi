@@ -252,6 +252,7 @@ use url::Url;
 mod api;
 mod channel;
 mod consumer;
+mod error_counts;
 mod frame;
 mod input;
 mod metadata_topic_ids;
@@ -520,6 +521,24 @@ pub(crate) static API_ERRORS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     METER
         .u64_counter("nisshi_api_errors")
         .with_description("The number of API errors")
+        .build()
+});
+
+/// Counts the Kafka error codes in each Produce and Fetch response that [`BytesFrameService`]
+/// sends, `NONE` included, by `api_key` and `error_code`.
+///
+/// A Produce response adds one for each partition, and a Fetch response adds one for its
+/// top-level code and one for each partition, as Kafka's `errorCounts()` counts them. Two
+/// answers add nothing here: a failed `acks=0` Produce, which closes the connection instead of
+/// sending a response, and a request whose handler fails, which `nisshi_api_requests` does not
+/// count either. Kafka counts the error codes of both.
+pub(crate) static API_ERROR_CODES: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    METER
+        .u64_counter("nisshi_api_error_codes")
+        .with_description(
+            "Kafka results per Produce and Fetch partition, plus one overall result per Fetch \
+             response, including successes (None)",
+        )
         .build()
 });
 

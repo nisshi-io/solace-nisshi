@@ -16,6 +16,7 @@
 mod common;
 
 // `pub` keeps each file's `pub` helpers reachable, as when every file was its own crate.
+pub mod api_error_codes;
 pub mod ch;
 pub mod close_after_response;
 // These tests cover `ConsumerGroupLayer`, which stays deprecated until it is removed.
