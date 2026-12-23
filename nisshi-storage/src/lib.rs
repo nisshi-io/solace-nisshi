@@ -1448,6 +1448,12 @@ pub struct GroupMember {
     /// joins again.
     #[serde(default)]
     pub client_host: String,
+    /// The session timeout in milliseconds from the last `JoinGroup` to add or update the
+    /// member. If the stored member lacks this field, [`GroupDetail::session_timeout_ms`]
+    /// applies until a `JoinGroup` adds or updates the member. A stable follower can rejoin
+    /// with unchanged metadata and keep its stored record.
+    #[serde(default)]
+    pub session_timeout_ms: Option<i32>,
 }
 
 /// Group State
@@ -1544,6 +1550,9 @@ impl Display for ConsumerGroupState {
 /// A helper type that can be easily converted into [`consumer_group_describe_response::DescribedGroup`].
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct GroupDetail {
+    /// The session timeout of the member that formed the group. The coordinator times a member
+    /// stored without [`GroupMember::session_timeout_ms`] on it, and takes it as the group's
+    /// rebalance timeout when no member gave one.
     pub session_timeout_ms: i32,
     pub rebalance_timeout_ms: Option<i32>,
     pub members: BTreeMap<String, GroupMember>,
@@ -1609,7 +1618,7 @@ pub struct InitialDelay {
     pub delay_ms: u64,
     /// How much longer than the deadline the phase may still be extended.
     pub remaining_ms: u64,
-    /// Whether a new member joined during the delay that ends at the deadline.
+    /// Whether another new member joined during this delay at generation zero.
     pub new_member_added: bool,
 }
 

@@ -63,8 +63,9 @@ pub enum Reply {
     /// The response to send now.
     Ready(Body),
 
-    /// The coordinator holds the request until the group's phase changes, and then runs it again
-    /// for `member_id`. A `JoinGroup` without a member id gets one here.
+    /// The coordinator waits for the group's phase to change. After storing the group,
+    /// use [`Wrapper::resume_join`] for a held join or repeat [`Group::sync`] for a held sync.
+    /// A `JoinGroup` without a member id gets one here.
     Held { member_id: String },
 }
 
@@ -465,6 +466,36 @@ impl Wrapper {
         }
     }
 
+    /// Returns the reply for an accepted join without applying its request again.
+    ///
+    /// Kafka [replaces the waiting callback] when another join updates the member.
+    /// Nisshi brokers can hold both requests on separate connections, so each reads
+    /// the current membership. Replaying the older request could undo the update
+    /// or start a new rebalance after the leader has synced.
+    ///
+    /// [replaces the waiting callback]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupMetadata.scala#L518-L535
+    pub fn resume_join(&self, member_id: &str, group_instance_id: Option<&str>) -> Reply {
+        match self {
+            Self::Forming(inner) => {
+                if let Err(error) = inner.validate_member(member_id, group_instance_id) {
+                    return join_error(member_id, error);
+                }
+                if let Some(phase) = &inner.state.join_phase
+                    && !phase.joined.contains(member_id)
+                {
+                    return join_error(member_id, ErrorCode::RebalanceInProgress);
+                }
+                inner.reply_to_joined(member_id)
+            }
+            Self::Formed(inner) => {
+                if let Err(error) = inner.validate_member(member_id, group_instance_id) {
+                    return join_error(member_id, error);
+                }
+                Reply::Ready(inner.join_response(member_id, &inner.state.leader, false))
+            }
+        }
+    }
+
     /// Makes each change that the group's deadlines cause by `now`: the coordinator forgets each
     /// pending member id whose deadline has passed, ends a join phase whose deadline has passed,
     /// and removes each member that has not sent `SyncGroup` by the sync deadline.
@@ -527,12 +558,12 @@ impl Wrapper {
         }
     }
 
-    /// Returns the session timeout for every member. If [`Self::session_timeout_ms`] is zero
-    /// or negative, the timeout is 45 seconds.
-    pub fn session_timeout(&self) -> Duration {
+    /// Returns the member's session timeout. If the member has none, use the group
+    /// timeout, or 45 seconds if the group timeout is zero or negative.
+    pub fn session_timeout(&self, member_id: &str) -> Duration {
         match self {
-            Self::Forming(inner) => inner.session_timeout(),
-            Self::Formed(inner) => inner.session_timeout(),
+            Self::Forming(inner) => inner.session_timeout_of(member_id),
+            Self::Formed(inner) => inner.session_timeout_of(member_id),
         }
     }
 
@@ -784,8 +815,9 @@ impl fmt::Display for Formed {
 
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Inner<S> {
-    /// The session timeout of the member that formed the group. Kafka keeps a session timeout for
-    /// each member. Nisshi applies one to the whole group, as it did before it stored rebalances.
+    /// The session timeout of the member that formed the group. A member stored without a
+    /// session timeout of its own lapses on it, and the group takes it as its rebalance timeout
+    /// when no member gave one.
     session_timeout_ms: i32,
     /// The largest rebalance timeout of a member that joined since the group was last empty.
     /// Kafka uses the largest rebalance timeout of the current members. Nisshi doesn't store a
@@ -881,6 +913,18 @@ where
         positive_millis(self.session_timeout_ms).unwrap_or(FALLBACK_SESSION_TIMEOUT)
     }
 
+    /// Returns the session timeout of `member_id`, or the group's if the member has none of its
+    /// own, as Kafka times each member on its own [`sessionTimeoutMs`].
+    ///
+    /// [`sessionTimeoutMs`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1282-L1284
+    fn session_timeout_of(&self, member_id: &str) -> Duration {
+        self.members
+            .get(member_id)
+            .and_then(|member| member.session_timeout_ms)
+            .and_then(positive_millis)
+            .unwrap_or_else(|| self.session_timeout())
+    }
+
     /// The time that the coordinator gives each phase of a rebalance.
     fn rebalance_timeout(&self) -> Duration {
         self.rebalance_timeout_ms
@@ -970,6 +1014,7 @@ where
 
         member.join_response.metadata = metadata.clone();
         member.last_contact = Some(now);
+        member.session_timeout_ms = Some(request.session_timeout.as_millis());
         member.client_id = request.client_id.unwrap_or_default().to_owned();
         member.client_host = request.client_host.unwrap_or_default().to_owned();
     }
@@ -1273,10 +1318,14 @@ impl Inner<Forming> {
     /// Starts the join phase of an empty group, which lasts for `initial_rebalance_delay`, so that
     /// other members can join the same generation.
     ///
-    /// Kafka's Scala coordinator, the default of a 3.9.1 broker, also delays each rebalance of an
-    /// empty group, but extends the delay for new members only at generation 0. The Java
-    /// coordinator, which every Kafka 4 broker uses, extends it at every generation, and so does
-    /// Nisshi.
+    /// Kafka 3.9.1's default coordinator extends the delay for new members only at generation 0
+    /// ([`addMemberAndRebalance`]). Kafka 4.0's default coordinator, and 3.9.1 with the new
+    /// coordinator enabled, extend it at any generation after the group was empty
+    /// ([`addMemberThenRebalanceOrCompleteJoin`]). Nisshi follows 3.9.1's default, the version
+    /// that it implements.
+    ///
+    /// [`addMemberAndRebalance`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1329-L1331
+    /// [`addMemberThenRebalanceOrCompleteJoin`]: https://github.com/apache/kafka/blob/4.0.0/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L5159-L5162
     fn prepare_initial_rebalance(&mut self, now: SystemTime, initial_rebalance_delay: Duration) {
         info!(
             generation_id = self.generation_id,
@@ -1335,14 +1384,11 @@ impl Inner<Forming> {
         }
     }
 
-    /// Ends the join phase if its deadline has passed. The join phase of an empty group gets
-    /// another delay instead if a new member joined during the last one and the rebalance timeout
-    /// allows it, as Kafka's [`tryCompleteInitialRebalanceElseSchedule`] does.
+    /// Ends the join phase at its deadline. If another new member joined during the delay
+    /// at generation zero, the group gets another delay within the rebalance timeout.
     ///
     /// A request can read the group after more than one deadline has passed, so the coordinator
     /// handles each of them in turn.
-    ///
-    /// [`tryCompleteInitialRebalanceElseSchedule`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4696
     fn end_join_phase_after_deadline(&mut self, now: SystemTime) {
         while let Some(join_phase) = self.state.join_phase.as_mut()
             && join_phase.deadline <= now
@@ -1533,7 +1579,9 @@ impl Inner<Forming> {
 
         match self.state.join_phase.as_mut() {
             Some(join_phase) => {
-                if let Some(initial_delay) = join_phase.initial_delay.as_mut() {
+                if self.generation_id == 0
+                    && let Some(initial_delay) = join_phase.initial_delay.as_mut()
+                {
                     initial_delay.new_member_added = true;
                 }
             }
@@ -1563,7 +1611,13 @@ impl Inner<Forming> {
             .is_some_and(|join_phase| join_phase.joined.contains(member_id))
             && self.has_joined_with(member_id, metadata);
 
-        if !is_waiting {
+        if is_waiting {
+            // The member is parked until the join phase ends, so a duplicate join can
+            // change its session timeout without restarting its session.
+            if let Some(member) = self.members.get_mut(member_id) {
+                member.session_timeout_ms = Some(request.session_timeout.as_millis());
+            }
+        } else {
             self.upsert_member(now, member_id, request, metadata);
 
             if self.state.join_phase.is_none() {
@@ -1724,6 +1778,7 @@ pub struct Member {
     last_contact: Option<SystemTime>,
     client_id: String,
     client_host: String,
+    session_timeout_ms: Option<i32>,
 }
 
 impl From<&Member> for GroupMember {
@@ -1733,6 +1788,7 @@ impl From<&Member> for GroupMember {
             last_contact: member.last_contact,
             client_id: member.client_id.clone(),
             client_host: member.client_host.clone(),
+            session_timeout_ms: member.session_timeout_ms,
         }
     }
 }
@@ -1744,6 +1800,7 @@ impl From<&GroupMember> for Member {
             last_contact: member.last_contact,
             client_id: member.client_id.clone(),
             client_host: member.client_host.clone(),
+            session_timeout_ms: member.session_timeout_ms,
         }
     }
 }

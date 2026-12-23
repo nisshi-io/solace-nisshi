@@ -38,7 +38,7 @@ pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> Contacts 
 }
 
 /// Settles `group` at `millis` after the start of a test, on both clocks.
-fn settle_at(
+pub(super) fn settle_at(
     group: Wrapper,
     contacts: &Contacts,
     start: tokio::time::Instant,
@@ -85,23 +85,20 @@ fn settle_leaves_sessions_to_the_expire_member_step() {
 }
 
 #[test]
-fn session_lapses_only_after_the_whole_timeout() {
+fn session_lapses_when_the_whole_timeout_has_passed() {
     let start = tokio::time::Instant::now();
     let mut contacts = read_at(
         &group::formed("leader", &[("leader", 0), ("follower", 0)]),
         start,
     );
 
-    // The leader's contact at 10 s is read at 10 s on the monotonic clock. The follower's contact
-    // at 0 is read at the start, and the session timeout is 10 s. At exactly 10 s the follower is
-    // still in time, and 1 ms later its session has lapsed.
-    let group = group::formed("leader", &[("leader", 10_000), ("follower", 0)]);
-    contacts.observe(GROUP, &group, monotonic_at(start, 10_000));
+    let group = group::formed("leader", &[("leader", 9_000), ("follower", 0)]);
+    contacts.observe(GROUP, &group, monotonic_at(start, 9_000));
 
-    let settled = settle_at(group.clone(), &contacts, start, 10_000);
+    let settled = settle_at(group.clone(), &contacts, start, 9_999);
     assert_eq!(group, settled);
 
-    let settled = settle_at(group, &contacts, start, 10_001);
+    let settled = settle_at(group, &contacts, start, 10_000);
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 

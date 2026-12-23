@@ -237,7 +237,7 @@ async fn a_restarted_coordinator_gives_each_member_a_full_session() -> Result<()
     assert_eq!(ErrorCode::None, heartbeat(&controller, "leader").await?);
     assert_eq!(ids(&["leader", "silent"]), describe(&controller).await?);
 
-    tokio::time::advance(Duration::from_millis(2)).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(ids(&["leader"]), describe(&controller).await?);
 
     // A later read still finds the silent member's session over, though storage still holds the

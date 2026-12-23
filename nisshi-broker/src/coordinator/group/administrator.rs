@@ -113,6 +113,24 @@ enum Source {
     Storage,
 }
 
+struct HeldJoin {
+    member_id: String,
+    generation_id: i32,
+    since: Instant,
+}
+
+impl HeldJoin {
+    /// Returns whether the cached group has reached this join phase or a later generation.
+    /// A concurrent request can cache an older group after the join commits.
+    fn can_resume_from(&self, cached: &Wrapper) -> bool {
+        cached.generation_id() > self.generation_id
+            || (cached.generation_id() == self.generation_id
+                && cached
+                    .join_phase()
+                    .is_some_and(|phase| phase.joined.contains(&self.member_id)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Controller<O> {
     storage: O,
@@ -366,7 +384,9 @@ where
     }
 }
 
-/// Expires members if their sessions have lapsed, unless they are waiting in a join or sync.
+/// Expires members at their own session deadlines, unless they are waiting in a join or sync.
+/// A session ends at the deadline, as in Kafka's [`TimingWheel`], or immediately if the group
+/// has no contact for the member.
 /// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
 /// pending member deadlines still use the wall clock (SOL-162350).
 ///
@@ -378,6 +398,7 @@ where
 /// rebalance, it restarts the sessions of members waiting for sync. If it ends the join
 /// phase, it restarts every remaining session. Each restart stamps a new contact.
 ///
+/// [`TimingWheel`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/TimingWheel.java#L149
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
 fn expire_lapsed_sessions(
@@ -389,8 +410,8 @@ fn expire_lapsed_sessions(
 ) -> Wrapper {
     for member_id in group.member_ids() {
         let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
-        if deadline.is_none_or(|deadline| monotonic_now > deadline) {
-            let session_timeout = group.session_timeout();
+        if deadline.is_none_or(|deadline| monotonic_now >= deadline) {
+            let session_timeout = group.session_timeout(&member_id);
             let generation_id = group.generation_id();
             let last_contact = group.last_contact(&member_id);
             let expiry;
@@ -531,8 +552,7 @@ where
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join")]);
 
         let answered: Result<Body> = async {
-            let mut member_id = member_id.to_owned();
-            let mut held_since = None;
+            let mut held_join: Option<HeldJoin> = None;
             let subscription = self.subscribe(group_id)?;
             let mut max_age = Duration::ZERO;
 
@@ -545,27 +565,37 @@ where
                 tokio::pin!(changed);
                 _ = changed.as_mut().enable();
 
-                let (stored, version, _) = self.recent_group(group_id, max_age).await?;
+                let (stored, version, source) = self.recent_group(group_id, max_age).await?;
+                if source == Source::Cache
+                    && let Some(held) = &held_join
+                    && !held.can_resume_from(&stored)
+                {
+                    max_age = Duration::ZERO;
+                    continue;
+                }
+
                 let now = SystemTime::now();
-
-                let request = JoinRequest {
-                    api_version,
-                    client_id,
-                    client_host,
-                    group_id,
-                    session_timeout,
-                    rebalance_timeout_ms: rebalance_timeout_ms.unwrap_or(session_timeout_ms),
-                    member_id: &member_id,
-                    group_instance_id,
-                    protocol_type,
-                    protocols,
-                    reason,
-                };
-
                 let settled = self.settled(stored.clone(), group_id, now)?;
                 let was_without_protocol = settled.protocol_name().is_none();
-
-                let (updated, reply) = settled.join(now, &request, self.config.initial_rebalance_delay);
+                let (updated, reply) = if let Some(held) = &held_join {
+                    let reply = settled.resume_join(&held.member_id, group_instance_id);
+                    (settled, reply)
+                } else {
+                    let request = JoinRequest {
+                        api_version,
+                        client_id,
+                        client_host,
+                        group_id,
+                        session_timeout,
+                        rebalance_timeout_ms: rebalance_timeout_ms.unwrap_or(session_timeout_ms),
+                        member_id,
+                        group_instance_id,
+                        protocol_type,
+                        protocols,
+                        reason,
+                    };
+                    settled.join(now, &request, self.config.initial_rebalance_delay)
+                };
 
                 debug!(%updated, ?version, ?reply);
 
@@ -578,10 +608,8 @@ where
                     continue;
                 }
 
-                // The first member of an empty group sets the session timeout of every member
-                // until the group is empty again, and becomes the group's leader. The
-                // coordinator logs the timeout only after the store succeeds, because a store
-                // that loses a race to another broker keeps the other broker's value.
+                // Log the group's fallback timeout only after the store succeeds. If another
+                // broker wins the race, its first member sets the fallback.
                 if was_without_protocol && updated.protocol_name().is_some() {
                     info!(
                         group_id,
@@ -600,7 +628,7 @@ where
                     Reply::Held { member_id: held } => {
                         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join_held")]);
 
-                        if member_id != held || held_since.is_none() {
+                        let accepted = held_join.get_or_insert_with(|| {
                             info!(
                                 group_id,
                                 member_id = held,
@@ -608,20 +636,25 @@ where
                                 deadline = ?updated.join_phase().map(|join_phase| join_phase.deadline),
                                 "holding the join until the join phase ends"
                             );
-                        }
+                            HeldJoin {
+                                member_id: held,
+                                generation_id: updated.generation_id(),
+                                since: Instant::now(),
+                            }
+                        });
 
-                        let held_since = *held_since.get_or_insert_with(Instant::now);
-
-                        if held_since.elapsed() > updated.hold_limit(rebalance_timeout_ms) {
+                        if accepted.since.elapsed() > updated.hold_limit(rebalance_timeout_ms) {
                             warn!(
                                 group_id,
-                                member_id = held,
+                                member_id = accepted.member_id,
                                 "the join phase didn't end in time"
                             );
-                            return Ok(response::join_error(&held, ErrorCode::RebalanceInProgress));
+                            return Ok(response::join_error(
+                                &accepted.member_id,
+                                ErrorCode::RebalanceInProgress,
+                            ));
                         }
 
-                        member_id = held;
                         self.wait_for_change(changed, group_id, &updated).await?;
                         max_age = self.config.poll_interval;
                     }
@@ -1738,6 +1771,7 @@ mod tests {
     mod join;
     pub(super) mod join_group;
     mod join_session_timeout;
+    mod member_session_timeout;
     mod next_change;
     mod session_clock;
     mod session_expiry;

@@ -18,12 +18,13 @@
 //! For each request, use the same time for all the steps below.
 //!
 //! 1. Call [`Group::expire_member`] for each member whose session has lapsed. A session lapses
-//!    if [`Wrapper::last_contact`] returns `None` or if the time since that contact exceeds
+//!    if [`Wrapper::last_contact`] returns `None` or if the time since that contact reaches
 //!    [`Wrapper::session_timeout`]. Check each session on the current group because expiring
 //!    one session can restart others.
 //! 2. Call [`Wrapper::settle`] to apply the group's deadlines. A rejoin alone does not end the
 //!    initial delay.
-//! 3. Call the [`Group`] method for the request.
+//! 3. Call the [`Group`] method for the request. If a join is already stored and waiting
+//!    for a reply, call [`Wrapper::resume_join`] instead.
 //! 4. Store the group if it changed, including changes from expiry and settling.
 //!    If other writers can update the group, make the write conditional on the version you
 //!    read. If the version changed, repeat the steps on the newer group.
@@ -33,11 +34,13 @@
 //! cannot expire. When the timer fires, repeat expiry and settling and store any changes.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at
-//! 3.9.1), the coordinator of every Kafka 4 broker. A Kafka 3.9.1 broker runs its Scala
-//! `GroupCoordinator` by default, which differs in when it extends the initial delay.
+//! 3.9.1), the coordinator of every Kafka 4 broker. For the initial rebalance delay Nisshi
+//! follows [`GroupCoordinator`], the default in Kafka 3.9.1. Only a new member joining
+//! during the delay at generation zero can extend it.
 //! [`Forming`] covers Kafka's Empty, PreparingRebalance and CompletingRebalance states.
 //! [`Formed`] is Stable.
 //!
+//! [`GroupCoordinator`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1329-L1331
 //! [`GroupMetadataManager`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]

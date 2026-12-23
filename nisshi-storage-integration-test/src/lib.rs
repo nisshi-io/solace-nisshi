@@ -194,6 +194,7 @@ macro_rules! __area_consumer_group {
                     [not_on_slatedb] unknown_group_answers_dead(storage),
                     [not_on_slatedb] group_with_only_committed_offsets_is_empty(storage),
                     [not_on_slatedb] group_whose_sessions_expired_is_described_as_empty(storage),
+                    [not_on_slatedb] each_member_lapses_on_its_own_session_timeout(storage),
                     [not_on_slatedb] stable_group_reports_each_member_and_the_protocol(storage),
                     [not_on_slatedb] rebalancing_group_reports_members_without_metadata(storage),
                 ], $config);

@@ -79,9 +79,10 @@ impl ConsumerGroupLayer {
 
     /// Sets the session timeout this member requests in JoinGroup. `None` sends 10 s.
     ///
-    /// Nisshi keeps the first member's session timeout for the whole group across rebalances.
-    /// During a rolling upgrade, keep the [heartbeat interval][Self::heartbeat_interval] below
-    /// the existing timeout even if this member requests a longer session.
+    /// Nisshi stores this timeout when `JoinGroup` adds or updates the member. Older brokers
+    /// and members without a stored timeout still use the group timeout. In either case,
+    /// keep the [heartbeat interval][Self::heartbeat_interval] below the group timeout
+    /// even if this member requests a longer session.
     pub fn session_timeout(self, session_timeout: Option<Duration>) -> Self {
         Self {
             session_timeout,

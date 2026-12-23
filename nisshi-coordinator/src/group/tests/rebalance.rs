@@ -90,6 +90,7 @@ fn held(member_id: &str) -> Reply {
 /// The test calls [`Harness::expire`] separately when a session lapses.
 struct Harness {
     group: Option<Wrapper>,
+    session_timeout_ms: i32,
     rebalance_timeout_ms: i32,
 }
 
@@ -97,6 +98,7 @@ impl Harness {
     fn new() -> Self {
         Self {
             group: Some(Wrapper::Forming(Inner::new())),
+            session_timeout_ms: SESSION_TIMEOUT_MS,
             rebalance_timeout_ms: REBALANCE_TIMEOUT_MS,
         }
     }
@@ -138,7 +140,7 @@ impl Harness {
             client_host: Some(CLIENT_HOST),
             group_id: GROUP,
             session_timeout: SessionTimeout::new(
-                SESSION_TIMEOUT_MS,
+                self.session_timeout_ms,
                 &GroupCoordinatorConfig::DEFAULT,
             )
             .expect("valid session timeout"),
@@ -396,6 +398,148 @@ fn empty_group_at_a_later_generation_also_waits_for_the_initial_delay() -> Resul
 
     harness.settle(at(13_000));
     assert_eq!(3, harness.group().generation_id());
+    Ok(())
+}
+
+/// Kafka 3.9.1's default coordinator extends the initial delay for new members only at
+/// generation 0.
+#[test]
+fn initial_join_phase_at_a_later_generation_is_not_extended() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(1, &[]);
+
+    harness.leave(at(7_000), &members[0]);
+    assert_eq!(2, harness.group().generation_id());
+
+    _ = harness.add_member(at(10_000));
+    _ = harness.add_member(at(11_000));
+
+    harness.settle(at(12_999));
+    assert!(harness.is_preparing_rebalance());
+
+    harness.settle(at(13_000));
+    assert!(!harness.is_preparing_rebalance());
+    assert_eq!(3, harness.group().generation_id());
+    assert_eq!(2, harness.member_ids().len());
+    Ok(())
+}
+
+#[test]
+fn join_records_each_member_s_own_session_timeout() -> Result<()> {
+    let mut harness = Harness::new();
+
+    harness.session_timeout_ms = 10_000;
+    let (short, _) = harness.add_member(at(0));
+
+    harness.session_timeout_ms = 45_000;
+    let (long, _) = harness.add_member(at(1_000));
+
+    assert_eq!(
+        (Duration::from_secs(10), Duration::from_secs(45)),
+        (
+            harness.group().session_timeout(&short),
+            harness.group().session_timeout(&long)
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn rejoin_that_starts_a_rebalance_takes_the_new_session_timeout() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(2, &[]);
+
+    harness.session_timeout_ms = 20_000;
+    assert_eq!(held(&members[0]), harness.join(at(7_000), &members[0]));
+
+    assert!(harness.is_preparing_rebalance());
+    assert_eq!(
+        Duration::from_secs(20),
+        harness.group().session_timeout(&members[0])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_join_with_the_same_metadata_changes_only_the_session_timeout() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(2, &[]);
+    let leader = &members[0];
+
+    assert_eq!(held(leader), harness.join(at(7_000), leader));
+    let held_group = harness.group().clone();
+
+    assert_eq!(held(leader), harness.join(at(8_000), leader));
+    assert_eq!(&held_group, harness.group());
+
+    harness.session_timeout_ms = 20_000;
+    assert_eq!(held(leader), harness.join(at(9_000), leader));
+    assert_eq!(
+        Duration::from_secs(20),
+        harness.group().session_timeout(leader)
+    );
+    assert_eq!(
+        held_group.last_contact(leader),
+        harness.group().last_contact(leader)
+    );
+    Ok(())
+}
+
+#[test]
+fn resuming_a_join_rechecks_the_static_instance_and_member_id() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(0, &["leader", "follower"]);
+    let old_id = &members[0];
+    assert_eq!(
+        held(old_id),
+        harness.join_as(
+            at(7_000),
+            LATEST_JOIN_GROUP_VERSION,
+            old_id,
+            Some("leader"),
+            b"m"
+        )
+    );
+    let replacement = harness.add_static_member(at(8_000), "leader");
+    assert_ne!(old_id, &replacement);
+
+    let fenced = harness.group().resume_join(old_id, Some("leader"));
+    assert_eq!(
+        ErrorCode::FencedInstanceId,
+        error_code(join_response(&fenced).error_code)
+    );
+    let missing = harness.group().resume_join(old_id, None);
+    assert_eq!(
+        ErrorCode::UnknownMemberId,
+        error_code(join_response(&missing).error_code)
+    );
+    Ok(())
+}
+
+#[test]
+fn resuming_a_join_does_not_enroll_the_member_in_a_later_rebalance() -> Result<()> {
+    let mut harness = Harness::new();
+    let members = harness.stable_group(2, &[]);
+    let (leader, follower) = (&members[0], &members[1]);
+    assert_eq!(held(leader), harness.join(at(7_000), leader));
+    _ = harness.join(at(8_000), follower);
+    _ = harness.sync_all(at(9_000));
+    assert_eq!(
+        held(follower),
+        harness.join_as(
+            at(10_000),
+            LATEST_JOIN_GROUP_VERSION,
+            follower,
+            None,
+            b"new"
+        )
+    );
+
+    let resumed = harness.group().resume_join(leader, None);
+    assert_eq!(
+        ErrorCode::RebalanceInProgress,
+        error_code(join_response(&resumed).error_code)
+    );
     Ok(())
 }
 
@@ -772,6 +916,7 @@ fn forming_group_stored_without_a_rebalance_waits_for_every_member_to_rejoin() -
 
     let mut harness = Harness {
         group: Some(Wrapper::from_group_detail(detail)),
+        session_timeout_ms: SESSION_TIMEOUT_MS,
         rebalance_timeout_ms: REBALANCE_TIMEOUT_MS,
     };
 
