@@ -71,7 +71,6 @@ fn error_code(code: i16) -> ErrorCode {
     ErrorCode::try_from(code).expect("an error code")
 }
 
-
 fn held(member_id: &str) -> Reply {
     Reply::Held {
         member_id: member_id.to_owned(),

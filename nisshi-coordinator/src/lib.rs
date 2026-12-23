@@ -15,18 +15,17 @@
 //! The state machine for a classic consumer group. The caller supplies the time, runs the
 //! timers and stores the group.
 //!
-//! For each request, use the same time for all the steps below.
+//! Read the clock once per attempt. Use that time for all the steps below.
 //!
-//! 1. Call [`Group::expire_member`] for each member whose session has lapsed. Check each session
-//!    on the group returned by the previous step, because an expiry can restart other sessions.
-//! 2. Call [`Wrapper::settle`] to apply the group's deadlines. A rejoin alone does not end the
-//!    initial delay.
-//! 3. Call the [`Group`] method for the request.
-//! 4. Store the group if it changed, including changes from expiry and settling.
+//! 1. Call [`Wrapper::settle_with_sessions`] to expire lapsed sessions together before
+//!    applying the group's deadlines. Ending a join phase can restart other sessions.
+//! 2. Call the [`Group`] method for the request.
+//! 3. Store the group if it changed, including changes from expiry and settling.
+//!    If other writers can update the group, make the write conditional on the version you
+//!    read. If the version changed, reload the group and read the clock again before retrying.
 //!
-//! [`Wrapper::next_deadline`] excludes sessions. Set the timer for the earlier of that deadline
-//! and the next session end. Exclude [parked members](Wrapper::is_parked) because their sessions
-//! cannot expire. When the timer fires, repeat expiry and settling and store any changes.
+//! Set the timer for [`Wrapper::next_change`]. When it fires, call
+//! [`Wrapper::settle_with_sessions`] with the current time and store any changes.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at
 //! 3.9.1), the coordinator of every Kafka 4 broker. A Kafka 3.9.1 broker runs its Scala

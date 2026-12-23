@@ -504,7 +504,7 @@ impl Wrapper {
     /// Makes each change that the group's deadlines cause by `now`: the coordinator forgets each
     /// pending member id whose deadline has passed, ends a join phase whose deadline has passed,
     /// and removes each member that has not sent `SyncGroup` by the sync deadline.
-    /// It doesn't expire sessions. If a session has expired, call [`Group::expire_member`] first.
+    /// Use [`Self::settle_with_sessions`] to expire lapsed sessions before these deadlines.
     ///
     /// Call this before each request and again when the timer for [`Self::next_deadline`]
     /// fires. A join phase can end while every member waits for a reply.

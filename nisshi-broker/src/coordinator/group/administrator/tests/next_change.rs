@@ -14,7 +14,7 @@
 
 use pretty_assertions::assert_eq;
 
-use super::{super::*, group};
+use super::group;
 
 #[test]
 fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
