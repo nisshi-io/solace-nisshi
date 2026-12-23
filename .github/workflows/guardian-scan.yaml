@@ -238,7 +238,7 @@ jobs:
           "${RUNNER_TEMP}/fossa-bin/fossa" --version
       - name: FOSSA analyze and upload
         id: analyze
-        uses: SolaceDev/solace-public-workflows/.github/actions/sca/sca-scan@cb2443adc94d370db25bb0c7d42ffa0fdbc2e4df # main 2026-11-11, untagged
+        uses: SolaceDev/solace-public-workflows/.github/actions/sca/sca-scan@369109961c0318bc2d3f81198d8b316e32c664f6 # main 2026-11-11, untagged
         with:
           scanners: "fossa"
           additional_scan_params: |
