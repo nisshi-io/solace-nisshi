@@ -21,7 +21,7 @@
 //!    if [`Wrapper::last_contact`] returns `None` or if the time since that contact reaches
 //!    [`Wrapper::session_timeout`]. Check each session on the current group because expiring
 //!    one session can restart others.
-//! 2. Call [`Wrapper::settle`] to apply the group's deadlines. A rejoin alone does not end the
+//! 2. Call [`Wrapper::settle`] with the waits that have passed. A rejoin alone does not end the
 //!    initial delay.
 //! 3. Call the [`Group`] method for the request. If a join is already stored and waiting
 //!    for a reply, call [`Wrapper::resume_join`] instead.
@@ -29,9 +29,13 @@
 //!    If other writers can update the group, make the write conditional on the version you
 //!    read. If the version changed, repeat the steps on the newer group.
 //!
-//! [`Wrapper::next_deadline`] excludes sessions. Set the timer for the earlier of that deadline
-//! and the next session end. Exclude [parked members](Wrapper::is_parked) because their sessions
-//! cannot expire. When the timer fires, repeat expiry and settling and store any changes.
+//! [`Wrapper::deadlines`] lists the group's waits, without sessions. Time each wait on a
+//! monotonic clock for its length from when you first read its stored value, because the stored
+//! value is a wall-clock time that only identifies the wait. Pass each wait that has lasted its
+//! length to [`Group::expire_member`] and [`Wrapper::settle`]. Set the timer for the earlier of
+//! the first wait's end and the next session end. Exclude [parked members](Wrapper::is_parked)
+//! because their sessions cannot expire. When the timer fires, repeat expiry and settling and
+//! store any changes.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at
 //! 3.9.1), the coordinator of every Kafka 4 broker. For the initial rebalance delay Nisshi
@@ -52,6 +56,9 @@ pub mod response;
 mod session_timeout;
 
 pub use config::GroupCoordinatorConfig;
-pub use group::{ExpireOutcome, Formed, Forming, Group, Inner, Member, Reply, Wrapper};
+pub use group::{
+    Deadline, ExpireOutcome, Formed, Forming, Group, Inner, Member, PassedDeadlines, Reply,
+    StoredDeadline, Wrapper,
+};
 pub use request::{JoinRequest, OffsetCommit, SyncRequest};
 pub use session_timeout::SessionTimeout;

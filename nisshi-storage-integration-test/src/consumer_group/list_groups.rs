@@ -417,6 +417,10 @@ pub async fn group_whose_sessions_expired_is_listed_as_empty(
 /// Kafka ends the phase at its deadline. A group whose last member leaves during the initial
 /// rebalance delay keeps its join phase in storage until a request ends it. The broker must end
 /// the phase before it reports the group's state, so the group is listed as `Empty`.
+///
+/// A broker times the phase on its monotonic clock, from its first read of the stored deadline,
+/// for the group's rebalance timeout. A group stored without a session or rebalance timeout gets
+/// 45 s.
 pub async fn group_past_its_join_deadline_is_listed_as_empty(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -437,8 +441,17 @@ pub async fn group_past_its_join_deadline_is_listed_as_empty(
     )
     .await?;
 
-    let listed = listed_state_by_group(storage, None).await?;
+    let controller = Controller::with_storage(storage)?;
+    let listed = listed_state_by(&controller, None).await?;
+    assert_eq!(Some(&"PreparingRebalance".into()), listed.get(&group_id));
 
+    // The paused clock moves the broker's monotonic clock past the phase, with no request in
+    // flight, and the resumed clock keeps the offset.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::time::resume();
+
+    let listed = listed_state_by(&controller, None).await?;
     assert_eq!(Some(&"Empty".into()), listed.get(&group_id));
 
     Ok(())

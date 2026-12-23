@@ -15,6 +15,7 @@
 //! Tests of session expiry on the monotonic clock. A session starts when the coordinator
 //! first reads a stored contact.
 
+use nisshi_coordinator::PassedDeadlines;
 use pretty_assertions::assert_eq;
 
 use super::{
@@ -30,17 +31,17 @@ pub(super) fn monotonic_at(start: tokio::time::Instant, millis: u64) -> tokio::t
     start + Duration::from_millis(millis)
 }
 
-/// Returns the contacts of `group` as read at `start`.
-pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> Contacts {
-    let mut contacts = Contacts::default();
-    contacts.observe(GROUP, group, start);
-    contacts
+/// Returns what the coordinator reads of `group` at the start of a test.
+pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> FirstReads {
+    let mut reads = FirstReads::new(GroupCoordinatorConfig::default());
+    reads.observe(GROUP, group, group::at(0), start);
+    reads
 }
 
 /// Settles `group` at `millis` after the start of a test, on both clocks.
 pub(super) fn settle_at(
     group: Wrapper,
-    contacts: &Contacts,
+    contacts: &FirstReads,
     start: tokio::time::Instant,
     millis: u64,
 ) -> Wrapper {
@@ -53,8 +54,11 @@ pub(super) fn settle_at(
     )
 }
 
+/// The join phase lasts its rebalance timeout, 60 s, from the coordinator's first read. Its stored
+/// deadline, 2 s ahead of the wall clock, only identifies it, so the next change is the end of
+/// "absent"'s session at 10 s.
 #[test]
-fn next_change_converts_the_earlier_join_deadline_to_monotonic_time() {
+fn next_change_times_the_join_phase_from_its_first_read() {
     let group = group::forming(
         "joined",
         &[("joined", 0), ("absent", 0)],
@@ -66,7 +70,7 @@ fn next_change_converts_the_earlier_join_deadline_to_monotonic_time() {
     let monotonic_now = monotonic_at(start, 1_000);
 
     assert_eq!(
-        Some(monotonic_now + Duration::from_secs(2)),
+        Some(start + SESSION_TIMEOUT),
         next_change(&group, GROUP, &contacts, group::at(4_000), monotonic_now)
     );
 }
@@ -77,7 +81,9 @@ fn settle_leaves_sessions_to_the_expire_member_step() {
     let group = group::formed("leader", &[("leader", 0), ("follower", 0)]);
     let contacts = read_at(&group, start);
 
-    let settled = group.clone().settle(GROUP, group::at(20_000));
+    let settled = group
+        .clone()
+        .settle(GROUP, group::at(20_000), &PassedDeadlines::default());
     assert_eq!(group, settled);
 
     let settled = settle_at(group, &contacts, start, 20_000);
@@ -93,7 +99,7 @@ fn session_lapses_when_the_whole_timeout_has_passed() {
     );
 
     let group = group::formed("leader", &[("leader", 9_000), ("follower", 0)]);
-    contacts.observe(GROUP, &group, monotonic_at(start, 9_000));
+    contacts.observe(GROUP, &group, group::at(9_000), monotonic_at(start, 9_000));
 
     let settled = settle_at(group.clone(), &contacts, start, 9_999);
     assert_eq!(group, settled);
