@@ -25,31 +25,48 @@ pub(super) fn at(millis: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis)
 }
 
-/// Returns members with the given ids, each last in contact at the given time.
-fn members(last_contacts: &[(&str, u64)]) -> BTreeMap<String, GroupMember> {
-    last_contacts
-        .iter()
-        .map(|(member_id, millis)| {
-            (
-                (*member_id).to_owned(),
-                GroupMember {
-                    join_response: JoinGroupResponseMember::default()
-                        .member_id((*member_id).to_owned())
-                        .metadata(Bytes::from_static(b"m")),
-                    last_contact: Some(at(*millis)),
-                    ..GroupMember::default()
-                },
-            )
-        })
-        .collect()
+#[derive(Default)]
+pub(super) struct StoredMember<'a> {
+    pub(super) member_id: &'a str,
+    pub(super) last_contact_ms: u64,
+    pub(super) session_timeout_ms: Option<i32>,
 }
 
-/// Returns a group at generation 1 with a session timeout shorter than the rebalance timeout.
-fn group(state: GroupState, last_contacts: &[(&str, u64)], rebalance: GroupRebalance) -> Wrapper {
+fn members<'a>(last_contacts: &'a [(&str, u64)]) -> impl Iterator<Item = StoredMember<'a>> {
+    last_contacts
+        .iter()
+        .map(|&(member_id, last_contact_ms)| StoredMember {
+            member_id,
+            last_contact_ms,
+            session_timeout_ms: None,
+        })
+}
+
+fn group<'a>(
+    state: GroupState,
+    session_timeout_ms: i32,
+    members: impl IntoIterator<Item = StoredMember<'a>>,
+    rebalance: GroupRebalance,
+) -> Wrapper {
     Wrapper::from_group_detail(GroupDetail {
-        session_timeout_ms: SESSION_TIMEOUT_MS,
+        session_timeout_ms,
         rebalance_timeout_ms: Some(REBALANCE_TIMEOUT_MS),
-        members: members(last_contacts),
+        members: members
+            .into_iter()
+            .map(|member| {
+                (
+                    member.member_id.to_owned(),
+                    GroupMember {
+                        join_response: JoinGroupResponseMember::default()
+                            .member_id(member.member_id.to_owned())
+                            .metadata(Bytes::from_static(b"m")),
+                        last_contact: Some(at(member.last_contact_ms)),
+                        session_timeout_ms: member.session_timeout_ms,
+                        ..GroupMember::default()
+                    },
+                )
+            })
+            .collect(),
         generation_id: 1,
         skip_assignment: Some(false),
         inception: at(0),
@@ -71,7 +88,8 @@ pub(super) fn forming(
             protocol_name: Some("range".to_owned()),
             leader: Some(leader.to_owned()),
         },
-        last_contacts,
+        SESSION_TIMEOUT_MS,
+        members(last_contacts),
         GroupRebalance {
             join_phase,
             pending_sync,
@@ -82,6 +100,14 @@ pub(super) fn forming(
 
 /// Returns a stable group at generation 1, led by `leader`.
 pub(super) fn formed(leader: &str, last_contacts: &[(&str, u64)]) -> Wrapper {
+    formed_with_sessions(leader, SESSION_TIMEOUT_MS, members(last_contacts))
+}
+
+pub(super) fn formed_with_sessions<'a>(
+    leader: &str,
+    group_session_timeout_ms: i32,
+    members: impl IntoIterator<Item = StoredMember<'a>>,
+) -> Wrapper {
     group(
         GroupState::Formed {
             protocol_type: "consumer".to_owned(),
@@ -89,7 +115,8 @@ pub(super) fn formed(leader: &str, last_contacts: &[(&str, u64)]) -> Wrapper {
             leader: leader.to_owned(),
             assignments: BTreeMap::new(),
         },
-        last_contacts,
+        group_session_timeout_ms,
+        members,
         GroupRebalance::default(),
     )
 }
