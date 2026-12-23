@@ -34,23 +34,20 @@ const GENERATION: i32 = 1;
 const SESSION_TIMEOUT_MS: i32 = 45_000;
 const REBALANCE_TIMEOUT_MS: i32 = 60_000;
 
-async fn store_group(storage: &impl Storage, expired_member: &str) -> Result<String> {
+async fn group_with_expired_member<G: Storage + Clone>(
+    storage: &G,
+    expired_member: &str,
+) -> Result<(String, Controller<G>)> {
     let group_id = random::alphanumeric_string(15);
     let now = SystemTime::now();
-    let session_timeout = Duration::from_millis(u64::try_from(SESSION_TIMEOUT_MS)?);
     let members = [LEADER, FOLLOWER].map(|member_id| {
-        let last_contact = if member_id == expired_member {
-            now - session_timeout - Duration::from_secs(1)
-        } else {
-            now
-        };
         (
             member_id.to_owned(),
             GroupMember {
                 join_response: JoinGroupResponseMember::default()
                     .member_id(member_id.into())
                     .metadata(Bytes::from_static(b"m")),
-                last_contact: Some(last_contact),
+                last_contact: Some(now),
                 ..GroupMember::default()
             },
         )
@@ -75,7 +72,22 @@ async fn store_group(storage: &impl Storage, expired_member: &str) -> Result<Str
         .update_group(&group_id, detail, None)
         .await
         .map_err(|error| Error::Message(format!("update_group: {error:?}")))?;
-    Ok(group_id)
+
+    let mut controller = Controller::with_storage(storage.clone())?;
+    let live_member = if expired_member == LEADER {
+        FOLLOWER
+    } else {
+        LEADER
+    };
+    let session_timeout = Duration::from_millis(u64::try_from(SESSION_TIMEOUT_MS)?);
+    let interval = session_timeout / 2 + Duration::from_millis(1);
+    for member_id in [expired_member, live_member] {
+        let response =
+            group::heartbeat(&mut controller, &group_id, GENERATION, member_id, None).await?;
+        assert_eq!(i16::from(ErrorCode::None), response.error_code);
+        group::advance_clock(interval).await;
+    }
+    Ok((group_id, controller))
 }
 
 async fn assert_only_member(storage: &impl Storage, group_id: &str, member_id: &str) -> Result<()> {
@@ -92,8 +104,7 @@ async fn assert_only_member(storage: &impl Storage, group_id: &str, member_id: &
 }
 
 pub async fn join_removes_an_expired_member(storage: impl Storage + Clone) -> Result<()> {
-    let group_id = store_group(&storage, FOLLOWER).await?;
-    let mut controller = Controller::with_storage(storage.clone())?;
+    let (group_id, mut controller) = group_with_expired_member(&storage, FOLLOWER).await?;
     let protocols = [JoinGroupRequestProtocol::default()
         .name(RANGE.into())
         .metadata(Bytes::from_static(b"m"))];
@@ -122,8 +133,7 @@ async fn assert_sync_response(
     expected_error: ErrorCode,
     remaining_member: &str,
 ) -> Result<()> {
-    let group_id = store_group(&storage, expired_member).await?;
-    let mut controller = Controller::with_storage(storage.clone())?;
+    let (group_id, mut controller) = group_with_expired_member(&storage, expired_member).await?;
 
     let response = group::sync_group(
         &mut controller,
@@ -156,8 +166,7 @@ pub async fn sync_tells_a_live_follower_to_rejoin_after_the_leader_expires(
 pub async fn leave_reports_an_expired_member_as_unknown_and_removes_it(
     storage: impl Storage + Clone,
 ) -> Result<()> {
-    let group_id = store_group(&storage, FOLLOWER).await?;
-    let mut controller = Controller::with_storage(storage.clone())?;
+    let (group_id, mut controller) = group_with_expired_member(&storage, FOLLOWER).await?;
 
     let response = group::leave(&mut controller, &group_id, FOLLOWER, None).await?;
 

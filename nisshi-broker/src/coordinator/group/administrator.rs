@@ -73,8 +73,10 @@ pub use nisshi_coordinator::{
     Reply, SessionTimeout, SyncRequest, Wrapper,
 };
 
+mod contacts;
 mod subscription;
 
+use contacts::Contacts;
 use subscription::{ChangeMap, Subscription};
 
 /// [Kafka] starts a read for every group and answers in request order. Limit concurrent reads
@@ -119,6 +121,7 @@ pub struct Controller<O> {
     /// Wakes the requests that this coordinator holds for a group, after each change that it
     /// stores for the group.
     changes: ChangeMap,
+    contacts: Arc<Mutex<Contacts>>,
 }
 
 impl<O> Controller<O>
@@ -131,6 +134,7 @@ where
             config,
             wrappers: Arc::new(Mutex::new(BTreeMap::new())),
             changes: Arc::new(Mutex::new(BTreeMap::new())),
+            contacts: Arc::new(Mutex::new(Contacts::default())),
         }
     }
 
@@ -188,7 +192,12 @@ where
             .map_err(Into::into)
     }
 
+    /// Caches the group as this coordinator learned it, and records its members' contacts.
     fn cache(&self, group_id: &str, group: Wrapper, version: Option<Version>) -> Result<()> {
+        self.contacts
+            .lock()?
+            .observe(group_id, &group, tokio::time::Instant::now());
+
         self.wrappers
             .lock()
             .map(|mut wrappers| {
@@ -282,62 +291,173 @@ where
     /// interval, if it has one, so that the held requests of a group on one broker share a read
     /// of storage instead of each making one, and a change stored here reaches them without a
     /// read. A change by another broker reaches them by the next read, within the poll interval.
-    async fn wait_for_change(&self, changed: impl Future<Output = ()>, group: &Wrapper) {
-        let now = SystemTime::now();
-        let until_deadline = group
-            .next_change()
-            .map(|deadline| deadline.duration_since(now).unwrap_or_default())
+    async fn wait_for_change(
+        &self,
+        changed: impl Future<Output = ()>,
+        group_id: &str,
+        group: &Wrapper,
+    ) -> Result<()> {
+        let monotonic_now = tokio::time::Instant::now();
+        let until_deadline = self
+            .contacts
+            .lock()
+            .map(|contacts| {
+                next_change(group, group_id, &contacts, SystemTime::now(), monotonic_now)
+            })?
+            .map(|deadline| deadline.saturating_duration_since(monotonic_now))
             .unwrap_or(self.config.poll_interval);
 
         tokio::select! {
             () = changed => {}
             () = sleep(until_deadline.min(self.config.poll_interval)) => {}
         }
+
+        Ok(())
+    }
+
+    /// Settles a group using the contacts recorded when the coordinator cached it.
+    /// If the cached copy is stale, reading it must not overwrite newer contacts.
+    fn settled(&self, group: Wrapper, group_id: &str, now: SystemTime) -> Result<Wrapper> {
+        self.contacts
+            .lock()
+            .map(|contacts| {
+                settle_with_sessions(group, group_id, now, &contacts, tokio::time::Instant::now())
+            })
+            .map_err(Into::into)
+    }
+
+    /// Settles a group read directly from storage. Keep its stored contacts even if settling
+    /// removes a member, or the next read will restart that member's session.
+    fn settle_stored(
+        &self,
+        group_id: &str,
+        detail: GroupDetail,
+        now: SystemTime,
+    ) -> Result<Wrapper> {
+        let group = Wrapper::from_group_detail(detail);
+        let mut contacts = self.contacts.lock()?;
+        let monotonic_now = tokio::time::Instant::now();
+        contacts.observe(group_id, &group, monotonic_now);
+        Ok(settle_with_sessions(
+            group,
+            group_id,
+            now,
+            &contacts,
+            monotonic_now,
+        ))
+    }
+
+    /// Returns each group's state after session expiry and any deadlines due by now.
+    /// A list or describe request leaves the stored group unchanged.
+    fn settled_groups(&self, groups: Vec<NamedGroupDetail>) -> Result<Vec<NamedGroupDetail>> {
+        let now = SystemTime::now();
+        groups
+            .into_iter()
+            .map(|NamedGroupDetail { name, response }| match response {
+                GroupDetailResponse::Found(detail) => {
+                    let settled = self.settle_stored(&name, detail, now)?;
+                    Ok(NamedGroupDetail::found(name, GroupDetail::from(&settled)))
+                }
+                GroupDetailResponse::ErrorCode(error_code) => {
+                    Ok(NamedGroupDetail::error_code(name, error_code))
+                }
+            })
+            .collect()
     }
 }
 
-/// The broker decides when a member's session expires. The group decides whether
-/// [expiry](Group::expire_member) removes the member.
-trait MemberSessions {
-    /// Expires sessions before settling the group's deadlines. Ending a join phase restarts
-    /// every remaining session, even if a static member didn't rejoin.
-    fn settle_with_sessions(self, group_id: &str, now: SystemTime) -> Self;
-
-    /// Returns the next deadline for the group or a member whose request isn't parked.
-    /// If a member has no last contact, it has no deadline. Unless its request is parked,
-    /// [settlement](Self::settle_with_sessions) removes it at once.
-    fn next_change(&self) -> Option<SystemTime>;
-}
-
-impl MemberSessions for Wrapper {
-    #[instrument(skip(self, now))]
-    fn settle_with_sessions(mut self, group_id: &str, now: SystemTime) -> Self {
-        for member_id in self.member_ids() {
-            // Check each last contact on the current group because an expiry can restart
-            // other sessions.
-            let session_expired = self.last_contact(&member_id).is_none_or(|last_contact| {
-                now.duration_since(last_contact).unwrap_or_default() > self.session_timeout()
-            });
-
-            if session_expired {
-                (self, _) = self.expire_member(now, &member_id);
+/// Expires members if their sessions have lapsed, unless they are waiting in a join or sync.
+/// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
+/// pending member deadlines still use the wall clock (SOL-162350).
+///
+/// If this coordinator reads a stored contact for the first time, it counts that read as
+/// contact from the member. After a restart, each member gets a full session from that read,
+/// as in Kafka's [`onGroupLoaded`] if the stored group still has members.
+///
+/// Check each member against the group left by the previous expiry. If expiry starts a
+/// rebalance, it restarts the sessions of members waiting for sync. If it ends the join
+/// phase, it restarts every remaining session. Each restart stamps a new contact.
+///
+/// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
+/// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
+fn expire_lapsed_sessions(
+    mut group: Wrapper,
+    group_id: &str,
+    now: SystemTime,
+    contacts: &Contacts,
+    monotonic_now: tokio::time::Instant,
+) -> Wrapper {
+    for member_id in group.member_ids() {
+        let deadline = contacts.session_deadline(group_id, &group, &member_id, monotonic_now);
+        if deadline.is_none_or(|deadline| monotonic_now > deadline) {
+            let session_timeout = group.session_timeout();
+            let generation_id = group.generation_id();
+            let last_contact = group.last_contact(&member_id);
+            let expiry;
+            (group, expiry) = group.expire_member(now, &member_id);
+            if let ExpireOutcome::Removed { .. } = expiry {
+                let elapsed_since_first_read = deadline
+                    .map(|deadline| monotonic_now.duration_since(deadline - session_timeout));
+                let wall_clock_contact_age =
+                    last_contact.map(|contact| now.duration_since(contact).unwrap_or_default());
+                let reason = if deadline.is_some() {
+                    "session_timeout"
+                } else {
+                    "missing_contact"
+                };
+                info!(
+                    group_id,
+                    member_id,
+                    generation_id,
+                    reason,
+                    ?elapsed_since_first_read,
+                    ?wall_clock_contact_age,
+                    ?session_timeout,
+                    "removed member on session expiry"
+                );
             }
         }
-
-        self.settle(group_id, now)
     }
 
-    fn next_change(&self) -> Option<SystemTime> {
-        let session_timeout = self.session_timeout();
+    group
+}
 
-        self.member_ids()
-            .iter()
-            .filter(|member_id| !self.is_parked(member_id))
-            .filter_map(|member_id| self.last_contact(member_id))
-            .map(|last_contact| last_contact + session_timeout)
-            .chain(self.next_deadline())
-            .min()
-    }
+/// Settles sessions before group deadlines. If a session has lapsed, remove the member
+/// before the join phase ends.
+fn settle_with_sessions(
+    group: Wrapper,
+    group_id: &str,
+    now: SystemTime,
+    contacts: &Contacts,
+    monotonic_now: tokio::time::Instant,
+) -> Wrapper {
+    expire_lapsed_sessions(group, group_id, now, contacts, monotonic_now).settle(group_id, now)
+}
+
+/// Returns the next session or group deadline on the monotonic clock. If a member is
+/// waiting in a join or sync, its session cannot expire.
+fn next_change(
+    group: &Wrapper,
+    group_id: &str,
+    contacts: &Contacts,
+    now: SystemTime,
+    monotonic_now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    group
+        .member_ids()
+        .iter()
+        .filter(|member_id| !group.is_parked(member_id))
+        .map(|member_id| {
+            contacts
+                .session_deadline(group_id, group, member_id, monotonic_now)
+                .unwrap_or(monotonic_now)
+        })
+        .chain(
+            group
+                .next_deadline()
+                .map(|deadline| monotonic_now + deadline.duration_since(now).unwrap_or_default()),
+        )
+        .min()
 }
 
 #[async_trait]
@@ -442,7 +562,7 @@ where
                     reason,
                 };
 
-                let settled = stored.clone().settle_with_sessions(group_id, now);
+                let settled = self.settled(stored.clone(), group_id, now)?;
                 let was_without_protocol = settled.protocol_name().is_none();
 
                 let (updated, reply) = settled.join(now, &request, self.config.initial_rebalance_delay);
@@ -502,7 +622,7 @@ where
                         }
 
                         member_id = held;
-                        self.wait_for_change(changed, &updated).await;
+                        self.wait_for_change(changed, group_id, &updated).await?;
                         max_age = self.config.poll_interval;
                     }
                 }
@@ -612,9 +732,8 @@ where
                 let (stored, version, _) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (updated, reply) = stored
-                    .clone()
-                    .settle_with_sessions(group_id, now)
+                let (updated, reply) = self
+                    .settled(stored.clone(), group_id, now)?
                     .sync(now, &request);
 
                 debug!(group_id, %updated, ?version, ?reply);
@@ -642,7 +761,7 @@ where
                             return Ok(response::sync_error(ErrorCode::RebalanceInProgress));
                         }
 
-                        self.wait_for_change(changed, &updated).await;
+                        self.wait_for_change(changed, group_id, &updated).await?;
                         max_age = self.config.poll_interval;
                     }
                 }
@@ -680,9 +799,8 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = original
-                    .clone()
-                    .settle_with_sessions(group_id, now)
+                let (wrapper, body) = self
+                    .settled(original.clone(), group_id, now)?
                     .leave(now, group_id, member_id, members);
 
                 if wrapper == original {
@@ -732,9 +850,8 @@ where
                 let (original, version) = self.stored_group(group_id).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, error_code) = original
-                    .clone()
-                    .settle_with_sessions(group_id, now)
+                let (wrapper, error_code) = self
+                    .settled(original.clone(), group_id, now)?
                     .check_offset_commit(now, &offset_commit);
 
                 // The coordinator stores the group before the offsets, and stores the offsets only
@@ -804,9 +921,8 @@ where
             let (original, version) = self.stored_group(group_id).await?;
             let now = SystemTime::now();
 
-            let (wrapper, error_code) = original
-                .clone()
-                .settle_with_sessions(group_id, now)
+            let (wrapper, error_code) = self
+                .settled(original.clone(), group_id, now)?
                 .check_offset_commit(now, &detail);
 
             let is_unchanged = wrapper == original && version.is_some();
@@ -862,10 +978,13 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = original
-                    .clone()
-                    .settle_with_sessions(group_id, now)
-                    .heartbeat(now, group_id, generation_id, member_id, group_instance_id);
+                let (wrapper, body) = self.settled(original.clone(), group_id, now)?.heartbeat(
+                    now,
+                    group_id,
+                    generation_id,
+                    member_id,
+                    group_instance_id,
+                );
 
                 if wrapper == original {
                     // An answer that changes nothing needs no write. The cache can be older than
@@ -942,12 +1061,7 @@ where
             for group_id in group_ids.iter().cloned() {
                 let refusal = match described.remove(&group_id) {
                     Some(GroupDetailResponse::Found(detail)) => {
-                        // The coordinator removes each member whose session
-                        // timeout has expired, so that a member that never sent
-                        // `LeaveGroup` does not keep the group alive.
-                        let wrapper =
-                            Wrapper::from_group_detail(detail).settle_with_sessions(&group_id, now);
-
+                        let wrapper = self.settle_stored(&group_id, detail, now)?;
                         (!wrapper.member_ids().is_empty()).then_some(ErrorCode::NonEmptyGroup)
                     }
 
@@ -987,13 +1101,22 @@ where
             if !deletable.is_empty() {
                 let deleted = self.storage.delete_groups(Some(&deletable)).await?;
 
-                let forgotten = self.wrappers.lock().map(|mut wrappers| {
-                    for result in &deleted {
-                        if result.error_code == i16::from(ErrorCode::None) {
-                            _ = wrappers.remove(&result.group_id);
-                        }
-                    }
-                });
+                let forgotten =
+                    self.wrappers
+                        .lock()
+                        .map_err(Error::from)
+                        .and_then(|mut wrappers| {
+                            let mut contacts = self.contacts.lock()?;
+
+                            for result in &deleted {
+                                if result.error_code == i16::from(ErrorCode::None) {
+                                    _ = wrappers.remove(&result.group_id);
+                                    contacts.forget(&result.group_id);
+                                }
+                            }
+
+                            Ok(())
+                        });
 
                 // The response reports each deleted group as deleted, also when this broker
                 // fails to forget its cached state of the group.
@@ -1036,11 +1159,24 @@ where
     async fn list_groups(&self, states_filter: Option<&[String]>) -> Result<Body> {
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "list_groups")]);
 
-        let listed = self
-            .storage
-            .list_groups()
-            .await
-            .map(|groups| settled_groups(groups, SystemTime::now()));
+        let listed = match self.storage.list_groups().await {
+            Ok(groups) => {
+                // Forget deleted groups. If another request created a group after the listing,
+                // its members get a full session starting at the next read.
+                let names = groups
+                    .iter()
+                    .map(|group| group.name.clone())
+                    .collect::<BTreeSet<_>>();
+
+                self.contacts
+                    .lock()
+                    .map(|mut contacts| contacts.retain_groups(|name| names.contains(name)))?;
+
+                Ok(self.settled_groups(groups)?)
+            }
+
+            Err(error) => Err(error),
+        };
 
         Ok(Body::ListGroupsResponse(list_groups_response(
             listed,
@@ -1058,11 +1194,14 @@ where
     ) -> Result<Body> {
         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "describe_groups")]);
 
-        let described = self
+        let described = match self
             .storage
             .describe_groups(group_ids, include_authorized_operations)
             .await
-            .map(|groups| settled_groups(groups, SystemTime::now()));
+        {
+            Ok(groups) => Ok(self.settled_groups(groups)?),
+            Err(error) => Err(error),
+        };
 
         Ok(Body::DescribeGroupsResponse(describe_groups_response(
             described,
@@ -1070,27 +1209,6 @@ where
             include_authorized_operations,
         )))
     }
-}
-
-/// Returns each group in `groups` as it is at `now`. A request reads a group to report its state,
-/// so the group gets each change that is due by then, as for any other request: a member whose
-/// session has expired is removed, and a join phase whose deadline has passed ends. The settled
-/// group is not stored.
-fn settled_groups(groups: Vec<NamedGroupDetail>, now: SystemTime) -> Vec<NamedGroupDetail> {
-    groups
-        .into_iter()
-        .map(|NamedGroupDetail { name, response }| match response {
-            GroupDetailResponse::Found(detail) => {
-                let settled = Wrapper::from_group_detail(detail).settle_with_sessions(&name, now);
-
-                NamedGroupDetail::found(name, GroupDetail::from(&settled))
-            }
-
-            GroupDetailResponse::ErrorCode(error_code) => {
-                NamedGroupDetail::error_code(name, error_code)
-            }
-        })
-        .collect()
 }
 
 impl<O> Controller<O>
@@ -1621,6 +1739,7 @@ mod tests {
     pub(super) mod join_group;
     mod join_session_timeout;
     mod next_change;
+    mod session_clock;
     mod session_expiry;
     mod session_timeout;
 

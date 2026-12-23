@@ -420,7 +420,12 @@ impl Storage for Engine {
 
     #[instrument(skip_all)]
     async fn list_groups(&self) -> Result<Vec<NamedGroupDetail>> {
-        Ok([].into())
+        Ok(self
+            .groups
+            .lock()?
+            .iter()
+            .map(|(name, group)| NamedGroupDetail::found(name.clone(), group.detail.clone()))
+            .collect())
     }
 
     #[instrument(skip_all)]
@@ -660,6 +665,22 @@ impl Storage for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn list_groups_returns_the_stored_groups() -> Result<()> {
+        let engine = engine_with_topics(&[]).await?;
+        let mut expected = Vec::new();
+        for name in ["a", "b"] {
+            let detail = GroupDetail::default();
+            _ = engine
+                .update_group(name, detail.clone(), None)
+                .await
+                .expect("store group");
+            expected.push(NamedGroupDetail::found(name.to_owned(), detail));
+        }
+        assert_eq!(expected, engine.list_groups().await?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn list_offsets_timestamp_has_no_offset() -> Result<()> {

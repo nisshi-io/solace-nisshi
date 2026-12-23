@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests of how `Controller` expires the members whose sessions have lapsed, by their stored last
-//! contact. Each group is built from the document that storage holds, as `Controller` builds it.
+//! Tests of session expiry on the monotonic clock. A session starts when the coordinator
+//! first reads a stored contact.
 
 use pretty_assertions::assert_eq;
 
@@ -23,27 +23,85 @@ use super::{
     join_group::{self, GROUP},
 };
 
+pub(super) const SESSION_TIMEOUT: Duration = Duration::from_millis(10_000);
+
+/// Returns the instant `millis` after the start of a test, on the monotonic clock.
+pub(super) fn monotonic_at(start: tokio::time::Instant, millis: u64) -> tokio::time::Instant {
+    start + Duration::from_millis(millis)
+}
+
+/// Returns the contacts of `group` as read at `start`.
+pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> Contacts {
+    let mut contacts = Contacts::default();
+    contacts.observe(GROUP, group, start);
+    contacts
+}
+
+/// Settles `group` at `millis` after the start of a test, on both clocks.
+fn settle_at(
+    group: Wrapper,
+    contacts: &Contacts,
+    start: tokio::time::Instant,
+    millis: u64,
+) -> Wrapper {
+    settle_with_sessions(
+        group,
+        GROUP,
+        group::at(millis),
+        contacts,
+        monotonic_at(start, millis),
+    )
+}
+
+#[test]
+fn next_change_converts_the_earlier_join_deadline_to_monotonic_time() {
+    let group = group::forming(
+        "joined",
+        &[("joined", 0), ("absent", 0)],
+        group::join_phase(group::at(6_000), &["joined"]),
+        None,
+    );
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
+    let monotonic_now = monotonic_at(start, 1_000);
+
+    assert_eq!(
+        Some(monotonic_now + Duration::from_secs(2)),
+        next_change(&group, GROUP, &contacts, group::at(4_000), monotonic_now)
+    );
+}
+
 #[test]
 fn settle_leaves_sessions_to_the_expire_member_step() {
+    let start = tokio::time::Instant::now();
     let group = group::formed("leader", &[("leader", 0), ("follower", 0)]);
+    let contacts = read_at(&group, start);
 
     let settled = group.clone().settle(GROUP, group::at(20_000));
     assert_eq!(group, settled);
 
-    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
+    let settled = settle_at(group, &contacts, start, 20_000);
     assert!(settled.member_ids().is_empty());
 }
 
 #[test]
 fn session_lapses_only_after_the_whole_timeout() {
-    // The follower's last contact is at 0 and the session timeout is 10 s. At exactly 10 s it is
+    let start = tokio::time::Instant::now();
+    let mut contacts = read_at(
+        &group::formed("leader", &[("leader", 0), ("follower", 0)]),
+        start,
+    );
+
+    // The leader's contact at 10 s is read at 10 s on the monotonic clock. The follower's contact
+    // at 0 is read at the start, and the session timeout is 10 s. At exactly 10 s the follower is
     // still in time, and 1 ms later its session has lapsed.
     let group = group::formed("leader", &[("leader", 10_000), ("follower", 0)]);
+    contacts.observe(GROUP, &group, monotonic_at(start, 10_000));
 
-    let settled = group.clone().settle_with_sessions(GROUP, group::at(10_000));
+    let settled = settle_at(group.clone(), &contacts, start, 10_000);
     assert_eq!(group, settled);
 
-    let settled = group.settle_with_sessions(GROUP, group::at(10_001));
+    let settled = settle_at(group, &contacts, start, 10_001);
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 
@@ -57,8 +115,10 @@ fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
         group::join_phase(group::at(60_000), &["joined"]),
         None,
     );
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
 
-    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
+    let settled = settle_at(group, &contacts, start, 20_000);
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
@@ -75,8 +135,10 @@ fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
         None,
         group::pending_sync(group::at(60_000), &["late"]),
     );
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
 
-    let settled = group.settle_with_sessions(GROUP, group::at(20_000));
+    let settled = settle_at(group, &contacts, start, 20_000);
 
     assert_eq!(vec!["synced".to_owned()], settled.member_ids());
     assert_eq!(Some("synced"), settled.leader());
@@ -101,8 +163,10 @@ fn an_expired_static_member_leaves_before_the_join_deadline_restarts_sessions() 
         .join_response
         .group_instance_id = Some("instance".into());
 
-    let settled =
-        Wrapper::from_group_detail(forming).settle_with_sessions(GROUP, group::at(61_000));
+    let group = Wrapper::from_group_detail(forming);
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
+    let settled = settle_at(group, &contacts, start, 61_000);
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
@@ -119,12 +183,20 @@ fn a_member_without_a_last_contact_expires_at_once() {
         .last_contact = None;
     let group = Wrapper::from_group_detail(formed);
 
-    assert_eq!(Some(group::at(10_000)), group.next_change());
-    let settled = group.settle_with_sessions(GROUP, group::at(0));
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
+    assert_eq!(
+        Some(start),
+        next_change(&group, GROUP, &contacts, group::at(0), start)
+    );
+    let settled = settle_at(group, &contacts, start, 0);
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 
-#[tokio::test]
+/// The coordinator gives the lapsed member a whole session from its first read of the group,
+/// because it can't know how long the member was silent before. Once the session has passed on
+/// the monotonic clock, a join removes the member, and keeps the leader, which sent a heartbeat.
+#[tokio::test(start_paused = true)]
 async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed() -> Result<()> {
     let storage = super::storage("cluster", 111).await?;
     let controller = Controller::with_storage(storage.clone())?;
@@ -141,6 +213,19 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
         .update_group(GROUP, group, None)
         .await
         .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
+
+    let described = describe(&controller).await?;
+    assert_eq!(vec!["lapsed".to_owned(), "leader".to_owned()], described);
+
+    tokio::time::advance(SESSION_TIMEOUT - Duration::from_millis(1)).await;
+
+    let Body::HeartbeatResponse(heartbeat) = controller.heartbeat(GROUP, 1, "leader", None).await?
+    else {
+        return Err(Error::Message(String::from("not a Heartbeat response")));
+    };
+    assert_eq!(i16::from(ErrorCode::None), heartbeat.error_code);
+
+    tokio::time::advance(Duration::from_millis(2)).await;
 
     // A new member gets MEMBER_ID_REQUIRED at once, after the coordinator has settled the group.
     let protocols = join_group::protocols(b"m");
@@ -171,4 +256,30 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
         Wrapper::from_group_detail(stored).member_ids()
     );
     Ok(())
+}
+
+/// Returns the ids of the members that `controller` describes in the group, in order.
+pub(super) async fn describe<O>(controller: &Controller<O>) -> Result<Vec<String>>
+where
+    O: Storage + Clone,
+{
+    let Body::DescribeGroupsResponse(response) = controller
+        .describe_groups(Some(&[GROUP.to_owned()]), false)
+        .await?
+    else {
+        return Err(Error::Message(String::from(
+            "not a DescribeGroups response",
+        )));
+    };
+
+    let mut member_ids = response
+        .groups
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|group| group.members.unwrap_or_default())
+        .map(|member| member.member_id)
+        .collect::<Vec<_>>();
+
+    member_ids.sort();
+    Ok(member_ids)
 }

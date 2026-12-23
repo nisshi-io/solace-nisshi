@@ -14,6 +14,8 @@
 
 //! Drives Nisshi's group coordinator as a consumer does: join, sync, heartbeat and leave.
 
+use std::time::Duration;
+
 use crate::random::{alphanumeric_string, random_bytes};
 use nisshi_broker::{
     Error, Result,
@@ -34,6 +36,18 @@ use nisshi_service::ConsumerGroupLayer;
 use nisshi_service::{BytesFrameLayer, FrameBytesLayer, FrameRouteService};
 use nisshi_storage::Storage;
 use rama::{Layer as _, Service};
+
+/// Advances the monotonic clock between requests. Resume the clock with the offset
+/// intact so Tokio does not jump to a timeout while waiting for storage I/O.
+pub(crate) async fn advance_clock(elapsed: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
+}
+
+pub(crate) async fn advance_past_session(session_timeout: Duration) {
+    advance_clock(session_timeout + Duration::from_millis(1)).await;
+}
 
 /// Sends a `JoinGroup` request to the coordinator and returns its response.
 #[allow(clippy::too_many_arguments)]

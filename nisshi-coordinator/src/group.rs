@@ -546,6 +546,9 @@ impl Wrapper {
 
     /// Returns when `member_id` last made contact with the coordinator, or `None` if it isn't a
     /// member or the group stores no contact for it.
+    ///
+    /// Every broker reads the same wall-clock time. If the clock steps, the age of this
+    /// contact can differ from the elapsed time.
     pub fn last_contact(&self, member_id: &str) -> Option<SystemTime> {
         match self {
             Self::Forming(inner) => inner.members.get(member_id),
@@ -1023,28 +1026,6 @@ where
                 Vec::new()
             }
         }
-    }
-
-    /// Removes `member_id` for an expired session. Logs the session timeout and how long the
-    /// member has been silent as of `now`. Returns whether it was a member.
-    fn remove_expired_member(&mut self, now: SystemTime, member_id: &str) -> bool {
-        let session_timeout = self.session_timeout();
-
-        self.members.remove(member_id).is_some_and(|member| {
-            // A member that the group stores without a last contact is silent for `None`.
-            let silent_for = member
-                .last_contact
-                .map(|last_contact| now.duration_since(last_contact).unwrap_or_default());
-
-            info!(
-                member_id,
-                generation_id = self.generation_id,
-                ?silent_for,
-                ?session_timeout,
-                "removed after its session timeout"
-            );
-            true
-        })
     }
 
     /// Answers a member that is leaving, and removes it or its pending member id. Returns whether
@@ -2099,7 +2080,7 @@ impl Group for Inner<Forming> {
             return (self, ExpireOutcome::Parked);
         }
 
-        _ = self.remove_expired_member(now, member_id);
+        _ = self.members.remove(member_id);
         self.rebalance_after_removal(now);
 
         let member_ids = vec![member_id.to_owned()];
@@ -2344,7 +2325,7 @@ impl Group for Inner<Formed> {
         now: SystemTime,
         member_id: &str,
     ) -> (Self::ExpireState, ExpireOutcome) {
-        if !self.remove_expired_member(now, member_id) {
+        if self.members.remove(member_id).is_none() {
             return (self.into(), ExpireOutcome::NotAMember);
         }
 

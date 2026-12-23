@@ -16,7 +16,7 @@
 //! [`Storage::offset_commit_in_generation`], never the generation in the request, so that an
 //! engine can refuse a commit that another broker's rebalance made stale.
 
-use std::time::SystemTime;
+use std::time::Duration;
 
 use nisshi_broker::{
     Error, Result,
@@ -85,16 +85,11 @@ pub async fn commit_that_expires_the_last_member_passes_the_new_generation(
         .map_err(|error| Error::Message(error.to_string()))?;
     let topic = create_topic(&storage).await?;
 
-    let (mut formed, version) = stored_group(&storage, &group).await?;
-    formed
-        .members
-        .get_mut(&member_id)
-        .expect("the sole member")
-        .last_contact = Some(SystemTime::UNIX_EPOCH);
-    _ = storage
-        .update_group(&group, formed, Some(version))
-        .await
-        .map_err(|error| Error::Message(format!("update_group: {error:?}")))?;
+    let (formed, _) = stored_group(&storage, &group).await?;
+    assert!(formed.members.contains_key(&member_id), "{formed:?}");
+    let session_timeout = Duration::from_millis(u64::try_from(formed.session_timeout_ms)?);
+
+    group::advance_past_session(session_timeout).await;
 
     assert_eq!(
         vec![ErrorCode::None],
