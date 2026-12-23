@@ -198,6 +198,15 @@ macro_rules! __area_consumer_group {
                     [not_on_slatedb] rebalancing_group_reports_members_without_metadata(storage),
                 ], $config);
 
+                $crate::__file!(consumer_group, expire_member, [
+                    [not_on_slatedb] join_removes_an_expired_member(storage),
+                    [not_on_slatedb] sync_rejects_and_removes_an_expired_member(storage),
+                    [not_on_slatedb]
+                    sync_tells_a_live_follower_to_rejoin_after_the_leader_expires(storage),
+                    [not_on_slatedb]
+                    leave_reports_an_expired_member_as_unknown_and_removes_it(storage),
+                ], $config);
+
                 $crate::__file!(consumer_group, find_coordinator, [
                     simple(broker_id, storage),
                 ], $config);
@@ -644,6 +653,7 @@ macro_rules! __unless_listed {
     ) => {};
     (@search delete_groups; [delete_groups $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search describe_groups; [describe_groups $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search expire_member; [expire_member $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search find_coordinator; [find_coordinator $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search group_across_brokers; [group_across_brokers $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search group_cache_miss; [group_cache_miss $(, $rest:ident)*]; $($item:tt)*) => {};
