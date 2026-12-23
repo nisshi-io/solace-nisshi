@@ -20,8 +20,9 @@ pub mod error_messages;
 pub mod passphrase;
 pub mod private_key;
 
-// Cargo only builds the modules declared above, so a file in `tests/it/` without a
-// `pub mod` line would never compile or run. Fail instead of skipping it silently.
+// Cargo only builds the modules declared above, so the tests of an undeclared file in
+// `tests/it/` would never run, and nothing would say so. A plain `mod` would also run them:
+// `pub mod` is this project's convention.
 #[test]
 fn every_test_file_is_declared() -> std::io::Result<()> {
     let declared = include_str!("main.rs");
@@ -35,7 +36,9 @@ fn every_test_file_is_declared() -> std::io::Result<()> {
 
         if path.extension().is_some_and(|extension| extension == "rs")
             && stem != "main"
-            && !declared.contains(&format!("\npub mod {stem};\n"))
+            && !declared
+                .lines()
+                .any(|line| line == format!("pub mod {stem};"))
         {
             undeclared.push(stem.to_owned());
         }

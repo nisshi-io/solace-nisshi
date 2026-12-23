@@ -49,6 +49,11 @@ pub(crate) const RSA_KEY_ENCRYPTED_AES: &str = include_str!("../../fixtures/rsa-
 pub(crate) const RSA_KEY_ENCRYPTED_3DES: &str =
     include_str!("../../fixtures/rsa-key-pkcs8-3des.pem");
 
+/// The same RSA key as PBES2 / PBKDF2-HMAC-SHA256 (2048 iterations) / DES-CBC, which the crate
+/// does not support:
+/// `openssl pkcs8 -topk8 -v2 des-cbc -v2prf hmacWithSHA256 -iter 2048 -provider legacy -provider default`
+pub(crate) const RSA_KEY_ENCRYPTED_DES: &str = include_str!("../../fixtures/rsa-key-pkcs8-des.pem");
+
 /// The same RSA key as PBES2 / scrypt / AES-256-CBC: `openssl pkcs8 -topk8 -scrypt`
 pub(crate) const RSA_KEY_ENCRYPTED_SCRYPT: &str =
     include_str!("../../fixtures/rsa-key-pkcs8-scrypt.pem");

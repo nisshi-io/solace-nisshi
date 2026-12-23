@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use pkcs8::{
-    EncryptedPrivateKeyInfoRef, SecretDocument,
+    EncryptedPrivateKeyInfoRef, ObjectIdentifier, SecretDocument,
     der::{
         ErrorKind,
         pem::{Error as Pkcs8PemError, PemLabel as _},
     },
-    pkcs5::Error as Pkcs5Error,
+    pkcs5::{EncryptionScheme, Error as Pkcs5Error, pbes2},
 };
 use rustls_pki_types::{
     PrivateKeyDer,
@@ -42,7 +42,7 @@ pub enum KeyEncryption {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PrivateKeyError {
-    /// The PEM has no private key section.
+    /// The PEM has no private key section of a kind that this crate recognizes.
     #[error("no private key found")]
     NoPrivateKey,
 
@@ -55,7 +55,8 @@ pub enum PrivateKeyError {
     #[error("the private key uses legacy OpenSSL PEM encryption, which is not supported")]
     LegacyEncryption,
 
-    /// The key is an encrypted PKCS#8 key, and the caller gave no passphrase.
+    /// The PEM has the BEGIN and END lines of an encrypted PKCS#8 key, and the caller gave no
+    /// passphrase. The key between them can still be malformed.
     #[error("the private key is encrypted, and no passphrase was given")]
     PassphraseRequired,
 
@@ -74,6 +75,9 @@ pub enum PrivateKeyError {
     #[error("the private key is encrypted with {algorithm}, which is not supported")]
     UnsupportedEncryption { algorithm: String },
 }
+
+/// DES in CBC mode. `pkcs8` has this constant only when its `des-insecure` feature is on.
+const DES_CBC_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.7");
 
 const LEGACY_ENCRYPTION_HEADER: &[u8] = b"Proc-Type: 4,ENCRYPTED";
 const ENCRYPTED_PKCS8_BEGIN: &[u8] = b"-----BEGIN ENCRYPTED PRIVATE KEY-----";
@@ -142,11 +146,18 @@ fn decrypt_pkcs8(
     section: &[u8],
     passphrase: &[u8],
 ) -> Result<PrivateKeyDer<'static>, PrivateKeyError> {
-    let encrypted =
+    let document =
         encrypted_pkcs8_document(section).map_err(PrivateKeyError::UnreadableEncryptedKey)?;
 
-    let decrypted = EncryptedPrivateKeyInfoRef::try_from(encrypted.as_bytes())
-        .map_err(|cause| unsupported_encryption_or(PrivateKeyError::UnreadableEncryptedKey, cause))?
+    let encrypted = EncryptedPrivateKeyInfoRef::try_from(document.as_bytes()).map_err(|cause| {
+        unsupported_encryption_or(PrivateKeyError::UnreadableEncryptedKey, cause)
+    })?;
+
+    if let Some(algorithm) = refused_encryption(&encrypted.encryption_algorithm) {
+        return Err(PrivateKeyError::UnsupportedEncryption { algorithm });
+    }
+
+    let decrypted = encrypted
         .decrypt(passphrase)
         .map_err(|cause| unsupported_encryption_or(decryption_error, cause))?;
 
@@ -161,6 +172,23 @@ fn encrypted_pkcs8_document(section: &[u8]) -> pkcs8::Result<SecretDocument> {
     let (label, encrypted) = SecretDocument::from_pem(section)?;
     EncryptedPrivateKeyInfoRef::validate_pem_label(label)?;
     Ok(encrypted)
+}
+
+/// Returns the name of the algorithm in `scheme` that this crate refuses, or `None` if it
+/// refuses none.
+///
+/// `pkcs8` has a feature for each of these algorithms. Cargo turns a feature on for the whole
+/// program when any dependency asks for it, so without this check another crate would decide
+/// which keys this one accepts.
+fn refused_encryption(scheme: &EncryptionScheme) -> Option<String> {
+    let parameters = scheme.pbes2()?;
+    let prf = parameters.kdf.pbkdf2().map(|kdf| kdf.prf.oid());
+
+    [prf, Some(parameters.encryption.oid())]
+        .into_iter()
+        .flatten()
+        .find(|oid| [pbes2::HMAC_WITH_SHA1_OID, DES_CBC_OID].contains(oid))
+        .map(algorithm_name)
 }
 
 /// Returns the error for a decryption that failed with `cause`. The parser accepts encryption
@@ -189,32 +217,32 @@ fn unsupported_encryption_or(
 /// Returns the name of the encryption algorithm that `error` reports as not supported, or
 /// `None` when `error` reports something else, such as a wrong passphrase.
 fn unsupported_encryption(error: &pkcs8::Error) -> Option<String> {
-    const HMAC_WITH_SHA1: &str = "1.2.840.113549.2.7";
-    const DES_CBC: &str = "1.3.14.3.2.7";
-
-    let oid = match error {
-        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::UnsupportedAlgorithm { oid }) => *oid,
+    match error {
+        pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::UnsupportedAlgorithm { oid }) => {
+            Some(algorithm_name(*oid))
+        }
         pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::NoPbes1CryptSupport) => {
-            return Some("PBES1".to_owned());
+            Some("PBES1".to_owned())
         }
         pkcs8::Error::Asn1(error) => match error.kind() {
-            ErrorKind::OidUnknown { oid } => oid,
-            _ => return None,
+            ErrorKind::OidUnknown { oid } => Some(algorithm_name(oid)),
+            _ => None,
         },
-        _ => return None,
-    };
+        _ => None,
+    }
+}
 
-    Some(match oid.to_string().as_str() {
-        HMAC_WITH_SHA1 => "PBKDF2 with HMAC-SHA1".to_owned(),
-        DES_CBC => "DES-CBC".to_owned(),
+/// Returns the usual name of the algorithm `oid`, or the word "algorithm" and `oid`.
+fn algorithm_name(oid: ObjectIdentifier) -> String {
+    match oid {
+        pbes2::HMAC_WITH_SHA1_OID => "PBKDF2 with HMAC-SHA1".to_owned(),
+        DES_CBC_OID => "DES-CBC".to_owned(),
         other => format!("algorithm {other}"),
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use pkcs8::ObjectIdentifier;
-
     use super::*;
 
     fn unsupported_algorithm(oid: &str) -> pkcs8::Error {

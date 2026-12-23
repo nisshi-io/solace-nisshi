@@ -17,6 +17,9 @@ rustls-pki-types.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The tests turn on the algorithms that the crate refuses, so they fail if it relies on the
+# features being off.
+pkcs8 = { workspace = true, features = ["des-insecure", "sha1-insecure"] }
 rcgen.workspace = true
 
 [lints]

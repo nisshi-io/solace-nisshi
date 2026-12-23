@@ -12,37 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use nisshi_pem::passphrase;
-
 #[test]
 fn a_trailing_newline_is_not_part_of_the_passphrase() {
-    assert_eq!(Some(&b"pw"[..]), passphrase(b"pw\n"));
+    assert_eq!(Some(&b"pw"[..]), nisshi_pem::passphrase(b"pw\n"));
 }
 
 #[test]
 fn every_trailing_carriage_return_and_newline_is_dropped() {
-    assert_eq!(Some(&b"pw"[..]), passphrase(b"pw\r\n\n"));
-    assert_eq!(Some(&b"pw"[..]), passphrase(b"pw\n\r\r"));
+    assert_eq!(Some(&b"pw"[..]), nisshi_pem::passphrase(b"pw\r\n\n"));
+    assert_eq!(Some(&b"pw"[..]), nisshi_pem::passphrase(b"pw\n\r\r"));
 }
 
 #[test]
 fn contents_without_a_line_ending_are_the_passphrase() {
-    assert_eq!(Some(&b"pw"[..]), passphrase(b"pw"));
+    assert_eq!(Some(&b"pw"[..]), nisshi_pem::passphrase(b"pw"));
 }
 
 #[test]
 fn only_trailing_line_endings_are_dropped() {
-    assert_eq!(Some(&b" p w \t"[..]), passphrase(b" p w \t\n"));
-    assert_eq!(Some(&b"\npw\nmore"[..]), passphrase(b"\npw\nmore\n"));
+    assert_eq!(Some(&b" p w \t"[..]), nisshi_pem::passphrase(b" p w \t\n"));
+    assert_eq!(
+        Some(&b"\npw\nmore"[..]),
+        nisshi_pem::passphrase(b"\npw\nmore\n")
+    );
 }
 
 #[test]
 fn empty_contents_hold_no_passphrase() {
-    assert_eq!(None, passphrase(b""));
+    assert_eq!(None, nisshi_pem::passphrase(b""));
 }
 
 #[test]
 fn contents_of_line_endings_only_hold_no_passphrase() {
-    assert_eq!(None, passphrase(b"\n"));
-    assert_eq!(None, passphrase(b"\r\n\r\n"));
+    assert_eq!(None, nisshi_pem::passphrase(b"\n"));
+    assert_eq!(None, nisshi_pem::passphrase(b"\r\n\r\n"));
 }

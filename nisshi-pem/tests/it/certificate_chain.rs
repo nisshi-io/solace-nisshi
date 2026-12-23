@@ -14,18 +14,18 @@
 
 use std::assert_matches;
 
-use nisshi_pem::{CertificateChainError, certificate_chain};
+use nisshi_pem::CertificateChainError;
 use rustls_pki_types::pem::Error as PemError;
 
-use crate::common::{EC_CERT, RSA_CERT, RSA_KEY_ENCRYPTED_AES, unencrypted_key};
+use crate::common::{self, EC_CERT, RSA_CERT, RSA_KEY_ENCRYPTED_AES};
 
 #[test]
 fn every_certificate_is_returned_in_the_order_of_the_pem() {
-    let ec_certificate = certificate_chain(EC_CERT.as_bytes()).unwrap();
-    let rsa_certificate = certificate_chain(RSA_CERT.as_bytes()).unwrap();
+    let ec_certificate = nisshi_pem::certificate_chain(EC_CERT.as_bytes()).unwrap();
+    let rsa_certificate = nisshi_pem::certificate_chain(RSA_CERT.as_bytes()).unwrap();
     assert_eq!((1, 1), (ec_certificate.len(), rsa_certificate.len()));
 
-    let chain = certificate_chain(format!("{EC_CERT}{RSA_CERT}").as_bytes()).unwrap();
+    let chain = nisshi_pem::certificate_chain(format!("{EC_CERT}{RSA_CERT}").as_bytes()).unwrap();
 
     assert_eq!([ec_certificate, rsa_certificate].concat(), chain);
 }
@@ -34,15 +34,18 @@ fn every_certificate_is_returned_in_the_order_of_the_pem() {
 fn a_private_key_beside_the_certificate_is_skipped() {
     let bundle = format!("{RSA_CERT}{RSA_KEY_ENCRYPTED_AES}");
 
-    let chain = certificate_chain(bundle.as_bytes()).unwrap();
+    let chain = nisshi_pem::certificate_chain(bundle.as_bytes()).unwrap();
 
-    assert_eq!(certificate_chain(RSA_CERT.as_bytes()).unwrap(), chain);
+    assert_eq!(
+        nisshi_pem::certificate_chain(RSA_CERT.as_bytes()).unwrap(),
+        chain
+    );
 }
 
 #[test]
 fn a_key_in_place_of_the_certificate_is_no_certificate() {
     assert_matches!(
-        certificate_chain(unencrypted_key().as_bytes()),
+        nisshi_pem::certificate_chain(common::unencrypted_key().as_bytes()),
         Err(CertificateChainError::NoCertificate)
     );
 }
@@ -50,7 +53,7 @@ fn a_key_in_place_of_the_certificate_is_no_certificate() {
 #[test]
 fn text_that_is_not_pem_is_no_certificate() {
     assert_matches!(
-        certificate_chain(b"not a pem file"),
+        nisshi_pem::certificate_chain(b"not a pem file"),
         Err(CertificateChainError::NoCertificate)
     );
 }
@@ -63,7 +66,7 @@ fn a_certificate_without_its_end_line_is_malformed() {
         .unwrap();
 
     assert_matches!(
-        certificate_chain(cut.as_bytes()),
+        nisshi_pem::certificate_chain(cut.as_bytes()),
         Err(CertificateChainError::Pem(
             PemError::MissingSectionEnd { .. }
         ))
@@ -79,7 +82,7 @@ fn a_malformed_certificate_after_a_good_one_fails_the_chain() {
         .unwrap();
 
     assert_matches!(
-        certificate_chain(format!("{EC_CERT}{cut}").as_bytes()),
+        nisshi_pem::certificate_chain(format!("{EC_CERT}{cut}").as_bytes()),
         Err(CertificateChainError::Pem(
             PemError::MissingSectionEnd { .. }
         ))
