@@ -70,21 +70,34 @@ fn ids(member_ids: &[&str]) -> Vec<String> {
 fn contacts_forget_departed_members_and_removed_groups() {
     let start = tokio::time::Instant::now();
     let group = formed("leader", &[("leader", 0), ("follower", 0)]);
-    let mut contacts = Contacts::default();
-    contacts.observe(GROUP, &group, start);
-    assert_eq!(Some(start), contacts.first_read(GROUP, "follower", at(0)));
+    let mut reads = read_at(&group, start);
+    assert_eq!(
+        Some(start),
+        reads.contacts.first_read(GROUP, "follower", at(0))
+    );
 
-    contacts.observe(GROUP, &formed("leader", &[("leader", 0)]), start);
-    assert_eq!(None, contacts.first_read(GROUP, "follower", at(0)));
-    assert_eq!(Some(start), contacts.first_read(GROUP, "leader", at(0)));
+    super::observe(
+        &mut reads,
+        &formed("leader", &[("leader", 0)]),
+        at(0),
+        start,
+    );
+    assert_eq!(None, reads.contacts.first_read(GROUP, "follower", at(0)));
+    assert_eq!(
+        Some(start),
+        reads.contacts.first_read(GROUP, "leader", at(0))
+    );
 
-    contacts.retain_groups(|name| name != GROUP);
-    assert_eq!(None, contacts.first_read(GROUP, "leader", at(0)));
+    reads.retain_listed(&BTreeSet::new(), reads.revision);
+    assert_eq!(None, reads.contacts.first_read(GROUP, "leader", at(0)));
 
-    contacts.observe(GROUP, &group, start);
-    assert_eq!(Some(start), contacts.first_read(GROUP, "leader", at(0)));
-    contacts.forget(GROUP);
-    assert_eq!(None, contacts.first_read(GROUP, "leader", at(0)));
+    super::observe(&mut reads, &group, at(0), start);
+    assert_eq!(
+        Some(start),
+        reads.contacts.first_read(GROUP, "leader", at(0))
+    );
+    reads.forget(GROUP);
+    assert_eq!(None, reads.contacts.first_read(GROUP, "leader", at(0)));
 }
 
 #[test]
@@ -164,7 +177,7 @@ fn a_changed_contact_restarts_the_session() {
     // The wall clock stays at the start, give or take 1 ms. The leader's heartbeat, stored by
     // another broker, stamps a new contact that this coordinator reads 8 s in.
     let group = formed("leader", &[("leader", 1), ("follower", 0)]);
-    contacts.observe(GROUP, &group, at(8_000), monotonic_at(start, 8_000));
+    super::observe(&mut contacts, &group, at(8_000), monotonic_at(start, 8_000));
 
     let (settled, _) =
         settle_with_sessions(group, GROUP, at(1), &contacts, monotonic_at(start, 11_000));
@@ -178,7 +191,7 @@ fn next_change_is_the_earliest_lapse_on_the_monotonic_clock() {
     let mut contacts = read_at(&formed("leader", &[("leader", 0), ("follower", 0)]), start);
 
     let group = formed("leader", &[("leader", 4_000), ("follower", 0)]);
-    contacts.observe(GROUP, &group, at(4_000), monotonic_at(start, 4_000));
+    super::observe(&mut contacts, &group, at(4_000), monotonic_at(start, 4_000));
 
     // The wall clock reads an hour on, which a lapse on the monotonic clock does not follow.
     assert_eq!(

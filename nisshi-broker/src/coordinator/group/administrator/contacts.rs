@@ -19,9 +19,9 @@ use std::{collections::BTreeMap, time::SystemTime};
 
 use tokio::time::Instant;
 
-use super::Wrapper;
+use super::{Observation, Timer, Wrapper};
 
-type MemberContacts = BTreeMap<(String, SystemTime), Instant>;
+type MemberContacts = BTreeMap<(String, SystemTime), Timer>;
 
 /// The stored last contact of each member of each group that this coordinator has read, with the
 /// instant at which it first read that value.
@@ -35,30 +35,26 @@ pub(super) struct Contacts {
 }
 
 impl Contacts {
-    /// Records each member's last contact. If the contact has not changed, the first read
-    /// still starts the session. If a member has left, forget its contact.
-    pub(super) fn observe(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
-        let mut seen = self.groups.remove(group_id).unwrap_or_default();
-        seen.retain(|(member, contact), _| group.last_contact(member) == Some(*contact));
-        Self::record(&mut seen, group, now);
-        if !seen.is_empty() {
-            _ = self.groups.insert(group_id.to_owned(), seen);
-        }
-    }
-
-    pub(super) fn merge(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
-        Self::record(
-            self.groups.entry(group_id.to_owned()).or_default(),
-            group,
-            now,
-        );
-    }
-
-    fn record(seen: &mut MemberContacts, group: &Wrapper, now: Instant) {
+    /// Keeps the session start if the stored contact has not changed.
+    pub(super) fn observe(
+        &mut self,
+        group_id: &str,
+        group: &Wrapper,
+        now: Instant,
+        observation: Observation,
+    ) {
+        let seen = self.groups.entry(group_id.to_owned()).or_default();
         for member in group.member_ids() {
             if let Some(contact) = group.last_contact(&member) {
-                _ = seen.entry((member, contact)).or_insert(now);
+                _ = seen
+                    .entry((member, contact))
+                    .and_modify(|timer| timer.last_observed = observation.revision)
+                    .or_insert(observation.timer(now));
             }
+        }
+        seen.retain(|_, timer| observation.includes(timer));
+        if seen.is_empty() {
+            _ = self.groups.remove(group_id);
         }
     }
 
@@ -73,7 +69,7 @@ impl Contacts {
         self.groups
             .get(group_id)
             .and_then(|members| members.get(&(member_id.to_owned(), last_contact)))
-            .copied()
+            .map(|timer| timer.instant)
     }
 
     /// Returns the end of the session on the monotonic clock. If the group has no contact

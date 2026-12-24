@@ -118,7 +118,7 @@ fn with_pending_member(expires: SystemTime) -> Wrapper {
 /// Returns what this coordinator has read of `group`, as first read at `wall` and `monotonic`.
 fn first_read(group: &Wrapper, wall: SystemTime, monotonic: tokio::time::Instant) -> FirstReads {
     let mut reads = FirstReads::new(GroupCoordinatorConfig::default());
-    reads.observe(GROUP, group, wall, monotonic);
+    super::observe(&mut reads, group, wall, monotonic);
     reads
 }
 
@@ -284,7 +284,7 @@ fn a_backward_wall_clock_jump_removes_a_member_past_the_sync_wait_when_another_e
     let start = tokio::time::Instant::now();
     let mut reads = first_read(&stable_with_lapsed_session(0), at(0), start);
     let group = stable_with_lapsed_session(55_000);
-    reads.observe(GROUP, &group, at(55_000), monotonic_at(start, 55_000));
+    super::observe(&mut reads, &group, at(55_000), monotonic_at(start, 55_000));
 
     let settled = settle(
         &group,
@@ -326,7 +326,7 @@ fn a_version_0_member_gets_its_session_timeout_as_the_join_phase() {
     );
 
     let group = version_zero(9_000);
-    reads.observe(GROUP, &group, at(9_000), monotonic_at(start, 9_000));
+    super::observe(&mut reads, &group, at(9_000), monotonic_at(start, 9_000));
     assert_eq!(
         group,
         settle(&group, &reads, at(9_999), monotonic_at(start, 9_999))
@@ -405,10 +405,12 @@ async fn a_late_description_or_listing_keeps_the_newer_timer() -> Result<()> {
     let before = controller.first_reads.lock()?.revision;
     let start = tokio::time::Instant::now();
     let group = with_pending_member(at(10_000));
-    controller
-        .first_reads
-        .lock()?
-        .observe(GROUP, &group, at(0), start);
+    assert!(
+        controller
+            .first_reads
+            .lock()?
+            .observe_since(GROUP, &group, at(0), start, before)
+    );
     let old = GroupDetail::from(&joining(at(60_000)));
     _ = controller.settle_stored(GROUP, old, at(1_000), before)?;
     let mut reads = controller.first_reads.lock()?;
@@ -886,6 +888,73 @@ async fn an_older_delay_cannot_mask_the_extension_of_a_replacement_phase() -> Re
     tokio::time::advance(Duration::from_secs(3)).await;
     let before = controller.first_reads.lock()?.revision;
     let settled = controller.settle_stored(GROUP, current, at(6_000), before)?;
+    assert_eq!(None, settled.join_phase());
+    Ok(())
+}
+
+#[test]
+fn staggered_reads_forget_replaced_contacts_and_waits() {
+    let mut reads = FirstReads::new(GroupCoordinatorConfig::default());
+    let start = tokio::time::Instant::now();
+    let mut before = reads.revision;
+    for index in 0..32 {
+        let next_read = reads.revision;
+        let group = group::forming(
+            "leader",
+            &[("leader", index)],
+            join_phase(at(60_000 + index), &["leader"]),
+            None,
+        );
+        let now = monotonic_at(start, index);
+        _ = reads.observe_since(GROUP, &group, at(index), now, before);
+        before = next_read;
+
+        for prior in 0..=index {
+            let kept = prior + 1 >= index;
+            assert_eq!(
+                kept.then(|| monotonic_at(start, prior)),
+                reads.contacts.first_read(GROUP, "leader", at(prior))
+            );
+            assert_eq!(
+                kept.then(|| Duration::from_millis(60_000 + prior - index)),
+                reads
+                    .deadlines
+                    .join_remaining(GROUP, Some(at(60_000 + prior)), now)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn staggered_reads_forget_only_the_replaced_extension() -> Result<()> {
+    let (controller, _) = delayed_storage();
+    let old = empty_during_delay(at(3_000));
+    let current = empty_during_delay(at(10_000));
+    _ = controller.settle_stored(GROUP, old.clone(), at(0), 0)?;
+    tokio::time::advance(Duration::from_secs(3)).await;
+
+    let before_old = controller.first_reads.lock()?.revision;
+    _ = controller.settle_stored(GROUP, old, at(3_000), before_old)?;
+    let after_old = controller.first_reads.lock()?.revision;
+    _ = controller.settle_stored(GROUP, current.clone(), at(3_000), before_old)?;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let waiting = controller.settle_stored(GROUP, current.clone(), at(6_000), after_old)?;
+    assert_eq!(
+        at(13_000),
+        waiting.join_phase().expect("extended delay").deadline
+    );
+
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        None,
+        controller
+            .first_reads
+            .lock()?
+            .deadlines
+            .passed_extension(GROUP, Some(at(3_000)), now)
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let settled = controller.settle_stored(GROUP, current, at(9_000), after_old)?;
     assert_eq!(None, settled.join_phase());
     Ok(())
 }

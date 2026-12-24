@@ -458,6 +458,33 @@ impl ExpiredSession {
     }
 }
 
+/// The revisions when a storage request began and when it returned. A request can drop a
+/// missing timer only if no other request saw it in the meantime.
+#[derive(Clone, Copy, Debug)]
+struct Observation {
+    before: u64,
+    revision: u64,
+}
+
+#[derive(Debug)]
+struct Timer {
+    instant: tokio::time::Instant,
+    last_observed: u64,
+}
+
+impl Observation {
+    fn timer(self, instant: tokio::time::Instant) -> Timer {
+        Timer {
+            instant,
+            last_observed: self.revision,
+        }
+    }
+
+    fn includes(self, timer: &Timer) -> bool {
+        timer.last_observed > self.before
+    }
+}
+
 /// Tracks when each member's session started and when each group wait ends on the
 /// coordinator's monotonic clock.
 #[derive(Debug)]
@@ -486,16 +513,8 @@ impl FirstReads {
             .is_none_or(|revision| *revision <= before)
     }
 
-    fn record(&mut self, group_id: &str) {
-        self.revision += 1;
-        _ = self
-            .last_observed
-            .insert(group_id.to_owned(), self.revision);
-    }
-
-    /// Returns whether this snapshot can replace the cached group. Overlapping storage
-    /// requests can finish in either order. Keep the timers for both snapshots until a
-    /// later request can tell which ones still apply.
+    /// Returns whether this snapshot can replace the cached group. A concurrent request
+    /// can finish first with a newer snapshot.
     fn observe_since(
         &mut self,
         group_id: &str,
@@ -504,29 +523,20 @@ impl FirstReads {
         monotonic_now: tokio::time::Instant,
         before: u64,
     ) -> bool {
-        if self.unchanged_since(group_id, before) {
-            self.observe(group_id, group, now, monotonic_now);
-            true
-        } else {
-            self.record(group_id);
-            self.contacts.merge(group_id, group, monotonic_now);
-            self.deadlines.merge(group_id, group, now, monotonic_now);
-            false
-        }
-    }
-
-    /// Records the contacts and the deadlines that `group` stores, as read at `now` on the wall
-    /// clock and at `monotonic_now`.
-    fn observe(
-        &mut self,
-        group_id: &str,
-        group: &Wrapper,
-        now: SystemTime,
-        monotonic_now: tokio::time::Instant,
-    ) {
-        self.record(group_id);
-        self.contacts.observe(group_id, group, monotonic_now);
-        self.deadlines.observe(group_id, group, now, monotonic_now);
+        let unchanged = self.unchanged_since(group_id, before);
+        self.revision += 1;
+        _ = self
+            .last_observed
+            .insert(group_id.to_owned(), self.revision);
+        let observation = Observation {
+            before,
+            revision: self.revision,
+        };
+        self.contacts
+            .observe(group_id, group, monotonic_now, observation);
+        self.deadlines
+            .observe(group_id, group, now, monotonic_now, observation);
+        unchanged
     }
 
     /// Forgets what this coordinator has read of `group_id`.
@@ -1968,6 +1978,15 @@ mod tests {
     mod session_clock;
     mod session_expiry;
     mod session_timeout;
+
+    fn observe(
+        reads: &mut FirstReads,
+        group: &Wrapper,
+        wall: SystemTime,
+        monotonic: tokio::time::Instant,
+    ) {
+        assert!(reads.observe_since(join_group::GROUP, group, wall, monotonic, reads.revision));
+    }
 
     #[test]
     fn partitions_by_topic_sorts_topics_and_keeps_partition_order() {

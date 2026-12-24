@@ -108,7 +108,12 @@ fn a_member_lapses_at_its_own_session_timeout() {
             member("long", LONG_MS),
         ],
     );
-    contacts.observe(GROUP, &group, at(40_000), monotonic_at(start, 40_000));
+    super::observe(
+        &mut contacts,
+        &group,
+        at(40_000),
+        monotonic_at(start, 40_000),
+    );
 
     assert_eq!(
         ids(&["leader", "long"]),

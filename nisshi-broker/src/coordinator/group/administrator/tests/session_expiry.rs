@@ -34,7 +34,7 @@ pub(super) fn monotonic_at(start: tokio::time::Instant, millis: u64) -> tokio::t
 /// Returns what the coordinator reads of `group` at the start of a test.
 pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> FirstReads {
     let mut reads = FirstReads::new(GroupCoordinatorConfig::default());
-    reads.observe(GROUP, group, group::at(0), start);
+    super::observe(&mut reads, group, group::at(0), start);
     reads
 }
 
@@ -100,7 +100,12 @@ fn session_lapses_when_the_whole_timeout_has_passed() {
     );
 
     let group = group::formed("leader", &[("leader", 9_000), ("follower", 0)]);
-    first_reads.observe(GROUP, &group, group::at(9_000), monotonic_at(start, 9_000));
+    super::observe(
+        &mut first_reads,
+        &group,
+        group::at(9_000),
+        monotonic_at(start, 9_000),
+    );
 
     let settled = settle_at(group.clone(), &first_reads, start, 9_999);
     assert_eq!(group, settled);
