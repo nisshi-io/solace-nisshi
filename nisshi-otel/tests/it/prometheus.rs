@@ -13,45 +13,18 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeMap,
-    fmt::Debug,
     panic::{self, AssertUnwindSafe},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use nisshi_otel::{
-    prometheus::{Reader, Renderer},
-    provider::Builder,
-};
+use nisshi_otel::prometheus::{Reader, Renderer};
 use opentelemetry::{InstrumentationScope, KeyValue, metrics::MeterProvider as _};
 use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider};
-use tracing::{
-    Event, Level, Subscriber,
-    field::{Field, Visit},
-};
-use tracing_subscriber::{
-    Layer,
-    layer::{Context, SubscriberExt as _},
-};
 
-fn resource() -> Resource {
-    Resource::builder_empty()
-        .with_service_name("svc-a")
-        .with_attribute(KeyValue::new("service.instance.id", "pod-0"))
-        .build()
-}
+use crate::common::{ReaderWarnings, provider_and_renderer_with, resource};
 
 fn provider_and_renderer() -> (SdkMeterProvider, Renderer) {
     provider_and_renderer_with(resource(), Reader::builder().build().unwrap())
-}
-
-fn provider_and_renderer_with(resource: Resource, reader: Reader) -> (SdkMeterProvider, Renderer) {
-    let renderer = reader.renderer();
-    let provider = Builder::new(resource).with_prometheus(reader).build();
-    (provider, renderer)
 }
 
 /// Returns a scope with a name, version, schema URL and attributes.
@@ -238,54 +211,6 @@ fn histogram_buckets_reserve_the_resource_label_le() {
     assert!(error.to_string().contains("histogram"), "{error}");
 }
 
-/// Records each WARN event from the reader's module, with its fields.
-#[derive(Clone, Default)]
-struct ReaderWarnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
-
-impl ReaderWarnings {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let warnings = Self::default();
-        let guard =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
-        (warnings, guard)
-    }
-
-    fn take_metrics(&self) -> Vec<String> {
-        let mut names: Vec<_> = self
-            .0
-            .lock()
-            .unwrap()
-            .drain(..)
-            .map(|fields| fields["metric"].clone())
-            .collect();
-        names.sort_unstable();
-        names
-    }
-}
-
-struct Fields(BTreeMap<String, String>);
-
-impl Visit for Fields {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        _ = self.0.insert(field.name().into(), value.into());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        _ = self.0.insert(field.name().into(), format!("{value:?}"));
-    }
-}
-
-impl<S: Subscriber> Layer<S> for ReaderWarnings {
-    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
-        let metadata = event.metadata();
-        if *metadata.level() == Level::WARN && metadata.target() == "nisshi_otel::prometheus" {
-            let mut fields = Fields(BTreeMap::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
-}
-
 #[test]
 fn a_reader_and_its_clones_warn_once_per_duplicate_name() {
     let (warnings, _guard) = ReaderWarnings::capture();
@@ -348,7 +273,7 @@ fn a_warning_mentions_value_types_and_omits_label_values() {
 
     _ = renderer.render().unwrap();
 
-    let events = warnings.0.lock().unwrap();
+    let events = warnings.recorded();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["metric"], "records_total");
     assert!(events[0]["message"].contains("value types"), "{events:?}");

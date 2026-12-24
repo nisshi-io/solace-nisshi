@@ -14,6 +14,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(feature = "prometheus")]
+pub mod common;
 pub mod meter_provider;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
