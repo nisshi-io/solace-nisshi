@@ -195,6 +195,12 @@ macro_rules! __area_consumer_group {
                     [not_on_slatedb] group_with_only_committed_offsets_is_empty(storage),
                     [not_on_slatedb] group_whose_sessions_expired_is_described_as_empty(storage),
                     [not_on_slatedb] describe_groups_keeps_the_longer_session_when_the_shorter_one_expires(storage),
+                    [not_on_slatedb] a_restarted_coordinator_gives_the_join_phase_a_whole_rebalance_timeout(storage),
+                    [not_on_slatedb] a_restarted_coordinator_gives_the_initial_delay_its_whole_length(storage),
+                    [not_on_slatedb] a_restarted_coordinator_gives_the_sync_wait_a_whole_rebalance_timeout(storage),
+                    [not_on_slatedb] a_group_stored_without_rebalance_state_gets_a_whole_rebalance_timeout(storage),
+                    [not_on_slatedb] a_restarted_coordinator_times_a_pending_member_id_by_the_time_left(storage),
+                    [not_on_slatedb] two_coordinators_each_time_the_join_phase_from_their_own_first_read(storage),
                     [not_on_slatedb] stable_group_reports_each_member_and_the_protocol(storage),
                     [not_on_slatedb] rebalancing_group_reports_members_without_metadata(storage),
                 ], $config);

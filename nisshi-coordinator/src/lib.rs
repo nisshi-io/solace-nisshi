@@ -31,9 +31,9 @@
 //! [`Wrapper::deadlines`] lists the group's waits, without sessions. Time each wait on a
 //! monotonic clock for its length from when you first read its stored value, because the stored
 //! value is a wall-clock time that only identifies the wait. Pass each wait that has lasted its
-//! length to [`Wrapper::expire_members`] and [`Wrapper::settle`]. Set the timer for the earlier of
-//! the first wait's end and the next session end. Exclude [parked members](Wrapper::is_parked)
-//! because their sessions cannot expire. When the timer fires, repeat expiry and settling and
+//! length to [`Wrapper::expire_members`] and [`Wrapper::settle`]. Set the timer for the earliest
+//! end across all waits and all sessions except those of [parked members](Wrapper::is_parked).
+//! Their sessions cannot expire. When the timer fires, repeat expiry and settling and
 //! store any changes.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at

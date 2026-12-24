@@ -14,7 +14,7 @@
 
 use std::{
     assert_matches,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     slice,
     time::{Duration, SystemTime},
 };
@@ -26,7 +26,8 @@ use nisshi_broker::{
     coordinator::group::{Coordinator, administrator::Controller},
 };
 use nisshi_sans_io::{
-    DescribeGroupsRequest, DescribeGroupsResponse, ErrorCode, JoinGroupResponse, RequestInput,
+    Body, DescribeGroupsRequest, DescribeGroupsResponse, ErrorCode, JoinGroupResponse,
+    RequestInput,
     create_topics_request::CreatableTopic,
     describe_groups_response::{DescribedGroup, DescribedGroupMember},
     join_group_request::JoinGroupRequestProtocol,
@@ -34,8 +35,8 @@ use nisshi_sans_io::{
     sync_group_request::SyncGroupRequestAssignment,
 };
 use nisshi_storage::{
-    DescribeGroupsService, GroupDetail, GroupMember, GroupRebalance, GroupState, JoinPhase,
-    OffsetCommitRequest, PendingSync, Storage, Topition,
+    DescribeGroupsService, GroupDetail, GroupMember, GroupRebalance, GroupState, InitialDelay,
+    JoinPhase, OffsetCommitRequest, PendingSync, Storage, Topition,
 };
 use rama::{Service, extensions::Extensions};
 use rand::{RngExt as _, rng};
@@ -585,6 +586,402 @@ pub async fn simple(storage: impl Storage + Clone) -> Result<()> {
     assert_eq!(ErrorCode::None, ErrorCode::try_from(groups[0].error_code)?);
     assert_eq!(group_id, groups[0].group_id.as_str());
     assert_matches!(groups[0].group_state.as_str(), "Empty" | "Dead");
+
+    Ok(())
+}
+
+const REBALANCE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn forming_state(leader: &str) -> GroupState {
+    GroupState::Forming {
+        protocol_type: Some("consumer".into()),
+        protocol_name: Some("range".into()),
+        leader: Some(leader.into()),
+    }
+}
+
+fn detail(state: GroupState, member_ids: &[&str], rebalance: GroupRebalance) -> GroupDetail {
+    GroupDetail {
+        session_timeout_ms: 120_000,
+        rebalance_timeout_ms: Some(60_000),
+        members: member_ids
+            .iter()
+            .map(|id| {
+                let mut member = TestMember::new("client", "/192.0.2.1");
+                member.member_id = (*id).to_owned();
+                member.stored()
+            })
+            .collect(),
+        generation_id: 1,
+        state,
+        rebalance: Box::new(rebalance),
+        ..GroupDetail::default()
+    }
+}
+
+fn join_phase(deadline: SystemTime) -> Option<JoinPhase> {
+    Some(JoinPhase {
+        deadline,
+        joined: BTreeSet::from(["leader".to_owned()]),
+        initial_delay: None,
+    })
+}
+
+async fn store(
+    storage: &impl Storage,
+    group_id: &str,
+    mut group: GroupDetail,
+    last_contact: SystemTime,
+) -> Result<()> {
+    for member in group.members.values_mut() {
+        member.last_contact = Some(last_contact);
+    }
+    _ = storage
+        .update_group(group_id, group, None)
+        .await
+        .map_err(|err| Error::Message(format!("update_group: {err:?}")))?;
+    Ok(())
+}
+
+async fn assert_membership(
+    controller: &Controller<impl Storage + Clone>,
+    group_id: &str,
+    state: &str,
+    member_ids: &[&str],
+) -> Result<()> {
+    let mut groups = describe_with(controller, &[group_id.to_owned()], false).await?;
+    assert_eq!(1, groups.len());
+    assert_eq!(ErrorCode::None, ErrorCode::try_from(groups[0].error_code)?);
+    let membership = GroupMembership::from(groups.remove(0));
+    assert_eq!(state, membership.group_state);
+    assert_eq!(
+        member_ids,
+        membership
+            .members_by_id
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+/// A restarted broker gives the join phase a full rebalance timeout even if the stored
+/// timestamp is already an hour in the past.
+pub async fn a_restarted_coordinator_gives_the_join_phase_a_whole_rebalance_timeout(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let now = SystemTime::now();
+    let an_hour_ago = now - Duration::from_secs(3_600);
+
+    store(
+        &storage,
+        &group_id,
+        detail(
+            forming_state("leader"),
+            &["leader", "absent"],
+            GroupRebalance {
+                join_phase: join_phase(an_hour_ago),
+                ..GroupRebalance::default()
+            },
+        ),
+        now,
+    )
+    .await?;
+
+    let controller = Controller::with_storage(storage)?;
+    assert_membership(
+        &controller,
+        &group_id,
+        "PreparingRebalance",
+        &["absent", "leader"],
+    )
+    .await?;
+
+    group::advance_clock(Duration::from_secs(30)).await;
+    assert_membership(
+        &controller,
+        &group_id,
+        "PreparingRebalance",
+        &["absent", "leader"],
+    )
+    .await?;
+
+    group::advance_clock(Duration::from_secs(31)).await;
+    assert_membership(&controller, &group_id, "CompletingRebalance", &["leader"]).await?;
+
+    Ok(())
+}
+
+pub async fn a_restarted_coordinator_gives_the_initial_delay_its_whole_length(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let now = SystemTime::now();
+
+    store(
+        &storage,
+        &group_id,
+        GroupDetail {
+            generation_id: 0,
+            ..detail(
+                forming_state("leader"),
+                &["leader"],
+                GroupRebalance {
+                    join_phase: Some(JoinPhase {
+                        deadline: now - Duration::from_secs(3_600),
+                        joined: BTreeSet::from(["leader".to_owned()]),
+                        initial_delay: Some(InitialDelay {
+                            delay_ms: 3_000,
+                            remaining_ms: 0,
+                            new_member_added: false,
+                        }),
+                    }),
+                    ..GroupRebalance::default()
+                },
+            )
+        },
+        now,
+    )
+    .await?;
+
+    let controller = Controller::with_storage(storage)?;
+    assert_membership(&controller, &group_id, "PreparingRebalance", &["leader"]).await?;
+
+    group::advance_clock(Duration::from_secs(1)).await;
+    assert_membership(&controller, &group_id, "PreparingRebalance", &["leader"]).await?;
+
+    group::advance_clock(Duration::from_secs(3)).await;
+    assert_membership(&controller, &group_id, "CompletingRebalance", &["leader"]).await?;
+
+    Ok(())
+}
+
+pub async fn a_restarted_coordinator_gives_the_sync_wait_a_whole_rebalance_timeout(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let now = SystemTime::now();
+
+    store(
+        &storage,
+        &group_id,
+        detail(
+            forming_state("leader"),
+            &["leader", "follower"],
+            GroupRebalance {
+                pending_sync: Some(PendingSync {
+                    deadline: now - Duration::from_secs(3_600),
+                    members: BTreeSet::from(["leader".to_owned()]),
+                }),
+                ..GroupRebalance::default()
+            },
+        ),
+        now,
+    )
+    .await?;
+
+    let controller = Controller::with_storage(storage)?;
+    assert_membership(
+        &controller,
+        &group_id,
+        "CompletingRebalance",
+        &["follower", "leader"],
+    )
+    .await?;
+
+    group::advance_clock(Duration::from_secs(30)).await;
+    assert_membership(
+        &controller,
+        &group_id,
+        "CompletingRebalance",
+        &["follower", "leader"],
+    )
+    .await?;
+
+    group::advance_clock(Duration::from_secs(31)).await;
+    assert_membership(&controller, &group_id, "PreparingRebalance", &["follower"]).await?;
+
+    Ok(())
+}
+
+/// A restarted coordinator gives a legacy group a full join timeout from the first read,
+/// even when it derives the phase timestamp from an old contact.
+pub async fn a_group_stored_without_rebalance_state_gets_a_whole_rebalance_timeout(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let an_hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+
+    store(
+        &storage,
+        &group_id,
+        detail(
+            forming_state("leader"),
+            &["leader", "follower"],
+            GroupRebalance::default(),
+        ),
+        an_hour_ago,
+    )
+    .await?;
+
+    let controller = Controller::with_storage(storage)?;
+    assert_membership(
+        &controller,
+        &group_id,
+        "PreparingRebalance",
+        &["follower", "leader"],
+    )
+    .await?;
+
+    group::advance_clock(Duration::from_secs(30)).await;
+    assert_membership(
+        &controller,
+        &group_id,
+        "PreparingRebalance",
+        &["follower", "leader"],
+    )
+    .await?;
+
+    // Both members missed the join phase, so the group loses both dynamic members.
+    group::advance_clock(Duration::from_secs(31)).await;
+    assert_membership(&controller, &group_id, "Empty", &[]).await?;
+
+    Ok(())
+}
+
+/// Sends a heartbeat for `member_id` at generation 1, and returns its error code.
+async fn heartbeat<O>(
+    controller: &Controller<O>,
+    group_id: &str,
+    member_id: &str,
+) -> Result<ErrorCode>
+where
+    O: Storage + Clone,
+{
+    let Body::HeartbeatResponse(heartbeat) =
+        controller.heartbeat(group_id, 1, member_id, None).await?
+    else {
+        return Err(Error::Message(String::from("not a Heartbeat response")));
+    };
+
+    ErrorCode::try_from(heartbeat.error_code).map_err(Into::into)
+}
+
+/// Returns the pending member ids that storage holds for the group.
+async fn stored_pending_member_ids(storage: &impl Storage, group_id: &str) -> Result<Vec<String>> {
+    let (detail, _) = storage
+        .group_with_version(group_id)
+        .await?
+        .ok_or_else(|| Error::Message(String::from("the group isn't stored")))?;
+
+    Ok(detail.rebalance.pending_members.into_keys().collect())
+}
+
+/// A restarted coordinator drops the expired id and caps the other wait at its maximum
+/// session timeout. Each heartbeat stores the remaining ids.
+pub async fn a_restarted_coordinator_times_a_pending_member_id_by_the_time_left(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let now = SystemTime::now();
+
+    store(
+        &storage,
+        &group_id,
+        GroupDetail {
+            session_timeout_ms: 1_800_000,
+            ..detail(
+                GroupState::Formed {
+                    protocol_type: "consumer".into(),
+                    protocol_name: "range".into(),
+                    leader: "leader".into(),
+                    assignments: BTreeMap::new(),
+                },
+                &["leader"],
+                GroupRebalance {
+                    pending_members: BTreeMap::from([
+                        ("past".to_owned(), now - Duration::from_secs(3_600)),
+                        ("capped".to_owned(), now + Duration::from_secs(7_200)),
+                    ]),
+                    ..GroupRebalance::default()
+                },
+            )
+        },
+        now,
+    )
+    .await?;
+
+    let controller = Controller::with_storage(storage.clone())?;
+    assert_eq!(
+        ErrorCode::None,
+        heartbeat(&controller, &group_id, "leader").await?
+    );
+    assert_eq!(
+        vec!["capped".to_owned()],
+        stored_pending_member_ids(&storage, &group_id).await?
+    );
+
+    group::advance_clock(Duration::from_secs(900)).await;
+    assert_eq!(
+        ErrorCode::None,
+        heartbeat(&controller, &group_id, "leader").await?
+    );
+    assert_eq!(
+        vec!["capped".to_owned()],
+        stored_pending_member_ids(&storage, &group_id).await?
+    );
+
+    group::advance_clock(Duration::from_secs(901)).await;
+    assert_eq!(
+        ErrorCode::None,
+        heartbeat(&controller, &group_id, "leader").await?
+    );
+    assert!(
+        stored_pending_member_ids(&storage, &group_id)
+            .await?
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+/// Two coordinators share one storage, and each times the join phase from its own first read. A
+/// coordinator that first reads a phase late can hold it up to a whole rebalance timeout longer.
+pub async fn two_coordinators_each_time_the_join_phase_from_their_own_first_read(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let group_id = random::alphanumeric_string(15);
+    let now = SystemTime::now();
+
+    store(
+        &storage,
+        &group_id,
+        detail(
+            forming_state("leader"),
+            &["leader", "absent"],
+            GroupRebalance {
+                join_phase: join_phase(now + REBALANCE_TIMEOUT),
+                ..GroupRebalance::default()
+            },
+        ),
+        now,
+    )
+    .await?;
+
+    let a = Controller::with_storage(storage.clone())?;
+    let b = Controller::with_storage(storage)?;
+
+    assert_membership(&a, &group_id, "PreparingRebalance", &["absent", "leader"]).await?;
+
+    group::advance_clock(Duration::from_secs(30)).await;
+    assert_membership(&b, &group_id, "PreparingRebalance", &["absent", "leader"]).await?;
+
+    group::advance_clock(Duration::from_secs(30)).await;
+    assert_membership(&a, &group_id, "CompletingRebalance", &["leader"]).await?;
+    assert_membership(&b, &group_id, "PreparingRebalance", &["absent", "leader"]).await?;
+
+    group::advance_clock(Duration::from_secs(30)).await;
+    assert_membership(&b, &group_id, "CompletingRebalance", &["leader"]).await?;
 
     Ok(())
 }

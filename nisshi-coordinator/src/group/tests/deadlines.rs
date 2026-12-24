@@ -56,7 +56,7 @@ fn deadlines_lists_each_wait_with_its_length() {
             stored(
                 pending_member("capped"),
                 at(0) + Duration::from_secs(7_200),
-                Duration::from_secs(1_800)
+                Duration::from_secs(60)
             ),
             stored(
                 pending_member("past"),
@@ -64,7 +64,13 @@ fn deadlines_lists_each_wait_with_its_length() {
                 Duration::ZERO
             ),
         ],
-        Wrapper::Forming(group).deadlines(at(0), &GroupCoordinatorConfig::default())
+        Wrapper::Forming(group).deadlines(
+            at(0),
+            &GroupCoordinatorConfig {
+                max_session_timeout: Duration::from_secs(60),
+                ..GroupCoordinatorConfig::default()
+            }
+        )
     );
 }
 
@@ -193,4 +199,27 @@ fn a_passed_initial_delay_with_a_new_member_extends_the_phase_once() {
         vec![stored(Deadline::Join, at(6_000), Duration::from_secs(3))],
         settled.deadlines(at(10_000), &GroupCoordinatorConfig::default())
     );
+}
+
+#[test]
+fn a_static_member_gets_a_new_wait_when_wall_time_returns_to_the_start() {
+    let mut group = forming(
+        "leader",
+        &[("leader", 0)],
+        join_phase(at(60_000), &[]),
+        None,
+    );
+    group
+        .members
+        .get_mut("leader")
+        .unwrap()
+        .join_response
+        .group_instance_id = Some("instance".to_owned());
+    let passed = PassedDeadlines::from_iter([(Deadline::Join, at(60_000))]);
+    let settled = Wrapper::Forming(group).settle("group", at(0), &passed);
+    let waits = settled.deadlines(at(0), &GroupCoordinatorConfig::default());
+    assert_eq!(1, waits.len());
+    assert_eq!(Deadline::Join, waits[0].deadline);
+    assert_ne!(at(60_000), waits[0].at);
+    assert_eq!(REBALANCE_TIMEOUT, waits[0].length);
 }

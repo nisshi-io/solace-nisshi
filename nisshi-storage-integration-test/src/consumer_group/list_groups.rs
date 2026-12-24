@@ -413,13 +413,8 @@ pub async fn group_whose_sessions_expired_is_listed_as_empty(
     Ok(())
 }
 
-/// A group whose join phase has passed its deadline must not be listed as rebalancing, because
-/// Kafka ends the phase at its deadline. A group whose last member leaves during the initial
-/// rebalance delay keeps its join phase in storage until a request ends it. The broker must end
-/// the phase before it reports the group's state, so the group is listed as `Empty`.
-///
-/// A broker times the phase on its monotonic clock, from its first read of the stored deadline,
-/// for the length of the phase, here the initial rebalance delay.
+/// Two members joined and left during the first delay. The first listing starts the timer,
+/// the next extends the phase once and subsequent listings must agree that the group is empty.
 pub async fn group_past_its_join_deadline_is_listed_as_empty(
     storage: impl Storage + Clone,
 ) -> Result<()> {
@@ -433,8 +428,8 @@ pub async fn group_past_its_join_deadline_is_listed_as_empty(
                     joined: BTreeSet::new(),
                     initial_delay: Some(InitialDelay {
                         delay_ms: 3_000,
-                        remaining_ms: 0,
-                        new_member_added: false,
+                        remaining_ms: 57_000,
+                        new_member_added: true,
                     }),
                 }),
                 ..GroupRebalance::default()
@@ -448,14 +443,15 @@ pub async fn group_past_its_join_deadline_is_listed_as_empty(
     let listed = listed_state_by(&controller, None).await?;
     assert_eq!(Some(&"PreparingRebalance".into()), listed.get(&group_id));
 
-    // The paused clock moves the broker's monotonic clock past the phase, with no request in
-    // flight, and the resumed clock keeps the offset.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(3)).await;
-    tokio::time::resume();
-
+    group::advance_clock(Duration::from_secs(3)).await;
     let listed = listed_state_by(&controller, None).await?;
-    assert_eq!(Some(&"Empty".into()), listed.get(&group_id));
+    assert_eq!(Some(&"PreparingRebalance".into()), listed.get(&group_id));
+
+    group::advance_clock(Duration::from_secs(3)).await;
+    for _ in 0..2 {
+        let listed = listed_state_by(&controller, None).await?;
+        assert_eq!(Some(&"Empty".into()), listed.get(&group_id));
+    }
 
     Ok(())
 }

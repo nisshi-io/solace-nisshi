@@ -1584,9 +1584,8 @@ impl Default for GroupDetail {
 /// The progress of a group's rebalance, which the group coordinator stores with the group so that
 /// any broker sharing the storage can coordinate the group.
 ///
-/// Kafka keeps this state in the memory of the one broker that coordinates the group. Nisshi has
-/// no such broker, so each deadline is a wall-clock time that every broker can compare with its own
-/// clock.
+/// Kafka keeps this state on one broker. Nisshi brokers identify a wait by its stored
+/// timestamp and time it on their own monotonic clocks.
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct GroupRebalance {
     /// The join phase in progress, which Kafka calls `PreparingRebalance`.
@@ -1594,14 +1593,15 @@ pub struct GroupRebalance {
     /// The members that must still send `SyncGroup` for the current generation.
     pub pending_sync: Option<PendingSync>,
     /// The member ids that `MEMBER_ID_REQUIRED` gave out and that have not joined yet, each with
-    /// the time after which the coordinator forgets it.
+    /// its expiry. The issuer times the requested session. A broker that first reads the id
+    /// from storage uses the time left on its wall clock, capped at the maximum session timeout.
     pub pending_members: BTreeMap<String, SystemTime>,
 }
 
 /// A join phase: the coordinator holds each `JoinGroup` until the phase ends.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct JoinPhase {
-    /// When the phase ends whether or not every member has rejoined.
+    /// The timestamp that identifies this join wait. Each extension starts a new wait.
     pub deadline: SystemTime,
     /// The members that have joined in this phase.
     pub joined: BTreeSet<String>,
@@ -1622,10 +1622,10 @@ pub struct InitialDelay {
     pub new_member_added: bool,
 }
 
-/// The members that must still send `SyncGroup`, and when the coordinator removes those that have
-/// not.
+/// The members that must still send `SyncGroup` before the sync wait expires.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct PendingSync {
+    /// The timestamp that identifies this sync wait.
     pub deadline: SystemTime,
     pub members: BTreeSet<String>,
 }

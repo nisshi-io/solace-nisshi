@@ -31,36 +31,24 @@ struct Seen {
     length: Duration,
 }
 
-/// The stored deadline of each wait of each group that this coordinator has read, with the
-/// instant at which it first read that value and the length that the wait lasts from then.
+/// The issuing broker starts the session before it saves the id. A wall clock change during
+/// the write must leave that timer alone.
+#[derive(Debug)]
+pub(super) struct Issued {
+    pub(super) member_id: String,
+    pub(super) expires: SystemTime,
+    pub(super) start: Instant,
+    pub(super) timeout: Duration,
+}
+
+/// Each broker times waits on its monotonic clock, as Kafka 3.9.1 does with [`SystemTimer`].
+/// Kafka discards waits when another broker takes over a group ([`onGroupLoaded`]). Nisshi
+/// stores the waits so that any broker can continue the rebalance.
 ///
-/// A coordinator times each wait on its own monotonic clock, as Kafka 3.9.1 times each of its
-/// group timers (`DelayedJoin`, `InitialDelayedJoin`, `DelayedSync` and the `DelayedHeartbeat`
-/// of a pending member id) on `System.nanoTime` ([`SystemTimer`]). The stored wall-clock value
-/// only identifies the wait, and is only compared for equality, so a step of the wall clock,
-/// forward or back, ends no wait early and keeps none late. A step that starts a new wait stores
-/// a new value, which counts from when this coordinator reads it.
-///
-/// The length is fixed at the first read, as Kafka fixes a timer's delay when it schedules it:
-/// the rebalance timeout for a join phase and for the sync wait, the delay for the join phase of
-/// a group that forms from empty, and for a pending member id the time that its stored expiry has
-/// left by this broker's wall clock, between none and the configured `max_session_timeout`
-/// ([`Wrapper::deadlines`]). The broker that gives out an id reads it at once, so the id gets the
-/// whole session timeout of its `JoinGroup`. Another broker counts the skew between the two wall
-/// clocks once, at its first read.
-///
-/// A coordinator that has not read a wait before, as after a restart, gives a join phase or a sync
-/// wait its whole length from its first read. Kafka keeps no join phase, sync wait or pending
-/// member id when another broker takes over a group: [`onGroupLoaded`] loads only a stable or
-/// empty group, and the clients start a new rebalance. A pending member id gets the time that
-/// its expiry has left, so a wall clock that stepped forward while the broker was down can end it
-/// at once, and its client then joins again, as with Kafka.
-///
-/// The broker that starts a wait reads it at once, when it caches its own write, so it ends the
-/// wait on time while it keeps reading the group. A broker that first reads the wait later gives
-/// it a whole length from then. So if the starting broker stops reading the group, a wait can last
-/// up to almost twice its length. The hold limit still answers each held request
-/// ([`Wrapper::hold_limit`]).
+/// Each broker grants a full join or sync wait when it first reads its stored timestamp.
+/// Repeated handoffs can extend a phase indefinitely. [`Wrapper::hold_limit`] bounds each
+/// held request. A broker that learns a pending id from storage uses the remaining time on
+/// its wall clock once, capped at `max_session_timeout`. The id can expire immediately.
 ///
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
@@ -68,6 +56,9 @@ struct Seen {
 pub(super) struct Deadlines {
     config: GroupCoordinatorConfig,
     groups: BTreeMap<String, BTreeMap<Deadline, Seen>>,
+    /// A read-only request can extend the initial delay while storage still holds the first
+    /// delay. Keep both timers until storage changes the phase.
+    extensions: BTreeMap<String, Seen>,
 }
 
 impl Deadlines {
@@ -75,6 +66,7 @@ impl Deadlines {
         Self {
             config,
             groups: BTreeMap::new(),
+            extensions: BTreeMap::new(),
         }
     }
 
@@ -89,7 +81,14 @@ impl Deadlines {
         now: SystemTime,
         monotonic_now: Instant,
     ) {
-        let seen = self.groups.remove(group_id).unwrap_or_default();
+        let mut seen = self.groups.remove(group_id).unwrap_or_default();
+        let join = group.join_phase().map(|phase| phase.deadline);
+        if join != seen.get(&Deadline::Join).map(|timer| timer.at)
+            && let Some(extension) = self.extensions.remove(group_id)
+            && Some(extension.at) == join
+        {
+            _ = seen.insert(Deadline::Join, extension);
+        }
 
         let observed = group
             .deadlines(now, &self.config)
@@ -112,6 +111,51 @@ impl Deadlines {
         if !observed.is_empty() {
             _ = self.groups.insert(group_id.to_owned(), observed);
         }
+    }
+
+    pub(super) fn issue(&mut self, group_id: &str, issued: Issued) {
+        _ = self.groups.entry(group_id.to_owned()).or_default().insert(
+            Deadline::PendingMember(issued.member_id),
+            Seen {
+                at: issued.expires,
+                first_read: issued.start,
+                length: issued.timeout,
+            },
+        );
+    }
+
+    pub(super) fn remember_extension(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
+        if let Some(phase) = group.join_phase()
+            && let Some(delay) = phase.initial_delay
+            && let Some(original) = self
+                .groups
+                .get(group_id)
+                .and_then(|seen| seen.get(&Deadline::Join))
+            && original.at != phase.deadline
+        {
+            _ = self.extensions.entry(group_id.to_owned()).or_insert(Seen {
+                at: phase.deadline,
+                first_read: now,
+                length: Duration::from_millis(delay.delay_ms),
+            });
+        }
+    }
+
+    pub(super) fn passed_sync(&self, group_id: &str, now: Instant) -> PassedDeadlines {
+        self.groups
+            .get(group_id)
+            .and_then(|seen| seen.get(&Deadline::Sync))
+            .filter(|seen| seen.first_read + seen.length <= now)
+            .map(|seen| (Deadline::Sync, seen.at))
+            .into_iter()
+            .collect()
+    }
+
+    pub(super) fn passed_extension(&self, group_id: &str, now: Instant) -> Option<PassedDeadlines> {
+        self.extensions
+            .get(group_id)
+            .filter(|seen| seen.first_read + seen.length <= now)
+            .map(|seen| PassedDeadlines::from_iter([(Deadline::Join, seen.at)]))
     }
 
     /// Returns the instant at which each wait of `group` ends, with the stored value that
@@ -173,10 +217,12 @@ impl Deadlines {
     /// Forgets the deadlines of `group_id`.
     pub(super) fn forget(&mut self, group_id: &str) {
         _ = self.groups.remove(group_id);
+        _ = self.extensions.remove(group_id);
     }
 
     /// Forgets the deadlines of each group for which `keep` returns false.
     pub(super) fn retain_groups(&mut self, keep: impl Fn(&str) -> bool) {
+        self.extensions.retain(|group_id, _| keep(group_id));
         self.groups.retain(|group_id, _| keep(group_id));
     }
 }

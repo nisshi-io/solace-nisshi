@@ -108,10 +108,9 @@ impl Harness {
         self.group.as_ref().expect("a group")
     }
 
-    /// Settles the group as a caller whose clock reads `now` does, when the wall clock and the
-    /// monotonic clock run in step: each wait whose stored deadline is at or before `now` has
-    /// passed. A change can start a wait whose deadline is also due, such as the next delay of
-    /// an empty group's join phase, so this settles again until no wait is due.
+    /// Simulates on-time timer events through `now` with both clocks in step. Two 3 s delays
+    /// end at 6 s. A broker that first processes the first expiry at 6 s starts the next delay
+    /// then.
     fn settled(&mut self, now: SystemTime) -> Wrapper {
         let mut group = self.group.take().expect("a group");
 

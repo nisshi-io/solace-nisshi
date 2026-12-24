@@ -250,7 +250,7 @@ async fn held_join_ignores_a_late_cache_update_from_before_the_rebalance() -> Re
 
     // A heartbeat can finish caching the previous generation after the leader's join
     // has already started a rebalance.
-    controller.cache(GROUP, before, version)?;
+    controller.cache(GROUP, before, version, u64::MAX, None)?;
     controller.wake_waiters(GROUP)?;
     assert!(futures::poll!(&mut leader).is_pending());
 
@@ -309,7 +309,7 @@ async fn a_late_cache_update_for_a_deleted_group_cannot_fence_a_new_static_membe
     assert!(deleted.generation_id() > held.generation_id);
     assert!(!held.can_resume_from(&deleted));
 
-    controller.cache(GROUP, deleted, version)?;
+    controller.cache(GROUP, deleted, version, u64::MAX, None)?;
     controller.wake_waiters(GROUP)?;
     assert!(futures::poll!(&mut join).is_pending());
 

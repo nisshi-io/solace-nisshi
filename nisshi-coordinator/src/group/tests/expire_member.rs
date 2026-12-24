@@ -212,8 +212,8 @@ fn expiry_while_waiting_for_the_leader_keeps_other_members_past_the_sync_deadlin
         group::pending_sync(group::at(19_000), &["leader", "unsynced"]),
     ));
 
-    let (group, expiry) =
-        group.expire_member(group::at(20_000), "leader", &PassedDeadlines::default());
+    let passed = PassedDeadlines::from_iter([(Deadline::Sync, group::at(19_000))]);
+    let (group, expiry) = group.expire_member(group::at(20_000), "leader", &passed);
 
     assert_eq!(ExpireOutcome::Removed, expiry);
     assert_eq!(Some(group::at(20_000)), group.last_contact("synced"));

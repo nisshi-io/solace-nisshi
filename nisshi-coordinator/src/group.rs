@@ -472,10 +472,9 @@ impl Wrapper {
 
     /// Returns the hold limit of a request to this group: the longest time that the coordinator
     /// holds the request, twice the larger of the group's rebalance timeout and
-    /// `rebalance_timeout_ms`. Each phase of a rebalance ends by its deadline, within the
-    /// rebalance timeout, so a request that waits twice as long shows a group that a fault left
-    /// without a deadline. The coordinator then answers the request, so that its client rejoins,
-    /// instead of holding it forever.
+    /// `rebalance_timeout_ms`. Each broker starts a new timer for a phase it first reads.
+    /// Repeated handoffs can extend the phase past this limit. The coordinator answers the
+    /// held request at the limit so the client can rejoin.
     pub fn hold_limit(&self, rebalance_timeout_ms: Option<i32>) -> Duration {
         rebalance_timeout_ms
             .and_then(positive_millis)
@@ -599,9 +598,9 @@ impl Wrapper {
         }
     }
 
-    /// Makes each change that the waits in `passed` cause: the coordinator forgets each pending
-    /// member id whose wait has passed, ends a join phase whose wait has passed, and removes each
-    /// member that has not sent `SyncGroup` when the sync wait has passed. `now` only stamps what
+    /// Applies the waits in `passed`. When a join wait expires, the phase can end or start
+    /// another delay. Time any new waits on the returned group. A pending id expires at the
+    /// end of its wait. Members that miss the sync wait leave the group. `now` only stamps what
     /// the changes write: the deadline of a wait that they start, and the contacts that they
     /// restart. It doesn't expire sessions. If a session has expired, call
     /// [`Group::expire_member`] first.
@@ -653,8 +652,8 @@ impl Wrapper {
     /// empty, and the sync wait lasts the rebalance timeout. The group doesn't store a pending
     /// member id's session timeout, so its wait lasts until the stored expiry by the wall clock at
     /// `now`, at most `config.max_session_timeout`, and none once the expiry has passed. The
-    /// broker that gives out the id reads it at once, so it gives the whole session timeout.
-    /// Another broker reads the expiry on its own wall clock.
+    /// issuing broker uses the requested session timeout from the start of the join instead,
+    /// because its wall clock can change during the write.
     pub fn deadlines(
         &self,
         now: SystemTime,
@@ -1620,8 +1619,13 @@ impl Inner<Forming> {
                 "no member rejoined, waiting another rebalance timeout"
             );
 
+            let mut deadline = now + self.rebalance_timeout();
+            // A wall clock step can give the replacement wait the expired timer's identity.
+            if deadline == join_phase.deadline {
+                deadline += Duration::from_millis(1);
+            }
             self.state.join_phase = Some(JoinPhase {
-                deadline: now + self.rebalance_timeout(),
+                deadline,
                 joined: BTreeSet::new(),
                 initial_delay: None,
             });

@@ -32,7 +32,9 @@ pub(super) struct StoredMember<'a> {
     pub(super) session_timeout_ms: Option<i32>,
 }
 
-fn members<'a>(last_contacts: &'a [(&str, u64)]) -> impl Iterator<Item = StoredMember<'a>> {
+pub(super) fn members<'a>(
+    last_contacts: &'a [(&str, u64)],
+) -> impl Iterator<Item = StoredMember<'a>> {
     last_contacts
         .iter()
         .map(|&(member_id, last_contact_ms)| StoredMember {
@@ -42,13 +44,13 @@ fn members<'a>(last_contacts: &'a [(&str, u64)]) -> impl Iterator<Item = StoredM
         })
 }
 
-fn group<'a>(
+pub(super) fn detail<'a>(
     state: GroupState,
     session_timeout_ms: i32,
     members: impl IntoIterator<Item = StoredMember<'a>>,
     rebalance: GroupRebalance,
-) -> Wrapper {
-    Wrapper::from_group_detail(GroupDetail {
+) -> GroupDetail {
+    GroupDetail {
         session_timeout_ms,
         rebalance_timeout_ms: Some(REBALANCE_TIMEOUT_MS),
         members: members
@@ -72,7 +74,7 @@ fn group<'a>(
         inception: at(0),
         state,
         rebalance: Box::new(rebalance),
-    })
+    }
 }
 
 /// Returns a forming group at generation 1, led by `leader`.
@@ -82,7 +84,7 @@ pub(super) fn forming(
     join_phase: Option<JoinPhase>,
     pending_sync: Option<PendingSync>,
 ) -> Wrapper {
-    group(
+    Wrapper::from_group_detail(detail(
         GroupState::Forming {
             protocol_type: Some("consumer".to_owned()),
             protocol_name: Some("range".to_owned()),
@@ -95,7 +97,7 @@ pub(super) fn forming(
             pending_sync,
             pending_members: BTreeMap::new(),
         },
-    )
+    ))
 }
 
 /// Returns a stable group at generation 1, led by `leader`.
@@ -108,7 +110,7 @@ pub(super) fn formed_with_sessions<'a>(
     group_session_timeout_ms: i32,
     members: impl IntoIterator<Item = StoredMember<'a>>,
 ) -> Wrapper {
-    group(
+    Wrapper::from_group_detail(detail(
         GroupState::Formed {
             protocol_type: "consumer".to_owned(),
             protocol_name: "range".to_owned(),
@@ -118,7 +120,7 @@ pub(super) fn formed_with_sessions<'a>(
         group_session_timeout_ms,
         members,
         GroupRebalance::default(),
-    )
+    ))
 }
 
 pub(super) fn join_phase(deadline: SystemTime, joined: &[&str]) -> Option<JoinPhase> {
