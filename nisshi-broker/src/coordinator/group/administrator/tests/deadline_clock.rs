@@ -16,8 +16,10 @@
 //! the moment the coordinator first reads each stored deadline. The wall clock only stamps
 //! deadlines, and gives a pending member id the time it has left at the first read.
 
+use futures::FutureExt as _;
 use nisshi_storage::{
-    GroupRebalance, GroupState, RequestChannelService, RequestStorageService, Response,
+    GroupRebalance, GroupState, OutcomeSender, Request, RequestChannelService, RequestReceiver,
+    RequestStorageService, Response,
 };
 use pretty_assertions::assert_eq;
 use rama::Service as _;
@@ -460,16 +462,10 @@ fn issued_session() -> (Wrapper, Issued) {
 async fn another_join_keeps_the_committed_id_before_the_issuer_gets_its_reply() -> Result<()> {
     let storage = join_group::null_storage().await?;
     let service = RequestStorageService::new(storage.clone());
-    let (sender, mut requests) = nisshi_storage::bounded_channel(1);
-    let controller = Controller::new(
-        RequestChannelService::new(sender),
-        GroupCoordinatorConfig {
-            initial_rebalance_delay: Duration::ZERO,
-            ..GroupCoordinatorConfig::default()
-        },
-    );
+    let (controller, mut requests) = delayed_storage();
     let (group, issued) = issued_session();
-    let write = controller.store_with_pending_id(GROUP, &group, None, "join", Some(issued));
+    let write =
+        controller.store_with_pending_id(GROUP, &group, None, "join", Some(issued), Vec::new());
     tokio::pin!(write);
     assert!(futures::poll!(&mut write).is_pending());
     let request = requests.recv().await.expect("first join");
@@ -520,11 +516,17 @@ async fn failed_and_cancelled_writes_release_the_issued_timer() -> Result<()> {
         let (sender, mut requests) = nisshi_storage::bounded_channel(1);
         let controller = Controller::with_storage(RequestChannelService::new(sender))?;
         let (group, issued) = issued_session();
-        let mut write =
-            Box::pin(controller.store_with_pending_id(GROUP, &group, None, "join", Some(issued)));
+        let mut write = Box::pin(controller.store_with_pending_id(
+            GROUP,
+            &group,
+            None,
+            "join",
+            Some(issued),
+            Vec::new(),
+        ));
         assert!(futures::poll!(&mut write).is_pending());
         let request = requests.recv().await.expect("pending write");
-        let settled = controller.settled(group.clone(), GROUP, SystemTime::now())?;
+        let (settled, _) = controller.settled(group.clone(), GROUP, SystemTime::now())?;
         assert_eq!(ids(&["pending"]), pending_member_ids(&settled));
         if cancel {
             drop(write);
@@ -535,8 +537,176 @@ async fn failed_and_cancelled_writes_release_the_issued_timer() -> Result<()> {
                 .expect("failure");
             assert!(write.await.is_err());
         }
-        let settled = controller.settled(group, GROUP, SystemTime::now())?;
+        let (settled, _) = controller.settled(group, GROUP, SystemTime::now())?;
         assert!(pending_member_ids(&settled).is_empty());
     }
+    Ok(())
+}
+
+fn delayed_storage() -> (Controller<RequestChannelService>, RequestReceiver) {
+    let (sender, requests) = nisshi_storage::bounded_channel(1);
+    let controller = Controller::new(
+        RequestChannelService::new(sender),
+        GroupCoordinatorConfig {
+            initial_rebalance_delay: Duration::ZERO,
+            ..GroupCoordinatorConfig::default()
+        },
+    );
+    (controller, requests)
+}
+
+/// Returns the group the request will store and holds back the reply to its write.
+async fn pending_write(
+    mut operation: std::pin::Pin<&mut impl Future>,
+    requests: &mut RequestReceiver,
+    predecessor: &GroupDetail,
+) -> (GroupDetail, OutcomeSender) {
+    assert!(futures::poll!(&mut operation).is_pending());
+    let read = requests.try_recv().expect("group read");
+    std::assert_matches!(read.request, Request::GroupWithVersion(_));
+    _ = read.started.send(());
+    let stored = (predecessor.clone(), Version::default());
+    read.response
+        .send(Ok(Response::GroupWithVersion(Ok(Some(stored)))))
+        .expect("read reply");
+
+    assert!(futures::poll!(&mut operation).is_pending());
+    let write = requests.try_recv().expect("group write");
+    _ = write.started.send(());
+    let Request::UpdateGroup { detail, .. } = write.request else {
+        panic!("expected a group update");
+    };
+    (detail, write.response)
+}
+
+fn acknowledge(reply: OutcomeSender) {
+    reply
+        .send(Ok(Response::UpdateGroup(Ok(Version::default()))))
+        .expect("write reply");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sync_wait_survives_an_overlapping_description() -> Result<()> {
+    for describe_first in [true, false] {
+        let (controller, mut requests) = delayed_storage();
+        let stable = GroupDetail::from(&group::formed("leader", &[("leader", 0)]));
+        let join = join_group::join_with_metadata(
+            &controller,
+            3,
+            LONG_SESSION_TIMEOUT_MS,
+            60_000,
+            "leader",
+            None,
+            b"",
+        );
+        tokio::pin!(join);
+        let (written, reply) = pending_write(join.as_mut(), &mut requests, &stable).await;
+        let before = controller.first_reads.lock()?.revision;
+        if describe_first {
+            _ = controller.settle_stored(GROUP, stable.clone(), at(0), before)?;
+        }
+        acknowledge(reply);
+        let joined = join.now_or_never().expect("the leader rejoined")?;
+        assert_eq!(i16::from(ErrorCode::None), joined.error_code);
+        if !describe_first {
+            _ = controller.settle_stored(GROUP, stable, at(0), before)?;
+        }
+
+        // The member has a 120 s session. Only the missed sync can remove it at 61 s.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let sync = controller.sync(
+            GROUP,
+            joined.generation_id,
+            &joined.member_id,
+            None,
+            None,
+            None,
+            None,
+        );
+        tokio::pin!(sync);
+        let (settled, reply) = pending_write(sync.as_mut(), &mut requests, &written).await;
+        acknowledge(reply);
+        let Body::SyncGroupResponse(response) = sync.now_or_never().expect("leader sync")? else {
+            panic!("expected a sync response");
+        };
+        assert_eq!(i16::from(ErrorCode::UnknownMemberId), response.error_code);
+        assert!(settled.members.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_description_during_a_heartbeat_keeps_the_new_session_start() -> Result<()> {
+    let (controller, mut requests) = delayed_storage();
+    let predecessor = GroupDetail::from(&group::formed("leader", &[("leader", 0)]));
+    let heartbeat = controller.heartbeat(GROUP, 1, "leader", None);
+    tokio::pin!(heartbeat);
+    let (written, reply) = pending_write(heartbeat.as_mut(), &mut requests, &predecessor).await;
+    let before = controller.first_reads.lock()?.revision;
+    _ = controller.settle_stored(GROUP, predecessor, at(0), before)?;
+    acknowledge(reply);
+    std::assert_matches!(
+        heartbeat.await?,
+        Body::HeartbeatResponse(response) if response.error_code == i16::from(ErrorCode::None)
+    );
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let before = controller.first_reads.lock()?.revision;
+    let settled = controller.settle_stored(GROUP, written, at(10_000), before)?;
+    assert!(settled.member_ids().is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_version_five_join_counts_time_spent_waiting_for_the_write_reply() -> Result<()> {
+    let (controller, mut requests) = delayed_storage();
+    let join = join_group::join_with_metadata(&controller, 5, 10_000, 60_000, "", None, b"");
+    tokio::pin!(join);
+    let (written, reply) =
+        pending_write(join.as_mut(), &mut requests, &GroupDetail::default()).await;
+    tokio::time::advance(Duration::from_secs(6)).await;
+    acknowledge(reply);
+    let issued = join.await?;
+    assert_eq!(i16::from(ErrorCode::MemberIdRequired), issued.error_code);
+
+    let group = Wrapper::from_group_detail(written);
+    tokio::time::advance(Duration::from_millis(3_999)).await;
+    let (live, _) = controller.settled(group.clone(), GROUP, SystemTime::now())?;
+    assert_eq!(vec![issued.member_id], pending_member_ids(&live));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let (expired, _) = controller.settled(group, GROUP, SystemTime::now())?;
+    assert!(pending_member_ids(&expired).is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_write_reply_keeps_the_replacement_join_timer() -> Result<()> {
+    let (controller, mut requests) = delayed_storage();
+    let original = joining(at(60_000));
+    let write = controller.store_group(GROUP, &original, None, "join", Vec::new());
+    tokio::pin!(write);
+    assert!(futures::poll!(&mut write).is_pending());
+    let request = requests.try_recv().expect("group write");
+    _ = request.started.send(());
+
+    // A second broker replaces the wait before this broker gets the first write's reply.
+    let replacement = GroupDetail::from(&joining(at(61_000)));
+    let before = controller.first_reads.lock()?.revision;
+    _ = controller.settle_stored(GROUP, replacement.clone(), at(1_000), before)?;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    acknowledge(request.response);
+    assert!(write.await?);
+
+    tokio::time::advance(Duration::from_secs(59)).await;
+    let before = controller.first_reads.lock()?.revision;
+    let settled = controller.settle_stored(GROUP, replacement, at(61_000), before)?;
+    assert_eq!(ids(&["leader"]), settled.member_ids());
+    let reads = controller.first_reads.lock()?;
+    assert_eq!(
+        None,
+        reads
+            .deadlines
+            .join_remaining(GROUP, Some(at(60_000)), tokio::time::Instant::now())
+    );
     Ok(())
 }

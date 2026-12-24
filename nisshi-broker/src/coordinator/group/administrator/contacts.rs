@@ -21,12 +21,7 @@ use tokio::time::Instant;
 
 use super::Wrapper;
 
-/// A member's stored last contact, and when this coordinator first read it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FirstRead {
-    last_contact: SystemTime,
-    read_at: Instant,
-}
+type MemberContacts = BTreeMap<(String, SystemTime), Instant>;
 
 /// The stored last contact of each member of each group that this coordinator has read, with the
 /// instant at which it first read that value.
@@ -36,38 +31,34 @@ struct FirstRead {
 /// broker keeps this map for itself and compares stored values only for equality.
 #[derive(Debug, Default)]
 pub(super) struct Contacts {
-    groups: BTreeMap<String, BTreeMap<String, FirstRead>>,
+    groups: BTreeMap<String, MemberContacts>,
 }
 
 impl Contacts {
     /// Records each member's last contact. If the contact has not changed, the first read
     /// still starts the session. If a member has left, forget its contact.
     pub(super) fn observe(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
-        let seen = self.groups.remove(group_id).unwrap_or_default();
+        let mut seen = self.groups.remove(group_id).unwrap_or_default();
+        seen.retain(|(member, contact), _| group.last_contact(member) == Some(*contact));
+        Self::record(&mut seen, group, now);
+        if !seen.is_empty() {
+            _ = self.groups.insert(group_id.to_owned(), seen);
+        }
+    }
 
-        let observed = group
-            .member_ids()
-            .into_iter()
-            .filter_map(|member_id| {
-                let last_contact = group.last_contact(&member_id)?;
+    pub(super) fn merge(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
+        Self::record(
+            self.groups.entry(group_id.to_owned()).or_default(),
+            group,
+            now,
+        );
+    }
 
-                let read_at = seen
-                    .get(&member_id)
-                    .filter(|seen| seen.last_contact == last_contact)
-                    .map_or(now, |seen| seen.read_at);
-
-                Some((
-                    member_id,
-                    FirstRead {
-                        last_contact,
-                        read_at,
-                    },
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
-
-        if !observed.is_empty() {
-            _ = self.groups.insert(group_id.to_owned(), observed);
+    fn record(seen: &mut MemberContacts, group: &Wrapper, now: Instant) {
+        for member in group.member_ids() {
+            if let Some(contact) = group.last_contact(&member) {
+                _ = seen.entry((member, contact)).or_insert(now);
+            }
         }
     }
 
@@ -81,9 +72,8 @@ impl Contacts {
     ) -> Option<Instant> {
         self.groups
             .get(group_id)
-            .and_then(|members| members.get(member_id))
-            .filter(|seen| seen.last_contact == last_contact)
-            .map(|seen| seen.read_at)
+            .and_then(|members| members.get(&(member_id.to_owned(), last_contact)))
+            .copied()
     }
 
     /// Returns the end of the session on the monotonic clock. If the group has no contact

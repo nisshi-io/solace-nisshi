@@ -12,23 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The deadlines that this coordinator has read, each with the instant on the monotonic clock at
-//! which it first read them, so that it times each wait of a group on that clock.
+//! The end of each group wait on this coordinator's monotonic clock.
 
 use std::{collections::BTreeMap, sync::Mutex, time::SystemTime};
 
-use nisshi_coordinator::{Deadline, GroupCoordinatorConfig, PassedDeadlines, StoredDeadline};
+use nisshi_coordinator::{Deadline, GroupCoordinatorConfig, PassedDeadlines};
 use tokio::time::{Duration, Instant};
 
 use super::{FirstReads, Wrapper};
 
-/// A stored deadline, when this coordinator first read it, and the length that it gave the wait
-/// then.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Seen {
-    at: SystemTime,
-    first_read: Instant,
-    length: Duration,
+type Wait = (Deadline, SystemTime);
+type Timers = BTreeMap<Wait, Instant>;
+
+#[derive(Debug)]
+struct Extension {
+    original: SystemTime,
+    extended: SystemTime,
+    end: Instant,
 }
 
 /// The issuing broker starts the session before it saves the id. A wall clock change during
@@ -41,43 +41,33 @@ pub(super) struct Issued {
     pub(super) timeout: Duration,
 }
 
-impl Issued {
-    fn timer(&self) -> Seen {
-        Seen {
-            at: self.expires,
-            first_read: self.start,
-            length: self.timeout,
-        }
-    }
-}
-
 /// Keeps the session timer until the write finishes or the caller cancels it.
 /// Another request can read the id before the write returns. Keep the timer separate
 /// because an earlier snapshot can still omit the id.
 pub(super) struct Issuing<'a> {
     reads: &'a Mutex<FirstReads>,
     group_id: &'a str,
-    deadline: Deadline,
+    wait: Wait,
 }
 
 impl<'a> Issuing<'a> {
     pub(super) fn begin(
         reads: &'a Mutex<FirstReads>,
         group_id: &'a str,
-        issued: &Issued,
+        issued: Issued,
     ) -> crate::Result<Self> {
-        let deadline = Deadline::PendingMember(issued.member_id.clone());
+        let wait = (Deadline::PendingMember(issued.member_id), issued.expires);
         _ = reads
             .lock()?
             .deadlines
             .issuing
             .entry(group_id.to_owned())
             .or_default()
-            .insert(deadline.clone(), issued.timer());
+            .insert(wait.clone(), issued.start + issued.timeout);
         Ok(Self {
             reads,
             group_id,
-            deadline,
+            wait,
         })
     }
 }
@@ -87,7 +77,7 @@ impl Drop for Issuing<'_> {
         if let Ok(mut reads) = self.reads.lock()
             && let Some(timers) = reads.deadlines.issuing.get_mut(self.group_id)
         {
-            _ = timers.remove(&self.deadline);
+            _ = timers.remove(&self.wait);
             if timers.is_empty() {
                 _ = reads.deadlines.issuing.remove(self.group_id);
             }
@@ -109,11 +99,11 @@ impl Drop for Issuing<'_> {
 #[derive(Debug)]
 pub(super) struct Deadlines {
     config: GroupCoordinatorConfig,
-    groups: BTreeMap<String, BTreeMap<Deadline, Seen>>,
-    issuing: BTreeMap<String, BTreeMap<Deadline, Seen>>,
+    groups: BTreeMap<String, Timers>,
+    issuing: BTreeMap<String, Timers>,
     /// A read-only request can extend the initial delay while storage still holds the first
     /// delay. Keep both timers until storage changes the phase.
-    extensions: BTreeMap<String, Seen>,
+    extensions: BTreeMap<String, Extension>,
 }
 
 impl Deadlines {
@@ -126,30 +116,36 @@ impl Deadlines {
         }
     }
 
-    fn timer(
-        &self,
-        group_id: &str,
-        seen: Option<&BTreeMap<Deadline, Seen>>,
-        stored: &StoredDeadline,
-        monotonic_now: Instant,
-    ) -> Seen {
+    fn end(&self, group_id: &str, wait: &Wait, length: Duration, now: Instant) -> Instant {
         self.issuing
             .get(group_id)
-            .and_then(|timers| timers.get(&stored.deadline))
-            .or_else(|| seen.and_then(|timers| timers.get(&stored.deadline)))
-            .filter(|timer| timer.at == stored.at)
+            .and_then(|timers| timers.get(wait))
+            .or_else(|| self.groups.get(group_id)?.get(wait))
             .copied()
-            .unwrap_or(Seen {
-                at: stored.at,
-                first_read: monotonic_now,
-                length: stored.length,
+            .or_else(|| {
+                let extension = self.extensions.get(group_id)?;
+                (*wait == (Deadline::Join, extension.extended)).then_some(extension.end)
+            })
+            .unwrap_or_else(|| now + length)
+    }
+
+    fn timers(
+        &self,
+        group_id: &str,
+        group: &Wrapper,
+        now: SystemTime,
+        monotonic_now: Instant,
+    ) -> impl Iterator<Item = (Wait, Instant)> {
+        group
+            .deadlines(now, &self.config)
+            .into_iter()
+            .map(move |stored| {
+                let wait = (stored.deadline, stored.at);
+                let end = self.end(group_id, &wait, stored.length, monotonic_now);
+                (wait, end)
             })
     }
 
-    /// Records each wait that `group` stores, as read at `now` on the wall clock and at
-    /// `monotonic_now`. A wait keeps the instant and the length of this coordinator's first read
-    /// until the group stores another value for it. A wait that the group no longer has is
-    /// forgotten, and so is a group without waits.
     pub(super) fn observe(
         &mut self,
         group_id: &str,
@@ -157,36 +153,35 @@ impl Deadlines {
         now: SystemTime,
         monotonic_now: Instant,
     ) {
-        let mut seen = self.groups.remove(group_id).unwrap_or_default();
-        let join = group.join_phase().map(|phase| phase.deadline);
-        if join != seen.get(&Deadline::Join).map(|timer| timer.at)
-            && let Some(extension) = self.extensions.remove(group_id)
-            && Some(extension.at) == join
+        let observed = self
+            .timers(group_id, group, now, monotonic_now)
+            .collect::<Timers>();
+        if let Some(extension) = self.extensions.get(group_id)
+            && !observed.contains_key(&(Deadline::Join, extension.original))
         {
-            _ = seen.insert(Deadline::Join, extension);
+            _ = self.extensions.remove(group_id);
         }
-
-        let observed = group
-            .deadlines(now, &self.config)
-            .into_iter()
-            .map(|stored| {
-                let first = self.timer(group_id, Some(&seen), &stored, monotonic_now);
-                (stored.deadline, first)
-            })
-            .collect::<BTreeMap<_, _>>();
-
-        if !observed.is_empty() {
+        if observed.is_empty() {
+            _ = self.groups.remove(group_id);
+        } else {
             _ = self.groups.insert(group_id.to_owned(), observed);
         }
     }
 
-    pub(super) fn issue(&mut self, group_id: &str, issued: Issued) {
-        let timer = issued.timer();
-        _ = self
-            .groups
+    pub(super) fn merge(
+        &mut self,
+        group_id: &str,
+        group: &Wrapper,
+        now: SystemTime,
+        monotonic_now: Instant,
+    ) {
+        let written = self
+            .timers(group_id, group, now, monotonic_now)
+            .collect::<Vec<_>>();
+        self.groups
             .entry(group_id.to_owned())
             .or_default()
-            .insert(Deadline::PendingMember(issued.member_id), timer);
+            .extend(written);
     }
 
     pub(super) fn join_remaining(
@@ -197,65 +192,48 @@ impl Deadlines {
     ) -> Option<Duration> {
         self.groups
             .get(group_id)?
-            .get(&Deadline::Join)
-            .filter(|seen| Some(seen.at) == stored_deadline)
-            .map(|seen| (seen.first_read + seen.length).saturating_duration_since(now))
+            .get(&(Deadline::Join, stored_deadline?))
+            .map(|end| end.saturating_duration_since(now))
     }
 
-    pub(super) fn remember_extension(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
-        if let Some(phase) = group.join_phase()
+    pub(super) fn remember_extension(
+        &mut self,
+        group_id: &str,
+        original: Option<SystemTime>,
+        group: &Wrapper,
+        now: Instant,
+    ) {
+        if let Some(original) = original
+            && let Some(phase) = group.join_phase()
             && let Some(delay) = phase.initial_delay
-            && let Some(original) = self
-                .groups
-                .get(group_id)
-                .and_then(|seen| seen.get(&Deadline::Join))
-            && original.at != phase.deadline
+            && original != phase.deadline
         {
-            _ = self.extensions.entry(group_id.to_owned()).or_insert(Seen {
-                at: phase.deadline,
-                first_read: now,
-                length: Duration::from_millis(delay.delay_ms),
-            });
+            _ = self
+                .extensions
+                .entry(group_id.to_owned())
+                .or_insert(Extension {
+                    original,
+                    extended: phase.deadline,
+                    end: now + Duration::from_millis(delay.delay_ms),
+                });
         }
     }
 
     pub(super) fn passed_sync(&self, group_id: &str, now: Instant) -> PassedDeadlines {
         self.groups
             .get(group_id)
-            .and_then(|seen| seen.get(&Deadline::Sync))
-            .filter(|seen| seen.first_read + seen.length <= now)
-            .map(|seen| (Deadline::Sync, seen.at))
             .into_iter()
+            .flatten()
+            .filter(|((deadline, _), end)| *deadline == Deadline::Sync && **end <= now)
+            .map(|(wait, _)| wait.clone())
             .collect()
     }
 
     pub(super) fn passed_extension(&self, group_id: &str, now: Instant) -> Option<PassedDeadlines> {
         self.extensions
             .get(group_id)
-            .filter(|seen| seen.first_read + seen.length <= now)
-            .map(|seen| PassedDeadlines::from_iter([(Deadline::Join, seen.at)]))
-    }
-
-    /// Returns the instant at which each wait of `group` ends, with the stored value that
-    /// identifies it. A wait that this coordinator has not read counts from `monotonic_now`.
-    fn ends(
-        &self,
-        group_id: &str,
-        group: &Wrapper,
-        now: SystemTime,
-        monotonic_now: Instant,
-    ) -> Vec<(StoredDeadline, Instant)> {
-        let seen = self.groups.get(group_id);
-
-        group
-            .deadlines(now, &self.config)
-            .into_iter()
-            .map(|stored| {
-                let timer = self.timer(group_id, seen, &stored, monotonic_now);
-                let end = timer.first_read + timer.length;
-                (stored, end)
-            })
-            .collect()
+            .filter(|extension| extension.end <= now)
+            .map(|extension| PassedDeadlines::from_iter([(Deadline::Join, extension.extended)]))
     }
 
     /// Returns each wait of `group` that has lasted its whole length by `monotonic_now`.
@@ -266,14 +244,13 @@ impl Deadlines {
         now: SystemTime,
         monotonic_now: Instant,
     ) -> PassedDeadlines {
-        self.ends(group_id, group, now, monotonic_now)
-            .into_iter()
+        self.timers(group_id, group, now, monotonic_now)
             .filter(|(_, end)| *end <= monotonic_now)
-            .map(|(stored, _)| (stored.deadline, stored.at))
+            .map(|(wait, _)| wait)
             .collect()
     }
 
-    /// Returns the instant at which the first wait of `group` ends.
+    /// Returns the earliest end across all waits of `group`.
     pub(super) fn next_end(
         &self,
         group_id: &str,
@@ -281,8 +258,7 @@ impl Deadlines {
         now: SystemTime,
         monotonic_now: Instant,
     ) -> Option<Instant> {
-        self.ends(group_id, group, now, monotonic_now)
-            .into_iter()
+        self.timers(group_id, group, now, monotonic_now)
             .map(|(_, end)| end)
             .min()
     }

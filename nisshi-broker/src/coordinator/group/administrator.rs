@@ -115,6 +115,11 @@ enum Source {
     Storage,
 }
 
+enum Observation {
+    Read,
+    Write,
+}
+
 struct HeldJoin {
     member_id: String,
     generation_id: i32,
@@ -220,18 +225,14 @@ where
         group: Wrapper,
         version: Option<Version>,
         before: u64,
-        issued: Option<Issued>,
+        observation: Observation,
     ) -> Result<()> {
         let mut wrappers = self.wrappers.lock()?;
         let mut reads = self.first_reads.lock()?;
-        let current = reads.unchanged_since(group_id, before);
-        if current {
-            reads.observe(
-                group_id,
-                &group,
-                SystemTime::now(),
-                tokio::time::Instant::now(),
-            );
+        let now = SystemTime::now();
+        let monotonic_now = tokio::time::Instant::now();
+        if reads.unchanged_since(group_id, before) {
+            reads.observe(group_id, &group, now, monotonic_now);
             _ = wrappers.insert(
                 group_id.to_owned(),
                 Learned {
@@ -240,12 +241,13 @@ where
                     at: Instant::now(),
                 },
             );
-        }
-        // A concurrent read can see this id before the write returns. Only the issuer
-        // knows when the session started.
-        if let Some(issued) = issued {
-            reads.deadlines.issue(group_id, issued);
+        } else if matches!(observation, Observation::Write) {
+            // The other request may have read the group before this write or after a
+            // later one. Keep both sets of timers until a fresh read tells us which apply.
             reads.record(group_id);
+            reads.contacts.merge(group_id, &group, monotonic_now);
+            reads.deadlines.merge(group_id, &group, now, monotonic_now);
+            _ = wrappers.remove(group_id);
         }
         Ok(())
     }
@@ -260,7 +262,13 @@ where
             None => return Ok((Wrapper::Forming(Inner::new()), None)),
         };
 
-        self.cache(group_id, stored.0.clone(), stored.1.clone(), before, None)?;
+        self.cache(
+            group_id,
+            stored.0.clone(),
+            stored.1.clone(),
+            before,
+            Observation::Read,
+        )?;
         Ok(stored)
     }
 
@@ -304,7 +312,6 @@ where
         expired: Vec<ExpiredSession>,
     ) -> Result<bool> {
         let _issuing = issued
-            .as_ref()
             .map(|issued| Issuing::begin(&self.first_reads, group_id, issued))
             .transpose()?;
         let before = self.first_reads.lock()?.revision;
@@ -318,7 +325,13 @@ where
                     session.log_removal(group_id);
                 }
                 debug!(group_id, ?version, method);
-                self.cache(group_id, wrapper.clone(), Some(version), before, issued)?;
+                self.cache(
+                    group_id,
+                    wrapper.clone(),
+                    Some(version),
+                    before,
+                    Observation::Write,
+                )?;
                 self.wake_waiters(group_id)?;
                 Ok(true)
             }
@@ -333,7 +346,7 @@ where
                     Wrapper::from_group_detail(*current),
                     Some(version),
                     before,
-                    None,
+                    Observation::Read,
                 )?;
 
                 Ok(false)
@@ -407,11 +420,12 @@ where
         if current {
             reads.observe(group_id, &group, now, monotonic_now);
         }
+        let original = group.join_phase().map(|phase| phase.deadline);
         let (settled, _) = settle_with_sessions(group, group_id, now, &reads, monotonic_now);
         if current {
             reads
                 .deadlines
-                .remember_extension(group_id, &settled, monotonic_now);
+                .remember_extension(group_id, original, &settled, monotonic_now);
         }
         Ok(settled)
     }
@@ -474,8 +488,8 @@ impl ExpiredSession {
     }
 }
 
-/// What this coordinator has read of each group: the members' stored contacts and the group's
-/// stored deadlines, each with the instant at which it first read them.
+/// Tracks when each member's session started and when each group wait ends on the
+/// coordinator's monotonic clock.
 #[derive(Debug)]
 struct FirstReads {
     // Storage can return an old snapshot after another request recorded a new timer.
