@@ -484,7 +484,8 @@ impl Wrapper {
     }
 
     /// Expires the given members together before a rebalance can restart any sessions.
-    /// Returns [`ExpireOutcome::Removed`] if at least one member leaves.
+    /// Returns [`ExpireOutcome::Removed`] if at least one member leaves. The group keeps
+    /// members waiting in `JoinGroup` or `SyncGroup` even when it removes others in the same batch.
     pub fn expire_members<'a>(
         self,
         now: SystemTime,

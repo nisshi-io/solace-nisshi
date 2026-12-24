@@ -1826,15 +1826,8 @@ mod tests {
     }
 
     async fn storage(cluster: &str, node: i32) -> Result<ArcDynStorage> {
-        let builder = {
-            let mut builder = StorageContainer::builder();
-
-            for factory in crate::broker::builtin_storage_factories() {
-                builder.with_factory(factory);
-            }
-
-            builder
-        };
+        let mut builder = StorageContainer::builder();
+        builder.with_factory(Arc::new(nisshi_storage_dynostore::MemoryEngineFactory));
 
         builder
             .cluster_id(cluster)

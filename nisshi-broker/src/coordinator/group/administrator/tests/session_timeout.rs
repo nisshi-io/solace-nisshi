@@ -214,6 +214,52 @@ async fn only_the_stored_batch_logs_each_removal_with_its_own_clocks() -> Result
 }
 
 #[tokio::test(start_paused = true)]
+async fn heartbeat_logs_only_the_two_removals_and_keeps_the_member_waiting_in_join() -> Result<()> {
+    let storage = storage("cluster", 111).await?;
+    let controller = Controller::with_storage(storage.clone())?;
+    let group = group::forming(
+        "joined",
+        &[("absent-a", 0), ("joined", 0), ("absent-b", 0)],
+        group::join_phase(SystemTime::now() + Duration::from_secs(60), &["joined"]),
+        None,
+    );
+    _ = storage
+        .update_group(GROUP, GroupDetail::from(&group), None)
+        .await
+        .expect("create group");
+
+    // The first read starts all three sessions. Only the join deadline uses wall time.
+    _ = controller.stored_group(GROUP).await?;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    _ = controller.heartbeat(GROUP, 1, "absent-a", None).await?;
+
+    let (stored, _) = storage
+        .group_with_version(GROUP)
+        .await?
+        .expect("stored group");
+    assert_eq!(
+        vec!["joined"],
+        stored
+            .members
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    let recorded = events.recorded();
+    let mut removed = recorded
+        .iter()
+        .filter(|event| event.fields["message"] == "removed member on session expiry")
+        .map(|event| event.fields["member_id"].as_str())
+        .collect::<Vec<_>>();
+    removed.sort_unstable();
+    assert_eq!(vec!["absent-a", "absent-b"], removed);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stale_heartbeat_logs_no_removal_when_another_broker_renewed_the_session() -> Result<()> {
     let storage = storage("cluster", 111).await?;
     let controller = Controller::with_storage(storage.clone())?;
