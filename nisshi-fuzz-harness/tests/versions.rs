@@ -34,7 +34,7 @@ use nisshi_sans_io::{
     DescribeTopicPartitionsRequest, DescribeUserScramCredentialsRequest, ErrorCode, FetchRequest,
     FindCoordinatorRequest, IncrementalAlterConfigsRequest, InitProducerIdRequest,
     ListGroupsRequest, ListOffsetsRequest, ListPartitionReassignmentsRequest, MetadataRequest,
-    ProduceRequest, Request, metadata_request::MetadataRequestTopic,
+    OffsetForLeaderEpochRequest, ProduceRequest, Request, metadata_request::MetadataRequestTopic,
 };
 use nisshi_service::{CAPPED_API_VERSIONS, all_topics_at_v0, refuse_topic_ids, routable_range};
 use nisshi_storage::{
@@ -359,6 +359,11 @@ fn list_groups() {
 #[test]
 fn list_offsets() {
     check_every_version::<ListOffsetsRequest>(200);
+}
+
+#[test]
+fn offset_for_leader_epoch() {
+    check_every_version::<OffsetForLeaderEpochRequest>(200);
 }
 
 #[test]

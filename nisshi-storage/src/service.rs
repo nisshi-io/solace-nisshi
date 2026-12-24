@@ -41,6 +41,8 @@ mod list_groups;
 mod list_offsets;
 mod list_partition_reassignments;
 mod metadata;
+mod offset_for_leader_epoch;
+mod partition_reads;
 mod produce;
 #[cfg(test)]
 mod produce_all;
@@ -113,6 +115,9 @@ use nisshi_sans_io::{
     incremental_alter_configs_response::AlterConfigsResourceResponse,
     record::{deflated, inflated},
     txn_offset_commit_response::TxnOffsetCommitResponseTopic,
+};
+pub use offset_for_leader_epoch::{
+    OFFSET_FOR_LEADER_EPOCH_CONCURRENCY, OffsetForLeaderEpochService,
 };
 use opentelemetry::{
     KeyValue,
@@ -367,6 +372,9 @@ pub enum Response {
     UpsertUserScramCredential(Result<()>),
     UserScramCredential(Result<Option<ScramCredential>>),
 }
+
+/// How many failed partitions one log line names.
+const PARTITION_SAMPLE: usize = 8;
 
 /// Returns the error code that a partition answers when storage fails for
 /// it: [`Error::error_code`], with `KAFKA_STORAGE_ERROR` for an error that a
@@ -1353,6 +1361,10 @@ where
                         debug!("storage channel closed; ending supervisor loop");
                         break;
                     };
+
+                    if matches!(&request, Request::Metadata(_)) && tx.is_closed() {
+                        continue;
+                    }
 
                     // A fetch whose requester has stopped reading is answered with no batches
                     // instead of being served. The requester stops reading at the read's deadline,

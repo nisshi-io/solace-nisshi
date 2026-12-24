@@ -29,8 +29,8 @@ use tokio::time::{Duration, Instant, sleep};
 use tracing::{debug, error, instrument, warn};
 
 use crate::{
-    Error, METER, OffsetStage, Result, STORAGE_FAILURE_WARN_INTERVAL, Storage, StorageOperation,
-    TopicId, Topition, WarnLimit,
+    Error, LEADER_EPOCH, METER, OffsetStage, Result, STORAGE_FAILURE_WARN_INTERVAL, Storage,
+    StorageOperation, TopicId, Topition, WarnLimit,
     fetched::{ByteLimit, FetchUntilLimit as _},
     service::{
         read_deadline::{ReadDeadline, ReadWait, TimedOut},
@@ -722,8 +722,36 @@ where
             .records(if batches.is_empty() {
                 None
             } else {
-                Some(Frame { batches })
+                Some(Frame {
+                    batches: Self::with_leader_epoch(batches),
+                })
             })
+    }
+
+    /// Returns `batches` with each batch's partition leader epoch set to [`LEADER_EPOCH`], as a
+    /// Kafka leader sets it on each batch that it appends ([LogValidator.java#L276]).
+    ///
+    /// A stored batch holds the epoch that its producer wrote, -1 from a Java producer, and a
+    /// batch built from stored records holds the builder's -1. A consumer commits the epoch of
+    /// the last batch that it read, and validates its committed position with
+    /// OffsetForLeaderEpoch only when that epoch is not -1 (KIP-320). Nisshi's epoch never
+    /// changes, so every batch Fetch returns, including one stored before Nisshi set the epoch,
+    /// carries the epoch a Kafka leader would have set. If Nisshi ever has a second epoch, the
+    /// broker must set the epoch on append so each batch keeps the epoch it was appended at.
+    ///
+    /// The epoch is outside the batch's CRC ([DefaultRecordBatch.java#L66-L69]), so this changes
+    /// no checksum.
+    ///
+    /// [LogValidator.java#L276]: https://github.com/apache/kafka/blob/3.9.1/storage/src/main/java/org/apache/kafka/storage/internals/log/LogValidator.java#L276
+    /// [DefaultRecordBatch.java#L66-L69]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/record/DefaultRecordBatch.java#L66-L69
+    fn with_leader_epoch(batches: Vec<Batch>) -> Vec<Batch> {
+        batches
+            .into_iter()
+            .map(|batch| Batch {
+                partition_leader_epoch: LEADER_EPOCH,
+                ..batch
+            })
+            .collect()
     }
 
     /// Logs and counts a fetch offset beyond `bound` of the log, `below_log_start` or

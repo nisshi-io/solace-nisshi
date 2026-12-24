@@ -44,6 +44,12 @@ pub(crate) const LIST_OFFSETS_READ_DEADLINE: Duration = Duration::from_secs(5);
 /// one of [`LIST_OFFSETS_READ_DEADLINE`], under the Java admin client's 30s `request.timeout.ms`.
 pub(crate) const DESCRIBE_PRODUCERS_READ_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long OffsetForLeaderEpoch may spend in storage, for the whole request.
+///
+/// A partition that is unanswered at this deadline answers `REQUEST_TIMED_OUT`, which the Java
+/// consumer and librdkafka retry. The value is the one of [`LIST_OFFSETS_READ_DEADLINE`].
+pub(crate) const OFFSET_FOR_LEADER_EPOCH_READ_DEADLINE: Duration = Duration::from_secs(5);
+
 /// How long DeleteRecords may spend starting storage calls, for the whole
 /// request.
 ///

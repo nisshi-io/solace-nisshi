@@ -393,7 +393,7 @@ gets a limit of its own.
 Behind the proxy, a client whose reads already hold its share, while the limit
 is used up, sees reads that miss their deadline:
 Fetch responses with no records, and `REQUEST_TIMED_OUT` for ListOffsets
-partitions. The `nisshi_storage_read_deadline_exceeded` metric rises with
+and OffsetForLeaderEpoch partitions. The `nisshi_storage_read_deadline_exceeded` metric rises with
 `stage` set to `queued` and `wait` set to `client_read_limit`. When `wait` is
 `engine_read_limit`, a larger `pool_max_size` helps. When `wait` is
 `client_read_limit`, the client already held its share and the limit was full,

@@ -17,18 +17,15 @@
 
 use std::time::{Duration, Instant};
 
-use crate::{broker::register_broker, random::alphanumeric_string};
+use crate::{broker::register_broker, fetch, random::alphanumeric_string};
 use bytes::Bytes;
 use nisshi_broker::Result;
 use nisshi_sans_io::{
-    ByteSize as _, ErrorCode, FetchRequest, FetchResponse, IsolationLevel, NULL_TOPIC_ID,
-    RequestInput,
+    ByteSize as _, ErrorCode,
     create_topics_request::CreatableTopic,
-    fetch_request::{FetchPartition, FetchTopic},
     record::{Record, deflated, inflated},
 };
-use nisshi_storage::{FetchService, FetchValidationLayer, Storage, Topition};
-use rama::{Layer as _, Service, extensions::Extensions};
+use nisshi_storage::{Storage, Topition};
 use tracing::debug;
 
 /// Partition 0 is empty, partition 1 holds a 200 KiB record, and partitions 2 and 3 hold small
@@ -79,8 +76,8 @@ where
             .await?;
     }
 
-    let partitions = partition_data(
-        fetch_offsets_within(
+    let partitions = fetch::partition_data(
+        fetch::fetch_offsets_within(
             &sc,
             &topic_name,
             &[(0, 0), (1, 0), (2, 0), (3, 0)],
@@ -159,8 +156,8 @@ where
             .await?;
     }
 
-    let partitions = partition_data(
-        fetch_offsets_within(
+    let partitions = fetch::partition_data(
+        fetch::fetch_offsets_within(
             &sc,
             &topic_name,
             &[(0, 0), (1, 0), (2, 0), (3, 0)],
@@ -238,8 +235,8 @@ where
 
     // Partition 0 returns fewer than `min_bytes` alone, and partition 1's limit of 1,024 bytes
     // brings the bytes available above it.
-    let partitions = partition_data(
-        fetch_offsets_within(
+    let partitions = fetch::partition_data(
+        fetch::fetch_offsets_within(
             &sc,
             &topic_name,
             &[(0, 0), (1, 0)],
@@ -324,8 +321,8 @@ where
     // The Fetch answers after its first round, because `min_bytes` is 1, so a long `max_wait`
     // does not slow the test. It gives each read time to fill its limit on a slow machine,
     // where a read cut short by its deadline would return fewer records than fit.
-    let partitions = partition_data(
-        fetch_offsets_within(
+    let partitions = fetch::partition_data(
+        fetch::fetch_offsets_within(
             &sc,
             &topic_name,
             &[(0, 0), (1, 0)],
@@ -373,12 +370,7 @@ where
     G: Storage,
 {
     for _ in 0..count {
-        let batch = inflated::Batch::builder()
-            .record(Record::builder().value(Some(Bytes::copy_from_slice(
-                alphanumeric_string(15).as_bytes(),
-            ))))
-            .build()
-            .and_then(TryInto::try_into)?;
+        let batch = fetch::single_record_batch()?;
 
         _ = sc
             .produce(None, topition, batch)
@@ -387,66 +379,6 @@ where
     }
 
     Ok(())
-}
-
-/// Fetch through [`FetchService`], one entry per `(partition, fetch_offset)`,
-/// with the given `min_bytes`, `max_bytes` and `partition_max_bytes`.
-async fn fetch_offsets_within<G>(
-    sc: &G,
-    topic: &str,
-    partitions: &[(i32, i64)],
-    max_wait_ms: i32,
-    min_bytes: i32,
-    max_bytes: i32,
-    partition_max_bytes: i32,
-) -> Result<FetchResponse>
-where
-    G: Storage + Clone,
-{
-    FetchValidationLayer::new()
-        .layer(FetchService {
-            storage: sc.clone(),
-        })
-        .serve(RequestInput {
-            request: FetchRequest::default()
-                .max_wait_ms(max_wait_ms)
-                .min_bytes(min_bytes)
-                .max_bytes(Some(max_bytes))
-                .isolation_level(Some((&IsolationLevel::ReadUncommitted).into()))
-                .topics(Some(
-                    [FetchTopic::default()
-                        .topic(Some(topic.into()))
-                        .topic_id(Some(NULL_TOPIC_ID))
-                        .partitions(Some(
-                            partitions
-                                .iter()
-                                .map(|(partition, fetch_offset)| {
-                                    FetchPartition::default()
-                                        .partition(*partition)
-                                        .current_leader_epoch(Some(-1))
-                                        .fetch_offset(*fetch_offset)
-                                        .last_fetched_epoch(Some(-1))
-                                        .log_start_offset(Some(-1))
-                                        .partition_max_bytes(partition_max_bytes)
-                                })
-                                .collect(),
-                        ))]
-                    .into(),
-                )),
-            extensions: Extensions::default(),
-        })
-        .await
-        .map_err(Into::into)
-}
-
-/// The partition answers in a fetch response, in request order.
-fn partition_data(response: FetchResponse) -> Vec<nisshi_sans_io::fetch_response::PartitionData> {
-    response
-        .responses
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|topic| topic.partitions.unwrap_or_default())
-        .collect()
 }
 
 /// The offsets of the records in a partition answer, skipping the empty

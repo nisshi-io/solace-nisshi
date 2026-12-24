@@ -16,26 +16,7 @@ use super::*;
 
 #[tokio::test]
 async fn concurrent_offset_fetches_use_one_connection_per_group() -> Result<()> {
-    let (directory, engine, base, keyed) = fetch_engine_with_topic(true).await?;
-    let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
-        .build()
-        .await?;
-    let storage = Delegate {
-        cluster: engine.cluster_id().await?,
-        node: engine.node().await?,
-        advertised_listener: engine.advertised_listener().await?,
-        pool: Pool::builder(ConnectionManager {
-            db: Arc::new(Mutex::new(db)),
-            busy_timeout: Duration::from_millis(100),
-        })
-        .max_size(2)
-        .build()?,
-        schemas: None,
-        lake: None,
-        vacuum_into: None,
-        maintenance: Arc::new(Semaphore::new(1)),
-        compaction: CompactionMode::default(),
-    };
+    let (_directory, storage, base, keyed) = keyed_topic_with_two_connections().await?;
     for (group, offset) in [("group-a", 17), ("group-b", 23)] {
         let commit = OffsetCommitRequest::default().offset(offset);
         assert_eq!(

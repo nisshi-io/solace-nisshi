@@ -23,11 +23,12 @@ use nisshi_broker::{
 use nisshi_sans_io::{
     AddPartitionsToTxnRequest, ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body,
     BytesInput, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, Frame, FrameInput, Header,
-    IsolationLevel, ListOffset, ListOffsetsRequest, ListOffsetsResponse, ProduceRequest,
-    RootMessageMeta,
+    IsolationLevel, ListOffset, ListOffsetsRequest, ListOffsetsResponse,
+    OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, ProduceRequest, RootMessageMeta,
     api_versions_response::ApiVersion,
     create_topics_request::CreatableTopic,
     list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
+    offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
 };
 use nisshi_service::{BytesFrameLayer, CAPPED_API_VERSIONS, FrameRouteService};
 use nisshi_storage::{AutoCreateRefusals, KnownTopics, TopicCreationConfig};
@@ -156,17 +157,17 @@ async fn full_route_table_has_the_expected_route_count() -> Result<()> {
     )?;
     // The broker does not register a route for GetTelemetrySubscriptions, so it does not
     // advertise the client telemetry APIs.
-    assert_eq!(25, with_storage_routes.len());
+    assert_eq!(26, with_storage_routes.len());
 
     let with_coordinator_routes = coordinator::services(with_storage_routes, coordinator)?;
-    assert_eq!(25 + 9, with_coordinator_routes.len());
+    assert_eq!(26 + 9, with_coordinator_routes.len());
 
     let with_auth_routes = auth::services(with_coordinator_routes)?;
-    assert_eq!(25 + 9 + 2, with_auth_routes.len());
+    assert_eq!(26 + 9 + 2, with_auth_routes.len());
 
     let route_table = with_auth_routes.build().map_err(Error::from)?;
     // `build` adds the `ApiVersions` route itself.
-    assert_eq!(25 + 9 + 2 + 1, route_table.len());
+    assert_eq!(26 + 9 + 2 + 1, route_table.len());
 
     Ok(())
 }
@@ -256,6 +257,7 @@ async fn api_versions_advertises_the_expected_table() -> Result<()> {
         (20, 0, 6), // DeleteTopics
         (21, 0, 2), // DeleteRecords
         (22, 0, 5), // InitProducerId
+        (23, 0, 4), // OffsetForLeaderEpoch
         (24, 0, 3), // AddPartitionsToTxn
         (25, 0, 4), // AddOffsetsToTxn
         (26, 0, 4), // EndTxn
@@ -359,6 +361,94 @@ async fn list_offsets_v0_round_trip() -> Result<()> {
         ErrorCode::try_from(partitions[0].error_code)?
     );
     assert_eq!(Some(vec![0]), partitions[0].old_style_offsets);
+
+    Ok(())
+}
+
+// Version 0 has no leader epoch in the response and no current leader epoch in the request, and
+// version 4 is the first flexible version, so this test encodes the request and decodes the
+// response at both, as a client that negotiated each would.
+#[tokio::test]
+async fn offset_for_leader_epoch_round_trips_at_versions_0_and_4() -> Result<()> {
+    let route_table = route_table().await?;
+    let topic = "offset-for-leader-epoch";
+
+    let created = serve(
+        &route_table,
+        CreateTopicsRequest::KEY,
+        7,
+        CreateTopicsRequest::default()
+            .validate_only(Some(false))
+            .timeout_ms(5_000)
+            .topics(Some(vec![
+                CreatableTopic::default()
+                    .name(topic.into())
+                    .num_partitions(1)
+                    .replication_factor(1)
+                    .assignments(Some([].into()))
+                    .configs(Some([].into())),
+            ]))
+            .into(),
+    )
+    .await?;
+
+    let created = CreateTopicsResponse::try_from(created.body)?;
+    assert_eq!(
+        ErrorCode::None,
+        ErrorCode::try_from(created.topics.unwrap_or_default()[0].error_code)?
+    );
+
+    let bytes_frame = BytesFrameLayer::default().into_layer(route_table);
+
+    for (api_version, current_leader_epoch, leader_epoch) in
+        [(0, None, None), (4, Some(0), Some(0))]
+    {
+        let request = Frame::request(
+            Header::Request {
+                api_key: OffsetForLeaderEpochRequest::KEY,
+                api_version,
+                correlation_id: 3,
+                client_id: Some("offset-for-leader-epoch".into()),
+            },
+            OffsetForLeaderEpochRequest::default()
+                .replica_id((api_version >= 3).then_some(-1))
+                .topics(Some(vec![
+                    OffsetForLeaderTopic::default()
+                        .topic(topic.into())
+                        .partitions(Some(vec![
+                            OffsetForLeaderPartition::default()
+                                .partition(0)
+                                .current_leader_epoch(current_leader_epoch)
+                                .leader_epoch(0),
+                        ])),
+                ]))
+                .into(),
+        )?;
+
+        let response: Bytes = bytes_frame
+            .serve(BytesInput {
+                bytes: request,
+                extensions: Extensions::default(),
+            })
+            .await?;
+
+        let response =
+            Frame::response_from_bytes(response, OffsetForLeaderEpochRequest::KEY, api_version)?;
+        let response = OffsetForLeaderEpochResponse::try_from(response.body)?;
+
+        let topics = response.topics.unwrap_or_default();
+        assert_eq!(1, topics.len(), "v{api_version}");
+
+        let partitions = topics[0].partitions.clone().unwrap_or_default();
+        assert_eq!(1, partitions.len(), "v{api_version}");
+        assert_eq!(
+            ErrorCode::None,
+            ErrorCode::try_from(partitions[0].error_code)?,
+            "v{api_version}"
+        );
+        assert_eq!(leader_epoch, partitions[0].leader_epoch, "v{api_version}");
+        assert_eq!(0, partitions[0].end_offset, "v{api_version}");
+    }
 
     Ok(())
 }

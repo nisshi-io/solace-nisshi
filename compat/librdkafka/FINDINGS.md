@@ -56,7 +56,8 @@ Sweeps of the librdkafka integration test suite against
 
 2. **ListOffsets by timestamp returns wrong/no offsets** — offsets-for-
    times queries return incorrect offsets or time out (0031, 0034, 0054,
-   0059, and 0015/0030 which seek by time).
+   0059, and 0015 which seeks by time). 0030 passes in the quick mode that `run.sh`
+   uses.
 
 3. **CreatePartitions returns an empty topics array** —
    `CreatePartitions_result_topics returned NULL` (0044, 0069, 0112).

@@ -33,6 +33,7 @@
     "fuzz_list_partition_reassignments_storage": 900,
     "fuzz_member_metadata": 1800,
     "fuzz_metadata_storage": 900,
+    "fuzz_offset_for_leader_epoch_storage": 900,
     "fuzz_produce_storage": 900,
     "fuzz_request_decode": 1800,
     "fuzz_response_decode": 1800,
