@@ -260,7 +260,7 @@ async fn stored_group_wakes_a_waiting_subscription() -> Result<()> {
     let group = Wrapper::Forming(Inner::new());
     assert!(
         controller
-            .store_group("group", &group, None, "test")
+            .store_group("group", &group, None, "test", Vec::new())
             .await?
     );
 

@@ -51,6 +51,7 @@ fn settle_at(
         contacts,
         monotonic_at(start, millis),
     )
+    .0
 }
 
 #[test]

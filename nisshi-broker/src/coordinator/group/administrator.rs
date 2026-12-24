@@ -250,6 +250,7 @@ where
         wrapper: &Wrapper,
         version: Option<Version>,
         method: &'static str,
+        expired: Vec<ExpiredSession>,
     ) -> Result<bool> {
         match self
             .storage
@@ -257,6 +258,9 @@ where
             .await
         {
             Ok(version) => {
+                for session in expired {
+                    session.log_removal(group_id);
+                }
                 debug!(group_id, ?version, method);
                 self.cache(group_id, wrapper.clone(), Some(version))?;
                 self.wake_waiters(group_id)?;
@@ -317,7 +321,12 @@ where
 
     /// Settles a group using the contacts recorded when the coordinator cached it.
     /// If the cached copy is stale, reading it must not overwrite newer contacts.
-    fn settled(&self, group: Wrapper, group_id: &str, now: SystemTime) -> Result<Wrapper> {
+    fn settled(
+        &self,
+        group: Wrapper,
+        group_id: &str,
+        now: SystemTime,
+    ) -> Result<(Wrapper, Vec<ExpiredSession>)> {
         self.contacts
             .lock()
             .map(|contacts| {
@@ -338,13 +347,8 @@ where
         let mut contacts = self.contacts.lock()?;
         let monotonic_now = tokio::time::Instant::now();
         contacts.observe(group_id, &group, monotonic_now);
-        Ok(settle_with_sessions(
-            group,
-            group_id,
-            now,
-            &contacts,
-            monotonic_now,
-        ))
+        let (settled, _) = settle_with_sessions(group, group_id, now, &contacts, monotonic_now);
+        Ok(settled)
     }
 
     /// Returns each group's state after session expiry and any deadlines due by now.
@@ -366,7 +370,45 @@ where
     }
 }
 
+struct ExpiredSession {
+    member_id: String,
+    generation_id: i32,
+    session_timeout: Duration,
+    elapsed_since_first_read: Option<Duration>,
+    wall_clock_contact_age: Option<Duration>,
+}
+
+impl ExpiredSession {
+    fn log_removal(self, group_id: &str) {
+        let Self {
+            member_id,
+            generation_id,
+            session_timeout,
+            elapsed_since_first_read,
+            wall_clock_contact_age,
+        } = self;
+        let reason = if elapsed_since_first_read.is_some() {
+            "session_timeout"
+        } else {
+            "missing_contact"
+        };
+        info!(
+            group_id,
+            member_id,
+            generation_id,
+            reason,
+            ?elapsed_since_first_read,
+            ?wall_clock_contact_age,
+            ?session_timeout,
+            "removed member on session expiry"
+        );
+    }
+}
+
 /// Expires members if their sessions have lapsed, unless they are waiting in a join or sync.
+/// Returns the removals for this attempt because only a successful write confirms them.
+/// Expiry precedes group deadlines because ending a join phase restarts sessions.
+///
 /// Session expiry uses the monotonic clock, as in Kafka's [`SystemTimer`]. Join, sync and
 /// pending member deadlines still use the wall clock (SOL-162350).
 ///
@@ -376,19 +418,13 @@ where
 ///
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
-fn expire_lapsed_sessions(
+fn settle_with_sessions(
     group: Wrapper,
     group_id: &str,
     now: SystemTime,
     contacts: &Contacts,
     monotonic_now: tokio::time::Instant,
-) -> Wrapper {
-    struct ExpiredSession {
-        member_id: String,
-        deadline: Option<tokio::time::Instant>,
-        last_contact: Option<SystemTime>,
-    }
-
+) -> (Wrapper, Vec<ExpiredSession>) {
     let generation_id = group.generation_id();
     let session_timeout = group.session_timeout();
     let expired = group
@@ -400,9 +436,14 @@ fn expire_lapsed_sessions(
             deadline
                 .is_none_or(|deadline| monotonic_now > deadline)
                 .then(|| ExpiredSession {
-                    last_contact: group.last_contact(&member_id),
+                    generation_id,
+                    session_timeout,
+                    elapsed_since_first_read: deadline
+                        .map(|deadline| monotonic_now.duration_since(deadline - session_timeout)),
+                    wall_clock_contact_age: group
+                        .last_contact(&member_id)
+                        .map(|contact| now.duration_since(contact).unwrap_or_default()),
                     member_id,
-                    deadline,
                 })
         })
         .collect::<Vec<_>>();
@@ -410,47 +451,11 @@ fn expire_lapsed_sessions(
         now,
         expired.iter().map(|session| session.member_id.as_str()),
     );
-    if expiry == ExpireOutcome::Removed {
-        for ExpiredSession {
-            member_id,
-            deadline,
-            last_contact,
-        } in expired
-        {
-            let elapsed_since_first_read =
-                deadline.map(|deadline| monotonic_now.duration_since(deadline - session_timeout));
-            let wall_clock_contact_age =
-                last_contact.map(|contact| now.duration_since(contact).unwrap_or_default());
-            let reason = if deadline.is_some() {
-                "session_timeout"
-            } else {
-                "missing_contact"
-            };
-            info!(
-                group_id,
-                member_id,
-                generation_id,
-                reason,
-                ?elapsed_since_first_read,
-                ?wall_clock_contact_age,
-                ?session_timeout,
-                "removed member on session expiry"
-            );
-        }
-    }
-    group
-}
-
-/// Settles sessions before group deadlines. If a session has lapsed, remove the member
-/// before the join phase ends.
-fn settle_with_sessions(
-    group: Wrapper,
-    group_id: &str,
-    now: SystemTime,
-    contacts: &Contacts,
-    monotonic_now: tokio::time::Instant,
-) -> Wrapper {
-    expire_lapsed_sessions(group, group_id, now, contacts, monotonic_now).settle(group_id, now)
+    let removed = match expiry {
+        ExpireOutcome::Removed => expired,
+        _ => Vec::new(),
+    };
+    (group.settle(group_id, now), removed)
 }
 
 /// Returns the next session or group deadline on the monotonic clock. If a member is
@@ -581,7 +586,7 @@ where
                     reason,
                 };
 
-                let settled = self.settled(stored.clone(), group_id, now)?;
+                let (settled, expired) = self.settled(stored.clone(), group_id, now)?;
                 let was_without_protocol = settled.protocol_name().is_none();
 
                 let (updated, reply) = settled.join(now, &request, self.config.initial_rebalance_delay);
@@ -590,7 +595,7 @@ where
 
                 if updated != stored
                     && !self
-                        .store_group(group_id, &updated, version, "join")
+                        .store_group(group_id, &updated, version, "join", expired)
                         .await?
                 {
                     max_age = self.config.poll_interval;
@@ -751,15 +756,14 @@ where
                 let (stored, version, _) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (updated, reply) = self
-                    .settled(stored.clone(), group_id, now)?
-                    .sync(now, &request);
+                let (settled, expired) = self.settled(stored.clone(), group_id, now)?;
+                let (updated, reply) = settled.sync(now, &request);
 
                 debug!(group_id, %updated, ?version, ?reply);
 
                 if updated != stored
                     && !self
-                        .store_group(group_id, &updated, version, "sync")
+                        .store_group(group_id, &updated, version, "sync", expired)
                         .await?
                 {
                     max_age = self.config.poll_interval;
@@ -818,9 +822,8 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = self
-                    .settled(original.clone(), group_id, now)?
-                    .leave(now, group_id, member_id, members);
+                let (settled, expired) = self.settled(original.clone(), group_id, now)?;
+                let (wrapper, body) = settled.leave(now, group_id, member_id, members);
 
                 if wrapper == original {
                     // An answer that changes nothing needs no write. The cache can be older than
@@ -836,7 +839,7 @@ where
                 }
 
                 if self
-                    .store_group(group_id, &wrapper, version, "leave")
+                    .store_group(group_id, &wrapper, version, "leave", expired)
                     .await?
                 {
                     return Ok(body);
@@ -869,9 +872,8 @@ where
                 let (original, version) = self.stored_group(group_id).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, error_code) = self
-                    .settled(original.clone(), group_id, now)?
-                    .check_offset_commit(now, &offset_commit);
+                let (settled, expired) = self.settled(original.clone(), group_id, now)?;
+                let (wrapper, error_code) = settled.check_offset_commit(now, &offset_commit);
 
                 // The coordinator stores the group before the offsets, and stores the offsets only
                 // if the group's conditional write lands. A lost write means that another broker
@@ -883,7 +885,7 @@ where
 
                 if !is_unchanged
                     && !self
-                        .store_group(group_id, &wrapper, version, "offset_commit")
+                        .store_group(group_id, &wrapper, version, "offset_commit", expired)
                         .await?
                 {
                     continue;
@@ -940,15 +942,20 @@ where
             let (original, version) = self.stored_group(group_id).await?;
             let now = SystemTime::now();
 
-            let (wrapper, error_code) = self
-                .settled(original.clone(), group_id, now)?
-                .check_offset_commit(now, &detail);
+            let (settled, expired) = self.settled(original.clone(), group_id, now)?;
+            let (wrapper, error_code) = settled.check_offset_commit(now, &detail);
 
             let is_unchanged = wrapper == original && version.is_some();
 
             if is_unchanged
                 || self
-                    .store_group(group_id, &wrapper, version, "txn_offset_commit_fence")
+                    .store_group(
+                        group_id,
+                        &wrapper,
+                        version,
+                        "txn_offset_commit_fence",
+                        expired,
+                    )
                     .await?
             {
                 return Ok(error_code);
@@ -997,13 +1004,9 @@ where
                 let (original, version, source) = self.recent_group(group_id, max_age).await?;
                 let now = SystemTime::now();
 
-                let (wrapper, body) = self.settled(original.clone(), group_id, now)?.heartbeat(
-                    now,
-                    group_id,
-                    generation_id,
-                    member_id,
-                    group_instance_id,
-                );
+                let (settled, expired) = self.settled(original.clone(), group_id, now)?;
+                let (wrapper, body) =
+                    settled.heartbeat(now, group_id, generation_id, member_id, group_instance_id);
 
                 if wrapper == original {
                     // An answer that changes nothing needs no write. The cache can be older than
@@ -1019,7 +1022,7 @@ where
                 }
 
                 if self
-                    .store_group(group_id, &wrapper, version, "heartbeat")
+                    .store_group(group_id, &wrapper, version, "heartbeat", expired)
                     .await?
                 {
                     return Ok(body);

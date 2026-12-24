@@ -34,7 +34,7 @@ fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
 
     contacts.observe(GROUP, &group, monotonic_at(start, 15_000));
     let now = monotonic_at(start, 20_000);
-    let settled = settle_with_sessions(group, GROUP, group::at(20_000), &contacts, now);
+    let (settled, _) = settle_with_sessions(group, GROUP, group::at(20_000), &contacts, now);
 
     assert_eq!(
         Some(monotonic_at(start, 25_000)),

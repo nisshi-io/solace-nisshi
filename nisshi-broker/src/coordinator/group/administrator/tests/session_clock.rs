@@ -116,7 +116,7 @@ fn a_member_without_a_contact_expires_immediately() {
         Some(start),
         next_change(&group, GROUP, &contacts, at(0), start)
     );
-    let settled = settle_with_sessions(group, GROUP, at(0), &contacts, start);
+    let (settled, _) = settle_with_sessions(group, GROUP, at(0), &contacts, start);
     assert!(settled.member_ids().is_empty());
 }
 
@@ -127,7 +127,7 @@ fn a_forward_wall_clock_jump_removes_no_member() {
     let contacts = read_at(&group, start);
 
     // The wall clock moves 60 s, six sessions, while the monotonic clock moves 1 s.
-    let settled = settle_with_sessions(
+    let (settled, _) = settle_with_sessions(
         group.clone(),
         GROUP,
         at(60_000),
@@ -145,7 +145,7 @@ fn a_backward_wall_clock_jump_still_removes_a_silent_member() {
     let contacts = read_at(&group, start);
 
     // The wall clock moves back 60 s, while the monotonic clock moves 1 ms past the session.
-    let settled = settle_with_sessions(
+    let (settled, _) = settle_with_sessions(
         group,
         GROUP,
         at(0) - Duration::from_secs(60),
@@ -166,7 +166,8 @@ fn a_changed_contact_restarts_the_session() {
     let group = formed("leader", &[("leader", 1), ("follower", 0)]);
     contacts.observe(GROUP, &group, monotonic_at(start, 8_000));
 
-    let settled = settle_with_sessions(group, GROUP, at(1), &contacts, monotonic_at(start, 11_000));
+    let (settled, _) =
+        settle_with_sessions(group, GROUP, at(1), &contacts, monotonic_at(start, 11_000));
 
     assert_eq!(ids(&["leader"]), settled.member_ids());
 }

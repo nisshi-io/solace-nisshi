@@ -161,50 +161,81 @@ impl<S: Subscriber> Layer<S> for SessionTimeoutEvents {
     }
 }
 
-#[test]
-fn each_removal_logs_both_clocks_and_the_reason_once() {
-    for (last_contact, reason, elapsed, age) in [
-        (
-            Some(group::at(0)),
-            "session_timeout",
-            "Some(11s)",
-            "Some(60s)",
-        ),
-        (None, "missing_contact", "None", "None"),
+#[tokio::test(start_paused = true)]
+async fn only_the_stored_batch_logs_each_removal_with_its_own_clocks() -> Result<()> {
+    let storage = storage("cluster", 111).await?;
+    let controller = Controller::with_storage(storage.clone())?;
+    let mut detail = GroupDetail::from(&group::formed("leader", &[("leader", 0), ("missing", 0)]));
+    detail
+        .members
+        .get_mut("missing")
+        .expect("member")
+        .last_contact = None;
+    _ = storage
+        .update_group(GROUP, detail, None)
+        .await
+        .expect("create group");
+    let (original, version) = controller.stored_group(GROUP).await?;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    _ = controller.list_groups(None).await?;
+    assert!(session_expiry::describe(&controller).await?.is_empty());
+    let (settled, expired) = controller.settled(original, GROUP, group::at(60_000))?;
+    assert!(settled.member_ids().is_empty());
+    assert!(events.recorded().is_empty());
+
+    assert!(
+        controller
+            .store_group(GROUP, &settled, version, "test", expired)
+            .await?
+    );
+    let recorded = events.recorded();
+    assert_eq!(2, recorded.len(), "{recorded:?}");
+    for (member, reason, elapsed, age) in [
+        ("leader", "session_timeout", "Some(11s)", "Some(60s)"),
+        ("missing", "missing_contact", "None", "None"),
     ] {
-        let mut detail = GroupDetail::from(&group::formed("leader", &[("leader", 0)]));
-        detail
-            .members
-            .get_mut("leader")
-            .expect("leader")
-            .last_contact = last_contact;
-        let group = Wrapper::from_group_detail(detail);
-        let start = tokio::time::Instant::now();
-        let contacts = session_expiry::read_at(&group, start);
-        let events = SessionTimeoutEvents::default();
-        let _guard = events.capture();
-
-        let settled = settle_with_sessions(
-            group,
-            GROUP,
-            group::at(60_000),
-            &contacts,
-            start + Duration::from_secs(11),
-        );
-
-        assert!(settled.member_ids().is_empty());
-        let recorded = events.recorded();
-        assert_eq!(1, recorded.len(), "{recorded:?}");
-        let event = &recorded[0];
+        let event = recorded
+            .iter()
+            .find(|event| event.fields["member_id"] == member)
+            .expect("removal");
+        assert_eq!("removed member on session expiry", event.fields["message"]);
         assert_eq!(Level::INFO, event.level);
         assert_eq!(GROUP, event.fields["group_id"]);
-        assert_eq!("leader", event.fields["member_id"]);
         assert_eq!("1", event.fields["generation_id"]);
         assert_eq!(reason, event.fields["reason"]);
         assert_eq!(elapsed, event.fields["elapsed_since_first_read"]);
         assert_eq!(age, event.fields["wall_clock_contact_age"]);
         assert_eq!("10s", event.fields["session_timeout"]);
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_heartbeat_logs_no_removal_when_another_broker_renewed_the_session() -> Result<()> {
+    let storage = storage("cluster", 111).await?;
+    let controller = Controller::with_storage(storage.clone())?;
+    let original = group::formed("leader", &[("leader", 0)]);
+    let version = storage
+        .update_group(GROUP, GroupDetail::from(&original), None)
+        .await
+        .expect("create group");
+    _ = controller.stored_group(GROUP).await?;
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let renewed = group::formed("leader", &[("leader", 9_000)]);
+    _ = storage
+        .update_group(GROUP, GroupDetail::from(&renewed), Some(version))
+        .await
+        .expect("renew session");
+
+    let events = SessionTimeoutEvents::default();
+    let _guard = events.capture();
+    let response = controller.heartbeat(GROUP, 1, "leader", None).await?;
+    assert_matches!(response, Body::HeartbeatResponse(response) if response.error_code == 0);
+    assert!(events.recorded().is_empty());
+    Ok(())
 }
 
 #[tokio::test]
