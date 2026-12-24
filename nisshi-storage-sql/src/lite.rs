@@ -3407,6 +3407,11 @@ impl Storage for Delegate {
             );
 
             let mut data = fetched_sender.send_offsets(offset_stage).await?;
+
+            if offset >= high_watermark {
+                return Ok(ReadEnd::Finished);
+            }
+
             let first_may_exceed = limit.is_soft();
             let mut read_end = ReadEnd::Finished;
 

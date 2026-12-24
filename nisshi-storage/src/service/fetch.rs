@@ -1,5 +1,8 @@
 // Copyright (c) Solace Corporation
 //
+// Contributors outside Solace:
+//   Sercan Degirmenci
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -29,8 +32,9 @@ use tokio::time::{Duration, Instant, sleep};
 use tracing::{debug, error, instrument, warn};
 
 use crate::{
-    Error, METER, OffsetStage, Result, STORAGE_FAILURE_WARN_INTERVAL, Storage, StorageOperation,
-    TopicId, Topition, WarnLimit,
+    Error, FetchWakeup, METER, OffsetStage, Result, STORAGE_FAILURE_WARN_INTERVAL, Storage,
+    StorageOperation, TopicId, Topition, WarnLimit,
+    fetch_wakeup::FetchWaiter,
     fetched::{ByteLimit, FetchUntilLimit as _},
     service::{
         read_deadline::{ReadDeadline, ReadWait, TimedOut},
@@ -129,6 +133,13 @@ static FETCH_UNKNOWN_PARTITION: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// 10s and 60s, so any `max_wait` fits. Java does not add `max_wait` to its 30s timeout, so a Java
 /// client with a `max_wait` over 25s gives up before the read ends.
 const FETCH_DEADLINE_OVERHEAD: Duration = Duration::from_secs(5);
+
+/// Minimum interval between storage polls while an idle Fetch waits out `max_wait`.
+///
+/// Halving the remaining wait without a floor fires a burst of sub-100ms polls in the final
+/// fraction of `max_wait`. When `remaining` is at or below this floor, the fetch waits out
+/// `remaining` for a local write notification and returns if none arrives.
+const MIN_FETCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Logs a read of `tp` at `offset` that its deadline stopped. The [`ReadDeadline`] that ran the
 /// read has already counted it in the `nisshi_storage_read_deadline_exceeded` counter.
@@ -523,6 +534,21 @@ where
         if ahead_of_cached_high_watermark {
             FETCH_AHEAD_OF_CACHED_HIGH_WATERMARK
                 .add(1, &[KeyValue::new("topic", topic.to_owned())]);
+        }
+
+        // The log holds no readable records at or past the isolation level's upper offset, so
+        // answer with the watermarks directly instead of opening a record read in storage.
+        let visible_end = match isolation {
+            IsolationLevel::ReadCommitted => offset_stage.last_stable(),
+            IsolationLevel::ReadUncommitted => offset_stage.high_watermark(),
+        };
+        if fetch_offset >= visible_end {
+            return Ok(PartitionRead::without_records(Self::partition_data(
+                partition_index,
+                offset_stage,
+                Vec::new(),
+                Vec::new(),
+            )));
         }
 
         // With a soft limit, the read returns its first record or batch even when it is larger
@@ -969,11 +995,12 @@ where
     }
 
     /// Reads the partitions of one topic of a Fetch in `round`.
-    #[instrument(skip(self, round, fetch))]
+    #[instrument(skip(self, round, fetch, resolved))]
     async fn fetch_topic(
         &self,
         round: &mut FetchRound,
         fetch: &FetchTopic,
+        mut resolved: Option<&mut Vec<Topition>>,
     ) -> Result<FetchableTopicResponse> {
         let metadata = match self.storage.metadata(Some(&[fetch.into()])).await {
             Ok(metadata) => metadata,
@@ -1021,6 +1048,10 @@ where
                     // the whole request.
                     tokio::task::consume_budget().await;
                     continue;
+                }
+
+                if let Some(resolved) = resolved.as_deref_mut() {
+                    resolved.push(Topition::new(name.as_str(), fetch_partition.partition));
                 }
 
                 let read = round
@@ -1113,18 +1144,30 @@ where
             let fetch_deadline = fetch_deadline(started_at, max_wait);
             let mut responses = vec![];
             let mut iteration = 0;
+            let wakeup = self.storage.fetch_wakeup();
+            let has_unresolved_ids = topics.iter().any(|fetch| fetch.topic.is_none());
+            let mut waiter = wakeup.filter(|_| !has_unresolved_ids).map(|wakeup| {
+                let watched = named_topitions(topics);
+                wakeup.waiter(&watched, isolation)
+            });
+            let mut resolved_topitions = has_unresolved_ids.then(Vec::new);
 
             // The first round reads before any check of `max_wait`, as in Kafka, so a Fetch with
             // `max_wait` of zero answers with every record that the round found.
             loop {
                 responses.clear();
 
+                let seq_before = wakeup.map(FetchWakeup::write_sequence);
+                let mut armed = waiter.as_ref().map(FetchWaiter::arm);
+
                 let mut round =
                     FetchRound::new(topics, max_bytes, fetch_deadline, min_bytes, isolation);
 
                 let fetch_started_at = Instant::now();
                 for fetch in topics.iter() {
-                    let fetch_response = self.fetch_topic(&mut round, fetch).await?;
+                    let fetch_response = self
+                        .fetch_topic(&mut round, fetch, resolved_topitions.as_mut())
+                        .await?;
 
                     responses.push(fetch_response);
                 }
@@ -1170,6 +1213,24 @@ where
                     break;
                 }
 
+                // A Fetch v13+ request identifies topics by UUID, so per-partition waiters are
+                // registered once the first round resolves topic names from metadata. If a local
+                // write completed while that first round ran, poll again without sleeping so the
+                // write is not missed.
+                if waiter.is_none()
+                    && let Some(wakeup) = wakeup
+                    && let Some(resolved) = resolved_topitions.take()
+                {
+                    let resolved_waiter = wakeup.waiter(&resolved, isolation);
+                    armed = Some(resolved_waiter.arm());
+                    waiter = Some(resolved_waiter);
+
+                    if seq_before.is_some_and(|before| wakeup.write_sequence() != before) {
+                        iteration += 1;
+                        continue;
+                    }
+                }
+
                 {
                     let fetch_elapsed = fetch_started_at.elapsed();
 
@@ -1182,7 +1243,24 @@ where
                     }
                 }
 
-                sleep(remaining / 2).await;
+                let final_wait = remaining <= MIN_FETCH_POLL_INTERVAL;
+                let delay = if final_wait {
+                    remaining
+                } else {
+                    (remaining / 2).max(MIN_FETCH_POLL_INTERVAL)
+                };
+
+                let woken = match armed {
+                    Some(armed) => armed.wait_for(delay).await,
+                    None => {
+                        sleep(delay).await;
+                        false
+                    }
+                };
+
+                if final_wait && !woken {
+                    break;
+                }
 
                 iteration += 1;
             }
@@ -1190,6 +1268,23 @@ where
             Ok(responses)
         }
     }
+}
+
+/// Returns the `(topic, partition)` pairs explicitly named in `topics`.
+fn named_topitions(topics: &[FetchTopic]) -> Vec<Topition> {
+    topics
+        .iter()
+        .filter_map(|fetch| {
+            let name = fetch.topic.as_deref()?;
+            let partitions = fetch.partitions.as_deref()?;
+            Some(
+                partitions
+                    .iter()
+                    .map(move |partition| Topition::new(name, partition.partition)),
+            )
+        })
+        .flatten()
+        .collect()
 }
 
 /// The `aborted_transactions` of an answer that reports no aborted transactions.
@@ -2183,12 +2278,11 @@ mod tests {
         Ok(())
     }
 
-    /// The log start offset and the high watermark are both valid fetch
-    /// offsets: the first is the oldest record, the second the next one to
-    /// be written, where a caught-up consumer waits.
+    /// The log start offset reaches storage because records exist below the high watermark, while
+    /// a fetch at the high watermark answers with no error and skips reading records from storage.
     #[tokio::test(start_paused = true)]
-    async fn boundary_offsets_reach_storage() -> Result<()> {
-        for fetch_offset in [100, 1_000] {
+    async fn boundary_offsets_handle_bounds_without_reading_at_high_watermark() -> Result<()> {
+        for (fetch_offset, want_calls) in [(100, vec![100]), (1_000, vec![])] {
             let storage = bounded();
             storage.responses.lock()?.push(vec![]);
 
@@ -2208,17 +2302,18 @@ mod tests {
             );
             assert_eq!(1_000, partition.high_watermark);
             assert_eq!(Some(100), partition.log_start_offset);
-            assert_eq!(vec![fetch_offset], storage.call_offsets());
+            assert_eq!(want_calls, storage.call_offsets());
         }
 
         Ok(())
     }
 
-    /// The upper bound is the high watermark for every isolation level: a
-    /// `ReadCommitted` fetch between the last stable offset and the high
-    /// watermark reaches storage, which bounds it by the last stable offset.
+    /// The upper bound is the high watermark for every isolation level, so a `ReadCommitted`
+    /// fetch between the last stable offset and the high watermark answers with no error and
+    /// skips reading records from storage because no committed record is visible at or above
+    /// the last stable offset.
     #[tokio::test(start_paused = true)]
-    async fn read_committed_above_last_stable_reaches_storage() -> Result<()> {
+    async fn read_committed_at_or_above_last_stable_skips_record_read() -> Result<()> {
         for fetch_offset in [700, 1_000] {
             let storage = bounded();
             storage.responses.lock()?.push(vec![]);
@@ -2237,7 +2332,7 @@ mod tests {
                 ErrorCode::try_from(partition.error_code)?,
                 "fetch at {fetch_offset}"
             );
-            assert_eq!(vec![fetch_offset], storage.call_offsets());
+            assert!(storage.call_offsets().is_empty());
         }
 
         Ok(())
@@ -2824,6 +2919,7 @@ mod tests {
         }
     });
 
+    mod idle_polling;
     mod storage_error;
 
     const TOPIC: &str = "abc";

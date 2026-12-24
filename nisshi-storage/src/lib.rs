@@ -3,6 +3,7 @@
 // Contributors outside Solace:
 //   Enwei Jiao
 //   Or Hayat
+//   Sercan Degirmenci
 //   Shane Kennedy
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -212,6 +213,7 @@ pub mod config;
 #[cfg(test)]
 mod decoded_batch_probe;
 mod decoded_budget;
+mod fetch_wakeup;
 pub mod fetched;
 mod inflate;
 pub mod lake_skip;
@@ -251,6 +253,7 @@ pub use batch::ProduceRequestBatcher;
 pub use decoded_budget::{
     configure_produce_decoded_bytes, default_bytes as default_produce_decoded_bytes,
 };
+pub use fetch_wakeup::FetchWakeup;
 pub use fetched::{ByteLimit, FetchedDataSender, FetchedRecord, FetchedSender, ReadEnd};
 pub use inflate::{inflate, offload};
 pub use latency::LatencyIntroducingStorage;
@@ -2323,6 +2326,12 @@ pub trait Storage: Debug + Send + Sync + 'static {
         None
     }
 
+    /// Returns the local write notifier for this storage handle, if it notifies waiting fetches
+    /// when records are produced or transactions commit through it.
+    fn fetch_wakeup(&self) -> Option<&FetchWakeup> {
+        None
+    }
+
     /// Reads the records of `topition` from `offset`, and sends them as it reads them through
     /// `fetched_sender`, the sending end of a channel that the caller reads.
     ///
@@ -2715,6 +2724,10 @@ where
         self.as_ref().produce_permits()
     }
 
+    fn fetch_wakeup(&self) -> Option<&FetchWakeup> {
+        self.as_ref().fetch_wakeup()
+    }
+
     async fn delete_topic(&self, topic: &TopicId) -> Result<ErrorCode> {
         self.as_ref().delete_topic(topic).await
     }
@@ -3053,6 +3066,10 @@ where
 
     fn produce_permits(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         self.as_ref().produce_permits()
+    }
+
+    fn fetch_wakeup(&self) -> Option<&FetchWakeup> {
+        self.as_ref().fetch_wakeup()
     }
 
     async fn delete_topic(&self, topic: &TopicId) -> Result<ErrorCode> {
@@ -3692,7 +3709,7 @@ impl Builder<i32, String, Url, Url> {
             pb.finish_with_message(format!("{} connected to storage", Emoji("✅", ""),));
         }
 
-        Ok(storage)
+        Ok(Arc::new(fetch_wakeup::NotifyingStorage::new(storage)))
     }
 }
 

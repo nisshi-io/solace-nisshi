@@ -922,6 +922,10 @@ where
         self.storage.produce_permits()
     }
 
+    fn fetch_wakeup(&self) -> Option<&crate::FetchWakeup> {
+        self.storage.fetch_wakeup()
+    }
+
     async fn delete_topic(&self, topic: &TopicId) -> Result<ErrorCode> {
         self.storage.delete_topic(topic).await
     }

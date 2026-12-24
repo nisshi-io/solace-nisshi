@@ -2037,6 +2037,11 @@ impl Postgres {
         );
 
         let mut fetched_data = fetched_sender.send_offsets(offset_stage).await?;
+
+        if offset >= high_watermark {
+            return Ok(RecordsStatement::Ended(ReadEnd::Finished));
+        }
+
         let mut read_end = ReadEnd::Finished;
 
         let tx = c.transaction().await?;
