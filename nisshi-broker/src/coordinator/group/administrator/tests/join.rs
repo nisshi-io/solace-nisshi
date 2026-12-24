@@ -14,6 +14,7 @@
 
 //! Tests of `Controller::join` over storage: what the coordinator stores when a member joins.
 
+use nisshi_coordinator::{Deadline, PassedDeadlines};
 use nisshi_sans_io::join_group_response::JoinGroupResponse;
 use nisshi_storage::{ArcDynStorage, LatencyIntroducingStorage};
 use pretty_assertions::assert_eq;
@@ -312,9 +313,13 @@ async fn a_late_cache_update_for_a_deleted_group_cannot_fence_a_new_static_membe
     controller.wake_waiters(GROUP)?;
     assert!(futures::poll!(&mut join).is_pending());
 
-    // Settling at the stored deadline avoids waiting for the wall clock.
+    // Passing the initial delay as over avoids waiting for it.
     let deadline = current.join_phase().expect("initial delay").deadline;
-    let completed = current.settle(GROUP, deadline);
+    let completed = current.settle(
+        GROUP,
+        deadline,
+        &PassedDeadlines::from_iter([(Deadline::Join, deadline)]),
+    );
     assert!(held.can_resume_from(&completed));
     assert!(
         controller

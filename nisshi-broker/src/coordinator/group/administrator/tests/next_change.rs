@@ -32,7 +32,12 @@ fn a_parked_join_past_its_timeout_waits_for_the_absent_members_session() {
         None,
     );
 
-    contacts.observe(GROUP, &group, monotonic_at(start, 15_000));
+    contacts.observe(
+        GROUP,
+        &group,
+        group::at(15_000),
+        monotonic_at(start, 15_000),
+    );
     let now = monotonic_at(start, 20_000);
     let settled = settle_with_sessions(group, GROUP, group::at(20_000), &contacts, now);
 
@@ -69,7 +74,7 @@ fn a_stable_group_wakes_when_the_first_session_ends() {
         monotonic_at(start, 1_000),
     );
     let now = monotonic_at(start, 5_000);
-    contacts.observe(GROUP, &group, now);
+    contacts.observe(GROUP, &group, group::at(5_000), now);
     assert_eq!(
         Some(monotonic_at(start, 11_000)),
         next_change(&group, GROUP, &contacts, group::at(5_000), now)

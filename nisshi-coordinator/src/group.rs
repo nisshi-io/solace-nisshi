@@ -35,6 +35,7 @@ use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
 use super::{
+    GroupCoordinatorConfig,
     request::{GroupProtocol, JoinRequest, OffsetCommit, SyncRequest},
     response,
 };
@@ -84,6 +85,49 @@ pub enum ExpireOutcome {
     /// The group has no member with this id. A pending member id, which `JoinGroup` gives with
     /// `MEMBER_ID_REQUIRED`, is not a member: [`Wrapper::settle`] forgets it at its deadline.
     NotAMember,
+}
+
+/// A wait of a group that ends at a deadline, as one of Kafka's timers for the group.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Deadline {
+    /// The join phase, which Kafka's `DelayedJoin` or `InitialDelayedJoin` ends.
+    Join,
+    /// The wait for each member's `SyncGroup`, which Kafka's `DelayedSync` ends.
+    Sync,
+    /// The wait for a pending member id to join, which Kafka's `DelayedHeartbeat` ends.
+    PendingMember(String),
+}
+
+/// A wait as the group stores it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredDeadline {
+    pub deadline: Deadline,
+    /// The stored wall-clock time. Every broker reads the same value, so it identifies the wait.
+    /// A step that starts a new wait stores a new value.
+    pub at: SystemTime,
+    /// How long the wait lasts from when a coordinator first reads `at`.
+    pub length: Duration,
+}
+
+/// The waits that a caller has timed out, each with the stored value that identifies it. A
+/// caller collects them from `(Deadline, SystemTime)` pairs.
+///
+/// A caller times each wait on its own clock and tells the group which have passed. The group
+/// ignores an entry whose stored value isn't the one it holds for that wait, so an entry about an
+/// earlier wait can't end a later wait of the same kind.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PassedDeadlines(BTreeSet<(Deadline, SystemTime)>);
+
+impl PassedDeadlines {
+    fn has(&self, deadline: Deadline, at: SystemTime) -> bool {
+        self.0.contains(&(deadline, at))
+    }
+}
+
+impl FromIterator<(Deadline, SystemTime)> for PassedDeadlines {
+    fn from_iter<I: IntoIterator<Item = (Deadline, SystemTime)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
 }
 
 /// A consumer group's state machine. Each step takes the group, the time and the step's input.
@@ -146,9 +190,9 @@ pub trait Group: Debug {
     /// if the group has no join phase. During a join phase, a removal ends the phase if every
     /// remaining member has joined and no member id is pending.
     ///
-    /// In a stable group the removal also drops members who missed the sync deadline.
-    /// If the group still awaits the leader's assignment, those members stay for the new
-    /// join phase.
+    /// In a stable group the removal also drops members who haven't sent `SyncGroup`, if
+    /// `passed` holds the group's sync wait, as [`Wrapper::settle`] takes it. If the group still
+    /// awaits the leader's assignment, those members stay for the new join phase.
     ///
     /// Check each session on the returned group before expiring another member. This step
     /// doesn't check the last contact. Ending a join phase restarts every remaining session.
@@ -159,7 +203,12 @@ pub trait Group: Debug {
     /// [five minutes]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java#L256
     /// [`expireClassicGroupMemberHeartbeat`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4423-L4458
     /// [`removeMemberAndUpdateClassicGroup`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4473-L4493
-    fn expire_member(self, now: SystemTime, member_id: &str) -> (Self::ExpireState, ExpireOutcome);
+    fn expire_member(
+        self,
+        now: SystemTime,
+        member_id: &str,
+        passed: &PassedDeadlines,
+    ) -> (Self::ExpireState, ExpireOutcome);
 }
 
 #[derive(Clone, Debug)]
@@ -309,7 +358,8 @@ impl Wrapper {
                 // A broker that stored the group without its rebalance state held each request
                 // for a fixed time. Its forming group with members has no deadline, so the
                 // coordinator gives it a join phase that every member must rejoin. The deadline
-                // comes from the stored group, so that each read of the group finds the same one.
+                // comes from the stored group, so that each read of the group finds the same value,
+                // which identifies the wait.
                 if inner.state.join_phase.is_none()
                     && inner.pending_sync.is_none()
                     && !inner.members.is_empty()
@@ -496,19 +546,25 @@ impl Wrapper {
         }
     }
 
-    /// Makes each change that the group's deadlines cause by `now`: the coordinator forgets each
-    /// pending member id whose deadline has passed, ends a join phase whose deadline has passed,
-    /// and removes each member that has not sent `SyncGroup` by the sync deadline.
-    /// It doesn't expire sessions. If a session has expired, call [`Group::expire_member`] first.
+    /// Makes each change that the waits in `passed` cause: the coordinator forgets each pending
+    /// member id whose wait has passed, ends a join phase whose wait has passed, and removes each
+    /// member that has not sent `SyncGroup` when the sync wait has passed. `now` only stamps what
+    /// the changes write: the deadline of a wait that they start, and the contacts that they
+    /// restart. It doesn't expire sessions. If a session has expired, call
+    /// [`Group::expire_member`] first.
     ///
-    /// Call this before each request and again when the timer for [`Self::next_deadline`]
-    /// fires. A join phase can end while every member waits for a reply.
-    #[instrument(skip(self, now))]
-    pub fn settle(self, group_id: &str, now: SystemTime) -> Self {
+    /// The caller times each wait from [`Self::deadlines`], and builds `passed` from the group
+    /// that it passes here, after its session expiries, because an expiry can start a new wait.
+    /// An entry whose stored value isn't the group's changes nothing.
+    ///
+    /// Call this before each request and again when the first wait ends. A join phase can end
+    /// while every member waits for a reply.
+    #[instrument(skip(self, now, passed))]
+    pub fn settle(self, group_id: &str, now: SystemTime, passed: &PassedDeadlines) -> Self {
         match self {
             Self::Forming(mut inner) => {
                 let was_completing_rebalance = inner.is_completing_rebalance();
-                let forgot_pending = inner.forget_pending_members(now);
+                let forgot_pending = inner.forget_pending_members(passed);
 
                 if inner.state.join_phase.is_some() {
                     // Even during the initial delay, Kafka ends the join phase if the last
@@ -517,9 +573,9 @@ impl Wrapper {
                         inner.complete_join_if_all_joined(now);
                     }
 
-                    inner.end_join_phase_after_deadline(now);
+                    inner.end_join_phase_after_deadline(now, passed);
                 } else if was_completing_rebalance
-                    && !inner.remove_members_pending_sync(now).is_empty()
+                    && !inner.remove_members_pending_sync(passed).is_empty()
                 {
                     inner.rebalance_after_removal(now);
                 }
@@ -528,9 +584,9 @@ impl Wrapper {
             }
 
             Self::Formed(mut inner) => {
-                _ = inner.forget_pending_members(now);
+                _ = inner.forget_pending_members(passed);
 
-                if inner.remove_members_pending_sync(now).is_empty() {
+                if inner.remove_members_pending_sync(passed).is_empty() {
                     Self::Formed(inner)
                 } else {
                     inner.rebalance_after_removal(now)
@@ -539,12 +595,63 @@ impl Wrapper {
         }
     }
 
-    /// Returns the earliest time at which [`Wrapper::settle`] would change the group.
-    pub fn next_deadline(&self) -> Option<SystemTime> {
-        match self {
-            Self::Forming(inner) => inner.next_deadline(),
-            Self::Formed(inner) => inner.next_deadline(),
-        }
+    /// Returns each wait that the group stores, with the length that it lasts from when a
+    /// coordinator first reads it, as Kafka gives each timer a length when it schedules it.
+    ///
+    /// A join phase lasts the group's rebalance timeout, or its delay while the group forms from
+    /// empty, and the sync wait lasts the rebalance timeout. The group doesn't store a pending
+    /// member id's session timeout, so its wait lasts until the stored expiry by the wall clock at
+    /// `now`, at most `config.max_session_timeout`, and none once the expiry has passed. The
+    /// broker that gives out the id reads it at once, so it gives the whole session timeout.
+    /// Another broker reads the expiry on its own wall clock.
+    pub fn deadlines(
+        &self,
+        now: SystemTime,
+        config: &GroupCoordinatorConfig,
+    ) -> Vec<StoredDeadline> {
+        let (rebalance_timeout, join_phase, pending_sync, pending_members) = match self {
+            Self::Forming(inner) => (
+                inner.rebalance_timeout(),
+                inner.state.join_phase.as_ref(),
+                inner.pending_sync.as_ref(),
+                &inner.pending_members,
+            ),
+
+            Self::Formed(inner) => (
+                inner.rebalance_timeout(),
+                None,
+                inner.pending_sync.as_ref(),
+                &inner.pending_members,
+            ),
+        };
+
+        join_phase
+            .map(|join_phase| StoredDeadline {
+                deadline: Deadline::Join,
+                at: join_phase.deadline,
+                length: join_phase
+                    .initial_delay
+                    .map_or(rebalance_timeout, |initial_delay| {
+                        Duration::from_millis(initial_delay.delay_ms)
+                    }),
+            })
+            .into_iter()
+            .chain(pending_sync.map(|pending_sync| StoredDeadline {
+                deadline: Deadline::Sync,
+                at: pending_sync.deadline,
+                length: rebalance_timeout,
+            }))
+            .chain(pending_members.iter().map(|(member_id, expires)| {
+                StoredDeadline {
+                    deadline: Deadline::PendingMember(member_id.clone()),
+                    at: *expires,
+                    length: expires
+                        .duration_since(now)
+                        .unwrap_or_default()
+                        .min(config.max_session_timeout),
+                }
+            }))
+            .collect()
     }
 
     /// Returns whether `member_id` waits in a join phase or for the leader's assignment, so that
@@ -620,14 +727,19 @@ impl Group for Wrapper {
         }
     }
 
-    fn expire_member(self, now: SystemTime, member_id: &str) -> (Wrapper, ExpireOutcome) {
+    fn expire_member(
+        self,
+        now: SystemTime,
+        member_id: &str,
+        passed: &PassedDeadlines,
+    ) -> (Wrapper, ExpireOutcome) {
         match self {
             Self::Forming(inner) => {
-                let (state, expiry) = inner.expire_member(now, member_id);
+                let (state, expiry) = inner.expire_member(now, member_id, passed);
                 (state.into(), expiry)
             }
 
-            Self::Formed(inner) => inner.expire_member(now, member_id),
+            Self::Formed(inner) => inner.expire_member(now, member_id, passed),
         }
     }
 
@@ -1026,12 +1138,11 @@ where
         member.client_host = request.client_host.unwrap_or_default().to_owned();
     }
 
-    /// Forgets each pending member id whose session timeout has expired. Returns whether it forgot
-    /// one.
-    fn forget_pending_members(&mut self, now: SystemTime) -> bool {
+    /// Forgets each pending member id whose wait has passed. Returns whether it forgot one.
+    fn forget_pending_members(&mut self, passed: &PassedDeadlines) -> bool {
         let before = self.pending_members.len();
         self.pending_members.retain(|member_id, expires| {
-            let keep = *expires > now;
+            let keep = !passed.has(Deadline::PendingMember(member_id.clone()), *expires);
             if !keep {
                 info!(
                     member_id,
@@ -1056,13 +1167,14 @@ where
         }
     }
 
-    /// Removes each member that has not sent `SyncGroup` by the sync deadline, static members
-    /// too, as Kafka's [`expirePendingSync`] does. Returns the ids of the members it removed.
+    /// Removes each member that has not sent `SyncGroup` once the sync wait has passed, static
+    /// members too, as Kafka's [`expirePendingSync`] does. Returns the ids of the members it
+    /// removed.
     ///
     /// [`expirePendingSync`]: https://github.com/apache/kafka/blob/3.9.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java#L4854
-    fn remove_members_pending_sync(&mut self, now: SystemTime) -> Vec<String> {
+    fn remove_members_pending_sync(&mut self, passed: &PassedDeadlines) -> Vec<String> {
         match self.pending_sync.take() {
-            Some(pending_sync) if pending_sync.deadline <= now => {
+            Some(pending_sync) if passed.has(Deadline::Sync, pending_sync.deadline) => {
                 info!(members = ?pending_sync.members, "removed members that didn't sync");
 
                 pending_sync
@@ -1198,10 +1310,6 @@ where
 
         None
     }
-
-    fn earliest_pending_member_expiry(&self) -> Option<SystemTime> {
-        self.pending_members.values().min().copied()
-    }
 }
 
 impl Inner<Forming> {
@@ -1252,22 +1360,6 @@ impl Inner<Forming> {
                 .members
                 .retain(|member_id| members.contains_key(member_id));
         }
-    }
-
-    fn next_deadline(&self) -> Option<SystemTime> {
-        [
-            self.state
-                .join_phase
-                .as_ref()
-                .map(|join_phase| join_phase.deadline),
-            self.pending_sync
-                .as_ref()
-                .map(|pending_sync| pending_sync.deadline),
-            self.earliest_pending_member_expiry(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
     }
 
     fn is_completing_rebalance(&self) -> bool {
@@ -1391,14 +1483,13 @@ impl Inner<Forming> {
         }
     }
 
-    /// Ends the join phase at its deadline. If another new member joined during the delay
-    /// at generation zero, the group gets another delay within the rebalance timeout.
-    ///
-    /// A request can read the group after more than one deadline has passed, so the coordinator
-    /// handles each of them in turn.
-    fn end_join_phase_after_deadline(&mut self, now: SystemTime) {
-        while let Some(join_phase) = self.state.join_phase.as_mut()
-            && join_phase.deadline <= now
+    /// Ends the join phase if `passed` holds it. If another new member joined during the delay
+    /// at generation zero, the group gets another delay within the rebalance timeout. The next
+    /// delay has a new deadline, which no caller has timed yet, so it runs whole from when a
+    /// caller reads it, as Kafka schedules the next delay when the last one fires.
+    fn end_join_phase_after_deadline(&mut self, now: SystemTime, passed: &PassedDeadlines) {
+        if let Some(join_phase) = self.state.join_phase.as_mut()
+            && passed.has(Deadline::Join, join_phase.deadline)
         {
             // Older brokers can store the extension flag at any generation.
             if self.generation_id == 0
@@ -1688,18 +1779,6 @@ impl Inner<Forming> {
 }
 
 impl Inner<Formed> {
-    fn next_deadline(&self) -> Option<SystemTime> {
-        [
-            self.pending_sync
-                .as_ref()
-                .map(|pending_sync| pending_sync.deadline),
-            self.earliest_pending_member_expiry(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
     fn rebalance_after_removal(self, now: SystemTime) -> Wrapper {
         let mut forming = self.into_preparing_rebalance(now);
         forming.complete_join_if_all_joined(now);
@@ -2132,10 +2211,13 @@ impl Group for Inner<Forming> {
         (self, error_code)
     }
 
+    /// A forming group checks no wait here. An expiry in a completing rebalance starts a join
+    /// phase, which ends the sync wait, as Kafka's `prepareRebalance` cancels the pending sync.
     fn expire_member(
         mut self,
         now: SystemTime,
         member_id: &str,
+        _passed: &PassedDeadlines,
     ) -> (Self::ExpireState, ExpireOutcome) {
         if !self.members.contains_key(member_id) {
             return (self, ExpireOutcome::NotAMember);
@@ -2390,6 +2472,7 @@ impl Group for Inner<Formed> {
         mut self,
         now: SystemTime,
         member_id: &str,
+        passed: &PassedDeadlines,
     ) -> (Self::ExpireState, ExpireOutcome) {
         if self.members.remove(member_id).is_none() {
             return (self.into(), ExpireOutcome::NotAMember);
@@ -2399,7 +2482,7 @@ impl Group for Inner<Formed> {
         // the members that missed the sync deadline are removed first, or they would stay in the
         // join phase.
         let mut member_ids = vec![member_id.to_owned()];
-        member_ids.extend(self.remove_members_pending_sync(now));
+        member_ids.extend(self.remove_members_pending_sync(passed));
 
         (
             self.rebalance_after_removal(now),

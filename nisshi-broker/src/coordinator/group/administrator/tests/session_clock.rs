@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Session expiry uses the monotonic clock, starting at the first read of a stored contact.
-//! Join, sync and pending member deadlines still use the wall clock (SOL-162350).
+//! The group's join, sync and pending member waits use it too, as `deadline_clock` tests.
 
 use pretty_assertions::assert_eq;
 
@@ -71,7 +71,8 @@ fn ids(member_ids: &[&str]) -> Vec<String> {
 fn contacts_forget_departed_members_and_removed_groups() {
     let start = tokio::time::Instant::now();
     let group = formed("leader", &[("leader", 0), ("follower", 0)]);
-    let mut contacts = read_at(&group, start);
+    let mut contacts = Contacts::default();
+    contacts.observe(GROUP, &group, start);
     assert_eq!(Some(start), contacts.first_read(GROUP, "follower", at(0)));
 
     contacts.observe(GROUP, &formed("leader", &[("leader", 0)]), start);
@@ -96,7 +97,7 @@ fn next_change_allows_a_full_session_for_an_unread_contact() {
         next_change(
             &group,
             GROUP,
-            &Contacts::default(),
+            &FirstReads::new(GroupCoordinatorConfig::default()),
             at(60_000),
             monotonic_now
         )
@@ -164,7 +165,7 @@ fn a_changed_contact_restarts_the_session() {
     // The wall clock stays at the start, give or take 1 ms. The leader's heartbeat, stored by
     // another broker, stamps a new contact that this coordinator reads 8 s in.
     let group = formed("leader", &[("leader", 1), ("follower", 0)]);
-    contacts.observe(GROUP, &group, monotonic_at(start, 8_000));
+    contacts.observe(GROUP, &group, at(8_000), monotonic_at(start, 8_000));
 
     let settled = settle_with_sessions(group, GROUP, at(1), &contacts, monotonic_at(start, 11_000));
 
@@ -177,7 +178,7 @@ fn next_change_is_the_earliest_lapse_on_the_monotonic_clock() {
     let mut contacts = read_at(&formed("leader", &[("leader", 0), ("follower", 0)]), start);
 
     let group = formed("leader", &[("leader", 4_000), ("follower", 0)]);
-    contacts.observe(GROUP, &group, monotonic_at(start, 4_000));
+    contacts.observe(GROUP, &group, at(4_000), monotonic_at(start, 4_000));
 
     // The wall clock reads an hour on, which a lapse on the monotonic clock does not follow.
     assert_eq!(

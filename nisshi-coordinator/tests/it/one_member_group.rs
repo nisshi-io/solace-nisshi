@@ -19,7 +19,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use nisshi_coordinator::{
-    Group, GroupCoordinatorConfig, Inner, JoinRequest, Reply, SessionTimeout, SyncRequest, Wrapper,
+    Deadline, Group, GroupCoordinatorConfig, Inner, JoinRequest, PassedDeadlines, Reply,
+    SessionTimeout, StoredDeadline, SyncRequest, Wrapper,
 };
 use nisshi_sans_io::{
     Body, ErrorCode, heartbeat_response::HeartbeatResponse,
@@ -71,10 +72,13 @@ fn one_member_joins_syncs_and_heartbeats_on_the_callers_clock() -> Result<(), ni
         .name("range".into())
         .metadata(Bytes::from_static(b"m"))];
     let group = Wrapper::Forming(Inner::new_at(at(0)));
-    assert_eq!(None, group.next_deadline());
+    assert_eq!(
+        Vec::<StoredDeadline>::new(),
+        group.deadlines(at(0), &config)
+    );
 
     // A new member gets its member id first, and its join with the id is held for the initial
-    // delay, which is the group's next deadline.
+    // delay, the join phase's wait.
     let (group, reply) = group.join(
         at(0),
         &join_request("", &protocols),
@@ -93,11 +97,27 @@ fn one_member_joins_syncs_and_heartbeats_on_the_callers_clock() -> Result<(), ni
         },
         reply
     );
-    let deadline = group.next_deadline().expect("the end of the initial delay");
-    assert_eq!(at(0) + config.initial_rebalance_delay, deadline);
+    let [join_phase] = group
+        .deadlines(at(0), &config)
+        .try_into()
+        .expect("one wait");
+    assert_eq!(
+        StoredDeadline {
+            deadline: Deadline::Join,
+            at: at(0) + config.initial_rebalance_delay,
+            length: config.initial_rebalance_delay,
+        },
+        join_phase
+    );
 
-    // The coordinator has accepted the join, so the member need not send another request.
-    let group = group.settle(GROUP, deadline);
+    // The caller's clock reaches the end of the delay, so the join phase ends. The coordinator
+    // has accepted the join, so the member need not send another request.
+    let deadline = join_phase.at;
+    let group = group.settle(
+        GROUP,
+        deadline,
+        &PassedDeadlines::from_iter([(join_phase.deadline, join_phase.at)]),
+    );
     let reply = group.resume_join(&member_id, None);
     let joined = JoinGroupResponse::try_from(ready(reply))?;
     assert_eq!(

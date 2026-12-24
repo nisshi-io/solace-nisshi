@@ -37,7 +37,10 @@ fn member_whose_join_is_parked_is_not_expired() {
     ));
 
     assert!(group.is_parked("joined"));
-    let (expired, expiry) = group.clone().expire_member(group::at(20_000), "joined");
+    let (expired, expiry) =
+        group
+            .clone()
+            .expire_member(group::at(20_000), "joined", &PassedDeadlines::default());
 
     assert_eq!(ExpireOutcome::Parked, expiry);
     assert_eq!(group, expired);
@@ -54,7 +57,10 @@ fn member_whose_sync_is_parked_is_not_expired() {
     ));
 
     assert!(group.is_parked("synced"));
-    let (expired, expiry) = group.clone().expire_member(group::at(20_000), "synced");
+    let (expired, expiry) =
+        group
+            .clone()
+            .expire_member(group::at(20_000), "synced", &PassedDeadlines::default());
 
     assert_eq!(ExpireOutcome::Parked, expiry);
     assert_eq!(group, expired);
@@ -69,7 +75,10 @@ fn pending_member_id_is_not_parked_before_the_join_phase() {
     let group = Wrapper::Forming(group);
 
     assert!(!group.is_parked("pending"));
-    let (unchanged, expiry) = group.clone().expire_member(group::at(0), "pending");
+    let (unchanged, expiry) =
+        group
+            .clone()
+            .expire_member(group::at(0), "pending", &PassedDeadlines::default());
     assert_eq!(ExpireOutcome::NotAMember, expiry);
     assert_eq!(group, unchanged);
 }
@@ -84,7 +93,10 @@ fn unknown_member_is_not_parked_while_the_group_waits_for_the_leader() {
     ));
 
     assert!(!group.is_parked("unknown"));
-    let (unchanged, expiry) = group.clone().expire_member(group::at(0), "unknown");
+    let (unchanged, expiry) =
+        group
+            .clone()
+            .expire_member(group::at(0), "unknown", &PassedDeadlines::default());
     assert_eq!(ExpireOutcome::NotAMember, expiry);
     assert_eq!(group, unchanged);
 }
@@ -93,7 +105,10 @@ fn unknown_member_is_not_parked_while_the_group_waits_for_the_leader() {
 fn unknown_member_is_not_expired() {
     let group = Wrapper::Formed(group::formed("leader", &[("leader", 0)], None));
 
-    let (expired, expiry) = group.clone().expire_member(group::at(20_000), "unknown");
+    let (expired, expiry) =
+        group
+            .clone()
+            .expire_member(group::at(20_000), "unknown", &PassedDeadlines::default());
 
     assert_eq!(ExpireOutcome::NotAMember, expiry);
     assert_eq!(group, expired);
@@ -107,7 +122,8 @@ fn expiring_a_member_of_a_stable_group_starts_a_rebalance() {
         None,
     ));
 
-    let (expired, expiry) = group.expire_member(group::at(20_000), "follower");
+    let (expired, expiry) =
+        group.expire_member(group::at(20_000), "follower", &PassedDeadlines::default());
 
     assert_eq!(removed(&["follower"]), expiry);
     assert_eq!(vec!["leader".to_owned()], expired.member_ids());
@@ -124,11 +140,47 @@ fn expiring_a_member_of_a_stable_group_also_removes_those_past_the_sync_deadline
         &[("leader", 15_000), ("expired", 0), ("unsynced", 15_000)],
         group::pending_sync(group::at(19_000), &["expired", "unsynced"]),
     ));
+    let passed = PassedDeadlines::from_iter([(Deadline::Sync, group::at(19_000))]);
 
-    let (expired, expiry) = group.expire_member(group::at(20_000), "expired");
+    let (expired, expiry) = group.expire_member(group::at(20_000), "expired", &passed);
 
     assert_eq!(removed(&["expired", "unsynced"]), expiry);
     assert_eq!(vec!["leader".to_owned()], expired.member_ids());
+}
+
+/// The caller times the sync wait, so the wall clock passing the stored deadline removes no one.
+#[test]
+fn expiring_a_member_of_a_stable_group_keeps_those_whose_sync_wait_has_not_passed() {
+    let group = Wrapper::Formed(group::formed(
+        "leader",
+        &[("leader", 15_000), ("expired", 0), ("unsynced", 15_000)],
+        group::pending_sync(group::at(19_000), &["expired", "unsynced"]),
+    ));
+
+    let (expired, expiry) =
+        group.expire_member(group::at(20_000), "expired", &PassedDeadlines::default());
+
+    assert_eq!(removed(&["expired"]), expiry);
+    assert_eq!(
+        vec!["leader".to_owned(), "unsynced".to_owned()],
+        expired.member_ids()
+    );
+}
+
+/// An entry for an earlier sync wait, with another stored deadline, ends nothing.
+#[test]
+fn expiring_a_member_ignores_a_passed_sync_wait_that_the_group_no_longer_has() {
+    let group = Wrapper::Formed(group::formed(
+        "leader",
+        &[("leader", 15_000), ("expired", 0), ("unsynced", 15_000)],
+        group::pending_sync(group::at(19_000), &["expired", "unsynced"]),
+    ));
+    let passed = PassedDeadlines::from_iter([(Deadline::Sync, group::at(18_000))]);
+
+    let (expired, expiry) = group.expire_member(group::at(20_000), "expired", &passed);
+
+    assert_eq!(removed(&["expired"]), expiry);
+    assert_eq!(2, expired.member_ids().len());
 }
 
 #[test]
@@ -143,7 +195,11 @@ fn expiring_the_leader_reports_its_id_and_keeps_the_join_open_for_a_pending_id()
         .pending_members
         .insert("pending".to_owned(), group::at(30_000));
 
-    let (group, expiry) = Wrapper::Forming(group).expire_member(group::at(20_000), "absent");
+    let (group, expiry) = Wrapper::Forming(group).expire_member(
+        group::at(20_000),
+        "absent",
+        &PassedDeadlines::default(),
+    );
 
     assert_eq!(removed(&["absent"]), expiry);
     assert_eq!(Some("joined"), group.leader());
@@ -163,7 +219,8 @@ fn expiry_while_waiting_for_the_leader_keeps_other_members_past_the_sync_deadlin
         group::pending_sync(group::at(19_000), &["leader", "unsynced"]),
     ));
 
-    let (group, expiry) = group.expire_member(group::at(20_000), "leader");
+    let (group, expiry) =
+        group.expire_member(group::at(20_000), "leader", &PassedDeadlines::default());
 
     assert_eq!(removed(&["leader"]), expiry);
     assert_eq!(Some(group::at(20_000)), group.last_contact("synced"));

@@ -16,6 +16,7 @@ use pretty_assertions::assert_eq;
 
 use super::*;
 
+mod deadlines;
 mod expire_member;
 mod group;
 mod rebalance;
