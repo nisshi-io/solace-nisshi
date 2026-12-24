@@ -54,7 +54,7 @@ fn provider_and_renderer_with(resource: Resource, reader: Reader) -> (SdkMeterPr
     (provider, renderer)
 }
 
-/// A scope with every part that the reader could render as an `otel_scope_*` label.
+/// Returns a scope with a name, version, schema URL and attributes.
 fn scope() -> InstrumentationScope {
     InstrumentationScope::builder("nisshi-test")
         .with_version("1.0.0")
@@ -82,13 +82,15 @@ fn record(provider: &SdkMeterProvider) {
         .build()
         .record(7, &labels);
 
-    meter
+    let histogram = meter
         .f64_histogram("request.duration")
         .with_unit("ms")
         .with_description("Request latency")
         .with_boundaries(vec![10.0, 100.0])
-        .build()
-        .record(42.0, &labels);
+        .build();
+    for latency in [10.0, 42.0, 100.0, 500.0] {
+        histogram.record(latency, &labels);
+    }
 }
 
 /// With no resource labels chosen, each series carries only its own labels and no scope
@@ -106,11 +108,11 @@ queue_depth{partition="3",topic="orders"} 7
 records_total{partition="3",topic="orders"} 5
 # HELP request_duration_milliseconds Request latency
 # TYPE request_duration_milliseconds histogram
-request_duration_milliseconds_bucket{partition="3",topic="orders",le="10"} 0
-request_duration_milliseconds_bucket{partition="3",topic="orders",le="100"} 1
-request_duration_milliseconds_bucket{partition="3",topic="orders",le="+Inf"} 1
-request_duration_milliseconds_sum{partition="3",topic="orders"} 42
-request_duration_milliseconds_count{partition="3",topic="orders"} 1
+request_duration_milliseconds_bucket{partition="3",topic="orders",le="10"} 1
+request_duration_milliseconds_bucket{partition="3",topic="orders",le="100"} 3
+request_duration_milliseconds_bucket{partition="3",topic="orders",le="+Inf"} 4
+request_duration_milliseconds_sum{partition="3",topic="orders"} 652
+request_duration_milliseconds_count{partition="3",topic="orders"} 4
 # HELP target_info Target metadata
 # TYPE target_info gauge
 target_info{service_instance_id="pod-0",service_name="svc-a"} 1
@@ -135,37 +137,21 @@ fn renders_only_the_chosen_resource_attributes_on_each_series() {
         .build()
         .unwrap();
     let (provider, renderer) = provider_and_renderer_with(resource, reader);
-    let meter = provider.meter_with_scope(scope());
-    let labels = [KeyValue::new("topic", "orders")];
+    record(&provider);
 
-    meter
-        .u64_counter("records")
-        .with_description("Records produced")
-        .build()
-        .add(5, &labels);
-
-    let histogram = meter
-        .f64_histogram("request.duration")
-        .with_unit("ms")
-        .with_description("Request latency")
-        .with_boundaries(vec![10.0, 100.0])
-        .build();
-    // One value per bucket boundary and two in the middle bucket, so the cumulative
-    // counts differ from bucket to bucket.
-    for latency in [5.0, 42.0, 42.0, 500.0] {
-        histogram.record(latency, &labels);
-    }
-
-    let expected = r#"# HELP records_total Records produced
+    let expected = r#"# HELP queue_depth Requests waiting
+# TYPE queue_depth gauge
+queue_depth{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0"} 7
+# HELP records_total Records produced
 # TYPE records_total counter
-records_total{topic="orders",deployment_role="broker",service_instance_id="pod-0"} 5
+records_total{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0"} 5
 # HELP request_duration_milliseconds Request latency
 # TYPE request_duration_milliseconds histogram
-request_duration_milliseconds_bucket{topic="orders",deployment_role="broker",service_instance_id="pod-0",le="10"} 1
-request_duration_milliseconds_bucket{topic="orders",deployment_role="broker",service_instance_id="pod-0",le="100"} 3
-request_duration_milliseconds_bucket{topic="orders",deployment_role="broker",service_instance_id="pod-0",le="+Inf"} 4
-request_duration_milliseconds_sum{topic="orders",deployment_role="broker",service_instance_id="pod-0"} 589
-request_duration_milliseconds_count{topic="orders",deployment_role="broker",service_instance_id="pod-0"} 4
+request_duration_milliseconds_bucket{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0",le="10"} 1
+request_duration_milliseconds_bucket{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0",le="100"} 3
+request_duration_milliseconds_bucket{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0",le="+Inf"} 4
+request_duration_milliseconds_sum{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0"} 652
+request_duration_milliseconds_count{partition="3",topic="orders",deployment_role="broker",service_instance_id="pod-0"} 4
 # HELP target_info Target metadata
 # TYPE target_info gauge
 target_info{deployment_role="broker",service_instance_id="pod-0",service_name="svc-a",service_version="1.2.3"} 1
@@ -188,7 +174,7 @@ fn render_records(reader: Reader) -> String {
 #[test]
 fn a_chosen_key_that_the_resource_lacks_adds_no_label() {
     let reader = Reader::builder()
-        // The label form of a key matches no attribute.
+        // This resource has service.name but lacks service_name.
         .with_resource_attributes_as_labels(["absent.key", "service_name", "service.instance.id"])
         .build()
         .unwrap();
@@ -229,7 +215,7 @@ fn a_series_label_with_a_chosen_name_joins_both_values() {
 #[test]
 fn a_later_choice_of_resource_labels_replaces_an_earlier_one() {
     let reader = Reader::builder()
-        .with_resource_attributes_as_labels(["service.name"])
+        .with_resource_attributes_as_labels(["service.name", "le"])
         .with_resource_attributes_as_labels(["service.instance.id"])
         .build()
         .unwrap();
@@ -243,13 +229,37 @@ fn a_later_choice_of_resource_labels_replaces_an_earlier_one() {
     );
 }
 
+#[test]
+fn histogram_buckets_reserve_the_resource_label_le() {
+    let error = Reader::builder()
+        .with_resource_attributes_as_labels(["service.name", "le"])
+        .build()
+        .unwrap_err();
+    assert!(error.to_string().contains("histogram"), "{error}");
+}
+
 /// Records each WARN event from the reader's module, with its fields.
 #[derive(Clone, Default)]
 struct ReaderWarnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 
 impl ReaderWarnings {
-    fn recorded(&self) -> Vec<BTreeMap<String, String>> {
-        self.0.lock().unwrap().clone()
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let warnings = Self::default();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+        (warnings, guard)
+    }
+
+    fn take_metrics(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|fields| fields["metric"].clone())
+            .collect();
+        names.sort_unstable();
+        names
     }
 }
 
@@ -277,11 +287,29 @@ impl<S: Subscriber> Layer<S> for ReaderWarnings {
 }
 
 #[test]
-fn two_meters_with_one_instrument_name_warn_once_across_renders() {
-    let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
-    let (provider, renderer) = provider_and_renderer();
+fn a_reader_and_its_clones_warn_once_per_duplicate_name() {
+    let (warnings, _guard) = ReaderWarnings::capture();
+    for _ in 0..2 {
+        let (provider, renderer) = provider_and_renderer();
+        record_conflicts(&provider);
+        let text = renderer.render().unwrap();
+        assert_eq!(
+            2,
+            text.lines()
+                .filter(|line| *line == "records_total 1")
+                .count(),
+            "{text}"
+        );
+        assert_eq!(warnings.take_metrics(), ["jobs_total", "records_total"]);
+        _ = renderer.clone().render().unwrap();
+        assert!(warnings.take_metrics().is_empty());
+    }
+}
+
+fn record_conflicts(provider: &SdkMeterProvider) {
+    let jobs = provider.meter("nisshi-a").u64_counter("jobs").build();
+    jobs.add(1, &[KeyValue::new("a.b", "same")]);
+    jobs.add(1, &[KeyValue::new("a_b", "same")]);
 
     for scope in ["nisshi-a", "nisshi-b"] {
         provider
@@ -294,31 +322,11 @@ fn two_meters_with_one_instrument_name_warn_once_across_renders() {
     let unique = provider.meter("nisshi-a").u64_counter("unique").build();
     unique.add(1, &[KeyValue::new("topic", "a")]);
     unique.add(1, &[KeyValue::new("topic", "b")]);
-
-    let text = renderer.render().unwrap();
-    // A second render must not warn again.
-    _ = renderer.render().unwrap();
-
-    assert_eq!(
-        2,
-        text.lines()
-            .filter(|line| *line == "records_total 1")
-            .count(),
-        "{text}"
-    );
-    let recorded = warnings.recorded();
-    assert_eq!(1, recorded.len(), "{recorded:?}");
-    assert_eq!(
-        Some("records_total"),
-        recorded[0].get("metric").map(String::as_str)
-    );
 }
 
 #[test]
 fn two_instrument_names_of_one_meter_that_render_alike_log_a_warning() {
-    let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let (warnings, _guard) = ReaderWarnings::capture();
     let (provider, renderer) = provider_and_renderer();
     let meter = provider.meter("nisshi-test");
 
@@ -327,12 +335,118 @@ fn two_instrument_names_of_one_meter_that_render_alike_log_a_warning() {
     }
     _ = renderer.render().unwrap();
 
-    let recorded = warnings.recorded();
-    assert_eq!(1, recorded.len(), "{recorded:?}");
-    assert_eq!(
-        Some("request_count_total"),
-        recorded[0].get("metric").map(String::as_str)
+    assert_eq!(warnings.take_metrics(), ["request_count_total"]);
+}
+
+#[test]
+fn a_warning_mentions_value_types_and_omits_label_values() {
+    let (warnings, _guard) = ReaderWarnings::capture();
+    let (provider, renderer) = provider_and_renderer();
+    let counter = provider.meter("a").u64_counter("records").build();
+    counter.add(1, &[KeyValue::new("code", 12345)]);
+    counter.add(1, &[KeyValue::new("code", "12345")]);
+
+    _ = renderer.render().unwrap();
+
+    let events = warnings.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["metric"], "records_total");
+    assert!(events[0]["message"].contains("value types"), "{events:?}");
+    assert!(events[0].values().all(|field| !field.contains("12345")));
+}
+
+#[test]
+fn an_empty_label_matches_an_absent_label() {
+    let (warnings, _guard) = ReaderWarnings::capture();
+    let (provider, renderer) = provider_and_renderer();
+    provider
+        .meter("a")
+        .u64_gauge("queue")
+        .build()
+        .record(1, &[]);
+    provider
+        .meter("b")
+        .u64_gauge("queue")
+        .build()
+        .record(2, &[KeyValue::new("topic", "")]);
+
+    let text = renderer.render().unwrap();
+    assert!(text.contains("queue 1"), "{text}");
+    assert!(text.contains(r#"queue{topic=""} 2"#), "{text}");
+    assert_eq!(warnings.take_metrics(), ["queue"]);
+}
+
+#[test]
+fn label_order_does_not_distinguish_series() {
+    let (warnings, _guard) = ReaderWarnings::capture();
+    let reader = Reader::builder()
+        .with_resource_attributes_as_labels(["service.instance.id"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    provider
+        .meter("a")
+        .u64_gauge("target.info")
+        .build()
+        .record(2, &[KeyValue::new("service.name", "svc-a")]);
+
+    let text = renderer.render().unwrap();
+    assert!(
+        text.contains(r#"target_info{service_name="svc-a",service_instance_id="pod-0"} 2"#),
+        "{text}"
     );
+    assert!(
+        text.contains(r#"target_info{service_instance_id="pod-0",service_name="svc-a"} 1"#),
+        "{text}"
+    );
+    assert_eq!(warnings.take_metrics(), ["target_info"]);
+}
+
+#[test]
+fn histogram_samples_warn_once_when_a_gauge_has_the_same_name_and_labels() {
+    let (warnings, _guard) = ReaderWarnings::capture();
+    let (provider, renderer) = provider_and_renderer();
+    let meter = provider.meter("gauges");
+    for name in ["requests", "latency", "distinct"] {
+        provider
+            .meter("histograms")
+            .u64_histogram(name)
+            .with_boundaries(vec![10.0])
+            .build()
+            .record(7, &[]);
+    }
+    for name in ["requests_count", "requests_sum"] {
+        meter.u64_gauge(name).build().record(9, &[]);
+    }
+    for (name, bound) in [
+        ("requests_bucket", "10"),
+        ("latency_bucket", "+Inf"),
+        ("distinct_bucket", "11"),
+    ] {
+        meter
+            .u64_gauge(name)
+            .build()
+            .record(9, &[KeyValue::new("le", bound)]);
+    }
+    meter
+        .u64_gauge("distinct_count")
+        .build()
+        .record(9, &[KeyValue::new("service", "other")]);
+
+    let text = renderer.render().unwrap();
+    assert!(text.contains("requests_count 1"), "{text}");
+    assert!(text.contains("requests_count 9"), "{text}");
+    assert_eq!(
+        warnings.take_metrics(),
+        [
+            "latency_bucket",
+            "requests_bucket",
+            "requests_count",
+            "requests_sum"
+        ]
+    );
+    _ = renderer.render().unwrap();
+    assert!(warnings.take_metrics().is_empty());
 }
 
 #[test]
