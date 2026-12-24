@@ -46,7 +46,7 @@ pub fn provider_and_renderer_with(
     (provider, renderer)
 }
 
-/// Records each WARN event from the reader's module, with its fields.
+/// Records each WARN event from the reader's module and its submodules, with its fields.
 #[derive(Clone, Debug, Default)]
 pub struct ReaderWarnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 
@@ -90,7 +90,9 @@ impl Visit for Fields {
 impl<S: Subscriber> Layer<S> for ReaderWarnings {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let metadata = event.metadata();
-        if *metadata.level() == Level::WARN && metadata.target() == "nisshi_otel::prometheus" {
+        if *metadata.level() == Level::WARN
+            && metadata.target().starts_with("nisshi_otel::prometheus")
+        {
             let mut fields = Fields(BTreeMap::new());
             event.record(&mut fields);
             self.0.lock().unwrap().push(fields.0);

@@ -19,6 +19,7 @@ use std::{
 
 use opentelemetry::Key;
 use opentelemetry_prometheus::{ExporterBuilder, PrometheusExporter};
+use opentelemetry_sdk::{Resource, metrics::MeterProviderBuilder};
 use prometheus::{
     Registry, TextEncoder,
     proto::{Metric, MetricFamily, MetricType},
@@ -26,6 +27,10 @@ use prometheus::{
 use tracing::warn;
 
 use crate::{Error, Result};
+
+mod scrape_filter;
+
+use scrape_filter::ScrapeFilter;
 
 /// A meter provider reader for the Prometheus text format. It collects the provider's
 /// instruments when its [`Renderer`] renders.
@@ -44,14 +49,21 @@ impl Reader {
         self.renderer.clone()
     }
 
-    pub(crate) fn into_exporter(self) -> PrometheusExporter {
-        self.exporter
+    /// Adds this reader to `provider`, whose resource is `resource`.
+    pub(crate) fn add_to(
+        self,
+        provider: MeterProviderBuilder,
+        resource: &Resource,
+    ) -> MeterProviderBuilder {
+        self.renderer.filter.use_resource(resource);
+        provider.with_reader(self.exporter)
     }
 }
 
 #[derive(Debug, Default)]
 pub struct ReaderBuilder {
     resource_keys: HashSet<Key>,
+    target_info_keys: Option<HashSet<Key>>,
 }
 
 impl ReaderBuilder {
@@ -63,13 +75,35 @@ impl ReaderBuilder {
     /// A key the resource lacks adds no label. If a series already has a label with the
     /// rendered name, the series gets one label whose value joins both values with `;`. A
     /// later call replaces the keys of an earlier one. Without a call, series carry only
-    /// their own labels. `target_info` carries every resource attribute either way.
+    /// their own labels. This choice does not change `target_info`, which
+    /// [`Self::with_target_info_allow_list`] limits.
     pub fn with_resource_attributes_as_labels<K: Into<Key>>(
         self,
         keys: impl IntoIterator<Item = K>,
     ) -> Self {
         Self {
             resource_keys: keys.into_iter().map(Into::into).collect(),
+            ..self
+        }
+    }
+
+    /// Sets the `target_info` allow-list: `target_info` carries only the resource attributes
+    /// with these keys. Pass the attribute key, such as `service.instance.id`, because the label
+    /// form matches no attribute.
+    ///
+    /// A key the resource lacks adds no label, and with no key present `target_info` has no
+    /// labels. If two selected keys render to one label name, such as `a.b` and `a_b`,
+    /// `target_info` carries neither and the reader logs a warning, while a series that
+    /// [`Self::with_resource_attributes_as_labels`] labels joins both values. A later call
+    /// replaces the keys of an earlier one. Without a call, `target_info` carries every resource
+    /// attribute.
+    pub fn with_target_info_allow_list<K: Into<Key>>(
+        self,
+        keys: impl IntoIterator<Item = K>,
+    ) -> Self {
+        Self {
+            target_info_keys: Some(keys.into_iter().map(Into::into).collect()),
+            ..self
         }
     }
 
@@ -105,6 +139,7 @@ impl ReaderBuilder {
             exporter,
             renderer: Renderer {
                 registry,
+                filter: Arc::new(ScrapeFilter::new(self.target_info_keys)),
                 warned_names: Arc::default(),
             },
         })
@@ -115,6 +150,7 @@ impl ReaderBuilder {
 #[derive(Clone, Debug)]
 pub struct Renderer {
     registry: Registry,
+    filter: Arc<ScrapeFilter>,
     /// Metric names that [`Self::warn_on_duplicate_series`] has logged, shared by every clone
     /// so that a reader logs each name once.
     warned_names: Arc<Mutex<HashSet<String>>>,
@@ -145,7 +181,7 @@ impl Renderer {
     /// warning with that name in its `metric` field. Later renders of that reader do not log
     /// it again, so look for it after the first scrape. The scrape still shows both series.
     pub fn render(&self) -> Result<String> {
-        let families = self.registry.gather();
+        let families = self.filter.admitted(self.registry.gather()).families;
         self.warn_on_duplicate_series(&families);
 
         TextEncoder::new()
