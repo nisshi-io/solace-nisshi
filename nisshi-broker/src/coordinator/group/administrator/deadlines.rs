@@ -15,12 +15,12 @@
 //! The deadlines that this coordinator has read, each with the instant on the monotonic clock at
 //! which it first read them, so that it times each wait of a group on that clock.
 
-use std::{collections::BTreeMap, time::SystemTime};
+use std::{collections::BTreeMap, sync::Mutex, time::SystemTime};
 
 use nisshi_coordinator::{Deadline, GroupCoordinatorConfig, PassedDeadlines, StoredDeadline};
 use tokio::time::{Duration, Instant};
 
-use super::Wrapper;
+use super::{FirstReads, Wrapper};
 
 /// A stored deadline, when this coordinator first read it, and the length that it gave the wait
 /// then.
@@ -41,6 +41,60 @@ pub(super) struct Issued {
     pub(super) timeout: Duration,
 }
 
+impl Issued {
+    fn timer(&self) -> Seen {
+        Seen {
+            at: self.expires,
+            first_read: self.start,
+            length: self.timeout,
+        }
+    }
+}
+
+/// Keeps the session timer until the write finishes or the caller cancels it.
+/// Another request can read the id before the write returns. Keep the timer separate
+/// because an earlier snapshot can still omit the id.
+pub(super) struct Issuing<'a> {
+    reads: &'a Mutex<FirstReads>,
+    group_id: &'a str,
+    deadline: Deadline,
+}
+
+impl<'a> Issuing<'a> {
+    pub(super) fn begin(
+        reads: &'a Mutex<FirstReads>,
+        group_id: &'a str,
+        issued: &Issued,
+    ) -> crate::Result<Self> {
+        let deadline = Deadline::PendingMember(issued.member_id.clone());
+        _ = reads
+            .lock()?
+            .deadlines
+            .issuing
+            .entry(group_id.to_owned())
+            .or_default()
+            .insert(deadline.clone(), issued.timer());
+        Ok(Self {
+            reads,
+            group_id,
+            deadline,
+        })
+    }
+}
+
+impl Drop for Issuing<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut reads) = self.reads.lock()
+            && let Some(timers) = reads.deadlines.issuing.get_mut(self.group_id)
+        {
+            _ = timers.remove(&self.deadline);
+            if timers.is_empty() {
+                _ = reads.deadlines.issuing.remove(self.group_id);
+            }
+        }
+    }
+}
+
 /// Each broker times waits on its monotonic clock, as Kafka 3.9.1 does with [`SystemTimer`].
 /// Kafka discards waits when another broker takes over a group ([`onGroupLoaded`]). Nisshi
 /// stores the waits so that any broker can continue the rebalance.
@@ -56,6 +110,7 @@ pub(super) struct Issued {
 pub(super) struct Deadlines {
     config: GroupCoordinatorConfig,
     groups: BTreeMap<String, BTreeMap<Deadline, Seen>>,
+    issuing: BTreeMap<String, BTreeMap<Deadline, Seen>>,
     /// A read-only request can extend the initial delay while storage still holds the first
     /// delay. Keep both timers until storage changes the phase.
     extensions: BTreeMap<String, Seen>,
@@ -66,8 +121,29 @@ impl Deadlines {
         Self {
             config,
             groups: BTreeMap::new(),
+            issuing: BTreeMap::new(),
             extensions: BTreeMap::new(),
         }
+    }
+
+    fn timer(
+        &self,
+        group_id: &str,
+        seen: Option<&BTreeMap<Deadline, Seen>>,
+        stored: &StoredDeadline,
+        monotonic_now: Instant,
+    ) -> Seen {
+        self.issuing
+            .get(group_id)
+            .and_then(|timers| timers.get(&stored.deadline))
+            .or_else(|| seen.and_then(|timers| timers.get(&stored.deadline)))
+            .filter(|timer| timer.at == stored.at)
+            .copied()
+            .unwrap_or(Seen {
+                at: stored.at,
+                first_read: monotonic_now,
+                length: stored.length,
+            })
     }
 
     /// Records each wait that `group` stores, as read at `now` on the wall clock and at
@@ -94,16 +170,7 @@ impl Deadlines {
             .deadlines(now, &self.config)
             .into_iter()
             .map(|stored| {
-                let first = seen
-                    .get(&stored.deadline)
-                    .filter(|seen| seen.at == stored.at)
-                    .copied()
-                    .unwrap_or(Seen {
-                        at: stored.at,
-                        first_read: monotonic_now,
-                        length: stored.length,
-                    });
-
+                let first = self.timer(group_id, Some(&seen), &stored, monotonic_now);
                 (stored.deadline, first)
             })
             .collect::<BTreeMap<_, _>>();
@@ -114,14 +181,25 @@ impl Deadlines {
     }
 
     pub(super) fn issue(&mut self, group_id: &str, issued: Issued) {
-        _ = self.groups.entry(group_id.to_owned()).or_default().insert(
-            Deadline::PendingMember(issued.member_id),
-            Seen {
-                at: issued.expires,
-                first_read: issued.start,
-                length: issued.timeout,
-            },
-        );
+        let timer = issued.timer();
+        _ = self
+            .groups
+            .entry(group_id.to_owned())
+            .or_default()
+            .insert(Deadline::PendingMember(issued.member_id), timer);
+    }
+
+    pub(super) fn join_remaining(
+        &self,
+        group_id: &str,
+        stored_deadline: Option<SystemTime>,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.groups
+            .get(group_id)?
+            .get(&Deadline::Join)
+            .filter(|seen| Some(seen.at) == stored_deadline)
+            .map(|seen| (seen.first_read + seen.length).saturating_duration_since(now))
     }
 
     pub(super) fn remember_extension(&mut self, group_id: &str, group: &Wrapper, now: Instant) {
@@ -173,13 +251,8 @@ impl Deadlines {
             .deadlines(now, &self.config)
             .into_iter()
             .map(|stored| {
-                let end = seen
-                    .and_then(|seen| seen.get(&stored.deadline))
-                    .filter(|seen| seen.at == stored.at)
-                    .map_or(monotonic_now + stored.length, |seen| {
-                        seen.first_read + seen.length
-                    });
-
+                let timer = self.timer(group_id, seen, &stored, monotonic_now);
+                let end = timer.first_read + timer.length;
                 (stored, end)
             })
             .collect()

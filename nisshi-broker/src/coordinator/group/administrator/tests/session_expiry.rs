@@ -41,7 +41,7 @@ pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> FirstRead
 /// Settles `group` at `millis` after the start of a test, on both clocks.
 pub(super) fn settle_at(
     group: Wrapper,
-    contacts: &FirstReads,
+    first_reads: &FirstReads,
     start: tokio::time::Instant,
     millis: u64,
 ) -> Wrapper {
@@ -49,7 +49,7 @@ pub(super) fn settle_at(
         group,
         GROUP,
         group::at(millis),
-        contacts,
+        first_reads,
         monotonic_at(start, millis),
     )
     .0
@@ -67,12 +67,12 @@ fn next_change_times_the_join_phase_from_its_first_read() {
         None,
     );
     let start = tokio::time::Instant::now();
-    let contacts = read_at(&group, start);
+    let first_reads = read_at(&group, start);
     let monotonic_now = monotonic_at(start, 1_000);
 
     assert_eq!(
         Some(start + SESSION_TIMEOUT),
-        next_change(&group, GROUP, &contacts, group::at(4_000), monotonic_now)
+        next_change(&group, GROUP, &first_reads, group::at(4_000), monotonic_now)
     );
 }
 
@@ -80,32 +80,32 @@ fn next_change_times_the_join_phase_from_its_first_read() {
 fn settle_leaves_sessions_to_the_expire_member_step() {
     let start = tokio::time::Instant::now();
     let group = group::formed("leader", &[("leader", 0), ("follower", 0)]);
-    let contacts = read_at(&group, start);
+    let first_reads = read_at(&group, start);
 
     let settled = group
         .clone()
         .settle(GROUP, group::at(20_000), &PassedDeadlines::default());
     assert_eq!(group, settled);
 
-    let settled = settle_at(group, &contacts, start, 20_000);
+    let settled = settle_at(group, &first_reads, start, 20_000);
     assert!(settled.member_ids().is_empty());
 }
 
 #[test]
 fn session_lapses_when_the_whole_timeout_has_passed() {
     let start = tokio::time::Instant::now();
-    let mut contacts = read_at(
+    let mut first_reads = read_at(
         &group::formed("leader", &[("leader", 0), ("follower", 0)]),
         start,
     );
 
     let group = group::formed("leader", &[("leader", 9_000), ("follower", 0)]);
-    contacts.observe(GROUP, &group, group::at(9_000), monotonic_at(start, 9_000));
+    first_reads.observe(GROUP, &group, group::at(9_000), monotonic_at(start, 9_000));
 
-    let settled = settle_at(group.clone(), &contacts, start, 9_999);
+    let settled = settle_at(group.clone(), &first_reads, start, 9_999);
     assert_eq!(group, settled);
 
-    let settled = settle_at(group, &contacts, start, 10_000);
+    let settled = settle_at(group, &first_reads, start, 10_000);
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 
@@ -120,9 +120,9 @@ fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
         None,
     );
     let start = tokio::time::Instant::now();
-    let contacts = read_at(&group, start);
+    let first_reads = read_at(&group, start);
 
-    let settled = settle_at(group, &contacts, start, 20_000);
+    let settled = settle_at(group, &first_reads, start, 20_000);
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
@@ -140,9 +140,9 @@ fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
         group::pending_sync(group::at(60_000), &["late"]),
     );
     let start = tokio::time::Instant::now();
-    let contacts = read_at(&group, start);
+    let first_reads = read_at(&group, start);
 
-    let settled = settle_at(group, &contacts, start, 20_000);
+    let settled = settle_at(group, &first_reads, start, 20_000);
 
     assert_eq!(vec!["synced".to_owned()], settled.member_ids());
     assert_eq!(Some("synced"), settled.leader());
@@ -169,8 +169,8 @@ fn an_expired_static_member_leaves_before_the_join_deadline_restarts_sessions() 
 
     let group = Wrapper::from_group_detail(forming);
     let start = tokio::time::Instant::now();
-    let contacts = read_at(&group, start);
-    let settled = settle_at(group, &contacts, start, 61_000);
+    let first_reads = read_at(&group, start);
+    let settled = settle_at(group, &first_reads, start, 61_000);
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
@@ -188,12 +188,12 @@ fn a_member_without_a_last_contact_expires_at_once() {
     let group = Wrapper::from_group_detail(formed);
 
     let start = tokio::time::Instant::now();
-    let contacts = read_at(&group, start);
+    let first_reads = read_at(&group, start);
     assert_eq!(
         Some(start),
-        next_change(&group, GROUP, &contacts, group::at(0), start)
+        next_change(&group, GROUP, &first_reads, group::at(0), start)
     );
-    let settled = settle_at(group, &contacts, start, 0);
+    let settled = settle_at(group, &first_reads, start, 0);
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 

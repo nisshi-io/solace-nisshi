@@ -123,8 +123,7 @@ pub async fn one_consumer_session_delay_after_initial_join(
 
     let c0_member_id = c0_next_action.member_id.clone();
 
-    // wait half the session timeout, which the pending member id outlasts: the coordinator
-    // forgets it only after the whole session timeout of its join, on the monotonic clock
+    // Advance half a session so the retry can still use the pending member id.
     //
     // Pause the clock only for this deliberate jump. A paused tokio runtime auto-advances to
     // the next pending timer whenever it has nothing runnable, and the Postgres backend parks

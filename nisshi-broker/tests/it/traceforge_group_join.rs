@@ -76,11 +76,10 @@ use bytes::Bytes;
 use nisshi_broker::coordinator::group::{
     Coordinator,
     administrator::{
-        Controller, Group, GroupCoordinatorConfig, Inner, JoinRequest, Reply, SessionTimeout,
-        SyncRequest, Wrapper,
+        Controller, Deadline, Group, GroupCoordinatorConfig, Inner, JoinRequest, PassedDeadlines,
+        Reply, SessionTimeout, SyncRequest, Wrapper,
     },
 };
-use nisshi_coordinator::{Deadline, PassedDeadlines};
 use nisshi_sans_io::{
     Body, ErrorCode, HeartbeatResponse, LeaveGroupResponse,
     join_group_request::JoinGroupRequestProtocol, leave_group_request::MemberIdentity,

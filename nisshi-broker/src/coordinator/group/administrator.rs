@@ -69,8 +69,8 @@ use nisshi_coordinator::response;
 use super::{Coordinator, OffsetCommit};
 
 pub use nisshi_coordinator::{
-    ExpireOutcome, Formed, Forming, Group, GroupCoordinatorConfig, Inner, JoinRequest, Member,
-    Reply, SessionTimeout, SyncRequest, Wrapper,
+    Deadline, ExpireOutcome, Formed, Forming, Group, GroupCoordinatorConfig, Inner, JoinRequest,
+    Member, PassedDeadlines, Reply, SessionTimeout, StoredDeadline, SyncRequest, Wrapper,
 };
 
 mod contacts;
@@ -78,7 +78,7 @@ mod deadlines;
 mod subscription;
 
 use contacts::Contacts;
-use deadlines::{Deadlines, Issued};
+use deadlines::{Deadlines, Issued, Issuing};
 use subscription::{ChangeMap, Subscription};
 
 /// [Kafka] starts a read for every group and answers in request order. Limit concurrent reads
@@ -303,6 +303,10 @@ where
         issued: Option<Issued>,
         expired: Vec<ExpiredSession>,
     ) -> Result<bool> {
+        let _issuing = issued
+            .as_ref()
+            .map(|issued| Issuing::begin(&self.first_reads, group_id, issued))
+            .transpose()?;
         let before = self.first_reads.lock()?.revision;
         match self
             .storage
@@ -796,19 +800,26 @@ where
                     Reply::Held { member_id: held } => {
                         COORDINATOR_REQUESTS.add(1, &[KeyValue::new("method", "join_held")]);
 
-                        let accepted = held_join.get_or_insert_with(|| {
+                        if held_join.is_none() {
+                            let stored_deadline = updated.join_phase().map(|phase| phase.deadline);
+                            let remaining = self.first_reads.lock()?.deadlines.join_remaining(
+                                group_id,
+                                stored_deadline,
+                                tokio::time::Instant::now(),
+                            );
                             info!(
                                 group_id,
                                 member_id = held,
                                 waiting_for = ?updated.waiting_for(),
-                                deadline = ?updated.join_phase().map(|join_phase| join_phase.deadline),
+                                ?stored_deadline,
+                                join_remaining = ?remaining,
                                 "holding the join until the join phase ends"
                             );
-                            HeldJoin {
-                                member_id: held,
-                                generation_id: updated.generation_id(),
-                                since: Instant::now(),
-                            }
+                        }
+                        let accepted = held_join.get_or_insert_with(|| HeldJoin {
+                            member_id: held,
+                            generation_id: updated.generation_id(),
+                            since: Instant::now(),
                         });
 
                         if accepted.since.elapsed() > updated.hold_limit(rebalance_timeout_ms) {

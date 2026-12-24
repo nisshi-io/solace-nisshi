@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! Session expiry uses the monotonic clock, starting at the first read of a stored contact.
-//! The group's join, sync and pending member waits use it too, as `deadline_clock` tests.
 
 use pretty_assertions::assert_eq;
 
