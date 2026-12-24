@@ -1694,11 +1694,9 @@ async fn settled_outside_a_transaction(connection: &Object) -> Result<bool, toki
 /// Cleanup holds the connection and any read permits until it returns or
 /// closes the connection. Each permit still counts against its limit
 /// ([`ReadLimits::list_offsets`] or [`ReadLimits::fetch`]) and the client
-/// connection's share of that limit. The share keeps one connection from
-/// holding the whole limit when it abandons several reads in a row. If
-/// another host or a proxy fails to forward the cancel request, other reads
-/// wait for permits in the `queued` stage instead of opening connections
-/// beyond the pool limit.
+/// connection's share of that limit. If another host or a proxy fails to
+/// forward the cancel request, other reads wait for permits in the
+/// `queued` stage instead of opening connections beyond the pool limit.
 ///
 /// The connection goes back to the pool only when [`SETTLE_QUERY`] shows it
 /// outside any transaction block. The connection is closed and taken out of
