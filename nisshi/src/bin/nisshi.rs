@@ -474,6 +474,7 @@ fn report_error(err: &nisshi_cli::Error) {
         | nisshi_cli::Error::TlsPrivateKey { .. }
         | nisshi_cli::Error::TlsKeyPassphraseRequired { .. }
         | nisshi_cli::Error::TlsKeyDecrypt { .. }
+        | nisshi_cli::Error::TlsKeyUnreadableEncrypted { .. }
         | nisshi_cli::Error::TlsKeyUnsupportedEncryption { .. }
         | nisshi_cli::Error::TlsKeyLegacyEncrypted { .. }
         | nisshi_cli::Error::TlsKeyPassphraseFile { .. }

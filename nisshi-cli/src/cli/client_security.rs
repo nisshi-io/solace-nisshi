@@ -20,7 +20,7 @@ use clap::{Args, ValueEnum};
 use nisshi_client::{Sasl, SaslMechanism, Security, Tls, TlsOptions};
 use zeroize::Zeroizing;
 
-use super::broker::{KeyOptions, load_certs, load_passphrase, load_private_key};
+use super::pem_files::{self, KeyOptions};
 use crate::{Error, Result};
 
 /// The environment variable that holds the SASL password, as an alternative to
@@ -136,26 +136,19 @@ impl ClientSecurity {
         let ca_certificates = self
             .tls_ca_file
             .as_deref()
-            .map(|ca| load_certs(ca, "--tls-ca-file"))
+            .map(|ca| pem_files::certificate_chain(ca, "--tls-ca-file"))
             .transpose()?
             .unwrap_or_default();
 
         let client_identity = match (self.tls_cert_file.as_deref(), self.tls_key_file.as_deref()) {
-            (Some(cert), Some(key)) => {
-                let passphrase = load_passphrase(
+            (Some(cert), Some(key)) => Some((
+                pem_files::certificate_chain(cert, "--tls-cert-file")?,
+                pem_files::private_key(
+                    key,
                     self.tls_key_passphrase_file.as_deref(),
-                    CLIENT_KEY_OPTIONS.passphrase_file,
-                )?;
-
-                Some((
-                    load_certs(cert, "--tls-cert-file")?,
-                    load_private_key(
-                        key,
-                        passphrase.as_deref().map(Vec::as_slice),
-                        CLIENT_KEY_OPTIONS,
-                    )?,
-                ))
-            }
+                    CLIENT_KEY_OPTIONS,
+                )?,
+            )),
             (None, None) => None,
             // Not enforced by clap, because these options also come from the environment, and
             // a `requires` would reject a `.env` that sets one for tools that don't use TLS.
@@ -460,6 +453,35 @@ mod tests {
         );
         let text = message(&good_cert, &encrypted, Some(&missing));
         assert!(text.ends_with("(--tls-key-passphrase-file)."), "{text}");
+    }
+
+    #[test]
+    fn a_missing_certificate_is_reported_before_a_missing_passphrase_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate = directory.path().join("missing-cert.pem");
+        let passphrase = directory.path().join("missing-passphrase");
+
+        let error = build(
+            &[
+                "--tls-cert-file",
+                certificate.to_str().unwrap(),
+                "--tls-key-file",
+                certificate.to_str().unwrap(),
+                "--tls-key-passphrase-file",
+                passphrase.to_str().unwrap(),
+            ],
+            None,
+        )
+        .expect_err("both files are missing");
+
+        assert!(
+            matches!(
+                error,
+                Error::TlsCertificate { option: "--tls-cert-file", ref path, .. }
+                    if *path == certificate
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

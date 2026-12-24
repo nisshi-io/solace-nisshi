@@ -33,6 +33,7 @@ backoff.workspace = true
 bytes.workspace = true
 deadpool = { workspace = true, features = ["rt_tokio_1"] }
 humantime.workspace = true
+nisshi-pem.workspace = true
 nisshi-sans-io.workspace = true
 nisshi-service.workspace = true
 opentelemetry-semantic-conventions.workspace = true

@@ -155,6 +155,7 @@ impl ExitStatus {
             | Error::TlsKeyLegacyEncrypted { .. }
             | Error::TlsKeyPassphraseFile { .. }
             | Error::TlsKeyPassphraseRequired { .. }
+            | Error::TlsKeyUnreadableEncrypted { .. }
             | Error::TlsKeyUnsupportedEncryption { .. }
             | Error::TlsPrivateKey { .. }
             | Error::TlsRequiresCertAndKey
