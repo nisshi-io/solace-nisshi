@@ -16,6 +16,7 @@
 //! of it, and a scenario run whose actors all run in this process.
 
 use std::{
+    cell::Cell,
     fs::{self, File},
     io,
     net::SocketAddr,
@@ -47,9 +48,11 @@ use tracing_subscriber::EnvFilter;
 use url::Url;
 
 use super::{
+    coordinator,
     observed::{Observations, Observed},
     producer::WireProducer,
     recording::Recording,
+    replay,
 };
 use crate::common::{
     alphanumeric_string, outage_storage::OutageStorage, test_broker, wire::wait_until_listening,
@@ -71,6 +74,44 @@ pub(crate) struct Cluster {
     observations: Arc<Observations>,
     /// The proxy's recording, beside the test's log, so that a failed run keeps both.
     recording: PathBuf,
+    /// Whether the replay finished and passed.
+    replayed: bool,
+}
+
+thread_local! {
+    /// The clusters that the test on this thread started, and how many of them replayed their
+    /// recording. A test's body runs on the test's thread, so the counts are the test's own.
+    static CLUSTERS: Cell<ClusterCounts> = const {
+        Cell::new(ClusterCounts {
+            started: 0,
+            replayed: 0,
+        })
+    };
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClusterCounts {
+    started: usize,
+    replayed: usize,
+}
+
+/// Returns `outcome`, the outcome of a scenario test's body, and fails a body that passed while
+/// a cluster that it started never replayed its recording through [`Cluster::recording`], which
+/// would lose the replay's checks without a sign. A failed body keeps its own error.
+pub(crate) fn check_replayed(outcome: Result<()>) -> Result<()> {
+    let counts = CLUSTERS.replace(ClusterCounts {
+        started: 0,
+        replayed: 0,
+    });
+    outcome?;
+    ensure!(
+        counts.started == counts.replayed,
+        "the test started {} clusters, and only {} replayed their recording through \
+         `Cluster::recording`",
+        counts.started,
+        counts.replayed
+    );
+    Ok(())
 }
 
 impl Drop for Cluster {
@@ -137,6 +178,10 @@ impl Cluster {
         .cancellation(proxy_cancellation.clone());
         let proxy = tokio::spawn(async move { proxy.serve(listener).await });
 
+        CLUSTERS.set(ClusterCounts {
+            started: CLUSTERS.get().started + 1,
+            ..CLUSTERS.get()
+        });
         Ok(Self {
             broker,
             broker_addr,
@@ -146,6 +191,7 @@ impl Cluster {
             outage,
             observations,
             recording,
+            replayed: false,
         })
     }
 
@@ -185,14 +231,32 @@ impl Cluster {
         })
     }
 
-    /// Stops the proxy, which writes every request and response it has queued, and returns its
-    /// recording.
+    /// Stops the proxy, which writes every request and response it has queued, replays the
+    /// recording against the group state machine, and returns it.
     pub(crate) async fn recording(&mut self) -> Result<Recording> {
         self.proxy_cancellation.cancel();
         timeout(HANG_GUARD, &mut self.proxy)
             .await
             .map_err(|_| anyhow!("the proxy did not stop"))???;
-        Recording::read(&self.recording)
+        let recording = Recording::read(&self.recording)?;
+        let test = thread::current()
+            .name()
+            .ok_or_else(|| anyhow!("unnamed thread"))?
+            .to_owned();
+        replay::check(
+            &recording,
+            coordinator::controller_config(),
+            &test,
+            &log_path("replay.log")?,
+        )?;
+        if !self.replayed {
+            self.replayed = true;
+            CLUSTERS.set(ClusterCounts {
+                replayed: CLUSTERS.get().replayed + 1,
+                ..CLUSTERS.get()
+            });
+        }
+        Ok(recording)
     }
 
     /// Returns the path of the proxy's recording, once [`Cluster::recording`] has stopped the
@@ -214,6 +278,7 @@ fn log_to_file() -> Result<()> {
     let file = File::create(log_path("log")?)?;
     let filter = EnvFilter::from_default_env()
         .add_directive("nisshi_broker=debug".parse()?)
+        .add_directive("consumer_replay=info".parse()?)
         .add_directive("nisshi_client=debug".parse()?)
         .add_directive("nisshi_sans_io=debug".parse()?);
     tracing_subscriber::fmt()
@@ -385,5 +450,50 @@ impl ScenarioRun {
                     .collect()
             })
             .ok_or_else(|| anyhow!("{member} printed no assignment {label}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_that_passes_without_replaying_fails() -> Result<()> {
+        let started = Cluster::start(coordinator::controller()).await;
+        let checked = check_replayed(started.map(drop));
+        ensure!(
+            checked
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("only 0 replayed")),
+            "a test that never read its recording passed: {checked:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handled_recording_error_does_not_count_as_a_replay() -> Result<()> {
+        let mut cluster = Cluster::start(coordinator::controller()).await?;
+        let directory = tempfile::tempdir()?;
+        cluster.recording = directory.path().join("missing.jsonl");
+        assert!(cluster.recording().await.is_err());
+        let checked = check_replayed(Ok(()));
+        assert!(checked.is_err_and(|error| error.to_string().contains("only 0 replayed")));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_test_that_fails_before_replaying_keeps_its_own_error() -> Result<()> {
+        let failed = async {
+            let _cluster = Cluster::start(coordinator::controller()).await?;
+            bail!("the scenario failed first");
+        };
+        let checked = check_replayed(failed.await);
+        ensure!(
+            checked
+                .as_ref()
+                .is_err_and(|error| error.to_string() == "the scenario failed first"),
+            "the test's own error was replaced: {checked:?}"
+        );
+        Ok(())
     }
 }

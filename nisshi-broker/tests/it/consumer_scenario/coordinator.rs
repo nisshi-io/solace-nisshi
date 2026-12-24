@@ -17,8 +17,13 @@
 use nisshi_broker::coordinator::group::administrator::{Controller, GroupCoordinatorConfig};
 use nisshi_storage::ArcDynStorage;
 
-/// Nisshi's coordinator, with its default settings.
+/// Nisshi's coordinator, with [`controller_config`].
 pub(crate) fn controller()
 -> impl Fn(ArcDynStorage) -> Controller<ArcDynStorage> + Send + Sync + 'static {
-    |storage| Controller::new(storage, GroupCoordinatorConfig::default())
+    |storage| Controller::new(storage, controller_config())
+}
+
+/// The settings of the coordinator that [`controller`] builds.
+pub(crate) fn controller_config() -> GroupCoordinatorConfig {
+    GroupCoordinatorConfig::default()
 }

@@ -55,13 +55,15 @@ macro_rules! kafka_scenarios {
         $(
             #[tokio::test(flavor = "multi_thread")]
             async fn $test() -> anyhow::Result<()> {
-                let _compared = $crate::consumer_scenario::kafka_recording::run_and_compare(
-                    $name,
-                    super::coordinator::$coordinator(),
-                )
-                .await?;
-                $($check(&_compared)?;)?
-                Ok(())
+                $crate::consumer_scenario::harness::check_replayed(async {
+                    let _compared = $crate::consumer_scenario::kafka_recording::run_and_compare(
+                        $name,
+                        super::coordinator::$coordinator(),
+                    )
+                    .await?;
+                    $($check(&_compared)?;)?
+                    Ok(())
+                }.await)
             }
         )*
 

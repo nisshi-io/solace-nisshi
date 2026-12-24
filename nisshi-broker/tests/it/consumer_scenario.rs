@@ -37,6 +37,7 @@ mod kafka_recording;
 mod observed;
 mod producer;
 mod recording;
+mod replay;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,24 +75,32 @@ macro_rules! scenarios_on {
         mod $coordinator {
             use anyhow::Result;
 
-            use super::coordinator;
+            use super::{coordinator, harness};
 
             super::kafka_recording::kafka_scenarios!($coordinator);
 
             #[tokio::test(flavor = "multi_thread")]
             async fn heartbeats_through_a_storage_outage() -> Result<()> {
-                super::heartbeats_through_a_storage_outage(coordinator::$coordinator()).await
+                harness::check_replayed(
+                    super::heartbeats_through_a_storage_outage(coordinator::$coordinator()).await,
+                )
             }
 
             #[tokio::test(flavor = "multi_thread")]
             async fn heartbeats_answered_load_in_progress() -> Result<()> {
-                super::heartbeats_answered_load_in_progress(coordinator::$coordinator()).await
+                harness::check_replayed(
+                    super::heartbeats_answered_load_in_progress(coordinator::$coordinator()).await,
+                )
             }
 
             #[tokio::test(flavor = "multi_thread")]
             async fn silent_member_is_removed_at_its_session_timeout() -> Result<()> {
-                super::silent_member_is_removed_at_its_session_timeout(coordinator::$coordinator())
-                    .await
+                harness::check_replayed(
+                    super::silent_member_is_removed_at_its_session_timeout(
+                        coordinator::$coordinator(),
+                    )
+                    .await,
+                )
             }
         }
     };

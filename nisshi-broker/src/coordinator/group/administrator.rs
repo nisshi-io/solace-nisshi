@@ -622,8 +622,11 @@ impl Wrapper {
         }
     }
 
-    /// Returns the earliest time at which [`Wrapper::settle`] would change the group.
-    fn next_deadline(&self) -> Option<SystemTime> {
+    /// Returns the earliest time to wake up and settle the group.
+    ///
+    /// A session stays valid at its deadline. If the deadline repeats after settling,
+    /// advance past it before checking again.
+    pub fn next_deadline(&self) -> Option<SystemTime> {
         match self {
             Self::Forming(inner) => inner.next_deadline(),
             Self::Formed(inner) => inner.next_deadline(),
