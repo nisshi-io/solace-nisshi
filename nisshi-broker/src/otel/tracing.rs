@@ -14,6 +14,11 @@
 
 use crate::{Result, TracingFormat};
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use std::{
+    env,
+    ffi::OsStr,
+    io::{self, IsTerminal},
+};
 use tracing::{Level, Subscriber};
 use tracing_subscriber::{
     EnvFilter, Layer,
@@ -45,7 +50,7 @@ impl Drop for Guard {
 
 /// The log filter, built from the `RUST_LOG` environment variable.
 fn log_filter<S: Subscriber>() -> Result<impl Filter<S> + use<S>> {
-    log_filter_from(std::env::var("RUST_LOG").ok().as_deref())
+    log_filter_from(env::var("RUST_LOG").ok().as_deref())
 }
 
 /// The log filter for a `RUST_LOG` value, `None` when it is unset.
@@ -88,24 +93,59 @@ fn is_reqsign_core(target: &str) -> bool {
     target == "reqsign_core" || target.starts_with("reqsign_core::")
 }
 
-/// Where the log lines go: stdout, or stderr for a client tool whose stdout carries its result.
-fn log_writer(to_stderr: bool) -> BoxMakeWriter {
-    if to_stderr {
-        BoxMakeWriter::new(std::io::stderr)
-    } else {
-        BoxMakeWriter::new(std::io::stdout)
+/// The stream that the log lines go to.
+struct LogStream {
+    writer: BoxMakeWriter,
+    is_terminal: bool,
+}
+
+impl LogStream {
+    /// Opens the stream that `stream` returns. The writer and the terminal check both come from
+    /// `stream`, so the stream that is checked is the stream that is written.
+    fn open<W>(stream: fn() -> W) -> Self
+    where
+        W: io::Write + IsTerminal + 'static,
+    {
+        Self {
+            writer: BoxMakeWriter::new(stream),
+            is_terminal: stream().is_terminal(),
+        }
     }
 }
 
-/// Formats text log events with their span names and fields.
+/// Returns the log stream: stdout, or stderr for a client tool whose stdout carries its result.
+fn log_stream(to_stderr: bool) -> LogStream {
+    if to_stderr {
+        LogStream::open(io::stderr)
+    } else {
+        LogStream::open(io::stdout)
+    }
+}
+
+/// Whether text log lines carry ANSI escape codes for colour: only when their stream is a
+/// terminal and `no_color`, the value of [`NO_COLOR`], is unset or empty.
+///
+/// [`NO_COLOR`]: https://no-color.org/
+fn ansi_enabled(is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    is_terminal && no_color.is_none_or(OsStr::is_empty)
+}
+
+/// Formats text log events with their span names and fields, with ANSI escape codes for colour
+/// when `ansi` is true.
 ///
 /// Spans emit no lifecycle lines at any level.
-fn text_layer<S>(writer: BoxMakeWriter) -> fmt::Layer<S, DefaultFields, Format<Full>, BoxMakeWriter>
+fn text_layer<S>(
+    writer: BoxMakeWriter,
+    ansi: bool,
+) -> fmt::Layer<S, DefaultFields, Format<Full>, BoxMakeWriter>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fmt::layer()
         .with_writer(writer)
+        // Colour follows `ansi`, not the `tracing-subscriber` default, which turns colour on for
+        // a pipe or a file too. A log pipeline would then store the escape codes in each line.
+        .with_ansi(ansi)
         .with_level(true)
         .with_line_number(true)
         .with_thread_ids(false)
@@ -120,16 +160,25 @@ pub(super) fn init_tracing_subscriber(
 
     // let tracer = provider.tracer(format!("{}-otel-subscriber", env!("CARGO_PKG_NAME")));
 
+    let LogStream {
+        writer,
+        is_terminal,
+    } = log_stream(to_stderr);
+
     match tracing_format {
-        TracingFormat::Text => tracing_subscriber::registry()
-            .with(text_layer(log_writer(to_stderr)).with_filter(log_filter()?))
-            // .with(OpenTelemetryLayer::new(tracer))
-            .init(),
+        TracingFormat::Text => {
+            let ansi = ansi_enabled(is_terminal, env::var_os("NO_COLOR").as_deref());
+
+            tracing_subscriber::registry()
+                .with(text_layer(writer, ansi).with_filter(log_filter()?))
+                // .with(OpenTelemetryLayer::new(tracer))
+                .init()
+        }
 
         TracingFormat::Json => tracing_subscriber::registry()
             .with(
                 fmt::layer()
-                    .with_writer(log_writer(to_stderr))
+                    .with_writer(writer)
                     .json()
                     .with_filter(log_filter()?),
             )
@@ -164,6 +213,19 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A subscriber with the text layer under the default filter, and what it writes.
+    fn captured_text_subscriber(
+        ansi: bool,
+    ) -> Result<(impl Subscriber + Send + Sync + 'static, Captured)> {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            text_layer(BoxMakeWriter::new(move || writer.clone()), ansi)
+                .with_filter(log_filter_from(None)?),
+        );
+        Ok((subscriber, captured))
     }
 
     impl Captured {
@@ -337,13 +399,7 @@ mod tests {
 
     #[test]
     fn an_error_span_prints_no_line_of_its_own_under_the_default_filter() -> Result<()> {
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::registry().with(
-            text_layer(BoxMakeWriter::new(move || writer.clone()))
-                .with_ansi(false)
-                .with_filter(log_filter_from(None)?),
-        );
+        let (subscriber, captured) = captured_text_subscriber(false)?;
 
         tracing::subscriber::with_default(subscriber, || {
             let span = error_span!("renew_broker_session", cluster = "ssk");
@@ -359,6 +415,49 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("lease expired"), "{line}");
+        Ok(())
+    }
+
+    #[test]
+    fn ansi_only_on_a_terminal_without_no_color() {
+        for (is_terminal, no_color, expected) in [
+            (false, None, false),
+            (false, Some(""), false),
+            (false, Some("1"), false),
+            (true, None, true),
+            (true, Some(""), true),
+            (true, Some("1"), false),
+            (true, Some("0"), false),
+            (true, Some("false"), false),
+        ] {
+            assert_eq!(
+                ansi_enabled(is_terminal, no_color.map(OsStr::new)),
+                expected,
+                "terminal {is_terminal}, NO_COLOR {no_color:?}"
+            );
+        }
+    }
+
+    /// `NO_COLOR` turns colour off for any value that is not empty, also one that is not UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn a_no_color_that_is_not_utf8_turns_ansi_off() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(!ansi_enabled(true, Some(OsStr::from_bytes(b"\xff"))));
+    }
+
+    #[test]
+    fn text_layer_writes_escape_codes_only_when_ansi_is_set() -> Result<()> {
+        for ansi in [false, true] {
+            let (subscriber, captured) = captured_text_subscriber(ansi)?;
+
+            tracing::subscriber::with_default(subscriber, || error!("lease expired"));
+
+            let lines = captured.lines();
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            assert_eq!(lines[0].contains('\u{1b}'), ansi, "{:?}", lines[0]);
+        }
         Ok(())
     }
 }

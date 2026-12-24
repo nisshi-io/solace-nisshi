@@ -35,6 +35,9 @@ rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["term"] }
+
 [features]
 default = ["dynostore", "libsql", "postgres"]
 delta = ["dep:nisshi-broker", "dep:nisshi-cli", "dep:nisshi-schema", "dep:nisshi-storage", "nisshi-cli/delta", "nisshi-schema/delta"]
