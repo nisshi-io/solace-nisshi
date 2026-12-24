@@ -158,6 +158,16 @@ async fn sqlite() -> Result<()> {
     .await
 }
 
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn sqlite_mpsc_supports_max_timestamp() -> Result<()> {
+    let _guard = init_tracing()?;
+    let mut url = crate::common::lite_url().await?;
+    url.set_query(Some("mode=mpsc"));
+
+    assert_flag_matches_storage(Arc::new(nisshi_storage_sql::LiteEngineFactory), url).await
+}
+
 #[cfg(feature = "turso")]
 #[tokio::test]
 async fn turso() -> Result<()> {
