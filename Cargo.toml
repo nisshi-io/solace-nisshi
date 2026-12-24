@@ -163,7 +163,9 @@ num-bigint = "0.5"
 object_store = { version = "0.14.1", features = ["aws", "gcp"] }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = "0.33.0"
-opentelemetry-prometheus = "0.33.1"
+# nisshi-otel copies this exporter's private naming rules, so a new version is an edit that
+# runs nisshi-otel's allow-list tests.
+opentelemetry-prometheus = "=0.33.1"
 opentelemetry-proto = { version = "0.33.0", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 opentelemetry-semantic-conventions = "0.33.0"
 opentelemetry-stdout = "0.33.0"

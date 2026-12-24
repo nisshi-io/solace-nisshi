@@ -32,6 +32,8 @@ use crate::{Result, metrics_endpoint};
 /// adds. A provider with no reader records nothing.
 #[derive(Debug)]
 pub struct Builder {
+    /// The provider's resource. [`Self::build`] gives it to the provider, and a Prometheus
+    /// reader builds `target_info` from it.
     resource: Resource,
     inner: MeterProviderBuilder,
 }
@@ -39,7 +41,7 @@ pub struct Builder {
 impl Builder {
     pub fn new(resource: Resource) -> Self {
         Self {
-            inner: SdkMeterProvider::builder().with_resource(resource.clone()),
+            inner: SdkMeterProvider::builder(),
             resource,
         }
     }
@@ -82,12 +84,15 @@ impl Builder {
     /// Adds a reader that collects metrics when its [`prometheus::Renderer`] renders.
     #[cfg(feature = "prometheus")]
     pub fn with_prometheus(self, reader: prometheus::Reader) -> Self {
-        self.with_reader(reader.into_exporter())
+        Self {
+            inner: reader.add_to(self.inner, &self.resource),
+            ..self
+        }
     }
 
     /// Builds the provider. It does not install it as the global provider.
     pub fn build(self) -> SdkMeterProvider {
-        self.inner.build()
+        self.inner.with_resource(self.resource).build()
     }
 }
 

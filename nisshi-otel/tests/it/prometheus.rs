@@ -13,45 +13,18 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeMap,
-    fmt::Debug,
     panic::{self, AssertUnwindSafe},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use nisshi_otel::{
-    prometheus::{Reader, Renderer},
-    provider::Builder,
-};
+use nisshi_otel::prometheus::{Reader, Renderer};
 use opentelemetry::{InstrumentationScope, KeyValue, metrics::MeterProvider as _};
 use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider};
-use tracing::{
-    Event, Level, Subscriber,
-    field::{Field, Visit},
-};
-use tracing_subscriber::{
-    Layer,
-    layer::{Context, SubscriberExt as _},
-};
 
-fn resource() -> Resource {
-    Resource::builder_empty()
-        .with_service_name("svc-a")
-        .with_attribute(KeyValue::new("service.instance.id", "pod-0"))
-        .build()
-}
+use crate::common::{self, ReaderWarnings};
 
 fn provider_and_renderer() -> (SdkMeterProvider, Renderer) {
-    provider_and_renderer_with(resource(), Reader::builder().build().unwrap())
-}
-
-fn provider_and_renderer_with(resource: Resource, reader: Reader) -> (SdkMeterProvider, Renderer) {
-    let renderer = reader.renderer();
-    let provider = Builder::new(resource).with_prometheus(reader).build();
-    (provider, renderer)
+    common::provider_and_renderer_with(common::resource(), Reader::builder().build().unwrap())
 }
 
 /// Returns a scope with a name, version, schema URL and attributes.
@@ -136,7 +109,7 @@ fn renders_only_the_chosen_resource_attributes_on_each_series() {
         .with_resource_attributes_as_labels(["service.instance.id", "deployment.role"])
         .build()
         .unwrap();
-    let (provider, renderer) = provider_and_renderer_with(resource, reader);
+    let (provider, renderer) = common::provider_and_renderer_with(resource, reader);
     record(&provider);
 
     let expected = r#"# HELP queue_depth Requests waiting
@@ -161,7 +134,7 @@ target_info{deployment_role="broker",service_instance_id="pod-0",service_name="s
 }
 
 fn render_records(reader: Reader) -> String {
-    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    let (provider, renderer) = common::provider_and_renderer_with(common::resource(), reader);
     provider
         .meter("nisshi-test")
         .u64_counter("records")
@@ -196,7 +169,7 @@ fn a_series_label_with_a_chosen_name_joins_both_values() {
         .with_resource_attributes_as_labels(["service.instance.id"])
         .build()
         .unwrap();
-    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    let (provider, renderer) = common::provider_and_renderer_with(common::resource(), reader);
     provider
         .meter("nisshi-test")
         .u64_counter("records")
@@ -236,54 +209,6 @@ fn histogram_buckets_reserve_the_resource_label_le() {
         .build()
         .unwrap_err();
     assert!(error.to_string().contains("histogram"), "{error}");
-}
-
-/// Records each WARN event from the reader's module, with its fields.
-#[derive(Clone, Default)]
-struct ReaderWarnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
-
-impl ReaderWarnings {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let warnings = Self::default();
-        let guard =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
-        (warnings, guard)
-    }
-
-    fn take_metrics(&self) -> Vec<String> {
-        let mut names: Vec<_> = self
-            .0
-            .lock()
-            .unwrap()
-            .drain(..)
-            .map(|fields| fields["metric"].clone())
-            .collect();
-        names.sort_unstable();
-        names
-    }
-}
-
-struct Fields(BTreeMap<String, String>);
-
-impl Visit for Fields {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        _ = self.0.insert(field.name().into(), value.into());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        _ = self.0.insert(field.name().into(), format!("{value:?}"));
-    }
-}
-
-impl<S: Subscriber> Layer<S> for ReaderWarnings {
-    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
-        let metadata = event.metadata();
-        if *metadata.level() == Level::WARN && metadata.target() == "nisshi_otel::prometheus" {
-            let mut fields = Fields(BTreeMap::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
 }
 
 #[test]
@@ -348,7 +273,7 @@ fn a_warning_mentions_value_types_and_omits_label_values() {
 
     _ = renderer.render().unwrap();
 
-    let events = warnings.0.lock().unwrap();
+    let events = warnings.recorded();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["metric"], "records_total");
     assert!(events[0]["message"].contains("value types"), "{events:?}");
@@ -379,27 +304,28 @@ fn an_empty_label_matches_an_absent_label() {
 #[test]
 fn label_order_does_not_distinguish_series() {
     let (warnings, _guard) = ReaderWarnings::capture();
-    let reader = Reader::builder()
-        .with_resource_attributes_as_labels(["service.instance.id"])
+    let (provider, renderer) = provider_and_renderer();
+    let meter = provider.meter("nisshi-test");
+    meter
+        .u64_histogram("requests")
+        .with_boundaries(vec![10.0])
         .build()
-        .unwrap();
-    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
-    provider
-        .meter("a")
-        .u64_gauge("target.info")
-        .build()
-        .record(2, &[KeyValue::new("service.name", "svc-a")]);
+        .record(7, &[KeyValue::new("topic", "orders")]);
+    meter.u64_gauge("requests_bucket").build().record(
+        2,
+        &[KeyValue::new("le", "10"), KeyValue::new("topic", "orders")],
+    );
 
     let text = renderer.render().unwrap();
     assert!(
-        text.contains(r#"target_info{service_name="svc-a",service_instance_id="pod-0"} 2"#),
+        text.contains(r#"requests_bucket{topic="orders",le="10"} 1"#),
         "{text}"
     );
     assert!(
-        text.contains(r#"target_info{service_instance_id="pod-0",service_name="svc-a"} 1"#),
+        text.contains(r#"requests_bucket{le="10",topic="orders"} 2"#),
         "{text}"
     );
-    assert_eq!(warnings.take_metrics(), ["target_info"]);
+    assert_eq!(warnings.take_metrics(), ["requests_bucket"]);
 }
 
 #[test]
