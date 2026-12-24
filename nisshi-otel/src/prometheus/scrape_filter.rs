@@ -15,65 +15,87 @@
 //! Limits what the scrape carries to what the reader's allow-lists name.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::{Mutex, OnceLock},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use opentelemetry::Key;
-use opentelemetry_sdk::{Resource, metrics::Instrument};
+use opentelemetry_sdk::{
+    Resource,
+    metrics::{Instrument, Stream},
+};
 use prometheus::proto::{Gauge, LabelPair, Metric, MetricFamily, MetricType};
 use tracing::warn;
 
-use super::naming;
+use super::naming::{self, TARGET_INFO_HELP, TARGET_INFO_NAME};
 
-#[cfg(test)]
-mod tests;
-
-/// The name and help text of the family that describes the target. They must match
-/// opentelemetry-prometheus's own, because the filter replaces that family.
-const TARGET_INFO_NAME: &str = "target_info";
-const TARGET_INFO_HELP: &str = "Target metadata";
-
-/// Removes from the gathered families what the reader's allow-lists leave out.
-#[derive(Debug, Default)]
+/// Removes from the gathered families what the reader's allow-lists leave out, and replaces
+/// `target_info` with one that carries only the selected resource attributes.
+#[derive(Debug)]
 pub(super) struct ScrapeFilter {
-    instruments: Option<InstrumentAllowList>,
-    /// The `target_info` that the scrape carries instead of upstream's, when a list is set.
+    instrument_allow_list: Option<Arc<InstrumentAllowList>>,
+    /// The `target_info` that the scrape carries instead of the exporter's, when a list is set.
     target_info: Option<TargetInfo>,
 }
 
-/// What [`ScrapeFilter::admitted`] keeps, and the names it drops for a reason to report.
+/// The families that [`ScrapeFilter::admitted`] keeps, and what it left out that the operator
+/// needs to know about.
 #[derive(Debug)]
-pub(super) struct Admitted {
+pub(super) struct FilteredFamilies {
     pub(super) families: Vec<MetricFamily>,
-    /// Names that a listed instrument shares with an instrument the allow-list leaves out, or
-    /// with `target_info`. The scrape cannot tell their series apart, so it drops them.
-    pub(super) shared: Vec<String>,
-    /// Names that no instrument renders to by [`naming::rendered_name`]. Only a change in the
-    /// exporter's naming produces one.
-    pub(super) unmatched: Vec<String>,
+    pub(super) drops: Vec<ReportedDrop>,
+}
+
+/// A family, or a list entry, that the scrape leaves out for a reason the operator can fix or
+/// report.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ReportedDrop {
+    /// Listed and unlisted instruments render to this metric name, so the scrape cannot tell
+    /// their series apart and leaves the name out.
+    SharedName {
+        metric: String,
+        listed: Vec<String>,
+        unlisted: Vec<String>,
+    },
+    /// Instruments render to `target_info`, which the scrape keeps for the resource. The
+    /// instrument names are empty without an instrument allow-list.
+    TargetInfoName { instruments: Vec<String> },
+    /// No instrument renders to this metric name by [`naming::rendered_name`]. Only a change in
+    /// the exporter's naming produces one.
+    UnmatchedName { metric: String },
+    /// The list holds the rendered name of an unlisted instrument, not the instrument's name.
+    RenderedNameEntry { entry: String, instrument: String },
 }
 
 #[derive(Debug)]
 struct InstrumentAllowList {
     /// The listed instrument names, in ASCII lower case.
     names: HashSet<String>,
-    /// Each rendered name of an instrument that the provider created, and whether a listed
-    /// instrument, an unlisted one or both render to it.
-    rendered: Mutex<HashMap<String, Origin>>,
+    observed: Mutex<ObservedInstruments>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Origin {
-    listed: bool,
-    unlisted: bool,
+/// What the view has recorded of the instruments that the provider created.
+#[derive(Debug, Default)]
+struct ObservedInstruments {
+    /// The instruments that render to each metric name.
+    by_rendered_name: HashMap<String, RenderingInstruments>,
+    /// Each list entry that is the rendered name of an unlisted instrument, in lower case, with
+    /// that instrument's name.
+    rendered_name_entries: BTreeMap<String, String>,
+}
+
+/// The names of the listed and the unlisted instruments that render to one metric name.
+#[derive(Debug, Default)]
+struct RenderingInstruments {
+    listed: BTreeSet<String>,
+    unlisted: BTreeSet<String>,
 }
 
 #[derive(Debug)]
 struct TargetInfo {
     keys: HashSet<Key>,
     /// The family built from the provider's resource. It holds `None` when the resource is
-    /// empty, because opentelemetry-prometheus then renders no `target_info`.
+    /// empty, because the exporter then renders no `target_info`.
     family: OnceLock<Option<MetricFamily>>,
 }
 
@@ -88,12 +110,14 @@ impl ScrapeFilter {
             target_info_keys.or_else(|| instrument_names.as_ref().map(|_| HashSet::new()));
 
         Self {
-            instruments: instrument_names.map(|names| InstrumentAllowList {
-                names: names
-                    .into_iter()
-                    .map(|name| name.to_ascii_lowercase())
-                    .collect(),
-                rendered: Mutex::default(),
+            instrument_allow_list: instrument_names.map(|names| {
+                Arc::new(InstrumentAllowList {
+                    names: names
+                        .into_iter()
+                        .map(|name| name.to_ascii_lowercase())
+                        .collect(),
+                    observed: Mutex::default(),
+                })
             }),
             target_info: target_info_keys.map(|keys| TargetInfo {
                 keys,
@@ -102,166 +126,239 @@ impl ScrapeFilter {
         }
     }
 
-    pub(super) fn has_instrument_allow_list(&self) -> bool {
-        self.instruments.is_some()
+    /// Returns the view that records each instrument the provider creates, when the filter has
+    /// an instrument allow-list. The view returns `None`, so the SDK gives each instrument its
+    /// default stream for every reader of the provider.
+    pub(super) fn instrument_view(
+        &self,
+    ) -> Option<impl Fn(&Instrument) -> Option<Stream> + Send + Sync + 'static> {
+        let instrument_allow_list = Arc::clone(self.instrument_allow_list.as_ref()?);
+        Some(move |instrument: &Instrument| {
+            instrument_allow_list.observe(instrument);
+            None
+        })
     }
 
-    /// Records the name that `instrument` renders to, and whether the allow-list lists it.
-    /// The provider calls this from a view when it creates an instrument, once for each reader.
-    ///
-    /// The list matches names ASCII-case-insensitively, because the SDK treats two names that
-    /// differ only in case as one instrument and records both into the stream of the first.
-    pub(super) fn observe(&self, instrument: &Instrument) {
-        let Some(instruments) = &self.instruments else {
-            return;
-        };
-
-        let listed = instruments
-            .names
-            .contains(&instrument.name().to_ascii_lowercase());
-        let name = naming::rendered_name(instrument.name(), instrument.unit(), instrument.kind());
-        let mut rendered = instruments
-            .rendered
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let origin = rendered.entry(name).or_default();
-        if listed {
-            origin.listed = true;
-        } else {
-            origin.unlisted = true;
-        }
-    }
-
-    /// Builds the `target_info` that the filter renders from the provider's resource.
-    ///
-    /// If two selected keys share a label name, such as `a.b` and `a_b`, the family carries
-    /// neither, and this logs a warning with the label name. A label with both values joined,
-    /// as a series gets from the resource selector, would match neither attribute.
-    pub(super) fn use_resource(&self, resource: &Resource) {
+    /// Builds the `target_info` that the filter renders, from the provider's resource.
+    pub(super) fn build_target_info(&self, resource: &Resource) {
         if let Some(target_info) = &self.target_info {
-            _ = target_info.family.set(
-                (!resource.is_empty()).then(|| target_info_family(resource, &target_info.keys)),
-            );
+            _ = target_info
+                .family
+                .set((!resource.is_empty()).then(|| target_info.family_for(resource)));
         }
     }
 
     /// Returns the families that the scrape carries, out of the families that a collection
     /// gathered.
-    pub(super) fn admitted(&self, families: Vec<MetricFamily>) -> Admitted {
-        let mut admitted = Admitted {
+    pub(super) fn admitted(&self, families: Vec<MetricFamily>) -> FilteredFamilies {
+        let mut filtered = FilteredFamilies {
             families: Vec::with_capacity(families.len()),
-            shared: Vec::new(),
-            unmatched: Vec::new(),
+            drops: Vec::new(),
         };
-        // The caller gathers before this call, and this takes the lock only now, for two
-        // reasons. An observable callback runs inside the gather, and a callback that creates
-        // its instrument again runs the view, which takes this lock: holding it across the
-        // gather would deadlock. And the view records an instrument before the SDK registers
-        // its stream, so after the gather the table holds every gathered family's instrument,
-        // and a family that matches none is never a race.
-        let rendered = self.instruments.as_ref().map(|instruments| {
-            instruments
-                .rendered
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        });
+        // The caller gathers before this call, and this takes the lock only now. An
+        // observable callback runs inside the gather, and a callback that creates its
+        // instrument again runs the view, which takes this lock. Holding it across the gather
+        // would deadlock.
+        let observed = self
+            .instrument_allow_list
+            .as_ref()
+            .map(|instrument_allow_list| {
+                instrument_allow_list
+                    .observed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            });
+
+        if let Some(observed) = &observed {
+            filtered
+                .drops
+                .extend(
+                    observed
+                        .rendered_name_entries
+                        .iter()
+                        .map(|(entry, instrument)| ReportedDrop::RenderedNameEntry {
+                            entry: entry.clone(),
+                            instrument: instrument.clone(),
+                        }),
+                );
+        }
+
         for family in families {
             if family.name() == TARGET_INFO_NAME {
-                if rendered
-                    .as_ref()
-                    .and_then(|rendered| rendered.get(TARGET_INFO_NAME))
-                    .is_some_and(|origin| origin.listed)
-                {
-                    admitted.shared.push(TARGET_INFO_NAME.to_owned());
-                }
-                match &self.target_info {
-                    None => admitted.families.push(family),
-                    // The reader sets the built family when it joins a provider, and collection
-                    // fails until then, so the built family is always set here. If it is not,
-                    // the scrape drops `target_info` rather than show every resource attribute.
-                    Some(target_info) => {
-                        if let Some(Some(built)) = target_info.family.get() {
-                            admitted.families.push(built.clone());
-                        }
-                    }
-                }
+                self.admit_target_info(family, observed.as_deref(), &mut filtered);
                 continue;
             }
 
-            let Some(rendered) = &rendered else {
-                admitted.families.push(family);
+            let Some(observed) = &observed else {
+                filtered.families.push(family);
                 continue;
             };
-            match rendered.get(family.name()) {
-                Some(Origin {
-                    listed: true,
-                    unlisted: false,
-                }) => admitted.families.push(family),
-                Some(Origin {
-                    listed: true,
-                    unlisted: true,
-                }) => admitted.shared.push(family.name().to_owned()),
-                Some(Origin { listed: false, .. }) => {}
-                None => admitted.unmatched.push(family.name().to_owned()),
+            match observed.by_rendered_name.get(family.name()) {
+                Some(instruments) if instruments.unlisted.is_empty() => {
+                    filtered.families.push(family);
+                }
+                Some(instruments) if instruments.listed.is_empty() => {}
+                Some(instruments) => filtered.drops.push(ReportedDrop::SharedName {
+                    metric: family.name().to_owned(),
+                    listed: instruments.listed.iter().cloned().collect(),
+                    unlisted: instruments.unlisted.iter().cloned().collect(),
+                }),
+                // The view records an instrument before the SDK registers its stream, so after
+                // the gather the table holds the instrument of every gathered family. A family
+                // that matches none means that the naming copy differs from the exporter's.
+                None => filtered.drops.push(ReportedDrop::UnmatchedName {
+                    metric: family.name().to_owned(),
+                }),
             }
         }
 
-        admitted
-    }
-}
-
-fn target_info_family(resource: &Resource, keys: &HashSet<Key>) -> MetricFamily {
-    let mut values_by_label = BTreeMap::<String, Vec<String>>::new();
-    for (key, value) in resource.iter().filter(|(key, _)| keys.contains(*key)) {
-        values_by_label
-            .entry(label_name(key.as_str()))
-            .or_default()
-            .push(value.to_string());
+        filtered
     }
 
-    let mut labels = Vec::with_capacity(values_by_label.len());
-    for (name, values) in values_by_label {
-        let Ok([value]) = <[String; 1]>::try_from(values) else {
-            warn!(
-                label = name,
-                "two selected resource attributes render to this label name, so target_info \
-                 carries neither"
-            );
-            continue;
+    fn admit_target_info(
+        &self,
+        family: MetricFamily,
+        observed: Option<&ObservedInstruments>,
+        filtered: &mut FilteredFamilies,
+    ) {
+        let Some(target_info) = &self.target_info else {
+            filtered.families.push(family);
+            return;
         };
 
-        let mut label = LabelPair::default();
-        label.set_name(name);
-        label.set_value(value);
-        labels.push(label);
+        // The exporter's own `target_info` is one metric, so a second one comes from an
+        // instrument that renders to the name. With an instrument allow-list, the view knows
+        // the instrument, and only a listed one is reported.
+        let instruments = observed
+            .and_then(|observed| observed.by_rendered_name.get(TARGET_INFO_NAME))
+            .map(|instruments| instruments.listed.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !instruments.is_empty() || (observed.is_none() && family.get_metric().len() > 1) {
+            filtered
+                .drops
+                .push(ReportedDrop::TargetInfoName { instruments });
+        }
+
+        // The reader builds the family when it joins a provider, and collection fails until
+        // then, so the family is always built here. If it is not, the scrape drops
+        // `target_info` rather than show every resource attribute.
+        debug_assert!(target_info.family.get().is_some());
+        if let Some(Some(built)) = target_info.family.get() {
+            filtered.families.push(built.clone());
+        }
     }
-
-    let mut gauge = Gauge::default();
-    gauge.set_value(1.0);
-
-    let mut metric = Metric::default();
-    metric.set_label(labels);
-    metric.set_gauge(gauge);
-
-    let mut family = MetricFamily::default();
-    family.set_name(TARGET_INFO_NAME.to_owned());
-    family.set_help(TARGET_INFO_HELP.to_owned());
-    family.set_field_type(MetricType::GAUGE);
-    family.set_metric(vec![metric]);
-    family
 }
 
-/// Returns the label name that opentelemetry-prometheus gives a resource attribute key: each
-/// character other than an ASCII letter, digit or `:` becomes `_`. It must match upstream's
-/// `sanitize_prom_kv`, or a selected attribute renders under another name than on a series.
-fn label_name(key: &str) -> String {
-    key.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == ':' {
-                character
+impl InstrumentAllowList {
+    /// Records the metric name that `instrument` renders to, and whether the list holds the
+    /// instrument.
+    ///
+    /// The list matches names ASCII-case-insensitively, because the SDK treats two names that
+    /// differ only in case as one instrument and records both into the stream of the first.
+    fn observe(&self, instrument: &Instrument) {
+        let name = instrument.name();
+        let listed = self.names.contains(&name.to_ascii_lowercase());
+        let rendered_name = naming::rendered_name(name, instrument.unit(), instrument.kind());
+        let lower_case_rendered_name = rendered_name.to_ascii_lowercase();
+
+        let mut observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !listed && self.names.contains(&lower_case_rendered_name) {
+            _ = observed
+                .rendered_name_entries
+                .insert(lower_case_rendered_name, name.to_owned());
+        }
+        let instruments = observed.by_rendered_name.entry(rendered_name).or_default();
+        if listed {
+            _ = instruments.listed.insert(name.to_owned());
+        } else {
+            _ = instruments.unlisted.insert(name.to_owned());
+        }
+    }
+}
+
+impl TargetInfo {
+    /// Returns a `target_info` family whose labels are the selected keys of `resource`.
+    ///
+    /// If two or more selected keys render to one label name, such as `a.b` and `a_b`, the
+    /// family carries none of them, and this logs a warning with the label name and the keys.
+    /// A label with the values joined, as a series gets for the resource attributes it carries,
+    /// would match no attribute.
+    fn family_for(&self, resource: &Resource) -> MetricFamily {
+        let mut attributes_by_label = BTreeMap::<String, Vec<(String, String)>>::new();
+        for (key, value) in resource.iter().filter(|(key, _)| self.keys.contains(*key)) {
+            attributes_by_label
+                .entry(naming::label_name(key.as_str()))
+                .or_default()
+                .push((key.to_string(), value.to_string()));
+        }
+
+        let mut labels = Vec::with_capacity(attributes_by_label.len());
+        for (name, attributes) in attributes_by_label {
+            if let [(_, value)] = attributes.as_slice() {
+                let mut label = LabelPair::default();
+                label.set_name(name);
+                label.set_value(value.clone());
+                labels.push(label);
             } else {
-                '_'
+                let mut keys = attributes
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>();
+                keys.sort();
+                warn!(
+                    label = name,
+                    keys = keys.join(", "),
+                    "two or more selected resource attributes render to this label name, so \
+                     target_info carries none of them"
+                );
             }
-        })
-        .collect()
+        }
+
+        let mut gauge = Gauge::default();
+        gauge.set_value(1.0);
+
+        let mut metric = Metric::default();
+        metric.set_label(labels);
+        metric.set_gauge(gauge);
+
+        let mut family = MetricFamily::default();
+        family.set_name(TARGET_INFO_NAME.to_owned());
+        family.set_help(TARGET_INFO_HELP.to_owned());
+        family.set_field_type(MetricType::GAUGE);
+        family.set_metric(vec![metric]);
+        family
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real instrument cannot produce this case while [`naming`] matches the exporter, so the
+    /// test builds the gathered family by hand.
+    #[test]
+    fn an_unmatched_family_is_dropped_and_reported() {
+        let filter = ScrapeFilter::new(Some(HashSet::from(["app.records".to_owned()])), None);
+        let mut gauge = Gauge::default();
+        gauge.set_value(7.0);
+        let mut metric = Metric::default();
+        metric.set_gauge(gauge);
+        let mut family = MetricFamily::default();
+        family.set_name("app_unknown".to_owned());
+        family.set_field_type(MetricType::GAUGE);
+        family.set_metric(vec![metric]);
+
+        let filtered = filter.admitted(vec![family]);
+
+        assert!(filtered.families.is_empty(), "{:?}", filtered.families);
+        assert_eq!(
+            vec![ReportedDrop::UnmatchedName {
+                metric: "app_unknown".to_owned()
+            }],
+            filtered.drops
+        );
+    }
 }

@@ -14,27 +14,25 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    hash::Hash,
     sync::{Arc, Mutex},
 };
 
 use opentelemetry::Key;
 use opentelemetry_prometheus::{ExporterBuilder, PrometheusExporter};
-use opentelemetry_sdk::{
-    Resource,
-    metrics::{Instrument, MeterProviderBuilder},
-};
+use opentelemetry_sdk::{Resource, metrics::MeterProviderBuilder};
 use prometheus::{
     Registry, TextEncoder,
     proto::{Metric, MetricFamily, MetricType},
 };
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{Error, Result};
 
 mod naming;
 mod scrape_filter;
 
-use scrape_filter::ScrapeFilter;
+use scrape_filter::{ReportedDrop, ScrapeFilter};
 
 /// A meter provider reader for the Prometheus text format. It collects the provider's
 /// instruments when its [`Renderer`] renders.
@@ -53,25 +51,19 @@ impl Reader {
         self.renderer.clone()
     }
 
-    /// Adds this reader to `provider`, whose resource is `resource`.
+    /// Adds this reader to `provider`. `resource` must be the provider's resource, because the
+    /// reader builds `target_info` from it.
     pub(crate) fn add_to(
         self,
         provider: MeterProviderBuilder,
         resource: &Resource,
     ) -> MeterProviderBuilder {
         let filter = &self.renderer.filter;
-        filter.use_resource(resource);
+        filter.build_target_info(resource);
 
-        let provider = if filter.has_instrument_allow_list() {
-            let filter = Arc::clone(filter);
-            // The view only records each instrument for the filter. It returns `None`, so the
-            // SDK gives the instrument its default stream for every reader of the provider.
-            provider.with_view(move |instrument: &Instrument| {
-                filter.observe(instrument);
-                None
-            })
-        } else {
-            provider
+        let provider = match filter.instrument_view() {
+            Some(view) => provider.with_view(view),
+            None => provider,
         };
 
         provider.with_reader(self.exporter)
@@ -94,7 +86,7 @@ impl ReaderBuilder {
     /// A key the resource lacks adds no label. If a series already has a label with the
     /// rendered name, the series gets one label whose value joins both values with `;`. A
     /// later call replaces the keys of an earlier one. Without a call, series carry only
-    /// their own labels. This choice does not change `target_info`, which
+    /// their own labels. These keys do not change `target_info`, which
     /// [`Self::with_target_info_allow_list`] limits.
     pub fn with_resource_attributes_as_labels<K: Into<Key>>(
         self,
@@ -107,17 +99,20 @@ impl ReaderBuilder {
     }
 
     /// Sets the instrument allow-list: the scrape renders only the instruments with these
-    /// names, and `target_info`. Pass the name the code gives the instrument, such as
-    /// `app.requests`. Names match ASCII-case-insensitively, as the SDK's instrument identity
-    /// does. An entry that no instrument has, such as the rendered name `app_requests_total`,
-    /// keeps nothing, and nothing reports it.
+    /// names, and `target_info`. With this list and no call to
+    /// [`Self::with_target_info_allow_list`], `target_info` carries no resource attribute.
     ///
-    /// The scrape also leaves out a listed instrument whose rendered name an unlisted
-    /// instrument or `target_info` shares, because their series cannot be told apart, and
-    /// [`Renderer::render`] logs a warning once with the name. Without a call to
-    /// [`Self::with_target_info_allow_list`], `target_info` then carries no resource attribute.
-    /// A later call replaces the names of an earlier one. Without a call, the scrape renders
-    /// every instrument.
+    /// Pass the name the code gives the instrument, such as `app.requests`. Names match
+    /// ASCII-case-insensitively, as the SDK's instrument identity does. If an entry is the
+    /// rendered name of an instrument, such as `app_requests_total`, the scrape leaves that
+    /// instrument out, and [`Renderer::render`] logs a warning that names the instrument. An
+    /// entry that matches nothing else keeps nothing and is not reported, because an
+    /// instrument can be created after any render.
+    ///
+    /// If an unlisted instrument renders to the same name as a listed one, the scrape leaves
+    /// the listed one out, because their series cannot be told apart, and the renderer logs a
+    /// warning that names both. A later call replaces the names of an earlier one. Without a
+    /// call, the scrape renders every instrument.
     pub fn with_instrument_allow_list<N: Into<String>>(
         self,
         names: impl IntoIterator<Item = N>,
@@ -134,10 +129,12 @@ impl ReaderBuilder {
     ///
     /// A key the resource lacks adds no label, and with no key present `target_info` has no
     /// labels. If two selected keys render to one label name, such as `a.b` and `a_b`,
-    /// `target_info` carries neither and the reader logs a warning, while a series that
-    /// [`Self::with_resource_attributes_as_labels`] labels joins both values. A later call
-    /// replaces the keys of an earlier one. Without a call, `target_info` carries every resource
-    /// attribute, unless [`Self::with_instrument_allow_list`] is set.
+    /// `target_info` carries neither and the reader logs a warning. A series joins both values
+    /// in one label instead, for the keys of [`Self::with_resource_attributes_as_labels`]. If
+    /// an instrument renders to `target_info`, the scrape leaves the instrument out and the
+    /// renderer logs a warning. A later call replaces the keys of an earlier one. Without a
+    /// call, `target_info` carries every resource attribute, unless
+    /// [`Self::with_instrument_allow_list`] is set.
     pub fn with_target_info_allow_list<K: Into<Key>>(
         self,
         keys: impl IntoIterator<Item = K>,
@@ -185,8 +182,7 @@ impl ReaderBuilder {
                     self.target_info_keys,
                 )),
                 warned_duplicate_names: Arc::default(),
-                warned_shared_names: Arc::default(),
-                warned_unmatched_names: Arc::default(),
+                warned_drops: Arc::default(),
             },
         })
     }
@@ -199,13 +195,9 @@ pub struct Renderer {
     filter: Arc<ScrapeFilter>,
     /// Metric names that [`Self::warn_on_duplicate_series`] has logged, shared by every clone
     /// so that a reader logs each name once.
-    warned_duplicate_names: Arc<Mutex<HashSet<String>>>,
-    /// Metric names that the instrument allow-list dropped because two instruments share
-    /// them, logged once each.
-    warned_shared_names: Arc<Mutex<HashSet<String>>>,
-    /// Metric names that the instrument allow-list dropped because no instrument renders to
-    /// them, logged once each.
-    warned_unmatched_names: Arc<Mutex<HashSet<String>>>,
+    warned_duplicate_names: Arc<LoggedOnce<String>>,
+    /// The drops that [`Self::render`] has logged, so that a reader logs each one once.
+    warned_drops: Arc<LoggedOnce<ReportedDrop>>,
 }
 
 impl Renderer {
@@ -234,32 +226,20 @@ impl Renderer {
     /// not log it again, so look for it after the first scrape. The scrape still shows both
     /// series.
     ///
-    /// With an instrument allow-list, the scrape carries only the listed instruments and
-    /// `target_info`. A listed instrument that the scrape leaves out because another instrument
-    /// shares its name, or a metric that no instrument renders to because the exporter's
-    /// naming changed, gets one warning with the name in its `metric` field.
+    /// With an allow-list, the first render that leaves out something the operator can fix
+    /// logs it once: a listed instrument that shares its name with an unlisted one, an
+    /// instrument that renders to `target_info`, or a list entry that is a rendered name. If
+    /// the reader cannot match a metric to its instrument, it leaves the metric out and logs an
+    /// error once, which is a defect to report.
     pub fn render(&self) -> Result<String> {
-        let admitted = self.filter.admitted(self.registry.gather());
-        for name in &admitted.shared {
-            if first_warning(&self.warned_shared_names, name) {
-                warn!(
-                    metric = name,
-                    "a listed instrument shares this name with an instrument or target_info that \
-                     the allow-list leaves out, so the scrape leaves the listed instrument out"
-                );
-            }
-        }
-        for name in &admitted.unmatched {
-            if first_warning(&self.warned_unmatched_names, name) {
-                warn!(
-                    metric = name,
-                    "no instrument renders to this name by the reader's copy of the exporter's \
-                     naming, so the scrape leaves it out. The exporter's naming has changed"
-                );
+        let filtered = self.filter.admitted(self.registry.gather());
+        for drop in &filtered.drops {
+            if self.warned_drops.is_first(drop) {
+                log_drop(drop);
             }
         }
 
-        let families = admitted.families;
+        let families = filtered.families;
         self.warn_on_duplicate_series(&families);
 
         TextEncoder::new()
@@ -285,7 +265,7 @@ impl Renderer {
                 .any(|metric| !labels.insert(series_labels(metric, None)))
                 || (family.get_field_type() != MetricType::HISTOGRAM
                     && overlaps_histogram(name, &labels, &histograms));
-            if duplicate && first_warning(&self.warned_duplicate_names, name) {
+            if duplicate && self.warned_duplicate_names.is_first(name) {
                 warn!(
                     metric = name,
                     "Two samples have the same metric name and labels. Check instrument names, \
@@ -343,10 +323,169 @@ fn overlaps_histogram(
     })
 }
 
-/// Returns whether `name` is new to `warned_names`, and adds it.
-fn first_warning(warned_names: &Mutex<HashSet<String>>, name: &str) -> bool {
-    warned_names
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(name.to_owned())
+fn log_drop(drop: &ReportedDrop) {
+    match drop {
+        ReportedDrop::SharedName {
+            metric,
+            listed,
+            unlisted,
+        } => warn!(
+            metric,
+            listed_instruments = listed.join(", "),
+            unlisted_instruments = unlisted.join(", "),
+            "the scrape leaves out this metric, because listed and unlisted instruments render to \
+             it. List all of them to keep it, or rename an instrument"
+        ),
+        ReportedDrop::TargetInfoName { instruments } => warn!(
+            metric = naming::TARGET_INFO_NAME,
+            instruments = instruments.join(", "),
+            "the scrape leaves out an instrument that renders to target_info, because target_info \
+             describes the resource. Rename the instrument"
+        ),
+        ReportedDrop::UnmatchedName { metric } => error!(
+            metric,
+            "the scrape leaves out this metric, because the reader computed a different name for \
+             its instrument than the exporter. Report this with the Nisshi version"
+        ),
+        ReportedDrop::RenderedNameEntry { entry, instrument } => warn!(
+            entry,
+            instrument,
+            "the instrument allow-list holds this instrument's rendered name, which matches no \
+             instrument. List the instrument's name instead"
+        ),
+    }
+}
+
+/// The values that a reader has logged, shared by every clone of its renderer.
+#[derive(Debug)]
+struct LoggedOnce<T>(Mutex<HashSet<T>>);
+
+impl<T> Default for LoggedOnce<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Clone + Eq + Hash> LoggedOnce<T> {
+    /// Returns whether `value` is new, and records it.
+    fn is_first<Q>(&self, value: &Q) -> bool
+    where
+        Q: ToOwned<Owned = T> + ?Sized,
+    {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(value.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use opentelemetry::KeyValue;
+    use prometheus::{
+        core::{Collector, Desc},
+        proto::{Gauge, Metric, MetricType},
+    };
+    use tracing::{
+        Event, Level, Subscriber,
+        field::{Field, Visit},
+    };
+    use tracing_subscriber::{
+        Layer,
+        layer::{Context, SubscriberExt as _},
+    };
+
+    use super::*;
+    use crate::provider;
+
+    /// A collector that adds a family whose name no instrument renders to, as an exporter
+    /// whose naming differs from the reader's copy would.
+    struct UnknownFamily(Desc);
+
+    impl Collector for UnknownFamily {
+        fn desc(&self) -> Vec<&Desc> {
+            // The registry tells collectors apart by their descriptions, and the exporter's
+            // collector has none, so this one needs one to register beside it.
+            vec![&self.0]
+        }
+
+        fn collect(&self) -> Vec<MetricFamily> {
+            let mut gauge = Gauge::default();
+            gauge.set_value(7.0);
+            let mut metric = Metric::default();
+            metric.set_gauge(gauge);
+            let mut family = MetricFamily::default();
+            family.set_name("app_unknown".to_owned());
+            family.set_field_type(MetricType::GAUGE);
+            family.set_metric(vec![metric]);
+            vec![family]
+        }
+    }
+
+    /// Records the `metric` field of each ERROR event.
+    #[derive(Clone, Default)]
+    struct ErrorMetrics(Arc<Mutex<Vec<String>>>);
+
+    struct MetricField(Option<String>);
+
+    impl Visit for MetricField {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "metric" {
+                self.0 = Some(value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: Subscriber> Layer<S> for ErrorMetrics {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+            if *event.metadata().level() == Level::ERROR {
+                let mut field = MetricField(None);
+                event.record(&mut field);
+                self.0.lock().unwrap().extend(field.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_metric_that_no_instrument_renders_to_logs_one_error() {
+        let errors = ErrorMetrics::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+        let reader = Reader::builder()
+            .with_instrument_allow_list(["app.records"])
+            .build()
+            .unwrap();
+        let renderer = reader.renderer();
+        let description = Desc::new(
+            "app_unknown".to_owned(),
+            "Unknown".to_owned(),
+            Vec::new(),
+            HashMap::new(),
+        )
+        .unwrap();
+        renderer
+            .registry
+            .register(Box::new(UnknownFamily(description)))
+            .unwrap();
+        let resource = Resource::builder_empty()
+            .with_attribute(KeyValue::new("service.name", "svc-a"))
+            .build();
+        let _provider = provider::Builder::new(resource)
+            .with_prometheus(reader)
+            .build();
+
+        // The second render shows that the metric logs once.
+        _ = renderer.render().unwrap();
+        let text = renderer.render().unwrap();
+
+        assert!(!text.contains("app_unknown"), "{text}");
+        assert_eq!(vec!["app_unknown".to_owned()], *errors.0.lock().unwrap());
+    }
 }

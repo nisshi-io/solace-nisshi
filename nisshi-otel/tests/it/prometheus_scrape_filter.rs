@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::{sync::mpsc, thread, time::Duration};
+
 use nisshi_otel::{prometheus::Reader, provider::Builder};
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
 use opentelemetry_sdk::{
@@ -22,13 +24,18 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::common::{ReaderWarnings, provider_and_renderer_with, resource};
 
-/// Returns the reader's warnings with their `metric` field, in the order logged.
+/// Returns the `metric` field of each warning that the reader logged, in the order logged.
 fn warned_metrics(warnings: &ReaderWarnings) -> Vec<String> {
     warnings
         .recorded()
         .iter()
         .filter_map(|fields| fields.get("metric").cloned())
         .collect()
+}
+
+/// Subscribes `warnings` to the events of the calling thread, until the guard drops.
+fn record_warnings(warnings: &ReaderWarnings) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()))
 }
 
 fn record_counter(provider: &SdkMeterProvider, name: &'static str) {
@@ -57,8 +64,7 @@ target_info 1
 #[test]
 fn target_info_carries_only_the_selected_attributes() {
     let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let _guard = record_warnings(&warnings);
     let resource = Resource::builder_empty()
         .with_service_name("svc-a")
         .with_attributes([
@@ -172,62 +178,121 @@ target_info{service_instance_id="pod-0"} 1
 
 #[test]
 fn a_listed_name_admits_no_other_instrument() {
-    let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
     let reader = Reader::builder()
-        .with_instrument_allow_list([
-            "app.requests",
-            "app.up",
-            "app.records",
-            // The rendered name of `app.hits`, which matches no instrument.
-            "app_hits_total",
-            // Matches the instrument `aPP.mixed`, whose name differs in case.
-            "App.Mixed",
-        ])
+        .with_instrument_allow_list(["app.requests", "app.up"])
         .build()
         .unwrap();
     let (provider, renderer) = provider_and_renderer_with(resource(), reader);
-    for listed in ["app.requests", "aPP.mixed"] {
-        record_counter(&provider, listed);
-    }
+    record_counter(&provider, "app.requests");
     record_gauge(&provider, "app.up");
-    record_counter(&provider, "app.records");
-    record_counter(&provider, "app.hits");
     // Without a unit, these render to a listed name followed by a word that a unit suffix
     // could produce.
     record_counter(&provider, "app.requests.bytes");
     record_counter(&provider, "app.requests.ratio");
     record_gauge(&provider, "app.up.extra");
+
+    let expected = r#"# HELP app_requests_total Counted
+# TYPE app_requests_total counter
+app_requests_total 5
+# HELP app_up Measured
+# TYPE app_up gauge
+app_up 7
+# HELP target_info Target metadata
+# TYPE target_info gauge
+target_info 1
+"#;
+    assert_eq!(expected, renderer.render().unwrap());
+}
+
+#[test]
+fn entries_match_instrument_names_in_any_case() {
+    let reader = Reader::builder()
+        .with_instrument_allow_list(["App.Mixed"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    record_counter(&provider, "aPP.mixed");
+
+    let expected = r#"# HELP aPP_mixed_total Counted
+# TYPE aPP_mixed_total counter
+aPP_mixed_total 5
+# HELP target_info Target metadata
+# TYPE target_info gauge
+target_info 1
+"#;
+    assert_eq!(expected, renderer.render().unwrap());
+}
+
+#[test]
+fn a_name_shared_with_an_unlisted_instrument_is_left_out_with_one_warning() {
+    let warnings = ReaderWarnings::default();
+    let _guard = record_warnings(&warnings);
+    let reader = Reader::builder()
+        .with_instrument_allow_list(["app.up", "app.records"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    record_gauge(&provider, "app.up");
+    record_counter(&provider, "app.records");
     // Renders to `app_up`, the name of the listed gauge.
     record_gauge(&provider, "app-up");
     // Renders to `app_records_total`, the name of the listed counter, with another type.
     record_gauge(&provider, "app.records.total");
 
+    // The second render shows that each name warns once.
     _ = renderer.render().unwrap();
     let text = renderer.render().unwrap();
 
-    let expected = r#"# HELP aPP_mixed_total Counted
-# TYPE aPP_mixed_total counter
-aPP_mixed_total 5
-# HELP app_requests_total Counted
-# TYPE app_requests_total counter
-app_requests_total 5
-# HELP target_info Target metadata
-# TYPE target_info gauge
-target_info 1
-"#;
-    assert_eq!(expected, text);
-    let mut warned = warned_metrics(&warnings);
-    warned.sort();
-    assert_eq!(vec!["app_records_total", "app_up"], warned);
+    assert_eq!(TARGET_INFO_WITHOUT_LABELS, text);
+    let mut fields = warnings
+        .recorded()
+        .iter()
+        .map(|fields| {
+            ["metric", "listed_instruments", "unlisted_instruments"]
+                .map(|field| fields.get(field).cloned().unwrap_or_default())
+        })
+        .collect::<Vec<_>>();
+    fields.sort();
+    assert_eq!(
+        vec![
+            ["app_records_total", "app.records", "app.records.total"].map(String::from),
+            ["app_up", "app.up", "app-up"].map(String::from),
+        ],
+        fields
+    );
+}
+
+#[test]
+fn a_rendered_name_on_the_list_warns_with_the_instrument_name() {
+    let warnings = ReaderWarnings::default();
+    let _guard = record_warnings(&warnings);
+    let reader = Reader::builder()
+        .with_instrument_allow_list(["app_hits_total"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    record_counter(&provider, "app.hits");
+
+    // The second render shows that the entry warns once.
+    _ = renderer.render().unwrap();
+    let text = renderer.render().unwrap();
+
+    assert_eq!(TARGET_INFO_WITHOUT_LABELS, text);
+    let recorded = warnings.recorded();
+    assert_eq!(1, recorded.len(), "{recorded:?}");
+    assert_eq!(
+        [Some("app_hits_total"), Some("app.hits")],
+        [
+            recorded[0].get("entry").map(String::as_str),
+            recorded[0].get("instrument").map(String::as_str)
+        ]
+    );
 }
 
 #[test]
 fn each_unit_and_kind_renders_under_its_listed_name() {
     let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let _guard = record_warnings(&warnings);
     let units = [
         "d",
         "h",
@@ -278,6 +343,13 @@ fn each_unit_and_kind_renders_under_its_listed_name() {
         "By/y",
         "{packet}/s",
         "By/{unknown}",
+        // Units that the naming copy does not know, so that an exporter version that learns
+        // one renders a name the copy does not compute.
+        "Pa",
+        "kg",
+        "cm",
+        "By/ms",
+        "km/h",
     ];
     let unit_names = (0..units.len())
         .map(|index| format!("app.unit.{index}"))
@@ -363,7 +435,7 @@ fn each_unit_and_kind_renders_under_its_listed_name() {
 }
 
 #[test]
-fn target_info_has_no_attributes_when_none_is_selected() {
+fn an_instrument_allow_list_alone_leaves_target_info_without_attributes() {
     // An empty allow-list lists no instrument, so the recorded one stays off the scrape.
     let reader = Reader::builder()
         .with_instrument_allow_list(Vec::<String>::new())
@@ -378,8 +450,7 @@ fn target_info_has_no_attributes_when_none_is_selected() {
 #[test]
 fn duplicate_series_warn_only_when_their_instrument_is_listed() {
     let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let _guard = record_warnings(&warnings);
 
     for listed in [vec!["app.other"], vec!["app.other", "app.records"]] {
         let reader = Reader::builder()
@@ -405,19 +476,20 @@ fn duplicate_series_warn_only_when_their_instrument_is_listed() {
 #[test]
 fn an_instrument_named_target_info_does_not_reach_the_scrape() {
     let warnings = ReaderWarnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let _guard = record_warnings(&warnings);
     let expected = r#"# HELP target_info Target metadata
 # TYPE target_info gauge
 target_info{service_instance_id="pod-0"} 1
 "#;
 
-    for listed in [Vec::new(), vec!["target.info"]] {
-        let reader = Reader::builder()
-            .with_instrument_allow_list(listed)
-            .with_target_info_allow_list(["service.instance.id"])
-            .build()
-            .unwrap();
+    // An unlisted instrument leaves the scrape without a warning, as any unlisted instrument
+    // does. A listed one, or any one without an instrument allow-list, warns.
+    for listed in [Some(Vec::new()), Some(vec!["target.info"]), None] {
+        let mut builder = Reader::builder().with_target_info_allow_list(["service.instance.id"]);
+        if let Some(listed) = listed {
+            builder = builder.with_instrument_allow_list(listed);
+        }
+        let reader = builder.build().unwrap();
         let (provider, renderer) = provider_and_renderer_with(resource(), reader);
         // With no labels, the registry sorts this series ahead of the exporter's own
         // `target_info`, and its value differs from that one's.
@@ -426,7 +498,10 @@ target_info{service_instance_id="pod-0"} 1
         assert_eq!(expected, renderer.render().unwrap());
     }
 
-    assert_eq!(vec!["target_info"], warned_metrics(&warnings));
+    assert_eq!(
+        vec!["target_info", "target_info"],
+        warned_metrics(&warnings)
+    );
 }
 
 #[test]
@@ -466,4 +541,64 @@ fn other_readers_keep_every_instrument() {
         ],
         exported
     );
+}
+
+#[test]
+fn a_callback_that_creates_an_instrument_again_does_not_block_a_render() {
+    let reader = Reader::builder()
+        .with_instrument_allow_list(["app.records", "app.queue.depth"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    let meter = provider.meter("nisshi-test");
+    meter.u64_counter("app.records").build().add(5, &[]);
+    let callback_meter = meter.clone();
+    // The callback runs inside the render's collection. Creating the existing counter again
+    // runs the provider's views, so a render that held the allow-list's table during the
+    // collection would wait for itself. A new instrument would wait in the SDK instead.
+    let gauge = meter
+        .u64_observable_gauge("app.queue.depth")
+        .with_callback(move |observer| {
+            _ = callback_meter.u64_counter("app.records").build();
+            observer.observe(7, &[]);
+        })
+        .build();
+    let (rendered, render) = mpsc::channel();
+
+    _ = thread::spawn(move || _ = rendered.send(renderer.render().unwrap()));
+
+    let Ok(text) = render.recv_timeout(Duration::from_secs(30)) else {
+        // Dropping the provider would wait for the blocked render, so the test leaks it to
+        // fail instead of hanging.
+        std::mem::forget((provider, meter, gauge));
+        panic!("the render did not finish");
+    };
+    assert!(
+        text.lines().any(|line| line == "app_queue_depth 7"),
+        "{text}"
+    );
+}
+
+#[test]
+fn each_builder_choice_survives_the_others_and_a_later_call_replaces_an_earlier_one() {
+    let reader = Reader::builder()
+        .with_resource_attributes_as_labels(["service.instance.id"])
+        .with_target_info_allow_list(["service.name"])
+        .with_target_info_allow_list(["service.instance.id"])
+        .with_instrument_allow_list(["app.other"])
+        .with_instrument_allow_list(["app.records"])
+        .build()
+        .unwrap();
+    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    record_counter(&provider, "app.records");
+    record_counter(&provider, "app.other");
+
+    let expected = r#"# HELP app_records_total Counted
+# TYPE app_records_total counter
+app_records_total{service_instance_id="pod-0"} 5
+# HELP target_info Target metadata
+# TYPE target_info gauge
+target_info{service_instance_id="pod-0"} 1
+"#;
+    assert_eq!(expected, renderer.render().unwrap());
 }

@@ -12,23 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The metric name that opentelemetry-prometheus renders for an instrument.
+//! The names that the Prometheus exporter renders: an instrument's metric name, a resource
+//! attribute's label name, and `target_info`.
 //!
-//! opentelemetry-prometheus 0.33.1 computes the name in private code, so this module copies its
-//! rules from [`lib.rs`] and [`utils.rs`]. The copy must match the exporter's naming. If it does
-//! not, the allow-list drops the listed instrument from the scrape and the renderer warns that
-//! the family matches no instrument. The integration test
-//! `each_unit_and_kind_renders_under_its_listed_name` fails when a version bump changes the
-//! naming. The copy assumes the exporter's default naming settings (no namespace, unit suffixes,
+//! The exporter, opentelemetry-prometheus 0.33.1, computes these names in private code, so this
+//! module copies its rules from [`lib.rs`] and [`utils.rs`]. The copy must match the exporter.
+//! If it does not, the allow-list drops a listed instrument from the scrape and the renderer
+//! logs an error that the family matches no instrument. The workspace pins the exporter's
+//! version, so that a bump is an edit that runs the allow-list tests, which render each unit and
+//! kind through the real exporter.
+//!
+//! The copy assumes the exporter's default naming settings (no namespace, unit suffixes,
 //! counter suffixes), so a reader option that changes one of them must also change this module.
+//! It also assumes that no view renames a stream, because the allow-list reads the
+//! instrument's name and the exporter reads the stream's.
 //!
 //! [`lib.rs`]: https://github.com/open-telemetry/opentelemetry-rust/blob/opentelemetry-prometheus-0.33.1/opentelemetry-prometheus/src/lib.rs
 //! [`utils.rs`]: https://github.com/open-telemetry/opentelemetry-rust/blob/opentelemetry-prometheus-0.33.1/opentelemetry-prometheus/src/utils.rs
 
 use opentelemetry_sdk::metrics::InstrumentKind;
 
-/// Units that render only their per-unit part: `s/h` renders as `per_hour`.
-const UNITS_WITHOUT_PER_FORM: [&str; 8] = ["1", "d", "h", "min", "s", "ms", "us", "ns"];
+/// The name of the family that describes the target.
+pub(super) const TARGET_INFO_NAME: &str = "target_info";
+
+/// The help text of the family that describes the target.
+pub(super) const TARGET_INFO_HELP: &str = "Target metadata";
+
+/// Units that the exporter drops before `/`: `s/h` renders as `per_hour`.
+const UNITS_DROPPED_BEFORE_PER: [&str; 8] = ["1", "d", "h", "min", "s", "ms", "us", "ns"];
 
 /// Returns the name of the metric family that the exporter renders for an instrument with this
 /// name, unit and kind.
@@ -53,18 +64,34 @@ pub(super) fn rendered_name(name: &str, unit: &str, kind: InstrumentKind) -> Str
     rendered
 }
 
-/// Replaces each character that a Prometheus name cannot hold with `_`, and prefixes `_` to a
-/// name that starts with a digit. The exporter keeps the characters before the first one it
-/// replaces, also a non-ASCII letter, as this does.
+/// Returns the label name that the exporter gives a resource attribute key: each character
+/// other than an ASCII letter, digit or `:` becomes `_`.
+pub(super) fn label_name(key: &str) -> String {
+    key.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == ':' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns `name` with `_` in place of each character that a Prometheus name cannot hold, from
+/// the first such character on, and with `_` before a leading digit. The characters before the
+/// first replaced one stay, a non-ASCII letter among them, as the exporter keeps them.
 fn sanitized(name: &str) -> String {
-    let Some((first_invalid, first)) = name.char_indices().find(|(index, character)| {
-        (*index == 0 && character.is_ascii_digit())
-            || (!character.is_alphanumeric() && *character != '_' && *character != ':')
-    }) else {
+    let Some((first_invalid, first_invalid_character)) =
+        name.char_indices().find(|(index, character)| {
+            (*index == 0 && character.is_ascii_digit())
+                || (!character.is_alphanumeric() && *character != '_' && *character != ':')
+        })
+    else {
         return name.to_owned();
     };
 
-    let prefix = if first_invalid == 0 && first.is_ascii_digit() {
+    let prefix = if first_invalid == 0 && first_invalid_character.is_ascii_digit() {
         "_"
     } else {
         ""
@@ -95,14 +122,14 @@ fn unit_suffix(unit: &str) -> Option<String> {
         return Some(suffix.to_owned());
     }
 
-    let (first, second) = unit.split_once('/')?;
-    let per = per_unit_name(second)?;
+    let (numerator, denominator) = unit.split_once('/')?;
+    let per_name = per_unit_name(denominator)?;
 
-    match unit_name(first) {
-        Some(first_name) if !UNITS_WITHOUT_PER_FORM.contains(&first) => {
-            Some(format!("{first_name}_per_{per}"))
+    match unit_name(numerator) {
+        Some(numerator_name) if !UNITS_DROPPED_BEFORE_PER.contains(&numerator) => {
+            Some(format!("{numerator_name}_per_{per_name}"))
         }
-        _ => Some(format!("per_{per}")),
+        _ => Some(format!("per_{per_name}")),
     }
 }
 

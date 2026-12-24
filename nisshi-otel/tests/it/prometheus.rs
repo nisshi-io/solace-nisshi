@@ -304,27 +304,28 @@ fn an_empty_label_matches_an_absent_label() {
 #[test]
 fn label_order_does_not_distinguish_series() {
     let (warnings, _guard) = ReaderWarnings::capture();
-    let reader = Reader::builder()
-        .with_resource_attributes_as_labels(["service.instance.id"])
+    let (provider, renderer) = provider_and_renderer();
+    let meter = provider.meter("nisshi-test");
+    meter
+        .u64_histogram("requests")
+        .with_boundaries(vec![10.0])
         .build()
-        .unwrap();
-    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
-    provider
-        .meter("a")
-        .u64_gauge("target.info")
+        .record(7, &[KeyValue::new("topic", "orders")]);
+    meter
+        .u64_gauge("requests_bucket")
         .build()
-        .record(2, &[KeyValue::new("service.name", "svc-a")]);
+        .record(2, &[KeyValue::new("le", "10"), KeyValue::new("topic", "orders")]);
 
     let text = renderer.render().unwrap();
     assert!(
-        text.contains(r#"target_info{service_name="svc-a",service_instance_id="pod-0"} 2"#),
+        text.contains(r#"requests_bucket{topic="orders",le="10"} 1"#),
         "{text}"
     );
     assert!(
-        text.contains(r#"target_info{service_instance_id="pod-0",service_name="svc-a"} 1"#),
+        text.contains(r#"requests_bucket{le="10",topic="orders"} 2"#),
         "{text}"
     );
-    assert_eq!(warnings.take_metrics(), ["target_info"]);
+    assert_eq!(warnings.take_metrics(), ["requests_bucket"]);
 }
 
 #[test]
