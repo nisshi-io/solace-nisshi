@@ -612,26 +612,36 @@ async fn the_sync_wait_survives_an_overlapping_description() -> Result<()> {
             _ = controller.settle_stored(GROUP, stable, at(0), before)?;
         }
 
-        // The member has a 120 s session. Only the missed sync can remove it at 61 s.
-        tokio::time::advance(Duration::from_secs(61)).await;
-        let sync = controller.sync(
-            GROUP,
-            joined.generation_id,
-            &joined.member_id,
-            None,
-            None,
-            None,
-            None,
-        );
-        tokio::pin!(sync);
-        let (settled, reply) = pending_write(sync.as_mut(), &mut requests, &written).await;
-        acknowledge(reply);
-        let Body::SyncGroupResponse(response) = sync.now_or_never().expect("leader sync")? else {
-            panic!("expected a sync response");
-        };
-        assert_eq!(i16::from(ErrorCode::UnknownMemberId), response.error_code);
-        assert!(settled.members.is_empty());
+        reject_late_sync(&controller, &mut requests, &written, &joined.member_id).await?;
     }
+    Ok(())
+}
+
+async fn reject_late_sync(
+    controller: &Controller<RequestChannelService>,
+    requests: &mut RequestReceiver,
+    written: &GroupDetail,
+    member_id: &str,
+) -> Result<()> {
+    // The member has a 120 s session. Only the missed sync can remove it at 61 s.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let sync = controller.sync(
+        GROUP,
+        written.generation_id,
+        member_id,
+        None,
+        None,
+        None,
+        None,
+    );
+    tokio::pin!(sync);
+    let (settled, reply) = pending_write(sync.as_mut(), requests, written).await;
+    acknowledge(reply);
+    let Body::SyncGroupResponse(response) = sync.now_or_never().expect("leader sync")? else {
+        panic!("expected a sync response");
+    };
+    assert_eq!(i16::from(ErrorCode::UnknownMemberId), response.error_code);
+    assert!(settled.members.is_empty());
     Ok(())
 }
 
@@ -708,5 +718,174 @@ async fn a_late_write_reply_keeps_the_replacement_join_timer() -> Result<()> {
             .deadlines
             .join_remaining(GROUP, Some(at(60_000)), tokio::time::Instant::now())
     );
+    Ok(())
+}
+
+/// Queues the reply and leaves the caller to decide when the description receives it.
+async fn queue_description(
+    mut describe: std::pin::Pin<&mut impl Future>,
+    requests: &mut RequestReceiver,
+    detail: GroupDetail,
+) {
+    assert!(futures::poll!(&mut describe).is_pending());
+    let read = requests.try_recv().expect("description");
+    std::assert_matches!(read.request, Request::DescribeGroups { .. });
+    _ = read.started.send(());
+    let named = NamedGroupDetail::found(GROUP.into(), detail);
+    read.response
+        .send(Ok(Response::DescribeGroups(Ok(vec![named]))))
+        .expect("description reply");
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_descriptions_start_the_sync_wait_in_either_order() -> Result<()> {
+    for stable_first in [true, false] {
+        let (controller, mut requests) = delayed_storage();
+        let stable = detail(
+            formed_state("leader"),
+            &[("leader", 0)],
+            GroupRebalance::default(),
+        );
+        let mut joining = detail(
+            forming_state("leader"),
+            &[("leader", 1)],
+            GroupRebalance {
+                pending_sync: pending_sync(at(60_000), &["leader"]),
+                ..GroupRebalance::default()
+            },
+        );
+        joining.generation_id = stable.generation_id + 1;
+        let groups = [GROUP.to_owned()];
+        let earlier = controller.describe_groups(Some(&groups), false);
+        let later = controller.describe_groups(Some(&groups), false);
+        tokio::pin!(earlier, later);
+        queue_description(earlier.as_mut(), &mut requests, stable).await;
+        queue_description(later.as_mut(), &mut requests, joining.clone()).await;
+        if stable_first {
+            _ = earlier.await?;
+            _ = later.await?;
+        } else {
+            _ = later.await?;
+            _ = earlier.await?;
+        }
+        reject_late_sync(&controller, &mut requests, &joining, "leader").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overlapping_read_or_outdated_write_starts_the_new_session() -> Result<()> {
+    for outdated in [false, true] {
+        let (controller, mut requests) = delayed_storage();
+        let old = group::formed("leader", &[("leader", 0)]);
+        let renewed = GroupDetail::from(&group::formed("leader", &[("leader", 1_000)]));
+        let before = controller.first_reads.lock()?.revision;
+        let read = controller.stored_group(GROUP);
+        let write = controller.store_group(GROUP, &old, None, "heartbeat", Vec::new());
+        tokio::pin!(read, write);
+        if outdated {
+            assert!(futures::poll!(&mut write).is_pending());
+        } else {
+            assert!(futures::poll!(&mut read).is_pending());
+        }
+        let request = requests.try_recv().expect("storage request");
+        _ = request.started.send(());
+        _ = controller.settle_stored(GROUP, GroupDetail::from(&old), at(0), before)?;
+        if outdated {
+            let conflict = UpdateError::Outdated {
+                current: Box::new(renewed.clone()),
+                version: Version::default(),
+            };
+            request
+                .response
+                .send(Ok(Response::UpdateGroup(Err(conflict))))
+                .expect("outdated");
+            assert!(!write.await?);
+        } else {
+            let stored = (renewed.clone(), Version::default());
+            request
+                .response
+                .send(Ok(Response::GroupWithVersion(Ok(Some(stored)))))
+                .expect("group");
+            _ = read.await?;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let before = controller.first_reads.lock()?.revision;
+        let settled = controller.settle_stored(GROUP, renewed, at(11_000), before)?;
+        assert!(settled.member_ids().is_empty(), "outdated = {outdated}");
+    }
+    Ok(())
+}
+
+fn empty_during_delay(deadline: SystemTime) -> GroupDetail {
+    // Both members left after the second join qualified this phase for one more delay.
+    let mut empty = GroupDetail::default();
+    empty.rebalance.join_phase = Some(nisshi_storage::JoinPhase {
+        deadline,
+        joined: BTreeSet::new(),
+        initial_delay: Some(nisshi_storage::InitialDelay {
+            delay_ms: 3_000,
+            remaining_ms: 57_000,
+            new_member_added: true,
+        }),
+    });
+    empty
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_descriptions_extend_the_same_initial_delay_only_once() -> Result<()> {
+    for earlier_first in [true, false] {
+        let (controller, mut requests) = delayed_storage();
+        let empty = empty_during_delay(at(3_000));
+        _ = controller.settle_stored(GROUP, empty.clone(), at(0), 0)?;
+        let groups = [GROUP.to_owned()];
+        let earlier = controller.describe_groups(Some(&groups), false);
+        let later = controller.describe_groups(Some(&groups), false);
+        tokio::pin!(earlier, later);
+        queue_description(earlier.as_mut(), &mut requests, empty.clone()).await;
+        queue_description(later.as_mut(), &mut requests, empty.clone()).await;
+        tokio::time::advance(Duration::from_millis(2_900)).await;
+        let (first, second) = if earlier_first {
+            (earlier, later)
+        } else {
+            (later, earlier)
+        };
+        _ = first.await?;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        _ = second.await?;
+        tokio::time::advance(Duration::from_millis(2_999)).await;
+        let before = controller.first_reads.lock()?.revision;
+        let waiting = controller.settle_stored(GROUP, empty.clone(), at(6_099), before)?;
+        assert_eq!(
+            at(6_000),
+            waiting.join_phase().expect("extended delay").deadline
+        );
+        tokio::time::advance(Duration::from_millis(101)).await;
+        let before = controller.first_reads.lock()?.revision;
+        let settled = controller.settle_stored(GROUP, empty, at(6_200), before)?;
+        assert_eq!(None, settled.join_phase());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_delay_cannot_mask_the_extension_of_a_replacement_phase() -> Result<()> {
+    let (controller, _) = delayed_storage();
+    let old = empty_during_delay(at(3_000));
+    let current = empty_during_delay(at(8_000));
+    // Two pairs of descriptions started before either pair received a reply.
+    let before = controller.first_reads.lock()?.revision;
+    for phase in [&old, &current] {
+        _ = controller.settle_stored(GROUP, phase.clone(), at(0), before)?;
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    for phase in [&old, &current] {
+        let waiting = controller.settle_stored(GROUP, phase.clone(), at(3_000), before)?;
+        assert!(waiting.join_phase().is_some());
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let before = controller.first_reads.lock()?.revision;
+    let settled = controller.settle_stored(GROUP, current, at(6_000), before)?;
+    assert_eq!(None, settled.join_phase());
     Ok(())
 }

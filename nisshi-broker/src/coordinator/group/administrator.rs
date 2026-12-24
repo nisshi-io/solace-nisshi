@@ -115,11 +115,6 @@ enum Source {
     Storage,
 }
 
-enum Observation {
-    Read,
-    Write,
-}
-
 struct HeldJoin {
     member_id: String,
     generation_id: i32,
@@ -217,22 +212,20 @@ where
             .map_err(Into::into)
     }
 
-    /// Caches the group as this coordinator learned it, and records its members' contacts and its
-    /// deadlines.
+    /// Records the group's timers. Caches the group only if no other request has
+    /// observed it since this request started.
     fn cache(
         &self,
         group_id: &str,
         group: Wrapper,
         version: Option<Version>,
         before: u64,
-        observation: Observation,
     ) -> Result<()> {
         let mut wrappers = self.wrappers.lock()?;
         let mut reads = self.first_reads.lock()?;
         let now = SystemTime::now();
         let monotonic_now = tokio::time::Instant::now();
-        if reads.unchanged_since(group_id, before) {
-            reads.observe(group_id, &group, now, monotonic_now);
+        if reads.observe_since(group_id, &group, now, monotonic_now, before) {
             _ = wrappers.insert(
                 group_id.to_owned(),
                 Learned {
@@ -241,12 +234,7 @@ where
                     at: Instant::now(),
                 },
             );
-        } else if matches!(observation, Observation::Write) {
-            // The other request may have read the group before this write or after a
-            // later one. Keep both sets of timers until a fresh read tells us which apply.
-            reads.record(group_id);
-            reads.contacts.merge(group_id, &group, monotonic_now);
-            reads.deadlines.merge(group_id, &group, now, monotonic_now);
+        } else {
             _ = wrappers.remove(group_id);
         }
         Ok(())
@@ -262,13 +250,7 @@ where
             None => return Ok((Wrapper::Forming(Inner::new()), None)),
         };
 
-        self.cache(
-            group_id,
-            stored.0.clone(),
-            stored.1.clone(),
-            before,
-            Observation::Read,
-        )?;
+        self.cache(group_id, stored.0.clone(), stored.1.clone(), before)?;
         Ok(stored)
     }
 
@@ -288,8 +270,8 @@ where
         }
     }
 
-    /// Stores `wrapper` as the group's state if storage still holds `version`. Returns `false`,
-    /// and caches the group that storage holds, if it holds another version.
+    /// Stores `wrapper` and logs expired sessions if storage still holds `version`.
+    /// Returns `false` if another writer changed the group.
     async fn store_group(
         &self,
         group_id: &str,
@@ -325,13 +307,7 @@ where
                     session.log_removal(group_id);
                 }
                 debug!(group_id, ?version, method);
-                self.cache(
-                    group_id,
-                    wrapper.clone(),
-                    Some(version),
-                    before,
-                    Observation::Write,
-                )?;
+                self.cache(group_id, wrapper.clone(), Some(version), before)?;
                 self.wake_waiters(group_id)?;
                 Ok(true)
             }
@@ -346,7 +322,6 @@ where
                     Wrapper::from_group_detail(*current),
                     Some(version),
                     before,
-                    Observation::Read,
                 )?;
 
                 Ok(false)
@@ -416,17 +391,12 @@ where
         let group = Wrapper::from_group_detail(detail);
         let mut reads = self.first_reads.lock()?;
         let monotonic_now = tokio::time::Instant::now();
-        let current = reads.unchanged_since(group_id, before);
-        if current {
-            reads.observe(group_id, &group, now, monotonic_now);
-        }
+        _ = reads.observe_since(group_id, &group, now, monotonic_now, before);
         let original = group.join_phase().map(|phase| phase.deadline);
         let (settled, _) = settle_with_sessions(group, group_id, now, &reads, monotonic_now);
-        if current {
-            reads
-                .deadlines
-                .remember_extension(group_id, original, &settled, monotonic_now);
-        }
+        reads
+            .deadlines
+            .remember_extension(group_id, original, &settled, monotonic_now);
         Ok(settled)
     }
 
@@ -523,6 +493,28 @@ impl FirstReads {
             .insert(group_id.to_owned(), self.revision);
     }
 
+    /// Returns whether this snapshot can replace the cached group. Overlapping storage
+    /// requests can finish in either order. Keep the timers for both snapshots until a
+    /// later request can tell which ones still apply.
+    fn observe_since(
+        &mut self,
+        group_id: &str,
+        group: &Wrapper,
+        now: SystemTime,
+        monotonic_now: tokio::time::Instant,
+        before: u64,
+    ) -> bool {
+        if self.unchanged_since(group_id, before) {
+            self.observe(group_id, group, now, monotonic_now);
+            true
+        } else {
+            self.record(group_id);
+            self.contacts.merge(group_id, group, monotonic_now);
+            self.deadlines.merge(group_id, group, now, monotonic_now);
+            false
+        }
+    }
+
     /// Records the contacts and the deadlines that `group` stores, as read at `now` on the wall
     /// clock and at `monotonic_now`.
     fn observe(
@@ -614,8 +606,12 @@ fn settle_with_sessions(
         _ => Vec::new(),
     };
     let passed = reads.deadlines.passed(group_id, &group, now, monotonic_now);
+    let original = group.join_phase().map(|phase| phase.deadline);
     let settled = group.settle(group_id, now, &passed);
-    let settled = if let Some(extension) = reads.deadlines.passed_extension(group_id, monotonic_now)
+    let settled = if let Some(extension) =
+        reads
+            .deadlines
+            .passed_extension(group_id, original, monotonic_now)
     {
         settled.settle(group_id, now, &extension)
     } else {

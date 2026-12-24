@@ -26,7 +26,6 @@ type Timers = BTreeMap<Wait, Instant>;
 
 #[derive(Debug)]
 struct Extension {
-    original: SystemTime,
     extended: SystemTime,
     end: Instant,
 }
@@ -103,7 +102,7 @@ pub(super) struct Deadlines {
     issuing: BTreeMap<String, Timers>,
     /// A read-only request can extend the initial delay while storage still holds the first
     /// delay. Keep both timers until storage changes the phase.
-    extensions: BTreeMap<String, Extension>,
+    extensions: BTreeMap<String, BTreeMap<SystemTime, Extension>>,
 }
 
 impl Deadlines {
@@ -123,8 +122,14 @@ impl Deadlines {
             .or_else(|| self.groups.get(group_id)?.get(wait))
             .copied()
             .or_else(|| {
-                let extension = self.extensions.get(group_id)?;
-                (*wait == (Deadline::Join, extension.extended)).then_some(extension.end)
+                let (Deadline::Join, at) = wait else {
+                    return None;
+                };
+                self.extensions
+                    .get(group_id)?
+                    .values()
+                    .find(|extension| extension.extended == *at)
+                    .map(|extension| extension.end)
             })
             .unwrap_or_else(|| now + length)
     }
@@ -156,10 +161,11 @@ impl Deadlines {
         let observed = self
             .timers(group_id, group, now, monotonic_now)
             .collect::<Timers>();
-        if let Some(extension) = self.extensions.get(group_id)
-            && !observed.contains_key(&(Deadline::Join, extension.original))
-        {
-            _ = self.extensions.remove(group_id);
+        if let Some(extensions) = self.extensions.get_mut(group_id) {
+            extensions.retain(|original, _| observed.contains_key(&(Deadline::Join, *original)));
+            if extensions.is_empty() {
+                _ = self.extensions.remove(group_id);
+            }
         }
         if observed.is_empty() {
             _ = self.groups.remove(group_id);
@@ -175,13 +181,13 @@ impl Deadlines {
         now: SystemTime,
         monotonic_now: Instant,
     ) {
-        let written = self
+        let observed = self
             .timers(group_id, group, now, monotonic_now)
             .collect::<Vec<_>>();
         self.groups
             .entry(group_id.to_owned())
             .or_default()
-            .extend(written);
+            .extend(observed);
     }
 
     pub(super) fn join_remaining(
@@ -211,8 +217,9 @@ impl Deadlines {
             _ = self
                 .extensions
                 .entry(group_id.to_owned())
+                .or_default()
+                .entry(original)
                 .or_insert(Extension {
-                    original,
                     extended: phase.deadline,
                     end: now + Duration::from_millis(delay.delay_ms),
                 });
@@ -229,9 +236,15 @@ impl Deadlines {
             .collect()
     }
 
-    pub(super) fn passed_extension(&self, group_id: &str, now: Instant) -> Option<PassedDeadlines> {
+    pub(super) fn passed_extension(
+        &self,
+        group_id: &str,
+        original: Option<SystemTime>,
+        now: Instant,
+    ) -> Option<PassedDeadlines> {
         self.extensions
-            .get(group_id)
+            .get(group_id)?
+            .get(&original?)
             .filter(|extension| extension.end <= now)
             .map(|extension| PassedDeadlines::from_iter([(Deadline::Join, extension.extended)]))
     }

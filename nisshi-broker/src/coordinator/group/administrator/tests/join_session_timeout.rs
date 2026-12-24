@@ -21,13 +21,7 @@ async fn assert_refusal_without_storage(group: Wrapper) -> Result<()> {
     let (sender, mut requests) = nisshi_storage::bounded_channel(1);
     let storage: ArcDynStorage = Arc::new(RequestChannelService::new(sender));
     let controller = Controller::with_storage(storage)?;
-    controller.cache(
-        join_group::GROUP,
-        group.clone(),
-        None,
-        u64::MAX,
-        Observation::Read,
-    )?;
+    controller.cache(join_group::GROUP, group.clone(), None, u64::MAX)?;
 
     let response = tokio::select! {
         reply = join_group::join(&controller, 0, "member") => reply?,
