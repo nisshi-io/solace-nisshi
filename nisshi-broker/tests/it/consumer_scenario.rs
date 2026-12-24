@@ -14,10 +14,13 @@
 
 //! Consumer scenarios on each group coordinator: `nisshi_client::Consumer`s run a scenario
 //! file of the client trace diff against a broker on the memory engine, in this process, and
-//! each test checks what the consumers saw and the requests that each one sent.
+//! each test checks what the consumers saw. The fault tests, `cooperative_join` and
+//! `static_restart` also check requests or responses.
 //!
-//! The scenarios of `compat/client-diff/scenarios/` also run against Kafka 3.9.1 in the trace
-//! diff. The scenarios in `consumer_scenario/` inject a fault, so they run only here:
+//! Each scenario of `compat/client-diff/scenarios/` that runs `nisshi_client::Consumer` against
+//! Nisshi runs here too, and [`kafka_recording`] compares the run with the scenario's checked-in
+//! recording against Kafka 3.9.1. The scenarios in `consumer_scenario/` inject a fault, so they
+//! run only here:
 //! - `COORDINATOR_NOT_AVAILABLE` comes from the coordinator itself, while its group storage
 //!   fails;
 //! - `COORDINATOR_LOAD_IN_PROGRESS` comes from [`observed::Observed`], because Nisshi's
@@ -30,6 +33,7 @@
 
 mod coordinator;
 mod harness;
+mod kafka_recording;
 mod observed;
 mod producer;
 mod recording;
@@ -41,6 +45,7 @@ use std::{
 
 use anyhow::{Result, anyhow, ensure};
 use nisshi_broker::coordinator::group::Coordinator;
+use nisshi_client_diff::recorded::RefusedSync;
 use nisshi_sans_io::{
     ApiKey as _, ErrorCode, FindCoordinatorRequest, HeartbeatRequest, JoinGroupRequest,
     LeaveGroupRequest, OffsetCommitRequest, OffsetFetchRequest, SyncGroupRequest,
@@ -50,6 +55,7 @@ use pretty_assertions::assert_eq;
 
 use crate::common::outage_storage::{Failing, transient};
 use harness::{Cluster, HANG_GUARD, ScenarioRun};
+use kafka_recording::Compared;
 use recording::{Exchange, Recording};
 
 /// The limit of a whole scenario. It only ends a hang: the interpreter limits each step.
@@ -70,15 +76,7 @@ macro_rules! scenarios_on {
 
             use super::coordinator;
 
-            #[tokio::test(flavor = "multi_thread")]
-            async fn cooperative_join() -> Result<()> {
-                super::cooperative_join(coordinator::$coordinator()).await
-            }
-
-            #[tokio::test(flavor = "multi_thread")]
-            async fn static_restart() -> Result<()> {
-                super::static_restart(coordinator::$coordinator()).await
-            }
+            super::kafka_recording::kafka_scenarios!($coordinator);
 
             #[tokio::test(flavor = "multi_thread")]
             async fn heartbeats_through_a_storage_outage() -> Result<()> {
@@ -133,17 +131,8 @@ async fn rejected_commit_fails_the_broker_scenario() -> Result<()> {
 /// In the trace diff, `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 6, 5
 /// and 3 times: one request answered `MEMBER_ID_REQUIRED` (KIP-394), then one for each of the
 /// 5, 4 and 2 generations that the member joins.
-async fn cooperative_join<F, C>(coordinator: F) -> Result<()>
-where
-    F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
-    C: Coordinator,
-{
-    let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../compat/client-diff/scenarios/cooperative-join.txt"
-    )))?;
-    run_to_end(&scenario).await?;
+fn cooperative_join(compared: &Compared) -> Result<()> {
+    let scenario = compared.scenario();
 
     for member in ["m1", "m2"] {
         assert_eq!(3, scenario.assignment(member, "two")?.len(), "{member}");
@@ -156,15 +145,15 @@ where
     }
     assert_eq!(6, owned.len());
 
-    check_records(&scenario, 18)?;
+    check_records(scenario, 18)?;
 
-    let recording = cluster.recording().await?;
-    let joins = join_counts(&recording, &["m1", "m2", "m3"])?;
+    let recording = compared.recording();
+    let joins = join_counts(recording, &["m1", "m2", "m3"])?;
     let generations = joins
         .values()
         .flat_map(|joined| joined.generations.iter().copied())
         .collect::<BTreeSet<_>>();
-    let refusals = refused_syncs(&recording)?;
+    let refusals = compared.refusal_count();
     // If the follower misses a revocation, the group may need one extra rebalance.
     // Otherwise the follower can rejoin in the next scheduled generation.
     ensure!(
@@ -208,12 +197,12 @@ fn check_records(scenario: &ScenarioRun, expected: usize) -> Result<()> {
     Ok(())
 }
 
-/// Returns the number of refused SyncGroup requests. Returns an error unless each
-/// refusal is a `REBALANCE_IN_PROGRESS` reply to a follower. Another member of that
-/// generation must have sent a new JoinGroup request before the reply. The follower
-/// may already be waiting for its assignment.
-fn refused_syncs(recording: &Recording) -> Result<usize> {
-    let mut refused = 0;
+/// Returns the member and generation for each refused SyncGroup request.
+/// Returns an error unless each refusal is a `REBALANCE_IN_PROGRESS` reply to a follower.
+/// Another member of that generation must have sent a new JoinGroup request before
+/// the reply. The follower may already be waiting for its assignment.
+fn refused_syncs(recording: &Recording) -> Result<Vec<RefusedSync<'static>>> {
+    let mut refused = Vec::new();
     let members = ["m1", "m2", "m3"];
     for member in members {
         for answer in recording.responses(member, SyncGroupRequest::KEY) {
@@ -243,7 +232,7 @@ fn refused_syncs(recording: &Recording) -> Result<usize> {
                     })),
                 "no new join before {member}'s SyncGroup refusal in generation {generation}"
             );
-            refused += 1;
+            refused.push(RefusedSync { member, generation });
         }
     }
     Ok(refused)
@@ -255,17 +244,8 @@ fn refused_syncs(recording: &Recording) -> Result<usize> {
 /// `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 3 times from m1, which gets no
 /// `MEMBER_ID_REQUIRED` as a static member, and 2 times from m2, and the group has 2
 /// generations.
-async fn static_restart<F, C>(coordinator: F) -> Result<()>
-where
-    F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
-    C: Coordinator,
-{
-    let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../compat/client-diff/scenarios/static-restart.txt"
-    )))?;
-    run_to_end(&scenario).await?;
+fn static_restart(compared: &Compared) -> Result<()> {
+    let scenario = compared.scenario();
 
     let m1 = scenario.assignment("m1", "both")?;
     let m2 = scenario.assignment("m2", "both")?;
@@ -274,10 +254,10 @@ where
     assert_eq!(m2, scenario.assignment("m2", "away")?);
     assert_eq!(m1, scenario.assignment("m1", "back")?);
     assert_eq!(m2, scenario.assignment("m2", "back")?);
-    check_records(&scenario, 6)?;
+    check_records(scenario, 6)?;
 
-    let recording = cluster.recording().await?;
-    let joins = join_counts(&recording, &["m1", "m2"])?;
+    let recording = compared.recording();
+    let joins = join_counts(recording, &["m1", "m2"])?;
     assert_eq!(
         BTreeMap::from([("m1", 3), ("m2", 2)]),
         joins

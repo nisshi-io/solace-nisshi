@@ -6003,6 +6003,7 @@ dependencies = [
  "libc",
  "nisshi-auth",
  "nisshi-client",
+ "nisshi-client-diff",
  "nisshi-client-scenario",
  "nisshi-model",
  "nisshi-otel",

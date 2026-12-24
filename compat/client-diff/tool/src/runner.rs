@@ -25,8 +25,8 @@ mod oracle;
 mod preparation;
 mod process;
 mod proxies;
-mod scenario_file;
-mod settings;
+pub(crate) mod scenario_file;
+pub(crate) mod settings;
 mod worktree_lock;
 
 use std::{
@@ -270,6 +270,11 @@ async fn run_and_compare(
         })?;
     }
     create_folder(results)?;
+    let mut broker = format!("target {}\n", options.target.name());
+    if options.target == Target::Kafka {
+        broker.push_str(&format!("kafka-image {KAFKA_IMAGE}\n"));
+    }
+    write(&results.join("broker.txt"), &broker)?;
     reserve_scenario_folders(results, &scenarios)?;
 
     let mut harness = Harness {

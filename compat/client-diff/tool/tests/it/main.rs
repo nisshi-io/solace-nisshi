@@ -19,6 +19,7 @@ pub mod cli;
 pub mod expected_errors;
 pub mod fixture;
 pub mod golden;
+pub mod kafka_recordings;
 pub mod mixed_group;
 pub mod recordings;
 pub mod report;

@@ -31,6 +31,7 @@ mod json;
 mod outcome;
 mod python;
 mod record_id;
+pub mod recorded;
 mod recording;
 mod report;
 mod run;

@@ -285,6 +285,9 @@ driver, and the other actors stop at their next barrier.
    compares a label.
 3. Run it against Kafka alone, `./target/debug/client-diff run kafka compat/client-diff/scenarios/<name>.txt`,
    then against Nisshi, and read each difference.
+4. If the scenario runs `rust`, [record it](#recordings). If it also runs against Nisshi,
+   add it to `kafka_scenarios!` in `nisshi-broker/tests/it/consumer_scenario/kafka_recording.rs`.
+   Until then, `every_scenario_is_compared` fails.
 
 ### Adding an expected difference
 
@@ -298,6 +301,53 @@ and the key of each repeat of the same error ends with its number, `:2` and so o
 line without a trailing `*` accepts one error. A failed run (`run:`), a group that did not
 consume each record once or did not print the Java run's assignments (`group:`), and a mixed
 group that differs in any of the ways below (`mixed:`) are never expected.
+
+## Recordings
+
+`recordings/kafka-3.9.1/<scenario>/` holds the `rust` run of each scenario against Kafka 3.9.1,
+as `client-diff run kafka` wrote it: `rust/` with the events, both recordings, `status`,
+`suffix` and `consumers`. Its `RECORDED` file names the SHA-256 of the scenario's text, the
+Kafka image, and the CI run and commit that recorded it. Every scenario has one, except one
+with `#! skip-run rust`.
+
+`nisshi-broker`'s `consumer_scenario` tests run each scenario that runs `rust` against Nisshi
+in process on each group coordinator. They compare consumer events and records with Kafka
+(`broker:rust:` keys). They do not compare request and response traces. Some tests check
+requests or responses separately. A line of `expected-diffs.txt` for the `nisshi` target
+accepts a difference here too. The tests run in the required `test` job without Docker.
+
+For `cooperative-join` only, the in-process comparison checks callbacks, polls and other
+steps as separate ordered sequences. A poll can finish before the second rebalance ends.
+If a follower's sync fails with `REBALANCE_IN_PROGRESS` after another member starts to rejoin,
+the comparison skips the follower's empty `assigned` callback for that generation in the
+Kafka recording.
+When m2 misses the revocation of `t-5` in generation 4, the group can need a sixth generation.
+The comparison checks each member's sync responses for generations 4 to 6. If m3 syncs
+in generation 5, it receives `t-2` then and `t-5` in generation 6. If the coordinator
+refuses m3's sync in generation 5 when m2 rejoins, m3 receives both partitions together
+in generation 6. In either case, m1 and m2 must each report an empty `assigned` callback
+in generation 6.
+
+Any edit to a recorded scenario, even a comment, changes its hash. The check
+`kafka_recordings::every_scenario_has_a_current_recording` and the scenario's broker test,
+if it has one, fail until you record it again. Changing the Kafka image has the same effect.
+The check covers neither Kafka settings in `runner/broker.rs` nor changes to
+`nisshi_client::Consumer` or `compat/client-diff/interpreter/`. Record affected scenarios
+again when those changes can affect the output. Use a checkout or CI run that includes
+the change. Never edit a recording by hand.
+
+- With Docker: `just compat-client-diff-record [SCENARIO...]` runs `java` and `rust` against
+  Kafka and records each scenario, or the ones named.
+- Without Docker: download the `compat-client-diff-results` artifact of the pull request's CI
+  run, which the `compat-client-diff` job uploads even when the tests fail, and run
+  `./target/debug/client-diff record ARTIFACT/kafka [SCENARIO...] --ci-run RUN_ID --head SHA`.
+  Record only from a run of the same `consumer_scenario` driver that the in-process tests use.
+
+`client-diff run` writes its target and, for Kafka, the pinned image to `broker.txt` in
+the results folder. `client-diff record` requires that file, so rerun older jobs before
+recording. It refuses a different target, image or scenario text, missing or failed run
+statuses and unmet polls. It checks all selected runs before replacing any recording.
+With no names, it reports scenarios that lack a `rust` run and records the available ones.
 
 ## Output
 

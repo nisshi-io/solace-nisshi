@@ -20,15 +20,16 @@ use std::{
     path::Path,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    Drivers, Error,
+    Drivers, Error, consumer_protocol,
     difference::Difference,
     drivers::{self, Driver, Mix},
     files,
     group::Group,
     json, outcome, python,
+    recorded::RefusedSync,
     run::{Run, RunPair},
     trace,
 };
@@ -58,6 +59,7 @@ pub(crate) fn compare(
     scenario_folder: &Path,
     baseline: Option<&Path>,
     drivers: &Drivers,
+    cooperative: Option<&[RefusedSync<'_>]>,
 ) -> Result<ScenarioComparison, Error> {
     let mut runs = BTreeMap::new();
     for name in files::sorted_names(scenario_folder)? {
@@ -94,7 +96,7 @@ pub(crate) fn compare(
     let mut unchecked_failures = Vec::new();
     for run in runs.values() {
         check_run(&mut differences, run);
-        if !drivers.run(&run.name)?.1.ordered_events {
+        if cooperative.is_some() || !drivers.run(&run.name)?.1.ordered_events {
             check_callbacks(&mut differences, run);
         }
     }
@@ -175,13 +177,34 @@ pub(crate) fn compare(
                 ));
                 continue;
             }
-            let kafka = Run::read(&folder)?;
+            let mut kafka = Run::read(&folder)?;
             if kafka.unmet_polls().next().is_some() {
                 unbased.push(format!(
                     "{name}: a poll of the Kafka run did not hold, see {}",
                     folder.display()
                 ));
                 continue;
+            }
+            let mut driver = driver.clone();
+            if let Some(refusals) = cooperative {
+                // A poll can meet its assignment count before the second rebalance ends.
+                // Its callbacks can then follow the next step's output.
+                driver.ordered_events = false;
+                omit_refused_assignments(&mut kafka, refusals)?;
+                if refusals
+                    .iter()
+                    .any(|sync| sync.member == "m2" && sync.generation == 4)
+                {
+                    match confirmed_handoff(run, refusals)? {
+                        Some(handoff) => expect_sixth_generation(&mut kafka, handoff)?,
+                        None => differences.push(Difference {
+                            key: format!("run:{name}:unconfirmed-handoff"),
+                            detail: "SyncGroup responses for generations 4 to 6 do not confirm \
+                                     the handoff after m2 missed generation 4"
+                                .into(),
+                        }),
+                    }
+                }
             }
             _ = kafka_compared.insert(name.clone());
             compare_with_kafka(
@@ -190,7 +213,7 @@ pub(crate) fn compare(
                 &kafka,
                 run,
                 records_by_group,
-                driver,
+                &driver,
             )?;
         }
     }
@@ -203,6 +226,137 @@ pub(crate) fn compare(
         unbased,
         unchecked_failures,
     })
+}
+
+/// Omits only the empty Kafka callbacks for generations a follower missed. Each successful
+/// sync produces one `assigned` event, in order. A refusal produces none.
+fn omit_refused_assignments(kafka: &mut Run, refusals: &[RefusedSync<'_>]) -> Result<(), Error> {
+    for member in &kafka.members {
+        if !refusals.iter().any(|sync| sync.member == member) {
+            continue;
+        }
+        let generations: Vec<_> = kafka
+            .requests(member)?
+            .iter()
+            .filter(|request| {
+                request.api == "SyncGroup"
+                    && request
+                        .response
+                        .is_some_and(|response| response["error_code"] == 0)
+            })
+            .map(|request| request.body["generation_id"].as_i64())
+            .collect();
+        let mut generations = generations.into_iter();
+        kafka.events.retain(|event| {
+            if event["member"] != *member || event["event"] != "assigned" {
+                return true;
+            }
+            let generation = generations.next().flatten();
+            !event["partitions"].as_array().is_some_and(Vec::is_empty)
+                || !refusals
+                    .iter()
+                    .any(|sync| sync.member == member && Some(sync.generation) == generation)
+        });
+    }
+    Ok(())
+}
+
+enum Handoff {
+    Split,
+    Together,
+}
+
+/// Checks how m3 receives the partitions after m2 misses the revocation of `t-5`.
+/// Only `t-2` can move until m2 revokes `t-5` in generation 5 and rejoins.
+fn confirmed_handoff(run: &Run, refusals: &[RefusedSync<'_>]) -> Result<Option<Handoff>, Error> {
+    const REBALANCE_IN_PROGRESS: i64 = 27;
+    let mut handoff = Handoff::Split;
+    for (member, assignments) in [
+        ("m1", [&[0, 1][..], &[0, 1], &[0, 1]]),
+        ("m2", [&[], &[3, 4], &[3, 4]]),
+        ("m3", [&[], &[2], &[2, 5]]),
+    ] {
+        let syncs = run.requests(member)?;
+        let mut syncs = syncs.iter().filter(|request| {
+            request.api == "SyncGroup"
+                && request.body["generation_id"]
+                    .as_i64()
+                    .is_some_and(|generation| generation >= 4)
+        });
+        for (generation, partitions) in (4..=6).zip(assignments) {
+            let Some(response) = syncs
+                .next()
+                .filter(|sync| sync.body["generation_id"] == generation)
+                .and_then(|sync| sync.response)
+            else {
+                return Ok(None);
+            };
+            if refusals
+                .iter()
+                .any(|refused| refused.member == member && refused.generation == generation)
+            {
+                if response["error_code"] != REBALANCE_IN_PROGRESS {
+                    return Ok(None);
+                }
+                match (member, generation) {
+                    ("m2" | "m3", 4) => (),
+                    ("m3", 5) => handoff = Handoff::Together,
+                    _ => return Ok(None),
+                }
+                continue;
+            }
+            if response["error_code"] != 0 {
+                return Ok(None);
+            }
+            let assignment = consumer_protocol::assignment(&response["assignment"])?;
+            let expected = if partitions.is_empty() {
+                json!([])
+            } else {
+                json!([{"topic": "t", "partitions": partitions}])
+            };
+            if run.normal(&assignment["assigned_partitions"]) != expected {
+                return Ok(None);
+            }
+        }
+        if syncs.next().is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(handoff))
+}
+
+/// Adds the expected callbacks for generation 6. [`onPartitionsAssigned`] reports
+/// only new partitions, even when the member gains none.
+///
+/// [`onPartitionsAssigned`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java#L378-L425
+fn expect_sixth_generation(kafka: &mut Run, handoff: Handoff) -> Result<(), Error> {
+    for member in ["m1", "m2", "m3"] {
+        let index = kafka
+            .events
+            .iter()
+            .rposition(|event| event["member"] == member && event["event"] == "assigned")
+            .ok_or_else(|| Error::Format(format!("missing Kafka assignment for {member}")))?;
+        let mut sixth = kafka.events[index].clone();
+        if member == "m3" {
+            if sixth["partitions"] != json!(["t-2", "t-5"]) {
+                return Err(Error::Format(
+                    "expected Kafka to assign t-2 and t-5 together to m3".into(),
+                ));
+            }
+            // If m3 missed generation 5, Kafka's combined callback already matches generation 6.
+            if let Handoff::Together = handoff {
+                continue;
+            }
+            kafka.events[index]["partitions"] = json!(["t-2"]);
+            sixth["partitions"] = json!(["t-5"]);
+        } else if sixth["partitions"] != json!([]) {
+            return Err(Error::Format(format!(
+                "expected an empty Kafka assignment for {member}"
+            )));
+        }
+        kafka.events.insert(index + 1, sixth);
+    }
+    Ok(())
 }
 
 /// Returns why the Kafka results in `baseline` hold no run in `run_folder` to compare a run of
