@@ -12,10 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
+use opentelemetry::Key;
 use opentelemetry_prometheus::{ExporterBuilder, PrometheusExporter};
-use prometheus::{Registry, TextEncoder};
+use prometheus::{
+    Registry, TextEncoder,
+    proto::{Metric, MetricFamily, MetricType},
+};
+use tracing::warn;
 
 use crate::{Error, Result};
 
@@ -43,25 +51,62 @@ impl Reader {
 
 #[derive(Debug, Default)]
 pub struct ReaderBuilder {
-    exporter: ExporterBuilder,
+    resource_keys: HashSet<Key>,
 }
 
 impl ReaderBuilder {
+    /// Copies the resource attributes with these keys onto every series as labels. A key
+    /// such as `service.instance.id` renders as the label `service_instance_id`: each
+    /// character other than an ASCII letter, digit or `:` becomes `_`. The reader matches
+    /// resource keys exactly before converting them to label names.
+    ///
+    /// A key the resource lacks adds no label. If a series already has a label with the
+    /// rendered name, the series gets one label whose value joins both values with `;`. A
+    /// later call replaces the keys of an earlier one. Without a call, series carry only
+    /// their own labels. `target_info` carries every resource attribute either way.
+    pub fn with_resource_attributes_as_labels<K: Into<Key>>(
+        self,
+        keys: impl IntoIterator<Item = K>,
+    ) -> Self {
+        Self {
+            resource_keys: keys.into_iter().map(Into::into).collect(),
+        }
+    }
+
     /// Builds a reader with a registry of its own. Two readers never share a registry, and
     /// neither uses the `prometheus` crate's process-wide default registry, so a scrape shows
     /// only the instruments of the provider that holds its reader.
+    ///
+    /// Returns an error if the final resource selection includes `le`. Histogram buckets
+    /// reserve this label for the upper bound.
+    ///
+    /// The reader doesn't add `otel_scope_*` labels from the meter's scope.
+    /// Give each instrument a name that renders to a Prometheus name
+    /// no other instrument of the provider renders to, in any meter. `request.duration` and
+    /// `request_duration` with one unit render to the same name, and so do two attribute keys
+    /// such as `a.b` and `a_b`. Two series with one name and one label set cannot be told
+    /// apart, and [`Renderer::render`] logs a warning about them.
     pub fn build(self) -> Result<Reader> {
+        if self.resource_keys.contains(&Key::new("le")) {
+            return Err(Error::Prometheus(Arc::new(prometheus::Error::Msg(
+                "histogram buckets reserve the resource label le".into(),
+            ))));
+        }
         let registry = Registry::new();
 
-        let exporter = self
-            .exporter
+        let exporter = ExporterBuilder::default()
+            .with_resource_selector(self.resource_keys)
+            .scope_info_enabled(false)
             .with_registry(registry.clone())
             .build()
             .map_err(|error| Error::Prometheus(Arc::new(error)))?;
 
         Ok(Reader {
             exporter,
-            renderer: Renderer { registry },
+            renderer: Renderer {
+                registry,
+                warned_names: Arc::default(),
+            },
         })
     }
 }
@@ -70,6 +115,9 @@ impl ReaderBuilder {
 #[derive(Clone, Debug)]
 pub struct Renderer {
     registry: Registry,
+    /// Metric names that [`Self::warn_on_duplicate_series`] has logged, shared by every clone
+    /// so that a reader logs each name once.
+    warned_names: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Renderer {
@@ -92,9 +140,97 @@ impl Renderer {
     /// renderer returns empty text. If the resource has at least one attribute, a
     /// successful render includes `target_info`, so respond to empty text with an
     /// HTTP error status.
+    ///
+    /// The first render that finds two series with one metric name and one label set logs a
+    /// warning with that name in its `metric` field. Later renders of that reader do not log
+    /// it again, so look for it after the first scrape. The scrape still shows both series.
     pub fn render(&self) -> Result<String> {
+        let families = self.registry.gather();
+        self.warn_on_duplicate_series(&families);
+
         TextEncoder::new()
-            .encode_to_string(&self.registry.gather())
+            .encode_to_string(&families)
             .map_err(|error| Error::Prometheus(Arc::new(error)))
     }
+
+    /// Warns once per metric name if two samples have the same labels.
+    /// [`Registry::gather`] keeps both samples.
+    fn warn_on_duplicate_series(&self, families: &[MetricFamily]) {
+        let histograms: HashMap<_, _> = families
+            .iter()
+            .filter(|family| family.get_field_type() == MetricType::HISTOGRAM)
+            .map(|family| (family.name(), family))
+            .collect();
+
+        for family in families {
+            let mut labels = HashSet::with_capacity(family.get_metric().len());
+            let name = family.name();
+            let duplicate = family
+                .get_metric()
+                .iter()
+                .any(|metric| !labels.insert(series_labels(metric, None)))
+                || (family.get_field_type() != MetricType::HISTOGRAM
+                    && overlaps_histogram(name, &labels, &histograms));
+            if duplicate
+                && self
+                    .warned_names
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(name.to_owned())
+            {
+                warn!(
+                    metric = name,
+                    "Two samples have the same metric name and labels. Check instrument names, \
+                     attribute keys and value types"
+                );
+            }
+        }
+    }
+}
+
+type Labels<'a> = Vec<(&'a str, &'a str)>;
+
+fn series_labels<'a>(metric: &'a Metric, bound: Option<&'a str>) -> Labels<'a> {
+    let mut labels: Labels<'_> = metric
+        .get_label()
+        .iter()
+        .filter(|label| !label.value().is_empty())
+        .map(|label| (label.name(), label.value()))
+        .chain(bound.map(|upper| ("le", upper)))
+        .collect();
+    labels.sort_unstable();
+    labels
+}
+
+/// Checks whether a standalone sample overlaps a histogram sample. The text
+/// encoder adds the suffix and the bucket label after the registry gathers metrics.
+fn overlaps_histogram(
+    name: &str,
+    labels: &HashSet<Labels<'_>>,
+    histograms: &HashMap<&str, &MetricFamily>,
+) -> bool {
+    let Some((base, suffix)) = name.rsplit_once('_') else {
+        return false;
+    };
+    let Some(histogram) = histograms.get(base) else {
+        return false;
+    };
+    histogram.get_metric().iter().any(|metric| match suffix {
+        "sum" | "count" => labels.contains(&series_labels(metric, None)),
+        "bucket" => {
+            let buckets = metric.get_histogram();
+            let mut implicit_infinity = true;
+            for bucket in buckets.get_bucket() {
+                let upper = bucket.upper_bound();
+                if labels.contains(&series_labels(metric, Some(&upper.to_string()))) {
+                    return true;
+                }
+                if upper == f64::INFINITY {
+                    implicit_infinity = false;
+                }
+            }
+            implicit_infinity && labels.contains(&series_labels(metric, Some("+Inf")))
+        }
+        _ => false,
+    })
 }

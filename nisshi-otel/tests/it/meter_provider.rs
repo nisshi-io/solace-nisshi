@@ -144,12 +144,14 @@ fn assert_records_exported(requests: &Requests) {
         service.value.as_ref().unwrap().value
     );
 
-    let counter = metrics
+    let (scope, counter) = metrics
         .scope_metrics
         .iter()
-        .flat_map(|scope| &scope.metrics)
-        .find(|metric| metric.name == "records")
+        .flat_map(|scope| scope.metrics.iter().map(move |metric| (scope, metric)))
+        .find(|(_, metric)| metric.name == "records")
         .unwrap();
+    // OTLP keeps the scope. Only the Prometheus reader drops it.
+    assert_eq!("nisshi-test", scope.scope.as_ref().unwrap().name);
     let Some(metric::Data::Sum(sum)) = &counter.data else {
         panic!("expected a sum for records, got {:?}", counter.data);
     };
@@ -198,11 +200,7 @@ fn one_provider_pushes_and_renders_the_same_counter() {
     provider.force_flush().unwrap();
     assert_records_exported(&requests);
     let text = renderer.render().unwrap();
-    assert!(
-        text.lines()
-            .any(|line| line == r#"records_total{otel_scope_name="nisshi-test"} 1"#),
-        "{text}"
-    );
+    assert!(text.lines().any(|line| line == "records_total 1"), "{text}");
 }
 
 #[test]
