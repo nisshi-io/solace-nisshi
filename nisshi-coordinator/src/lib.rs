@@ -26,6 +26,9 @@
 //!
 //! Set the timer for [`Wrapper::next_change`]. When it fires, call
 //! [`Wrapper::settle_with_sessions`] with the current time and store any changes.
+//! Check `next_change` again. A session expires only after its deadline, so if the clock
+//! reads exactly that deadline, `next_change` can return it again. In that case, rearm
+//! the timer for the next tick of the caller's clock.
 //!
 //! The rebalance protocol follows Kafka's Java group coordinator ([`GroupMetadataManager`] at
 //! 3.9.1), the coordinator of every Kafka 4 broker. A Kafka 3.9.1 broker runs its Scala

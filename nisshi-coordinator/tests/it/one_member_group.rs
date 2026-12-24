@@ -64,8 +64,7 @@ fn ready(reply: Reply) -> Body {
 }
 
 #[test]
-fn one_member_joins_syncs_and_heartbeats_on_the_callers_clock() -> Result<(), nisshi_sans_io::Error>
-{
+fn one_member_joins_syncs_heartbeats_and_expires() -> Result<(), nisshi_sans_io::Error> {
     let config = GroupCoordinatorConfig::default();
     let protocols = [JoinGroupRequestProtocol::default()
         .name("range".into())
@@ -138,5 +137,17 @@ fn one_member_joins_syncs_and_heartbeats_on_the_callers_clock() -> Result<(), ni
         i16::from(ErrorCode::None),
         HeartbeatResponse::try_from(body)?.error_code
     );
+
+    let session_deadline = group.next_change().expect("session deadline");
+    assert_eq!(heartbeat_at + Duration::from_secs(45), session_deadline);
+    let group = group.settle_with_sessions(GROUP, session_deadline);
+    assert_eq!(vec![member_id], group.member_ids());
+
+    let repeated = group.next_change().expect("session still active");
+    assert_eq!(session_deadline, repeated);
+    let next_tick = repeated + Duration::from_millis(1);
+    let group = group.settle_with_sessions(GROUP, next_tick);
+    assert!(group.member_ids().is_empty());
+    assert_eq!(None, group.next_change());
     Ok(())
 }
