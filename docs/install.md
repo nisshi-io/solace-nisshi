@@ -57,6 +57,8 @@ nisshi --listener-url tcp://127.0.0.1:9092
 
 The broker prints `ready` when it starts, and after that logs only warnings and errors. To see each request, start it with `RUST_LOG=nisshi_service::frame=debug`. That setting is verbose: it logs each request's API key as a number, and the whole request and response. The `RUST_LOG` setting in [example.env](../example.env) adds debug logs from the broker, storage and schema crates, but not one for each request.
 
+The broker and proxy log to stdout. Client tools log to stderr. Text logs use colour only when the log stream is a terminal and `NO_COLOR` is unset or empty.
+
 To protect a broker that other computers connect to, see [Securing a broker](security.md) for TLS and authentication.
 
 The broker keeps topics and messages in memory, and loses them when it stops. To keep them, see [Storage options](storage.md).

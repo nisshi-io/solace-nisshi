@@ -237,16 +237,20 @@ pub(crate) fn run(args: &[&str]) -> Output {
 
 /// Runs `nisshi` as [`run`] does, with `env` as its environment.
 pub(crate) fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
-    finish(
-        nisshi()
-            .envs(env.iter().copied())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("command starts"),
-    )
+    finish(command_with_env(args, env).spawn().expect("command starts"))
+}
+
+/// The command that [`run_with_env`] runs: `nisshi` with `args` and `env`, no input, and its
+/// output on pipes.
+pub(crate) fn command_with_env(args: &[&str], env: &[(&str, &str)]) -> Command {
+    let mut command = nisshi();
+    _ = command
+        .envs(env.iter().copied())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
 }
 
 /// The `nisshi` binary, with an empty environment, run from a directory without a `.env`, so

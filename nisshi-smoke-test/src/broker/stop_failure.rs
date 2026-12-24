@@ -102,7 +102,8 @@ fn first_panic_in_log(
     Ok(first_panic)
 }
 
-/// Removes the terminal colour codes the broker writes into its log.
+/// Removes terminal colour codes from a broker log line. A broker image of release 0.9.2 or
+/// earlier writes them to every log, and `NISSHI_SMOKE_IMAGE` can name such an image.
 pub(super) fn without_colour(line: &str) -> String {
     let mut plain = String::with_capacity(line.len());
     let mut chars = line.chars();

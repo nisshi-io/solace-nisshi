@@ -5960,6 +5960,7 @@ dependencies = [
  "nisshi-schema",
  "nisshi-storage",
  "nisshi-topic",
+ "nix",
  "rcgen",
  "serde_json",
  "tempfile",
