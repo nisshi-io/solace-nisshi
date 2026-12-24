@@ -145,11 +145,9 @@ fn compressed_records_read_back(compression: &str) {
         .map(|n| format!("{compression}-{n}"))
         .collect::<Vec<_>>();
 
-    _ = cli.console_producer().produce_values_with(
-        &topic,
-        &produced_values,
-        &[&format!("compression.type={compression}")],
-    );
+    _ = cli
+        .console_producer()
+        .produce_compressed_values(&topic, &produced_values, compression);
 
     assert_eq!(
         record_values(

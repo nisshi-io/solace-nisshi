@@ -433,6 +433,7 @@ fn into_record_data(records: &[Record], compression: Compression) -> Result<Byte
             let uncompressed = records.encode()?;
 
             let mut lz4 = lz4::EncoderBuilder::new()
+                .block_mode(lz4::BlockMode::Independent)
                 .build(BytesMut::with_capacity(uncompressed.len()).writer())?;
 
             lz4.write_all(&uncompressed[..])?;
@@ -1228,6 +1229,33 @@ mod tests {
             }],
             records
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn lz4_frame_blocks_are_independent() -> Result<()> {
+        const FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18];
+        const BLOCK_INDEPENDENCE_FLAG: u8 = 1 << 5;
+
+        let mut inflated = inflated::Batch {
+            records: vec![Record {
+                value: Some(Bytes::from_static(LOREM)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        inflated.attributes = BatchAttribute::try_from(inflated.attributes)
+            .map(|attribute| attribute.compression(Compression::Lz4).into())?;
+
+        let deflated = Batch::try_from(inflated)?;
+        let descriptor = deflated
+            .record_data
+            .strip_prefix(&FRAME_MAGIC)
+            .expect("an LZ4 frame");
+
+        assert_ne!(0, descriptor[0] & BLOCK_INDEPENDENCE_FLAG);
 
         Ok(())
     }
