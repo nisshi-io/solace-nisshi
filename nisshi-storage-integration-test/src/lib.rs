@@ -255,6 +255,10 @@ macro_rules! __area_consumer_group {
                     rebalance_ends_once_every_member_has_rejoined(storage),
                     rebalance_across_brokers_ends_once_the_last_member_rejoins(storage),
                 ], $config);
+
+                $crate::__file!(consumer_group, session_expiry, [
+                    [not_on_slatedb] live_members_stay_while_a_third_member_waits_to_join(storage),
+                ], $config);
             }
         );
     };
@@ -659,6 +663,7 @@ macro_rules! __unless_listed {
     (@search group_cache_miss; [group_cache_miss $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search list_groups; [list_groups $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search rebalance_timing; [rebalance_timing $(, $rest:ident)*]; $($item:tt)*) => {};
+    (@search session_expiry; [session_expiry $(, $rest:ident)*]; $($item:tt)*) => {};
     (@search offset_commit_fence; [offset_commit_fence $(, $rest:ident)*]; $($item:tt)*) => {};
     (
         @search offset_commit_generation;

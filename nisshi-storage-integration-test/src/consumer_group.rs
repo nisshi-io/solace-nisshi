@@ -27,3 +27,4 @@ pub mod join_invalid_session_timeout;
 pub mod list_groups;
 pub mod new_cg;
 pub mod rebalance_timing;
+pub mod session_expiry;

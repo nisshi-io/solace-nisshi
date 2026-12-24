@@ -17,11 +17,7 @@
 
 use pretty_assertions::assert_eq;
 
-use super::{
-    super::*,
-    group::{self, REBALANCE_TIMEOUT_MS, SESSION_TIMEOUT_MS},
-    join_group::{self, GROUP},
-};
+use super::{super::*, group, join_group::GROUP};
 
 #[test]
 fn settle_leaves_sessions_to_the_expire_member_step() {
@@ -122,53 +118,4 @@ fn a_member_without_a_last_contact_expires_at_once() {
     assert_eq!(Some(group::at(10_000)), group.next_change());
     let settled = group.settle_with_sessions(GROUP, group::at(0));
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
-}
-
-#[tokio::test]
-async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed() -> Result<()> {
-    let storage = super::storage("cluster", 111).await?;
-    let controller = Controller::with_storage(storage.clone())?;
-
-    let now = SystemTime::now();
-    let mut group = GroupDetail::from(&group::formed("leader", &[("leader", 0), ("lapsed", 0)]));
-    for (member_id, last_contact) in [("leader", now), ("lapsed", now - Duration::from_secs(60))] {
-        if let Some(member) = group.members.get_mut(member_id) {
-            member.last_contact = Some(last_contact);
-        }
-    }
-
-    _ = storage
-        .update_group(GROUP, group, None)
-        .await
-        .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
-
-    // A new member gets MEMBER_ID_REQUIRED at once, after the coordinator has settled the group.
-    let protocols = join_group::protocols(b"m");
-
-    _ = controller
-        .join(
-            9,
-            Some("client"),
-            None,
-            GROUP,
-            SESSION_TIMEOUT_MS,
-            Some(REBALANCE_TIMEOUT_MS),
-            "",
-            None,
-            "consumer",
-            Some(&protocols),
-            None,
-        )
-        .await?;
-
-    let (stored, _) = storage
-        .group_with_version(GROUP)
-        .await?
-        .ok_or_else(|| Error::Message(String::from("the group isn't stored")))?;
-
-    assert_eq!(
-        vec!["leader".to_owned()],
-        Wrapper::from_group_detail(stored).member_ids()
-    );
-    Ok(())
 }
