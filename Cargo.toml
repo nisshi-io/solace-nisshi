@@ -108,7 +108,7 @@ crc-fast = "1.8.0"
 criterion = { version = "0.8.2", features = ["async_tokio", "html_reports"] }
 datafusion = "53"
 deadpool = "0.13.1"
-deadpool-postgres = "0.14.2"
+deadpool-postgres = "0.15.0"
 deltalake = { version = "0.32", features = ["datafusion", "s3"] }
 dotenv = "0.15.0"
 fake = "5.1.0"
