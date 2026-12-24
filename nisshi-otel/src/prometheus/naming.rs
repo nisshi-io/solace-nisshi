@@ -17,10 +17,10 @@
 //!
 //! The exporter, opentelemetry-prometheus 0.33.1, computes these names in private code, so this
 //! module copies its rules from [`lib.rs`] and [`utils.rs`]. The copy must match the exporter.
-//! If it does not, the allow-list drops a listed instrument from the scrape and the renderer
-//! logs an error that the family matches no instrument. The workspace pins the exporter's
-//! version, so that a bump is an edit that runs the allow-list tests, which render each unit and
-//! kind through the real exporter.
+//! With an instrument allow-list, the reader drops a family it cannot match to any
+//! instrument and logs an error. A changed name could match a different instrument and
+//! escape that check. The workspace pins the exporter so each upgrade can be checked
+//! against the tests that render units and instrument kinds through the exporter.
 //!
 //! The copy assumes the exporter's default naming settings (no namespace, unit suffixes,
 //! counter suffixes), so a reader option that changes one of them must also change this module.

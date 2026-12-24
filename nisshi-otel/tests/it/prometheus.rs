@@ -21,10 +21,10 @@ use nisshi_otel::prometheus::{Reader, Renderer};
 use opentelemetry::{InstrumentationScope, KeyValue, metrics::MeterProvider as _};
 use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider};
 
-use crate::common::{ReaderWarnings, provider_and_renderer_with, resource};
+use crate::common::{self, ReaderWarnings};
 
 fn provider_and_renderer() -> (SdkMeterProvider, Renderer) {
-    provider_and_renderer_with(resource(), Reader::builder().build().unwrap())
+    common::provider_and_renderer_with(common::resource(), Reader::builder().build().unwrap())
 }
 
 /// Returns a scope with a name, version, schema URL and attributes.
@@ -109,7 +109,7 @@ fn renders_only_the_chosen_resource_attributes_on_each_series() {
         .with_resource_attributes_as_labels(["service.instance.id", "deployment.role"])
         .build()
         .unwrap();
-    let (provider, renderer) = provider_and_renderer_with(resource, reader);
+    let (provider, renderer) = common::provider_and_renderer_with(resource, reader);
     record(&provider);
 
     let expected = r#"# HELP queue_depth Requests waiting
@@ -134,7 +134,7 @@ target_info{deployment_role="broker",service_instance_id="pod-0",service_name="s
 }
 
 fn render_records(reader: Reader) -> String {
-    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    let (provider, renderer) = common::provider_and_renderer_with(common::resource(), reader);
     provider
         .meter("nisshi-test")
         .u64_counter("records")
@@ -169,7 +169,7 @@ fn a_series_label_with_a_chosen_name_joins_both_values() {
         .with_resource_attributes_as_labels(["service.instance.id"])
         .build()
         .unwrap();
-    let (provider, renderer) = provider_and_renderer_with(resource(), reader);
+    let (provider, renderer) = common::provider_and_renderer_with(common::resource(), reader);
     provider
         .meter("nisshi-test")
         .u64_counter("records")
@@ -311,10 +311,10 @@ fn label_order_does_not_distinguish_series() {
         .with_boundaries(vec![10.0])
         .build()
         .record(7, &[KeyValue::new("topic", "orders")]);
-    meter
-        .u64_gauge("requests_bucket")
-        .build()
-        .record(2, &[KeyValue::new("le", "10"), KeyValue::new("topic", "orders")]);
+    meter.u64_gauge("requests_bucket").build().record(
+        2,
+        &[KeyValue::new("le", "10"), KeyValue::new("topic", "orders")],
+    );
 
     let text = renderer.render().unwrap();
     assert!(

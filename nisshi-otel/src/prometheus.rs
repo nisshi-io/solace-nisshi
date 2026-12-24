@@ -98,21 +98,22 @@ impl ReaderBuilder {
         }
     }
 
-    /// Sets the instrument allow-list: the scrape renders only the instruments with these
-    /// names, and `target_info`. With this list and no call to
-    /// [`Self::with_target_info_allow_list`], `target_info` carries no resource attribute.
+    /// Limits the scrape to the named instruments and `target_info`. With this list and
+    /// no call to [`Self::with_target_info_allow_list`], `target_info` carries no resource
+    /// attributes.
     ///
-    /// Pass the name the code gives the instrument, such as `app.requests`. Names match
-    /// ASCII-case-insensitively, as the SDK's instrument identity does. If an entry is the
-    /// rendered name of an instrument, such as `app_requests_total`, the scrape leaves that
-    /// instrument out, and [`Renderer::render`] logs a warning that names the instrument. An
-    /// entry that matches nothing else keeps nothing and is not reported, because an
-    /// instrument can be created after any render.
+    /// Pass the instrument name, such as `app.requests`. Names match regardless of ASCII
+    /// case. If an entry matches only a rendered name, such as `app_requests_total`,
+    /// [`Renderer::render`] warns once. The entry may still match an instrument created
+    /// later. An entry that matches neither name produces no warning.
     ///
-    /// If an unlisted instrument renders to the same name as a listed one, the scrape leaves
-    /// the listed one out, because their series cannot be told apart, and the renderer logs a
-    /// warning that names both. A later call replaces the names of an earlier one. Without a
-    /// call, the scrape renders every instrument.
+    /// The reader omits a metric and warns if a listed and an unlisted instrument could
+    /// render to that name. It checks every spelling the provider sees. A lookup with
+    /// different capitalization can therefore hide a listed metric on subsequent scrapes
+    /// even when the SDK reuses a stream under its original spelling.
+    ///
+    /// A later call replaces the names of an earlier one. Without a call, the scrape
+    /// applies no instrument name filter.
     pub fn with_instrument_allow_list<N: Into<String>>(
         self,
         names: impl IntoIterator<Item = N>,
@@ -123,16 +124,18 @@ impl ReaderBuilder {
         }
     }
 
-    /// Sets the `target_info` allow-list: `target_info` carries only the resource attributes
-    /// with these keys. Pass the attribute key, such as `service.instance.id`, because the label
-    /// form matches no attribute.
+    /// Limits `target_info` to the resource attributes with these keys. Pass the exact
+    /// resource key, such as `service.instance.id`. The reader selects attributes before
+    /// converting keys to label names.
     ///
     /// A key the resource lacks adds no label, and with no key present `target_info` has no
     /// labels. If two selected keys render to one label name, such as `a.b` and `a_b`,
     /// `target_info` carries neither and the reader logs a warning. A series joins both values
     /// in one label instead, for the keys of [`Self::with_resource_attributes_as_labels`]. If
-    /// an instrument renders to `target_info`, the scrape leaves the instrument out and the
-    /// renderer logs a warning. A later call replaces the keys of an earlier one. Without a
+    /// an instrument renders to `target_info`, the scrape omits it. The reader warns unless
+    /// the instrument allow-list excludes it.
+    ///
+    /// A later call replaces the keys of an earlier one. Without a
     /// call, `target_info` carries every resource attribute, unless
     /// [`Self::with_instrument_allow_list`] is set.
     pub fn with_target_info_allow_list<K: Into<Key>>(
@@ -226,15 +229,14 @@ impl Renderer {
     /// not log it again, so look for it after the first scrape. The scrape still shows both
     /// series.
     ///
-    /// With an allow-list, the first render that leaves out something the operator can fix
-    /// logs it once: a listed instrument that shares its name with an unlisted one, an
-    /// instrument that renders to `target_info`, or a list entry that is a rendered name. If
-    /// the reader cannot match a metric to its instrument, it leaves the metric out and logs an
-    /// error once, which is a defect to report.
+    /// With an instrument allow-list, the reader keeps `target_info` for the resource.
+    /// If another family matches no known instrument, the reader omits that family and
+    /// logs an error once for its name. See [`ReaderBuilder::with_instrument_allow_list`]
+    /// and [`ReaderBuilder::with_target_info_allow_list`] for warnings about omissions.
     pub fn render(&self) -> Result<String> {
         let filtered = self.filter.admitted(self.registry.gather());
         for drop in &filtered.drops {
-            if self.warned_drops.is_first(drop) {
+            if self.warned_drops.record_if_new(drop) {
                 log_drop(drop);
             }
         }
@@ -265,7 +267,7 @@ impl Renderer {
                 .any(|metric| !labels.insert(series_labels(metric, None)))
                 || (family.get_field_type() != MetricType::HISTOGRAM
                     && overlaps_histogram(name, &labels, &histograms));
-            if duplicate && self.warned_duplicate_names.is_first(name) {
+            if duplicate && self.warned_duplicate_names.record_if_new(name) {
                 warn!(
                     metric = name,
                     "Two samples have the same metric name and labels. Check instrument names, \
@@ -333,8 +335,8 @@ fn log_drop(drop: &ReportedDrop) {
             metric,
             listed_instruments = listed.join(", "),
             unlisted_instruments = unlisted.join(", "),
-            "the scrape leaves out this metric, because listed and unlisted instruments render to \
-             it. List all of them to keep it, or rename an instrument"
+            "The scrape omits this metric because listed and unlisted instruments may share \
+             its name. Give the instruments distinct Prometheus names"
         ),
         ReportedDrop::TargetInfoName { instruments } => warn!(
             metric = naming::TARGET_INFO_NAME,
@@ -350,8 +352,8 @@ fn log_drop(drop: &ReportedDrop) {
         ReportedDrop::RenderedNameEntry { entry, instrument } => warn!(
             entry,
             instrument,
-            "the instrument allow-list holds this instrument's rendered name, which matches no \
-             instrument. List the instrument's name instead"
+            "This entry matches only a rendered name so far. If you intended to include \
+             this instrument, add its instrument name to the allow-list"
         ),
     }
 }
@@ -367,8 +369,8 @@ impl<T> Default for LoggedOnce<T> {
 }
 
 impl<T: Clone + Eq + Hash> LoggedOnce<T> {
-    /// Returns whether `value` is new, and records it.
-    fn is_first<Q>(&self, value: &Q) -> bool
+    /// Returns true only for the first call with this value.
+    fn record_if_new<Q>(&self, value: &Q) -> bool
     where
         Q: ToOwned<Owned = T> + ?Sized,
     {
@@ -481,11 +483,10 @@ mod tests {
             .with_prometheus(reader)
             .build();
 
-        // The second render shows that the metric logs once.
-        _ = renderer.render().unwrap();
-        let text = renderer.render().unwrap();
-
-        assert!(!text.contains("app_unknown"), "{text}");
-        assert_eq!(vec!["app_unknown".to_owned()], *errors.0.lock().unwrap());
+        for _ in 0..2 {
+            let text = renderer.render().unwrap();
+            assert!(!text.contains("app_unknown"), "{text}");
+            assert_eq!(vec!["app_unknown".to_owned()], *errors.0.lock().unwrap());
+        }
     }
 }

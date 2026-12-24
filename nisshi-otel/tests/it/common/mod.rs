@@ -28,7 +28,10 @@ use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
 };
-use tracing_subscriber::{Layer, layer::{Context, SubscriberExt as _}};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt as _},
+};
 
 pub fn resource() -> Resource {
     Resource::builder_empty()
