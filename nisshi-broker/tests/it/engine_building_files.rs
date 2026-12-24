@@ -175,6 +175,7 @@ const ONE_ENGINE: &[&str] = &[
     "builder",
     "dynostore_meta_cache",
     "group_eviction_latency",
+    "list_offsets_versions",
     "pg_init_producer",
     "pg_txn",
     "produce_idempotent_race",

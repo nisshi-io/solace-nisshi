@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::assert_matches;
 use std::process::{ExitCode, Termination as _};
 use std::time::{Duration, SystemTime};
 
@@ -380,17 +381,37 @@ fn list_offset() -> Result<()> {
     );
     assert_eq!(millis, i64::try_from(offset)?);
 
-    // MAX_TIMESTAMP (-3), EARLIEST_LOCAL_TIMESTAMP (-4) and LATEST_TIERED_TIMESTAMP (-5) are
-    // named sentinels nisshi does not implement, and are rejected with a dedicated error
-    // rather than an incidental one.
-    for sentinel in [-3i64, -4, -5] {
-        assert!(matches!(
+    // MAX_TIMESTAMP round-trips
+    assert_eq!(ListOffset::MaxTimestamp, ListOffset::try_from(-3)?);
+    assert_eq!(-3, i64::try_from(ListOffset::MaxTimestamp)?);
+
+    // ListOffset has no variant for -4 or -5, and no timestamp below -5 is a lookup.
+    for sentinel in [
+        ListOffset::EARLIEST_LOCAL_TIMESTAMP,
+        ListOffset::LATEST_TIERED_TIMESTAMP,
+        -6,
+        i64::MIN,
+    ] {
+        assert_matches!(
             ListOffset::try_from(sentinel),
             Err(Error::UnsupportedListOffsetTimestamp(timestamp)) if timestamp == sentinel
-        ));
+        );
     }
 
     Ok(())
+}
+
+#[test]
+fn list_offset_first_version() {
+    assert_eq!(Some(0), ListOffset::first_version(1_700_000_000_000));
+    assert_eq!(Some(0), ListOffset::first_version(0));
+    assert_eq!(Some(0), ListOffset::first_version(-1));
+    assert_eq!(Some(0), ListOffset::first_version(-2));
+    assert_eq!(Some(7), ListOffset::first_version(-3));
+    assert_eq!(Some(8), ListOffset::first_version(-4));
+    assert_eq!(Some(9), ListOffset::first_version(-5));
+    assert_eq!(None, ListOffset::first_version(-6));
+    assert_eq!(None, ListOffset::first_version(i64::MIN));
 }
 
 #[test]

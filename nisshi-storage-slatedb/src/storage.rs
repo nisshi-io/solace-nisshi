@@ -1480,6 +1480,14 @@ impl Storage for Engine {
                         timestamp,
                     }
                 }
+                // SlateDB is deprecated and takes no new lookups, so it refuses this one, and a
+                // SlateDB broker advertises ListOffsets up to version 6 only, the last version
+                // before a client can ask for it.
+                ListOffset::MaxTimestamp => ListOffsetResponse {
+                    error_code: ErrorCode::UnsupportedVersion,
+                    offset: None,
+                    timestamp: None,
+                },
                 ListOffset::Timestamp(target_ts) => {
                     // Find the first offset with timestamp >= target
                     // target_ts is SystemTime, need to convert to i64 for comparison

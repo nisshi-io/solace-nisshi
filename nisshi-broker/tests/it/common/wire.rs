@@ -22,8 +22,9 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use nisshi_broker::broker;
 use nisshi_sans_io::{
-    ApiKey as _, Body, CreateTopicsRequest, CreateTopicsResponse, ErrorCode, FetchRequest,
-    FetchResponse, Frame, Header, MetadataRequest, MetadataResponse, NULL_TOPIC_ID, ProduceRequest,
+    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, Body, CreateTopicsRequest,
+    CreateTopicsResponse, ErrorCode, FetchRequest, FetchResponse, Frame, Header, MetadataRequest,
+    MetadataResponse, NULL_TOPIC_ID, ProduceRequest,
     create_topics_request::CreatableTopic,
     fetch_request::{FetchPartition, FetchTopic},
     metadata_request::MetadataRequestTopic,
@@ -381,4 +382,33 @@ where
     _ = stream.read_exact(&mut buffer[size.len()..]).await?;
 
     Frame::response_from_bytes(Bytes::from(buffer), api_key, api_version).map_err(Into::into)
+}
+
+/// Returns the API key, minimum version and maximum version that the broker at `addr` advertises
+/// for each API.
+pub(crate) async fn advertised_versions(
+    addr: SocketAddr,
+) -> Result<std::collections::BTreeMap<i16, (i16, i16)>> {
+    let mut stream = TcpStream::connect(addr).await?;
+
+    let frame = round_trip(
+        &mut stream,
+        ApiVersionsRequest::KEY,
+        0,
+        1,
+        ApiVersionsRequest::default().into(),
+    )
+    .await?;
+
+    Ok(ApiVersionsResponse::try_from(frame.body)?
+        .api_keys
+        .unwrap_or_default()
+        .iter()
+        .map(|api_version| {
+            (
+                api_version.api_key,
+                (api_version.min_version, api_version.max_version),
+            )
+        })
+        .collect())
 }

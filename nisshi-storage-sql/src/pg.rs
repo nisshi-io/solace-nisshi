@@ -114,8 +114,8 @@ use crate::{
     schema::{RecordedSchema, should_create_schema},
     sql::{
         self, ColumnErrorCount, Query, QueryRow, ROWS_PER_FETCH, ResultRowReader,
-        consumer_group_select, default_hash, driver::KafkaTimestamp, idempotent_epoch_check,
-        idempotent_sequence_check, list_offset, pg_record_fetch,
+        consumer_group_select, default_hash, idempotent_epoch_check, idempotent_sequence_check,
+        list_max_timestamp_offset, list_offset, pg_record_fetch,
         producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
         producer_epochs_select, producer_insert, producer_select_for_update,
         result_columns::ResultColumns, topic_by_cluster, topic_configuration_select,
@@ -630,6 +630,13 @@ const FETCH_PLAN_SETTINGS: &str = "SET LOCAL enable_bitmapscan = off; \
      SET LOCAL enable_hashagg = off; \
      SET LOCAL enable_nestloop = off; \
      SET LOCAL enable_hashjoin = off";
+
+/// Settings for PostgreSQL's query planner in the transaction of a max-timestamp lookup. They turn
+/// off sequential and bitmap scans, so that PostgreSQL reads one partition's records through the
+/// primary key of `record`. All partitions share `record_default`, so a sequential scan would read
+/// every partition's records.
+const MAX_TIMESTAMP_PLAN_SETTINGS: &str = "SET LOCAL enable_bitmapscan = off; \
+     SET LOCAL enable_seqscan = off";
 
 /// How the records statement of a fetch ended on its connection.
 ///
@@ -2182,43 +2189,50 @@ impl Postgres {
         })
     }
 
+    /// Reads the record with the largest timestamp of `topition` on `c`, under
+    /// [`MAX_TIMESTAMP_PLAN_SETTINGS`].
+    async fn max_timestamp_offset_on(
+        &self,
+        c: &mut Object,
+        topition: &Topition,
+    ) -> Result<Option<list_max_timestamp_offset::Row>> {
+        let tx = c.transaction().await?;
+
+        tx.batch_execute(MAX_TIMESTAMP_PLAN_SETTINGS).await?;
+
+        let row = self
+            .prepare_query_optional_row(
+                &tx,
+                list_max_timestamp_offset::PG_QUERY,
+                &[&self.cluster, &topition.topic(), &topition.partition()],
+            )
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(row)
+    }
+
     /// Reads `offsets` one statement at a time on `c`.
     async fn list_offsets_on(
         &self,
-        c: &Object,
+        c: &mut Object,
         isolation_level: IsolationLevel,
         offsets: &[(Topition, ListOffset)],
     ) -> Result<Vec<(Topition, ListOffsetResponse)>> {
         let mut responses = vec![];
 
         for (topition, offset_type) in offsets {
-            let query = match (offset_type, isolation_level) {
-                (ListOffset::Earliest, _) => list_offset::EARLIEST_QUERY,
-                (ListOffset::Latest, IsolationLevel::ReadCommitted) => {
-                    list_offset::LATEST_COMMITTED_QUERY
-                }
-                (ListOffset::Latest, IsolationLevel::ReadUncommitted) => {
-                    list_offset::LATEST_UNCOMMITTED_QUERY
-                }
-                (ListOffset::Timestamp(_), _) => list_offset::LATEST_TIMESTAMP_QUERY,
-            };
-
-            debug!(?query);
-
-            let list_offset = match offset_type {
-                ListOffset::Earliest | ListOffset::Latest => self
-                    .prepare_query_optional_row(
+            let response = match offset_type {
+                ListOffset::MaxTimestamp => list_max_timestamp_offset::response(
+                    self.max_timestamp_offset_on(c, topition)
+                        .await
+                        .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?,
+                )?,
+                ListOffset::Timestamp(timestamp) => list_offset::timestamp_response(
+                    self.prepare_query_optional_row(
                         c,
-                        query,
-                        &[&self.cluster, &topition.topic(), &topition.partition()],
-                    )
-                    .await
-                    .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition)),
-
-                ListOffset::Timestamp(timestamp) => self
-                    .prepare_query_optional_row(
-                        c,
-                        query,
+                        list_offset::LATEST_TIMESTAMP_QUERY,
                         &[
                             &self.cluster.as_str(),
                             &topition.topic(),
@@ -2227,66 +2241,32 @@ impl Postgres {
                         ],
                     )
                     .await
-                    .inspect_err(|err| error!(?err)),
-            }
-            .inspect_err(|err| {
-                error!(?err, cluster = self.cluster, ?topition);
-            })
-            .inspect(|result| debug!(?result))?
-            .map_or_else(
-                || {
-                    // Earliest and Latest find no row only when the partition does not exist,
-                    // because creating a partition also creates its watermark row. A Timestamp
-                    // lookup finds no row when no record matches, and also when the partition
-                    // does not exist. Both answer no offset (see `ListOffsetResponse::offset`).
-                    let error_code = match offset_type {
-                        ListOffset::Earliest | ListOffset::Latest => {
-                            ErrorCode::UnknownTopicOrPartition
+                    .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?,
+                )?,
+                ListOffset::Earliest | ListOffset::Latest => {
+                    let query = if matches!(offset_type, ListOffset::Earliest) {
+                        list_offset::EARLIEST_QUERY
+                    } else {
+                        match isolation_level {
+                            IsolationLevel::ReadCommitted => list_offset::LATEST_COMMITTED_QUERY,
+                            IsolationLevel::ReadUncommitted => {
+                                list_offset::LATEST_UNCOMMITTED_QUERY
+                            }
                         }
-                        ListOffset::Timestamp(_) => ErrorCode::None,
                     };
-                    debug!(cluster = self.cluster, ?topition, ?offset_type, ?error_code);
-
-                    Ok(ListOffsetResponse {
-                        error_code,
-                        ..Default::default()
-                    })
-                },
-                |list_offset::Row {
-                     offset_id,
-                     timestamp,
-                 }|
-                 -> Result<ListOffsetResponse> {
-                    let offset = Some(offset_id);
-
-                    // Only a Timestamp lookup converts the timestamp, because the service drops
-                    // it for Earliest and Latest. Converting it for those two would fail a
-                    // request on an instant that this platform's `SystemTime` cannot hold,
-                    // although the request never uses it.
-                    let timestamp = match offset_type {
-                        ListOffset::Timestamp(_) => {
-                            timestamp.map(KafkaTimestamp::system_time).transpose()?
-                        }
-                        ListOffset::Earliest | ListOffset::Latest => None,
-                    };
-
-                    debug!(
-                        cluster = self.cluster,
-                        ?topition,
-                        ?offset_type,
-                        offset,
-                        ?timestamp
-                    );
-
-                    Ok(ListOffsetResponse {
-                        timestamp,
-                        offset,
-                        ..Default::default()
-                    })
-                },
-            )?;
-
-            responses.push((topition.clone(), list_offset));
+                    list_offset::boundary_response(
+                        self.prepare_query_optional_row(
+                            c,
+                            query,
+                            &[&self.cluster, &topition.topic(), &topition.partition()],
+                        )
+                        .await
+                        .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?,
+                    )
+                }
+            };
+            debug!(cluster = self.cluster, ?topition, ?offset_type, ?response);
+            responses.push((topition.clone(), response));
         }
 
         Ok(responses)
@@ -4127,6 +4107,10 @@ impl Postgres {
 
 #[async_trait]
 impl Storage for Postgres {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     #[instrument(skip_all)]
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         debug!(cluster = self.cluster, ?broker_registration);
@@ -4765,12 +4749,12 @@ impl Storage for Postgres {
         debug!(cluster = self.cluster, ?isolation_level);
 
         let permits = self.list_offsets_read_permits().await?;
-        let connection = self
+        let mut connection = self
             .abandonable_connection(permits, StorageOperation::ListOffsets)
             .queued_for(ReadWait::EngineConnectionPool)
             .await?;
         let responses = self
-            .list_offsets_on(connection.object()?, isolation_level, offsets)
+            .list_offsets_on(connection.object_mut()?, isolation_level, offsets)
             .await;
         connection.release();
 
@@ -6082,6 +6066,7 @@ pub(crate) const POSTGRES_EPOCH_SECONDS: u64 = 946_684_800;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sql::driver::KafkaTimestamp;
     use tokio_postgres::types::FromSql;
 
     use bytes::BytesMut;
@@ -14539,6 +14524,35 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// PostgreSQL can switch a prepared query to a generic plan after its first custom plans.
+    /// The simple query protocol lets it explain a generic plan without binding the parameters.
+    async fn generic_and_custom_plans(
+        tx: &Transaction<'_>,
+        sql: &str,
+        arguments: &str,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        tx.batch_execute(&format!("prepare lookup_plan as {sql}"))
+            .await?;
+        let mut plans = vec![];
+        for explain in [
+            format!("explain (costs off, generic_plan) {sql}"),
+            format!("explain (costs off) execute lookup_plan({arguments})"),
+        ] {
+            let plan = tx
+                .simple_query(&explain)
+                .await?
+                .into_iter()
+                .filter_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+                    _ => None,
+                })
+                .collect();
+            plans.push((explain, plan));
+        }
+        tx.batch_execute("deallocate lookup_plan").await?;
+        Ok(plans)
+    }
+
     /// Under [`FETCH_PLAN_SETTINGS`], each fetch query reads its records in offset order and sends
     /// its first row before it has read every row: the plain query merge-joins the records with
     /// their headers, and the keyed query looks up the headers of each returned record. Both the
@@ -14574,28 +14588,7 @@ pub(crate) mod tests {
         ] {
             let sql = storage.sql_lookup(query)?;
 
-            // `generic_plan` explains the plan that PostgreSQL builds without the parameters'
-            // values, which a prepared statement can switch to. `explain execute` explains the
-            // custom plan that it builds from the values of its first executions.
-            tx.batch_execute(&format!("prepare fetch_plan as {sql}"))
-                .await?;
-
-            for explain in [
-                format!("explain (costs off, generic_plan) {sql}"),
-                format!("explain (costs off) execute fetch_plan({arguments})"),
-            ] {
-                // The simple query protocol sends the statement without binding its
-                // parameters, which `generic_plan` needs.
-                let plan = tx
-                    .simple_query(&explain)
-                    .await?
-                    .into_iter()
-                    .filter_map(|message| match message {
-                        SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-
+            for (explain, plan) in generic_and_custom_plans(&tx, sql, &arguments).await? {
                 if query == pg_record_fetch::QUERY.key() {
                     assert!(plan[0].contains("Merge Left Join"), "{explain}: {plan:#?}");
                 } else {
@@ -14616,8 +14609,140 @@ pub(crate) mod tests {
                     );
                 }
             }
+        }
 
-            tx.batch_execute("deallocate fetch_plan").await?;
+        _ = tx.rollback().await;
+
+        Ok(())
+    }
+
+    /// The counters belong to the whole database, so the test needs its own database.
+    /// PostgreSQL flushes counters per connection. A pool of one lets us flush the session
+    /// that ran the lookup before we read its counters.
+    #[tokio::test]
+    async fn max_timestamp_lookup_uses_the_record_index_without_a_sequential_scan() -> Result<()> {
+        with_empty_database(
+            "max_timestamp_lookup_uses_the_record_index",
+            async |database| {
+                let storage = database.storage()?;
+                storage.pool.resize(1);
+                storage.ensure_schema().await?;
+                register(&storage).await?;
+                let topic = alphanumeric_string(15);
+                _ = storage
+                    .create_topic(
+                        CreatableTopic::default()
+                            .name(topic.clone())
+                            .num_partitions(2)
+                            .replication_factor(0)
+                            .assignments(Some(vec![]))
+                            .configs(Some(vec![])),
+                        false,
+                    )
+                    .await?;
+                let partition = Topition::new(&topic, 0);
+                let other = Topition::new(&topic, 1);
+                let now = now_ms()?;
+                produce_at(&storage, &partition, &[now, now - 1, now - 1]).await?;
+                produce_at(&storage, &other, &[now]).await?;
+
+                // DeleteRecords can advance the log start before it removes the old record.
+                // That leaves two records tied for the largest visible timestamp.
+                _ = storage
+                    .prepare_execute(
+                        &storage.connection().await?,
+                        sql::WATERMARK_UPDATE,
+                        &[&storage.cluster, &topic, &0i32, &1i64, &3i64],
+                    )
+                    .await?;
+                storage
+                    .connection()
+                    .await?
+                    .batch_execute("ANALYZE record")
+                    .await?;
+
+                let before = record_scans(&storage).await?;
+                let answers = storage
+                    .list_offsets(
+                        IsolationLevel::ReadUncommitted,
+                        &[(partition, ListOffset::MaxTimestamp)],
+                    )
+                    .await?;
+                assert_eq!(Some(1), answers[0].1.offset);
+                assert_eq!(Some(to_system_time(now - 1)?), answers[0].1.timestamp);
+                let after = record_scans(&storage).await?;
+                assert_eq!(before.sequential, after.sequential);
+                assert_eq!(1, after.index - before.index);
+                assert_eq!(2, after.rows_fetched - before.rows_fetched);
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    struct RecordScans {
+        sequential: i64,
+        index: i64,
+        rows_fetched: i64,
+    }
+
+    async fn record_scans(storage: &Postgres) -> Result<RecordScans> {
+        let connection = storage.connection().await?;
+        connection
+            .batch_execute("SELECT pg_stat_force_next_flush()")
+            .await?;
+        let row = connection
+            .query_one(
+                "SELECT seq_scan, idx_scan, idx_tup_fetch FROM pg_stat_user_tables \
+                 WHERE relname = 'record_default'",
+                &[],
+            )
+            .await?;
+        Ok(RecordScans {
+            sequential: row.try_get("seq_scan")?,
+            index: row.try_get("idx_scan")?,
+            rows_fetched: row.try_get("idx_tup_fetch")?,
+        })
+    }
+
+    /// Under [`MAX_TIMESTAMP_PLAN_SETTINGS`], the max-timestamp query reads the partition's
+    /// records through the primary key of `record_default`, and never scans the whole table, which
+    /// holds the records of every partition. Both the generic plan and a custom plan, built for
+    /// real parameters, keep that shape.
+    #[tokio::test]
+    async fn max_timestamp_query_plan_reads_the_partition_by_its_primary_key() -> Result<()> {
+        let Some((storage, topition)) = storage_with_empty_topic().await? else {
+            return Ok(());
+        };
+
+        let mut c = storage.connection().await?;
+        let tx = c.transaction().await?;
+
+        // The statistics of a nearly empty table make a sequential scan look cheap, which is when
+        // the planner would choose one.
+        tx.batch_execute("ANALYZE record;").await?;
+        tx.batch_execute(MAX_TIMESTAMP_PLAN_SETTINGS).await?;
+
+        let sql = storage.sql_lookup(list_max_timestamp_offset::PG_QUERY.key())?;
+        let arguments = format!("'{}', '{}', 0", storage.cluster, topition.topic());
+
+        for (explain, plan) in generic_and_custom_plans(&tx, sql, &arguments).await? {
+            assert_eq!(
+                1,
+                plan.iter()
+                    .filter(|line| line.contains("on record_default"))
+                    .count(),
+                "{explain}: {plan:#?}"
+            );
+            assert!(
+                plan.windows(2).any(|lines| {
+                    lines[0].contains("Index Scan using record_default_pkey on record_default")
+                        && lines[1].contains("Index Cond:")
+                        && lines[1].contains("topition = ")
+                        && lines[1].contains("offset_id >= ")
+                }),
+                "{explain}: {plan:#?}"
+            );
         }
 
         _ = tx.rollback().await;

@@ -21,8 +21,8 @@ use crate::{
     schema::{RecordedSchema, should_create_schema},
     sql::{
         self, Cache, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
-        consumer_group_select, default_hash, driver::KafkaTimestamp, driver::sqlite::StoredTime,
-        header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_offset,
+        consumer_group_select, default_hash, driver::sqlite::StoredTime, header_fetch,
+        idempotent_epoch_check, idempotent_sequence_check, list_max_timestamp_offset, list_offset,
         producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
         producer_epochs_select, producer_insert, producer_select_for_update, record_fetch,
         remove_comments, result_columns::ResultColumns, topic_by_cluster,
@@ -2047,6 +2047,10 @@ impl Engine {
 
 #[async_trait]
 impl Storage for Engine {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     #[instrument(skip_all)]
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         let start = SystemTime::now();
@@ -3002,6 +3006,10 @@ impl Delegate {
 
 #[async_trait]
 impl Storage for Delegate {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         let start = SystemTime::now();
 
@@ -3818,23 +3826,10 @@ impl Storage for Delegate {
         let mut responses = vec![];
 
         for (topition, offset_type) in offsets {
-            let query = match (offset_type, isolation_level) {
-                (ListOffset::Earliest, _) => list_offset::EARLIEST_QUERY,
-                (ListOffset::Latest, IsolationLevel::ReadCommitted) => {
-                    list_offset::LATEST_COMMITTED_QUERY
-                }
-                (ListOffset::Latest, IsolationLevel::ReadUncommitted) => {
-                    list_offset::LATEST_UNCOMMITTED_QUERY
-                }
-                (ListOffset::Timestamp(_), _) => list_offset::LATEST_TIMESTAMP_QUERY,
-            };
-
-            debug!(?query);
-
-            let list_offset = match offset_type {
-                ListOffset::Earliest | ListOffset::Latest => c
-                    .query_first(
-                        query,
+            let response = match offset_type {
+                ListOffset::MaxTimestamp => list_max_timestamp_offset::response(
+                    c.query_first(
+                        list_max_timestamp_offset::QUERY,
                         (
                             self.cluster.as_str(),
                             topition.topic(),
@@ -3842,11 +3837,11 @@ impl Storage for Delegate {
                         ),
                     )
                     .await
-                    .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition)),
-
-                ListOffset::Timestamp(timestamp) => c
-                    .query_first(
-                        query,
+                    .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?,
+                )?,
+                ListOffset::Timestamp(timestamp) => list_offset::timestamp_response(
+                    c.query_first(
+                        list_offset::LATEST_TIMESTAMP_QUERY,
                         (
                             self.cluster.as_str(),
                             topition.topic(),
@@ -3855,66 +3850,35 @@ impl Storage for Delegate {
                         ),
                     )
                     .await
-                    .inspect_err(|err| error!(?err)),
-            }
-            .inspect_err(|err| {
-                error!(?err, cluster = self.cluster, ?topition);
-            })
-            .inspect(|result| debug!(?result))?
-            .map_or_else(
-                || {
-                    // Earliest and Latest find no row only when the partition does not exist,
-                    // because creating a partition also creates its watermark row. A Timestamp
-                    // lookup finds no row when no record matches, and also when the partition
-                    // does not exist. Both answer no offset (see `ListOffsetResponse::offset`).
-                    let error_code = match offset_type {
-                        ListOffset::Earliest | ListOffset::Latest => {
-                            ErrorCode::UnknownTopicOrPartition
+                    .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?,
+                )?,
+                ListOffset::Earliest | ListOffset::Latest => {
+                    let query = if matches!(offset_type, ListOffset::Earliest) {
+                        list_offset::EARLIEST_QUERY
+                    } else {
+                        match isolation_level {
+                            IsolationLevel::ReadCommitted => list_offset::LATEST_COMMITTED_QUERY,
+                            IsolationLevel::ReadUncommitted => {
+                                list_offset::LATEST_UNCOMMITTED_QUERY
+                            }
                         }
-                        ListOffset::Timestamp(_) => ErrorCode::None,
                     };
-                    debug!(cluster = self.cluster, ?topition, ?offset_type, ?error_code);
-
-                    Ok(ListOffsetResponse {
-                        error_code,
-                        ..Default::default()
-                    })
-                },
-                |list_offset::Row {
-                     offset_id,
-                     timestamp,
-                 }|
-                 -> Result<ListOffsetResponse> {
-                    let offset = Some(offset_id);
-
-                    // Only a Timestamp lookup converts the timestamp, because the service drops
-                    // it for Earliest and Latest. Converting it for those two would fail a
-                    // request on an instant that this platform's `SystemTime` cannot hold,
-                    // although the request never uses it.
-                    let timestamp = match offset_type {
-                        ListOffset::Timestamp(_) => {
-                            timestamp.map(KafkaTimestamp::system_time).transpose()?
-                        }
-                        ListOffset::Earliest | ListOffset::Latest => None,
-                    };
-
-                    debug!(
-                        cluster = self.cluster,
-                        ?topition,
-                        ?offset_type,
-                        offset,
-                        ?timestamp
-                    );
-
-                    Ok(ListOffsetResponse {
-                        timestamp,
-                        offset,
-                        ..Default::default()
-                    })
-                },
-            )?;
-
-            responses.push((topition.clone(), list_offset));
+                    list_offset::boundary_response(
+                        c.query_first(
+                            query,
+                            (
+                                self.cluster.as_str(),
+                                topition.topic(),
+                                topition.partition(),
+                            ),
+                        )
+                        .await
+                        .inspect_err(|err| error!(?err, cluster = self.cluster, ?topition))?,
+                    )
+                }
+            };
+            debug!(cluster = self.cluster, ?topition, ?offset_type, ?response);
+            responses.push((topition.clone(), response));
         }
 
         Ok(responses).inspect(|r| {

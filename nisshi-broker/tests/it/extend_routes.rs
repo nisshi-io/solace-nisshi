@@ -30,10 +30,12 @@ use nisshi_broker::{
     service::extend_routes::ExtendRoutes,
 };
 use nisshi_sans_io::{
-    ApiKey as _, ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest,
-    DescribeClusterResponse, ErrorCode, Frame, FrameInput, GetTelemetrySubscriptionsRequest,
-    GetTelemetrySubscriptionsResponse, Header, MetadataRequest, MetadataResponse, ProduceRequest,
-    ProduceResponse, RequestInput, metadata_request::MetadataRequestTopic,
+    ApiKey as _, DescribeClusterRequest, DescribeClusterResponse, ErrorCode, Frame, FrameInput,
+    GetTelemetrySubscriptionsRequest, GetTelemetrySubscriptionsResponse, Header, ListOffset,
+    ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse, ProduceRequest,
+    ProduceResponse, RequestInput,
+    list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
+    metadata_request::MetadataRequestTopic,
 };
 use nisshi_service::{FrameRequestLayer, ResponseService};
 use nisshi_storage::{ArcDynStorage, Storage as _};
@@ -52,7 +54,7 @@ use uuid::Uuid;
 
 use crate::common::{
     init_tracing,
-    wire::{free_port, round_trip, wait_until_listening},
+    wire::{advertised_versions, free_port, round_trip, wait_until_listening},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -208,40 +210,8 @@ fn metadata_service() -> BoxService<FrameInput, Frame, Error> {
         .boxed()
 }
 
-/// Returns the API key, minimum version and maximum version that the broker at `addr` advertises
-/// for each API.
-async fn advertised_versions(addr: SocketAddr) -> Result<Vec<(i16, i16, i16)>> {
-    let mut stream = TcpStream::connect(addr).await?;
-
-    let frame = round_trip(
-        &mut stream,
-        ApiVersionsRequest::KEY,
-        0,
-        1,
-        ApiVersionsRequest::default().into(),
-    )
-    .await?;
-
-    Ok(ApiVersionsResponse::try_from(frame.body)?
-        .api_keys
-        .unwrap_or_default()
-        .iter()
-        .map(|api_version| {
-            (
-                api_version.api_key,
-                api_version.min_version,
-                api_version.max_version,
-            )
-        })
-        .collect())
-}
-
 async fn advertised_api_keys(addr: SocketAddr) -> Result<Vec<i16>> {
-    Ok(advertised_versions(addr)
-        .await?
-        .into_iter()
-        .map(|(api_key, _, _)| api_key)
-        .collect())
+    Ok(advertised_versions(addr).await?.into_keys().collect())
 }
 
 async fn produce(addr: SocketAddr, api_version: i16) -> Result<ProduceResponse> {
@@ -367,10 +337,10 @@ async fn replaced_produce_route_keeps_the_range_of_the_built_in_route() -> Resul
         })))
         .await?;
 
-        let (_, min_version, max_version) = advertised_versions(broker.addr)
+        let (min_version, max_version) = advertised_versions(broker.addr)
             .await?
-            .into_iter()
-            .find(|(api_key, _, _)| *api_key == ProduceRequest::KEY)
+            .get(&ProduceRequest::KEY)
+            .copied()
             .ok_or_else(|| anyhow!("Produce is not advertised"))?;
 
         // Produce advertises a range that starts above the protocol's v0.
@@ -406,10 +376,11 @@ async fn extension_serves_and_advertises_the_versions_that_it_sets() -> Result<(
         })))
         .await?;
 
-        assert!(
+        assert_eq!(
+            Some(&(0, 11)),
             advertised_versions(broker.addr)
                 .await?
-                .contains(&(ProduceRequest::KEY, 0, 11))
+                .get(&ProduceRequest::KEY)
         );
 
         assert_eq!(Some([].into()), produce(broker.addr, 0).await?.responses);
@@ -674,4 +645,51 @@ async fn wrapping_an_api_without_a_route_fails_the_start() -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn replaced_list_offsets_route_keeps_the_timestamp_version_check() -> Result<()> {
+    let _guard = init_tracing()?;
+    timeout(TEST_TIMEOUT, async {
+        let broker = spawn_broker(Some(ExtendRoutes::new(|builder, _, _| {
+            builder
+                .wrap_route(ListOffsetsRequest::KEY, |_| {
+                    (
+                        MapErrLayer::new(Error::from),
+                        FrameRequestLayer::<ListOffsetsRequest>::new(),
+                    )
+                        .into_layer(ResponseService::new(
+                            |input: RequestInput<ListOffsetsRequest>| -> Result<_, nisshi_service::Error> {
+                                let topics = input.request.topics.unwrap_or_default();
+                                let partitions = topics[0].partitions.as_deref().unwrap_or_default();
+                                assert_eq!(
+                                    ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP,
+                                    partitions[0].timestamp
+                                );
+                                Ok(ListOffsetsResponse::default()
+                                    .throttle_time_ms(Some(0))
+                                    .topics(Some(vec![])))
+                            },
+                        ))
+                        .boxed()
+                })
+                .map_err(Into::into)
+        }))).await?;
+        let mut stream = TcpStream::connect(broker.addr).await?;
+        let response = round_trip(
+            &mut stream, ListOffsetsRequest::KEY, 6, 1,
+            ListOffsetsRequest::default()
+                .replica_id(-1)
+                .isolation_level(Some(0))
+                .topics(Some(vec![ListOffsetsTopic::default()
+                    .name("test".into())
+                    .partitions(Some(vec![ListOffsetsPartition::default()
+                        .partition_index(0)
+                        .current_leader_epoch(Some(-1))
+                        .timestamp(ListOffset::MAX_TIMESTAMP)]))]))
+                .into(),
+        ).await?;
+        assert_eq!(Some(vec![]), ListOffsetsResponse::try_from(response.body)?.topics);
+        Ok(())
+    }).await?
 }

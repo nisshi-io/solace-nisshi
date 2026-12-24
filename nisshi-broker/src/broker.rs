@@ -1408,7 +1408,7 @@ where
         let storage_cancellation = CancellationToken::new();
         let storage_stopper = StorageStopper::new(storage_cancellation.clone());
 
-        let storage = builder
+        let builder = builder
             .cluster_id(self.cluster_id.clone())
             .node_id(self.node_id)
             .advertised_listener(self.advertised_listener.clone())
@@ -1417,10 +1417,18 @@ where
             .storage(storage)
             .cancellation(storage_cancellation.clone())
             .silent(self.settings.silent)
-            .user_credentials_required(self.settings.authentication)
+            .user_credentials_required(self.settings.authentication);
+
+        let storage = builder
             .build()
             .await
             .map(|storage| Arc::new(storage) as ArcDynStorage)?;
+
+        if !storage.supports_max_timestamp() {
+            info!(
+                "storage cannot look up the maximum timestamp, capping built-in ListOffsets at version 6"
+            );
+        }
 
         let groups = (self.coordinator.0)(storage.clone(), self.settings.group_coordinator);
 

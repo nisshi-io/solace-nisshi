@@ -57,7 +57,9 @@ impl StorageFactory for MemoryEngineFactory {
 
     /// No SCRAM credentials yet: DynoStore keeps none.
     fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::default()
+        StorageCapabilities {
+            user_credentials: false,
+        }
     }
 
     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
@@ -94,7 +96,9 @@ impl StorageFactory for S3OptimisticConcurrencyEngineFactory {
 
     /// No SCRAM credentials yet: DynoStore keeps none.
     fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::default()
+        StorageCapabilities {
+            user_credentials: false,
+        }
     }
 
     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
@@ -198,7 +202,9 @@ impl StorageFactory for GoogleCloudStorageEngineFactory {
 
     /// No SCRAM credentials yet: DynoStore keeps none.
     fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::default()
+        StorageCapabilities {
+            user_credentials: false,
+        }
     }
 
     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {

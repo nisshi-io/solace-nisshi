@@ -20,9 +20,8 @@ use std::assert_matches;
 use bytes::Bytes;
 use nisshi_sans_io::{
     AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, ApiKey as _, ApiVersionsRequest,
-    ApiVersionsResponse, Body, BytesInput, ErrorCode, Frame, FrameInput, Header,
-    ListOffsetsRequest, ListOffsetsResponse, ProduceRequest, ProduceResponse, RequestInput,
-    api_versions_response::ApiVersion,
+    ApiVersionsResponse, Body, BytesInput, ErrorCode, Frame, FrameInput, Header, ProduceRequest,
+    ProduceResponse, RequestInput, api_versions_response::ApiVersion,
 };
 use nisshi_service::{
     BytesFrameLayer, BytesTcpService, CAPPED_API_VERSIONS, FrameRouteService, ResponseService,
@@ -50,11 +49,6 @@ where
         + 'static,
 {
     FrameRouteService::<E>::builder()
-        .with_capped_route::<ListOffsetsRequest, _>(ResponseService::new(
-            |_: RequestInput<ListOffsetsRequest>| {
-                Ok::<_, nisshi_service::Error>(ListOffsetsResponse::default())
-            },
-        ))?
         .with_capped_route::<ProduceRequest, _>(ResponseService::new(
             |_: RequestInput<ProduceRequest>| {
                 Ok::<_, nisshi_service::Error>(ProduceResponse::default())
@@ -72,7 +66,6 @@ where
 fn default_body(api_key: i16) -> Body {
     match api_key {
         ProduceRequest::KEY => ProduceRequest::default().into(),
-        ListOffsetsRequest::KEY => ListOffsetsRequest::default().into(),
         AddPartitionsToTxnRequest::KEY => AddPartitionsToTxnRequest::default().into(),
         otherwise => panic!("no capped API with key {otherwise}"),
     }
@@ -125,8 +118,6 @@ async fn version_outside_the_cap_closes_the_connection() -> Result<(), Error> {
 
     for (api_key, api_version) in [
         (ProduceRequest::KEY, 2),
-        (ListOffsetsRequest::KEY, 7),
-        (ListOffsetsRequest::KEY, 9),
         (AddPartitionsToTxnRequest::KEY, 4),
     ] {
         let err = serve(&frame_route, api_key, api_version)

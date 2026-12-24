@@ -106,12 +106,6 @@ fn capped_range_snapshot() {
          versions before RecordBatch v2"
     );
     assert_eq!(
-        (0, 9),
-        protocol_range(ListOffsetsRequest::KEY),
-        "ListOffsets' protocol range moved; check that the ListOffsets cap still excludes only \
-         the versions with unimplemented sentinel timestamps (v7+)"
-    );
-    assert_eq!(
         (0, 5),
         protocol_range(AddPartitionsToTxnRequest::KEY),
         "AddPartitionsToTxn's protocol range moved; check that the AddPartitionsToTxn cap still \
@@ -126,7 +120,6 @@ fn capped_range_snapshot() {
     assert_eq!(
         vec![
             (ProduceRequest::KEY, 3, 11),
-            (ListOffsetsRequest::KEY, 0, 6),
             (AddPartitionsToTxnRequest::KEY, 0, 3),
         ],
         caps
@@ -197,7 +190,7 @@ async fn api_versions_advertises_each_cap() -> Result<()> {
     };
 
     assert_eq!(Some((3, 11)), range(ProduceRequest::KEY));
-    assert_eq!(Some((0, 6)), range(ListOffsetsRequest::KEY));
+    assert_eq!(Some((0, 9)), range(ListOffsetsRequest::KEY));
     assert_eq!(Some((0, 3)), range(AddPartitionsToTxnRequest::KEY));
 
     for (api_key, supported) in CAPPED_API_VERSIONS {
@@ -239,7 +232,7 @@ async fn api_versions_advertises_the_expected_table() -> Result<()> {
     let expected: Vec<(i16, i16, i16)> = vec![
         (0, 3, 11), // Produce
         (1, 0, 17), // Fetch
-        (2, 0, 6),  // ListOffsets
+        (2, 0, 9),  // ListOffsets
         (3, 0, 12), // Metadata
         (8, 0, 9),  // OffsetCommit
         (9, 0, 9),  // OffsetFetch

@@ -119,7 +119,6 @@ fn selector_stays_in_a_capped_range() {
         let versions: Vec<i16> = (0..64)
             .map(|selector| match api_key {
                 k if k == ProduceRequest::KEY => api_version::<ProduceRequest>(selector),
-                k if k == ListOffsetsRequest::KEY => api_version::<ListOffsetsRequest>(selector),
                 k if k == AddPartitionsToTxnRequest::KEY => {
                     api_version::<AddPartitionsToTxnRequest>(selector)
                 }

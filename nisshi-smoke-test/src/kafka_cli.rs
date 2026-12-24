@@ -76,8 +76,6 @@ pub const TOPIC_EXISTS_EXCEPTION: &str = "TopicExistsException";
 pub const SECURITY_DISABLED_EXCEPTION: &str = "SecurityDisabledException";
 /// The name the tools print for the broker's `MESSAGE_TOO_LARGE` error.
 pub const RECORD_TOO_LARGE_EXCEPTION: &str = "RecordTooLargeException";
-/// The name the tools print when the broker doesn't list a version of an API that a tool needs.
-pub const UNSUPPORTED_VERSION_EXCEPTION: &str = "UnsupportedVersionException";
 /// The name the tools print when the broker refuses a login.
 pub const SASL_AUTHENTICATION_EXCEPTION: &str = "SaslAuthenticationException";
 /// What the tools print when the broker answers a SaslHandshake with

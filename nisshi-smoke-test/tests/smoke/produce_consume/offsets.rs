@@ -14,9 +14,9 @@
 
 //! Tests that `kafka-get-offsets` finds offsets by time, which users need to replay a topic from a
 //! point in time. A lookup must return the first record at or after the time, -1 when there is
-//! none, and a clear error when the broker can't do the lookup.
+//! none, and the record with the largest timestamp for `max-timestamp`.
 
-use nisshi_smoke_test::{KafkaCli, UNSUPPORTED_VERSION_EXCEPTION};
+use nisshi_smoke_test::KafkaCli;
 
 /// A topic with one record produced before the returned time, at offset 0, and two after it, at
 /// offsets 1 and 2.
@@ -76,14 +76,29 @@ fn timestamp_after_last_record_finds_no_offset() {
     );
 }
 
-/// `max-timestamp` needs ListOffsets version 7. Until the broker supports it, it must not
-/// advertise it, so the tool fails at once with `UnsupportedVersionException` instead of waiting
-/// for an answer that never comes.
+/// `max-timestamp` asks for the record with the largest timestamp, with ListOffsets version 7 or
+/// later. The broker must return the first record with that timestamp, as Kafka does. The test
+/// reads the records' timestamps back, because the producer can give two records the same one.
 #[test]
-fn max_timestamp_lookup_fails_at_once_as_unsupported() {
+fn max_timestamp_lookup_returns_the_first_record_with_the_largest_timestamp() {
     let (cli, topic, _) = create_topic_with_records_before_and_after();
+
+    let records = cli.console_consumer().read_records(&topic, 0, 0, 3);
+    let largest = records.iter().map(|record| record.timestamp).max();
+    let first_with_largest = records
+        .iter()
+        .find(|record| Some(record.timestamp) == largest)
+        .map(|record| record.offset);
 
     let offsets = cli.get_offsets().at(&topic, "max-timestamp");
 
-    assert!(offsets.mentions(UNSUPPORTED_VERSION_EXCEPTION), "{offsets}");
+    assert_eq!(
+        offsets
+            .succeeded()
+            .partition_offsets(&topic)
+            .first()
+            .copied(),
+        first_with_largest,
+        "{records:?} {offsets}"
+    );
 }

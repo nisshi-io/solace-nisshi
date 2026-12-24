@@ -51,15 +51,18 @@ type Extend<G, S> =
 ///
 /// A replacement of a handler keeps the guards and the version range of its route. These are
 /// the fence of TxnOffsetCommit, the translation of an abortable-transaction error for a Produce
-/// below v11, the topic ID handling of Metadata, and the version range. The route table closes the
-/// connection of a request for a version outside that range, before the handler sees the
-/// request.
+/// below v11, the topic ID handling of Metadata and the timestamp check of ListOffsets.
+/// The route table closes the connection before the handler sees a request outside that range.
+///
+/// The timestamp check passes each partition that needs a newer ListOffsets version to the
+/// handler with [`nisshi_sans_io::ListOffset::UNSUPPORTED_LIST_OFFSETS_TIMESTAMP`]. A replacement
+/// must answer that partition with `UNSUPPORTED_VERSION`.
 ///
 /// A replacement loses what the built-in handler does, such as the request validation of
 /// CreateTopics and Fetch, the schema validation of Produce, and the work on the storage.
 ///
 /// The version range stays the range of the built-in route, and `ApiVersions` advertises it.
-/// [`FrameRouteBuilder::with_versions`] sets another range. For Produce, ListOffsets and
+/// [`FrameRouteBuilder::with_versions`] sets another range. For Produce and
 /// AddPartitionsToTxn, the built-in handler implements fewer versions than the protocol has, so
 /// `with_versions` accepts only a range within the built-in range until `wrap_route` changes the
 /// handler. After that, it accepts any range within the protocol's own range for the API.
@@ -68,8 +71,8 @@ type Extend<G, S> =
 ///
 /// A guard that the function adds with `with_guard` runs inside the guards of the broker. It runs
 /// after the route table has checked the version, and after the fence of TxnOffsetCommit, the
-/// translation for Produce and the topic ID handling of Metadata, so it does not see a request
-/// that one of them refuses.
+/// translation for Produce, the topic ID handling of Metadata and the timestamp check of
+/// ListOffsets. It sees the same replacement timestamps as the handler.
 ///
 /// # Authentication
 ///

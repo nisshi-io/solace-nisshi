@@ -27,7 +27,7 @@ Classes that pass without using Nisshi, because they start their own cluster: `K
 | The test needs embedded brokers (`brokers.head`, `killBroker`, `zkClient`, JMX) | about 240 | Not applicable to an external broker. |
 | Transactions are not supported | 25 | `TransactionsTest` and its variants fail at `initTransactions()`. Documented in `docs/compatibility.md`. They are a ready acceptance suite if Nisshi adds transactions. |
 | Delegation tokens, Kerberos, OAuth, tiered storage, ACL authorizer, TLS listener | about 110 | Not supported, or covered by `nisshi-smoke-test`. Several classes hit the 600 s cap. |
-| `CREATE_PARTITIONS`, `ListOffsets` v7 (max timestamp) | 9 | Documented gaps. |
+| `CREATE_PARTITIONS`, `ListOffsets` v7 (max timestamp) | 9 | This run predates ListOffsets v7 support. |
 | `testListTopics` expects `__consumer_offsets` | 1 | Nisshi has no internal topics, by design. |
 | `testCoordinatorFailover`, `*Rebootstrap*` | 4 | Need a broker restart. |
 
@@ -119,8 +119,8 @@ undercount, because a failure goes in the first bucket that matches.
 
 ## Next
 
-- The `Transactions*` classes and `ListOffsetsIntegrationTest` are ready acceptance suites for
-  transactions and `ListOffsets` v7.
+- Run `ListOffsetsIntegrationTest` on engines that support ListOffsets v7 to check the maximum timestamp lookup.
+- The `Transactions*` classes are ready acceptance suites for transactions.
 - A broker-wide `message.max.bytes` and `log.message.timestamp.type` would make two more tests
   runnable.
 - Run the allow-list on Postgres and SQLite.

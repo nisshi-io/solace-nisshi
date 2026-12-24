@@ -434,6 +434,35 @@ fn gap_wait_warning_is_due() -> bool {
             .is_ok()
 }
 
+/// A record of a partition, by its offset and its timestamp in milliseconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecordAt {
+    offset: i64,
+    timestamp: i64,
+}
+
+impl RecordAt {
+    /// Returns the record with the larger timestamp of `earlier` and `later`, where `earlier`
+    /// comes from batches before those of `later`. When the two have the same timestamp, it
+    /// returns `earlier`, because Kafka answers the lower offset.
+    fn first_with_largest_timestamp(earlier: Option<Self>, later: Option<Self>) -> Option<Self> {
+        match (earlier, later) {
+            (Some(earlier), Some(later)) if later.timestamp > earlier.timestamp => Some(later),
+            (Some(earlier), _) => Some(earlier),
+            (None, later) => later,
+        }
+    }
+
+    /// Returns the answer to a lookup that matched this record.
+    fn response(self) -> ListOffsetResponse {
+        ListOffsetResponse {
+            error_code: ErrorCode::None,
+            offset: Some(self.offset),
+            timestamp: to_system_time(self.timestamp).ok(),
+        }
+    }
+}
+
 /// A backfill of one partition's time index in progress (see
 /// [`DynoStore::begin_time_index_backfill`]).
 #[derive(Clone, Copy, Debug)]
@@ -3038,8 +3067,7 @@ impl DynoStore {
 
         // The log start is read after the commit, not taken from the read
         // before the backfill, so that a lookup never filters with a log
-        // start older than its index. Nothing moves the log start today;
-        // DeleteRecords will.
+        // start older than its index.
         let low = self
             .watermark_for(topition)?
             .with(&self.object_store, |w| Ok(w.low.unwrap_or(0)))
@@ -3048,53 +3076,61 @@ impl DynoStore {
         Ok((merged, low))
     }
 
-    /// Forward sequential scan of real batch objects in `topition`, starting
-    /// at `start_offset`, for the first logical record, one whose offset is
-    /// `>= low` (so a record `DeleteRecords` has logically removed is never
-    /// answered as a match, even if its batch object is still there) and
-    /// whose timestamp is `>= target`. The scan decodes the records of each
-    /// batch, because the answer is the first record at or after the target
-    /// and a batch header's `max_timestamp` cannot place it inside the
-    /// batch.
-    ///
-    /// Returns `Ok(None)` - not an error - when nothing qualifies: an empty
-    /// partition, a `start_offset` past every real batch (the lake-sink
-    /// produce path never writes a `.batch` object, see `DynoStore::produce`),
-    /// or every surviving record's timestamp below `target`. Returns an
-    /// error when a batch cannot be read, because the skipped batch can hold
-    /// the match.
-    async fn sequential_timestamp_scan(
+    /// Visits records in offset order until `visit` returns true. DeleteRecords can move the
+    /// log start into a batch, so a batch below `low` can still contain live records.
+    async fn visit_timestamps(
         &self,
         topition: &Topition,
         start_offset: i64,
-        target: i64,
+        end_offset: Option<i64>,
         low: i64,
-    ) -> Result<Option<(i64, i64)>> {
+        mut visit: impl FnMut(RecordAt) -> bool,
+    ) -> Result<()> {
         let mut batches = self.batch_stream(topition, start_offset);
-
         while let Some((base_offset, _)) = batches.try_next().await? {
+            if end_offset.is_some_and(|end| base_offset >= end) {
+                break;
+            }
             let Some(deflated) = self.read_batch(topition, base_offset).await? else {
                 continue;
             };
-
             let inflated = inflated::Batch::try_from(&deflated)
                 .inspect_err(|error| error!(?error, ?topition, base_offset, "inflating batch"))
                 .map_err(|_| Error::Api(ErrorCode::KafkaStorageError))?;
 
             for record in &inflated.records {
                 let offset = base_offset + i64::from(record.offset_delta);
-                if offset < low {
-                    continue;
-                }
-
-                let timestamp = inflated.record_timestamp(record);
-                if timestamp >= target {
-                    return Ok(Some((offset, timestamp)));
+                if offset >= low
+                    && visit(RecordAt {
+                        offset,
+                        timestamp: inflated.record_timestamp(record),
+                    })
+                {
+                    return Ok(());
                 }
             }
         }
+        Ok(())
+    }
 
-        Ok(None)
+    async fn sequential_timestamp_scan(
+        &self,
+        topition: &Topition,
+        start_offset: i64,
+        target: i64,
+        low: i64,
+    ) -> Result<Option<RecordAt>> {
+        let mut found = None;
+        self.visit_timestamps(topition, start_offset, None, low, |record| {
+            if record.timestamp >= target {
+                found = Some(record);
+                true
+            } else {
+                false
+            }
+        })
+        .await?;
+        Ok(found)
     }
 
     /// Answers `ListOffsets(Timestamp)` for one partition: the first record
@@ -3128,20 +3164,71 @@ impl DynoStore {
         let found = self
             .sequential_timestamp_scan(topition, start_offset, target, low)
             .await?
-            .filter(|(offset, _)| last_stable.is_none_or(|last_stable| *offset < last_stable));
+            .filter(|record| last_stable.is_none_or(|last_stable| record.offset < last_stable));
 
-        Ok(match found {
-            Some((offset, timestamp)) => ListOffsetResponse {
-                error_code: ErrorCode::None,
-                offset: Some(offset),
-                timestamp: Some(to_system_time(timestamp)?),
-            },
-            None => ListOffsetResponse {
-                error_code: ErrorCode::None,
-                offset: None,
-                ..Default::default()
-            },
+        Ok(found.map_or_else(ListOffsetResponse::default, RecordAt::response))
+    }
+
+    /// Answers `ListOffsets(MaxTimestamp)` for one partition: the record with the largest
+    /// timestamp at or after the log start, and the lowest offset among the records with that
+    /// timestamp, or no match on a partition that stores no such record.
+    async fn max_timestamp_lookup(&self, topition: &Topition) -> Result<ListOffsetResponse> {
+        let (time_index, low) = self.time_index_for_lookup(topition).await?;
+        let largest = time_index.max_timestamp();
+
+        let mut found: Option<RecordAt> = None;
+        let mut window_end = None;
+
+        for (&entry_timestamp, &entry_offset) in time_index.entries().iter().rev() {
+            let found_in_window = self
+                .max_timestamp_scan(topition, entry_offset, window_end, low, largest)
+                .await?;
+            found = RecordAt::first_with_largest_timestamp(found_in_window, found);
+
+            // Every batch before this window has a smaller maximum than the entry.
+            // If the entry's record is gone, an earlier window can still win.
+            if found.is_some_and(|record| record.timestamp >= entry_timestamp)
+                || entry_offset <= low
+            {
+                return Ok(found.map_or_else(ListOffsetResponse::default, RecordAt::response));
+            }
+
+            window_end = Some(entry_offset);
+        }
+
+        let found_in_window = self
+            .max_timestamp_scan(topition, 0, window_end, low, largest)
+            .await?;
+        Ok(
+            RecordAt::first_with_largest_timestamp(found_in_window, found)
+                .map_or_else(ListOffsetResponse::default, RecordAt::response),
+        )
+    }
+
+    /// Returns the record with the largest timestamp among the records at or after `low` in the
+    /// batches whose base offset is at or after `start_offset` and before `end_offset`, or
+    /// before the end of the partition when `end_offset` is `None`. Among records with that
+    /// timestamp, it returns the one with the lowest offset.
+    ///
+    /// The scan stops at the first record at or above `largest`, the largest timestamp of the
+    /// partition, because no later record has a larger one.
+    async fn max_timestamp_scan(
+        &self,
+        topition: &Topition,
+        start_offset: i64,
+        end_offset: Option<i64>,
+        low: i64,
+        largest: i64,
+    ) -> Result<Option<RecordAt>> {
+        let mut found: Option<RecordAt> = None;
+        self.visit_timestamps(topition, start_offset, end_offset, low, |record| {
+            if found.is_none_or(|best| record.timestamp > best.timestamp) {
+                found = Some(record);
+            }
+            record.timestamp >= largest
         })
+        .await?;
+        Ok(found)
     }
 
     async fn get<V>(&self, location: &Path) -> Result<(V, Version)>
@@ -4085,6 +4172,10 @@ impl DynoStore {
 
 #[async_trait]
 impl Storage for DynoStore {
+    fn supports_max_timestamp(&self) -> bool {
+        true
+    }
+
     async fn register_broker(&self, _broker_registration: BrokerRegistrationRequest) -> Result<()> {
         Ok(())
     }
@@ -4712,6 +4803,26 @@ impl Storage for DynoStore {
                 // readable yet, unlike Kafka's high watermark. Fetch reads
                 // the same `watermark.high`, so the two answers agree.
                 ListOffset::Latest => stage.high_watermark,
+
+                ListOffset::MaxTimestamp => {
+                    // A lookup that fails answers the error in its own partition, as a
+                    // timestamp lookup does.
+                    let response =
+                        self.max_timestamp_lookup(topition)
+                            .await
+                            .unwrap_or_else(|error| {
+                                error!(?error, ?topition, "list offsets by max timestamp");
+
+                                ListOffsetResponse {
+                                    error_code: error.error_code(ErrorCode::KafkaStorageError),
+                                    offset: None,
+                                    ..Default::default()
+                                }
+                            });
+
+                    responses.push((topition.to_owned(), response));
+                    continue;
+                }
 
                 ListOffset::Timestamp(system_time) => {
                     let target = to_timestamp(system_time)?;

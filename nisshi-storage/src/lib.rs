@@ -1080,15 +1080,16 @@ pub type ListOffsetRequest = ListOffset;
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ListOffsetResponse {
     pub error_code: ErrorCode,
-    /// The timestamp of the record that a [`ListOffset::Timestamp`] lookup
-    /// matched. `ListOffsetsService` sends -1 for [`ListOffset::Earliest`]
-    /// and [`ListOffset::Latest`] whatever this holds, as Kafka does, so a
-    /// storage engine need not set it for them.
+    /// The timestamp of the record that a [`ListOffset::Timestamp`] or
+    /// [`ListOffset::MaxTimestamp`] lookup matched. `ListOffsetsService` sends
+    /// -1 for [`ListOffset::Earliest`] and [`ListOffset::Latest`] whatever this
+    /// holds, as Kafka does, so a storage engine need not set it for them.
     pub timestamp: Option<SystemTime>,
-    /// `None` when a [`ListOffset::Timestamp`] lookup matches no record, or
-    /// when `error_code` is not [`ErrorCode::None`]; `ListOffsetsService`
-    /// sends `None` as -1, as Kafka does. [`ListOffset::Earliest`] and
-    /// [`ListOffset::Latest`] with [`ErrorCode::None`] are always `Some`.
+    /// `None` when a [`ListOffset::Timestamp`] or [`ListOffset::MaxTimestamp`]
+    /// lookup matches no record, or when `error_code` is not
+    /// [`ErrorCode::None`]; `ListOffsetsService` sends `None` as -1, as Kafka
+    /// does. [`ListOffset::Earliest`] and [`ListOffset::Latest`] with
+    /// [`ErrorCode::None`] are always `Some`.
     pub offset: Option<i64>,
 }
 
@@ -2147,6 +2148,12 @@ fn _assert_storage_factory_trait_object(_s: &dyn StorageFactory) {}
 /// The Core storage abstraction. All storage engines implement this type.
 #[async_trait]
 pub trait Storage: Debug + Send + Sync + 'static {
+    /// Whether the engine answers [`ListOffset::MaxTimestamp`]. The broker caps ListOffsets at
+    /// version 6 when this returns false. Wrappers must forward this to the engine they wrap.
+    fn supports_max_timestamp(&self) -> bool {
+        false
+    }
+
     /// On startup a broker will register with storage.
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()>;
 
@@ -2397,6 +2404,22 @@ pub trait Storage: Debug + Send + Sync + 'static {
 
     /// Query the offsets for one or more topic partitions. See
     /// [`ListOffsetResponse::offset`] for when an answer has no offset.
+    ///
+    /// [`ListOffset::MaxTimestamp`] answers the record with the largest timestamp among the
+    /// records at or after the log start, and the lowest offset when several records have that
+    /// timestamp, with that record's timestamp. A record's timestamp is the one that a fetch
+    /// returns for it, so on a `LogAppendTime` topic it is the time that the broker stored the
+    /// record. The engine answers the same record at every isolation level, and
+    /// `ListOffsetsService` drops a `READ_COMMITTED` answer at or after the last stable offset,
+    /// as Kafka does. An unknown partition answers [`ErrorCode::UnknownTopicOrPartition`].
+    ///
+    /// Kafka can answer a deleted record still in a log segment ([UnifiedLog.scala#L1379-L1390]).
+    /// Nisshi excludes it because a client cannot fetch an offset below the log start.
+    ///
+    /// An engine that supports this lookup returns true from [`Storage::supports_max_timestamp`].
+    /// Other engines answer [`ErrorCode::UnsupportedVersion`].
+    ///
+    /// [UnifiedLog.scala#L1379-L1390]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/log/UnifiedLog.scala#L1379-L1390
     async fn list_offsets(
         &self,
         isolation_level: IsolationLevel,
@@ -2681,6 +2704,10 @@ impl<T> Storage for Arc<T>
 where
     T: Storage + ?Sized,
 {
+    fn supports_max_timestamp(&self) -> bool {
+        self.as_ref().supports_max_timestamp()
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         self.as_ref().register_broker(broker_registration).await
     }
@@ -3021,6 +3048,10 @@ impl<T> Storage for Box<T>
 where
     T: Storage + ?Sized,
 {
+    fn supports_max_timestamp(&self) -> bool {
+        self.as_ref().supports_max_timestamp()
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         self.as_ref().register_broker(broker_registration).await
     }
@@ -3616,24 +3647,24 @@ impl From<Builder<i32, String, Url, Url>> for StorageFactoryConfiguration {
 }
 
 impl Builder<i32, String, Url, Url> {
-    pub async fn build(self) -> Result<ArcDynStorage> {
-        let mut matched = None;
-
+    /// Returns the first added factory whose scheme matches the scheme of the storage URL.
+    fn factory(&self) -> Result<ArcDynStorageFactory> {
         // The build fails on a factory whose scheme does not compile, instead of skipping it. A
         // skipped factory would let a later one take its scheme, and nothing would report why.
         for factory in &self.factories {
             if factory.scheme()?.is_match(self.storage.scheme()) {
-                matched = Some(factory.clone());
-                break;
+                return Ok(factory.clone());
             }
         }
 
-        let Some(factory) = matched else {
-            return Err(Error::NoEngineForScheme {
-                scheme: self.storage.scheme().into(),
-                storage: redact_url(&self.storage).to_string(),
-            });
-        };
+        Err(Error::NoEngineForScheme {
+            scheme: self.storage.scheme().into(),
+            storage: redact_url(&self.storage).to_string(),
+        })
+    }
+
+    pub async fn build(self) -> Result<ArcDynStorage> {
+        let factory = self.factory()?;
 
         if self.user_credentials_required && !factory.capabilities().user_credentials {
             return Err(Error::AuthenticationUnsupported {

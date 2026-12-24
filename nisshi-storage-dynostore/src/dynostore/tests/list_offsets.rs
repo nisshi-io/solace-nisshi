@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Tests for `ListOffsets`: `Earliest` and `Latest` from the partition's
-//! watermark, and the `time_index`-backed `Timestamp` lookup.
+//! watermark, and the `time_index`-backed `Timestamp` and `MaxTimestamp`
+//! lookups.
 //! Calls `DynoStore`'s private helpers directly (this module is
 //! a descendant of `dynostore`, so it can see them) rather than only going
 //! through the `Storage` trait, because some of the scenarios below need to
@@ -30,7 +31,8 @@ use std::{
 };
 
 use crate::dynostore::{
-    BATCH_SETTLED_AFTER, DynoStore, Txn, TxnDetail, TxnProduceOffset, Watermark, batch_path,
+    BATCH_SETTLED_AFTER, DynoStore, RecordAt, Txn, TxnDetail, TxnProduceOffset, Watermark,
+    batch_path,
     tests::init_tracing,
     time_index::{INITIAL_INTERVAL_BYTES, MAX_ENTRIES, TimeIndex},
 };
@@ -2159,6 +2161,255 @@ async fn read_committed_latest_answers_the_last_stable_offset() -> Result<()> {
             ListOffset::Latest
         )
         .await?
+    );
+
+    Ok(())
+}
+
+/// The offset and timestamp that a `MaxTimestamp` lookup answers, after checking that it answered
+/// without an error.
+async fn list_offsets_max_timestamp(
+    storage: &DynoStore,
+    topition: &Topition,
+) -> Result<(Option<i64>, Option<i64>)> {
+    let responses = storage
+        .list_offsets(
+            IsolationLevel::ReadUncommitted,
+            &[(topition.clone(), ListOffset::MaxTimestamp)],
+        )
+        .await?;
+    assert_eq!(1, responses.len());
+
+    let (_, response) = &responses[0];
+    assert_eq!(ErrorCode::None, response.error_code);
+
+    Ok((
+        response.offset,
+        response.timestamp.as_ref().map(to_timestamp).transpose()?,
+    ))
+}
+
+#[tokio::test]
+async fn max_timestamp_lookup_answers_the_first_record_with_the_largest_timestamp() -> Result<()> {
+    let _guard = init_tracing()?;
+    let storage = storage()?;
+    let topic = "max-timestamp";
+    let topition = Topition::new(topic, 0);
+
+    create_topic(&storage, topic, 1).await?;
+
+    assert_eq!(
+        (None, None),
+        list_offsets_max_timestamp(&storage, &topition).await?
+    );
+
+    assert_eq!(
+        0,
+        produce(&storage, &topition, &[T0, T0 + 500, T0 + 100]).await?
+    );
+    assert_eq!(
+        3,
+        produce(&storage, &topition, &[T0 + 500, T0 + 200]).await?
+    );
+
+    assert_eq!(
+        (Some(1), Some(T0 + 500)),
+        list_offsets_max_timestamp(&storage, &topition).await?
+    );
+
+    Ok(())
+}
+
+/// The lookup reads the batches from the newest index entry to the end of the partition, and no
+/// batch before that entry.
+#[tokio::test]
+async fn max_timestamp_lookup_reads_from_the_newest_index_entry() -> Result<()> {
+    let _guard = init_tracing()?;
+    let faulty = Faulty::default();
+    let storage = DynoStore::new("nisshi", 111, faulty.clone())?;
+    let topic = "max-timestamp-window";
+    let topition = Topition::new(topic, 0);
+
+    create_topic(&storage, topic, 1).await?;
+
+    // Every batch is one record of the same value, so they are all the same size. The interval
+    // admits an entry every third batch.
+    let batch_bytes = u64::try_from(batch_with_timestamps(0, &[T0])?.batch_length)?;
+    seed_index_interval(&storage, &topition, 2 * batch_bytes + 1).await?;
+
+    for (expected, timestamp) in (0..).zip([T0, T0 + 100, T0 + 200, T0 + 300, T0 + 400]) {
+        assert_eq!(expected, produce(&storage, &topition, &[timestamp]).await?);
+    }
+
+    assert_eq!(
+        BTreeMap::from([(T0, 0), (T0 + 300, 3)]),
+        time_index_entries(&storage, &topition).await?
+    );
+
+    let before = faulty.batch_gets();
+
+    assert_eq!(
+        (Some(4), Some(T0 + 400)),
+        list_offsets_max_timestamp(&storage, &topition).await?
+    );
+
+    // The batches at offsets 3 and 4.
+    assert_eq!(2, faulty.batch_gets() - before);
+
+    Ok(())
+}
+
+/// A delete of records removes the record with the largest timestamp, and the index keeps that
+/// timestamp as its maximum. The lookup then answers the largest timestamp left, and reads back
+/// only to the newest index entry at or before the log start.
+#[tokio::test]
+async fn max_timestamp_lookup_after_the_largest_record_is_deleted() -> Result<()> {
+    let _guard = init_tracing()?;
+    let faulty = Faulty::default();
+    let storage = DynoStore::new("nisshi", 111, faulty.clone())?;
+    let topic = "max-timestamp-deleted";
+    let topition = Topition::new(topic, 0);
+
+    create_topic(&storage, topic, 1).await?;
+    seed_dense_index(&storage, &topition).await?;
+
+    // Offset 2 has the largest timestamp. Offsets 3 and 4 raise no maximum, so they get no
+    // entry.
+    for (expected, timestamp) in (0..).zip([T0, T0 + 100, T0 + 500, T0 + 200, T0 + 300]) {
+        assert_eq!(expected, produce(&storage, &topition, &[timestamp]).await?);
+    }
+
+    seed_watermark(&storage, &topition, |w| {
+        w.low = Some(3);
+        Ok(())
+    })
+    .await?;
+
+    let entries = time_index_entries(&storage, &topition).await?;
+    assert_eq!(Some(&2), entries.get(&(T0 + 500)), "{entries:?}");
+
+    let before = faulty.batch_gets();
+
+    assert_eq!(
+        (Some(4), Some(T0 + 300)),
+        list_offsets_max_timestamp(&storage, &topition).await?
+    );
+
+    // The batches at offsets 2, 3 and 4: the entry at offset 2 is at or before the log start.
+    assert_eq!(3, faulty.batch_gets() - before);
+
+    Ok(())
+}
+
+#[test]
+fn first_with_largest_timestamp_keeps_the_earlier_record_on_a_tie() {
+    let earlier = RecordAt {
+        offset: 1,
+        timestamp: T0,
+    };
+    let later_tie = RecordAt {
+        offset: 5,
+        timestamp: T0,
+    };
+    let later_larger = RecordAt {
+        offset: 6,
+        timestamp: T0 + 1,
+    };
+
+    assert_eq!(
+        Some(earlier),
+        RecordAt::first_with_largest_timestamp(Some(earlier), Some(later_tie))
+    );
+    assert_eq!(
+        Some(later_larger),
+        RecordAt::first_with_largest_timestamp(Some(earlier), Some(later_larger))
+    );
+    assert_eq!(
+        Some(later_tie),
+        RecordAt::first_with_largest_timestamp(None, Some(later_tie))
+    );
+    assert_eq!(
+        Some(earlier),
+        RecordAt::first_with_largest_timestamp(Some(earlier), None)
+    );
+    assert_eq!(None, RecordAt::first_with_largest_timestamp(None, None));
+}
+
+/// A record with a timestamp in the future raises the partition's maximum, and no later batch
+/// raises it again, so the index gets no later entry. The lookup still stops at that record,
+/// and does not read the batches after it.
+#[tokio::test]
+async fn max_timestamp_lookup_stops_at_a_future_timestamp() -> Result<()> {
+    let _guard = init_tracing()?;
+    let faulty = Faulty::default();
+    let storage = DynoStore::new("nisshi", 111, faulty.clone())?;
+    let topic = "max-timestamp-future";
+    let topition = Topition::new(topic, 0);
+
+    create_topic(&storage, topic, 1).await?;
+
+    // Every batch is one record of the same value, so they are all the same size. The interval
+    // admits an entry every third batch, so the batch at offset 2 raises the maximum without an
+    // entry.
+    let batch_bytes = u64::try_from(batch_with_timestamps(0, &[T0])?.batch_length)?;
+    seed_index_interval(&storage, &topition, 2 * batch_bytes + 1).await?;
+
+    let future = T0 + 3_600_000;
+    let timestamps = [T0, T0 + 100, future]
+        .into_iter()
+        .chain((0..10).map(|later| T0 + 200 + later));
+
+    for (expected, timestamp) in (0..).zip(timestamps) {
+        assert_eq!(expected, produce(&storage, &topition, &[timestamp]).await?);
+    }
+
+    assert_eq!(
+        BTreeMap::from([(T0, 0)]),
+        time_index_entries(&storage, &topition).await?
+    );
+
+    let before = faulty.batch_gets();
+
+    assert_eq!(
+        (Some(2), Some(future)),
+        list_offsets_max_timestamp(&storage, &topition).await?
+    );
+
+    // The batches at offsets 0, 1 and 2, and none of the 10 after the future timestamp.
+    assert_eq!(3, faulty.batch_gets() - before);
+
+    Ok(())
+}
+
+/// The object of the newest entry's batch is removed after the listing, so the window from that
+/// entry does not reach the entry's timestamp. The lookup then reads the window before it, which
+/// holds an earlier record with the same timestamp.
+#[tokio::test]
+async fn max_timestamp_lookup_reads_the_earlier_window_when_an_entry_batch_is_gone() -> Result<()> {
+    let _guard = init_tracing()?;
+    let faulty = Faulty::default();
+    let storage = DynoStore::new("nisshi", 111, faulty.clone())?;
+    let topic = "max-timestamp-gone";
+    let topition = Topition::new(topic, 0);
+
+    create_topic(&storage, topic, 1).await?;
+    seed_dense_index(&storage, &topition).await?;
+
+    for (expected, timestamp) in (0..).zip([T0 + 80, T0 + 100, T0 + 80]) {
+        assert_eq!(expected, produce(&storage, &topition, &[timestamp]).await?);
+    }
+
+    assert_eq!(
+        BTreeMap::from([(T0 + 80, 0), (T0 + 100, 1)]),
+        time_index_entries(&storage, &topition).await?
+    );
+
+    // The listing still lists the batch at offset 1, and its read finds no object.
+    faulty.arm(batch_path(&storage.cluster, &topition, 1), Fault::NotFound)?;
+
+    assert_eq!(
+        (Some(0), Some(T0 + 80)),
+        list_offsets_max_timestamp(&storage, &topition).await?
     );
 
     Ok(())

@@ -67,6 +67,7 @@ pub mod internal_topics;
 pub mod list_offsets;
 pub mod list_offsets_after_retention;
 pub mod list_offsets_storage_error;
+pub mod list_offsets_versions;
 pub mod list_partition_reassignments;
 pub mod log_append_time;
 pub mod log_redaction;

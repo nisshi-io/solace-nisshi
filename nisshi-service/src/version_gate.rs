@@ -15,8 +15,8 @@
 use std::ops::RangeInclusive;
 
 use nisshi_sans_io::{
-    AddPartitionsToTxnRequest, ApiKey as _, Body, Frame, FrameInput, ListOffsetsRequest,
-    ProduceRequest, Request, RequestInput, RootMessageMeta,
+    AddPartitionsToTxnRequest, ApiKey as _, Body, Frame, FrameInput, ProduceRequest, Request,
+    RequestInput, RootMessageMeta,
 };
 use rama::{Layer, Service, layer::MapErrLayer, service::BoxService};
 
@@ -27,18 +27,13 @@ use crate::{Error, FrameRequestLayer, FrameRouteBuilder};
 ///
 /// [`FrameRouteBuilder::with_capped_route`] reads its range from this table, and
 /// [`routable_max_version`] reads the highest version from it, so a new cap is one entry here.
-pub const CAPPED_API_VERSIONS: [(i16, RangeInclusive<i16>); 3] = [
+pub const CAPPED_API_VERSIONS: [(i16, RangeInclusive<i16>); 2] = [
     // Kafka's Produce range is 0-11, and Kafka 3.9.1 advertises all of it. nisshi decodes only
     // the `RecordBatch` (magic v2) format that Produce v3 introduced. Versions 0-2 carry the
     // older message-set formats, which nisshi does not decode. A client that negotiates through
     // `ApiVersions` picks the highest version both sides support, so this cap is stricter than
     // Kafka, but a negotiating client does not send v0-2.
     (ProduceRequest::KEY, 3..=11),
-    // Kafka's ListOffsets range is 0-9. Versions 7-9 add the MAX_TIMESTAMP,
-    // EARLIEST_LOCAL_TIMESTAMP and LATEST_TIERED_TIMESTAMP sentinel timestamps, which nisshi's
-    // storage backends do not look up. v0 is in range, and `ListOffsetsService` fills in its
-    // `OldStyleOffsets` field.
-    (ListOffsetsRequest::KEY, 0..=6),
     // Kafka's AddPartitionsToTxn range is 0-5. Version 4 adds the multi-transaction request
     // shape (`Transactions`), which only the SlateDB backend implements. Kafka 3.9.1 advertises
     // 0-5 and protects v4+ with a `CLUSTER_ACTION` authorization check
@@ -171,7 +166,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use nisshi_sans_io::MetadataRequest;
+    use nisshi_sans_io::{ListOffsetsRequest, MetadataRequest};
 
     use super::*;
 
@@ -221,7 +216,12 @@ mod tests {
 
     #[test]
     fn routable_range_is_the_cap_for_a_capped_api() {
-        assert_eq!(Some(0..=6), routable_range(ListOffsetsRequest::KEY));
+        assert_eq!(Some(0..=3), routable_range(AddPartitionsToTxnRequest::KEY));
+    }
+
+    #[test]
+    fn list_offsets_routes_every_protocol_version() {
+        assert_eq!(Some(0..=9), routable_range(ListOffsetsRequest::KEY));
     }
 
     #[test]
@@ -234,7 +234,10 @@ mod tests {
 
     #[test]
     fn routable_max_version_uses_the_cap_for_a_capped_api() {
-        assert_eq!(Some(6), routable_max_version(ListOffsetsRequest::KEY));
+        assert_eq!(
+            Some(3),
+            routable_max_version(AddPartitionsToTxnRequest::KEY)
+        );
     }
 
     #[test]

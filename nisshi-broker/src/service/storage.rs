@@ -24,7 +24,8 @@ use nisshi_sans_io::{
 };
 use nisshi_schema::Registry;
 use nisshi_service::{
-    FrameRequestLayer, FrameRouteBuilder, MetadataTopicIdLayer, TransactionAbortableDowngradeLayer,
+    FrameRequestLayer, FrameRouteBuilder, ListOffsetsTimestampVersionLayer, MetadataTopicIdLayer,
+    TransactionAbortableDowngradeLayer,
 };
 use nisshi_storage::{
     AlterUserScramCredentialsService, AutoCreateRefusals, ConsumerGroupDescribeService,
@@ -41,6 +42,9 @@ use rama::{Layer as _, Service, layer::MapErrLayer};
 
 use crate::Error;
 
+/// Adds the routes of the storage request handlers, with ListOffsets at versions 0 to 9 whatever
+/// the engine answers. Use [`super::routes`] or the broker's builder, which cap ListOffsets for an
+/// engine without the max-timestamp lookup.
 pub fn services<S>(
     builder: FrameRouteBuilder<Error>,
     storage: S,
@@ -436,6 +440,9 @@ where
         .map_err(Into::into)
 }
 
+/// Adds the ListOffsets route at versions 0 to 9 whatever the engine answers. Use
+/// [`super::routes`] or the broker's builder, which cap it for an engine without the
+/// max-timestamp lookup.
 pub fn list_offsets<S>(
     builder: FrameRouteBuilder<Error>,
     storage: S,
@@ -444,7 +451,18 @@ where
     S: Storage,
 {
     builder
-        .with_capped_route::<ListOffsetsRequest, _>(ListOffsetsService { storage })
+        .with_route(
+            ListOffsetsRequest::KEY,
+            (
+                MapErrLayer::new(Error::from),
+                FrameRequestLayer::<ListOffsetsRequest>::new(),
+            )
+                .into_layer(ListOffsetsService { storage })
+                .boxed(),
+        )
+        .and_then(|builder| {
+            builder.with_guard(ListOffsetsRequest::KEY, ListOffsetsTimestampVersionLayer)
+        })
         .map_err(Into::into)
 }
 

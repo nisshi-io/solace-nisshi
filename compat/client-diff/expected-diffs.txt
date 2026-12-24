@@ -23,8 +23,6 @@ kafka * trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: The consumer doe
 
 nisshi * broker:java:trace:*:group:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | Broker: Nisshi returns each batch with the partition leader epoch that the producer wrote
 nisshi * broker:java:trace:*:apis:only-kafka:OffsetForLeaderEpoch | Broker: Nisshi does not offer OffsetForLeaderEpoch
-nisshi * broker:java:trace:*:versions:ListOffsets:kafka=9:nisshi=6 | Broker: Nisshi offers ListOffsets up to version 6
-nisshi * broker:librdkafka:trace:*:versions:ListOffsets:kafka=7:nisshi=6 | Broker: Nisshi offers ListOffsets up to version 6
 nisshi * broker:librdkafka:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | Broker: Nisshi returns each batch with the partition leader epoch that the producer wrote
 
 # librdkafka's consumer against Kafka's Java consumer, in every scenario that it runs.
@@ -35,7 +33,7 @@ nisshi * broker:librdkafka:trace:*:fields:OffsetCommit.topics[[]].partitions[[]]
 * * librdkafka:trace:*:versions:Heartbeat:java=4:librdkafka=3 | librdkafka: librdkafka sends older versions
 * * librdkafka:trace:*:versions:LeaveGroup:java=5:librdkafka=1 | librdkafka: librdkafka sends older versions
 * * librdkafka:trace:*:versions:Fetch:java=17:librdkafka=16 | librdkafka: librdkafka sends older versions
-kafka * librdkafka:trace:*:versions:ListOffsets:java=9:librdkafka=7 | librdkafka: librdkafka sends older versions
+* * librdkafka:trace:*:versions:ListOffsets:java=9:librdkafka=7 | librdkafka: librdkafka sends older versions
 * * librdkafka:trace:*:coordinator:only-java:coordinator_keys=*,key=null,key_type=0 | librdkafka: librdkafka sends older versions
 * * librdkafka:trace:*:coordinator:only-librdkafka:coordinator_keys=null,key=*,key_type=0 | librdkafka: librdkafka sends older versions
 * * librdkafka:trace:*:fields:SyncGroup.protocol_type | librdkafka: librdkafka sends older versions
@@ -121,7 +119,6 @@ kafka * nisshi-rdkafka:trace:*:apis:only-java:OffsetForLeaderEpoch | Consumer: T
 
 # confluent-kafka-python over the librdkafka that its wheel bundles, against Kafka's Java consumer. A
 # difference that librdkafka explains cites the librdkafka row.
-nisshi * broker:confluent:trace:*:versions:ListOffsets:kafka=7:nisshi=6 | Broker: Nisshi offers ListOffsets up to version 6
 nisshi * broker:confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].committed_leader_epoch | Broker: Nisshi returns each batch with the partition leader epoch that the producer wrote
 * * confluent:trace:*:versions:ApiVersions:java=4:confluent=3 | librdkafka: librdkafka sends older versions
 * * confluent:trace:*:versions:FindCoordinator:java=6:confluent=2 | librdkafka: librdkafka sends older versions
@@ -130,7 +127,7 @@ nisshi * broker:confluent:trace:*:fields:OffsetCommit.topics[[]].partitions[[]].
 * * confluent:trace:*:versions:Heartbeat:java=4:confluent=3 | librdkafka: librdkafka sends older versions
 * * confluent:trace:*:versions:LeaveGroup:java=5:confluent=1 | librdkafka: librdkafka sends older versions
 * * confluent:trace:*:versions:Fetch:java=17:confluent=16 | librdkafka: librdkafka sends older versions
-kafka * confluent:trace:*:versions:ListOffsets:java=9:confluent=7 | librdkafka: librdkafka sends older versions
+* * confluent:trace:*:versions:ListOffsets:java=9:confluent=7 | librdkafka: librdkafka sends older versions
 * * confluent:trace:*:coordinator:only-java:coordinator_keys=*,key=null,key_type=0 | librdkafka: librdkafka sends older versions
 * * confluent:trace:*:coordinator:only-confluent:coordinator_keys=null,key=*,key_type=0 | librdkafka: librdkafka sends older versions
 * * confluent:trace:*:fields:SyncGroup.protocol_type | librdkafka: librdkafka sends older versions

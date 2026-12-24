@@ -156,6 +156,10 @@ impl<G> Storage for SemaphoreProxy<G>
 where
     G: Storage + Clone,
 {
+    fn supports_max_timestamp(&self) -> bool {
+        self.storage.supports_max_timestamp()
+    }
+
     async fn register_broker(&self, broker_registration: BrokerRegistrationRequest) -> Result<()> {
         let start = SystemTime::now();
         let _permit = self.semaphore.acquire().await.inspect(|_| {

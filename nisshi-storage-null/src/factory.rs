@@ -41,7 +41,9 @@ impl StorageFactory for EngineFactory {
 
     /// The null engine stores nothing, so it has no SCRAM credentials.
     fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::default()
+        StorageCapabilities {
+            user_credentials: false,
+        }
     }
 
     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
