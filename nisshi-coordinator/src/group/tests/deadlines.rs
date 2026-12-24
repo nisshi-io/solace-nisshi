@@ -175,10 +175,7 @@ fn settle_ends_each_passed_wait() {
     );
 }
 
-/// The next delay of an empty group's join phase has a new deadline, which the caller has not
-/// timed, so one call extends the phase once and doesn't also end it.
-#[test]
-fn a_passed_initial_delay_with_a_new_member_extends_the_phase_once() {
+fn extending_initial_delay() -> Wrapper {
     let mut group = forming("leader", &[("leader", 0), ("late", 0)], None, None);
     group.generation_id = 0;
     group.state.join_phase = Some(JoinPhase {
@@ -190,8 +187,28 @@ fn a_passed_initial_delay_with_a_new_member_extends_the_phase_once() {
             new_member_added: true,
         }),
     });
-    let group = Wrapper::Forming(group);
+    Wrapper::Forming(group)
+}
 
+#[test]
+fn wall_clock_settlement_catches_up_after_both_initial_delays() {
+    let group = extending_initial_delay();
+    let waiting = group.clone().settle_with_sessions("group", at(5_999));
+    assert_eq!(Some(at(6_000)), waiting.next_change());
+
+    for now in [at(6_000), at(7_000)] {
+        let settled = group.clone().settle_with_sessions("group", now);
+        assert_eq!(None, settled.join_phase());
+        assert_eq!(1, settled.generation_id());
+        assert_eq!(Some(now + Duration::from_secs(10)), settled.next_change());
+    }
+}
+
+/// The next delay of an empty group's join phase has a new deadline, which the caller has not
+/// timed, so one call extends the phase once and doesn't also end it.
+#[test]
+fn a_passed_initial_delay_with_a_new_member_extends_the_phase_once() {
+    let group = extending_initial_delay();
     let passed = PassedDeadlines::from_iter([(Deadline::Join, at(3_000))]);
     let settled = group.settle("group", at(10_000), &passed);
 

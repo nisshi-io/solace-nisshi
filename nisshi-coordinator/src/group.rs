@@ -513,13 +513,23 @@ impl Wrapper {
         }
     }
 
-    /// Uses stored wall times for sessions and waits. Ending a join phase restarts
-    /// every remaining session, even if a static member didn't rejoin.
+    /// Uses stored wall times for sessions and waits, including an extension of the initial
+    /// delay if both deadlines have passed. Ending a join phase restarts every remaining
+    /// session, even if a static member didn't rejoin.
     #[instrument(skip(self, now))]
     pub fn settle_with_sessions(self, group_id: &str, now: SystemTime) -> Self {
         let passed = self.waits().filter(|(_, at)| *at <= now).collect();
-        self.expire_lapsed_sessions(now, &passed)
-            .settle(group_id, now, &passed)
+        let settled = self
+            .expire_lapsed_sessions(now, &passed)
+            .settle(group_id, now, &passed);
+        if let Some(phase) = settled.join_phase()
+            && phase.deadline <= now
+        {
+            let extension = PassedDeadlines::from_iter([(Deadline::Join, phase.deadline)]);
+            settled.settle(group_id, now, &extension)
+        } else {
+            settled
+        }
     }
 
     fn expire_lapsed_sessions(self, now: SystemTime, passed: &PassedDeadlines) -> Self {
@@ -1554,8 +1564,8 @@ impl Inner<Forming> {
 
     /// Ends the join phase if `passed` holds it. If another new member joined during the delay
     /// at generation zero, the group gets another delay within the rebalance timeout. The next
-    /// delay has a new deadline, which no caller has timed yet, so it runs whole from when a
-    /// caller reads it, as Kafka schedules the next delay when the last one fires.
+    /// delay has its own deadline. A broker times it from the first read, as Kafka
+    /// schedules the next delay when the last one fires.
     fn end_join_phase_after_deadline(&mut self, now: SystemTime, passed: &PassedDeadlines) {
         if let Some(join_phase) = self.state.join_phase.as_mut()
             && passed.has(Deadline::Join, join_phase.deadline)
