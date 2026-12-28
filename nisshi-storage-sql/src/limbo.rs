@@ -2,6 +2,7 @@
 //
 // Contributors outside Solace:
 //   Erik Wickstrom
+//   jellypork
 //   Or Hayat
 //   Shane Kennedy
 //
@@ -723,6 +724,10 @@ impl Engine {
         let topic = topition.topic();
         let partition = topition.partition();
 
+        let watermarks = self.watermark_select_for_write(topition, tx).await?;
+
+        // The partition is looked up before the producer is checked, because the producer's sequence
+        // is read through the partition's row. Kafka also answers an unknown partition first.
         if deflated.is_idempotent() {
             self.idempotent_message_check(transaction_id, topition, &deflated, tx.deref())
                 .await
@@ -737,7 +742,6 @@ impl Engine {
                 .await?;
         }
 
-        let watermarks = self.watermark_select_for_write(topition, tx).await?;
         let limit =
             max_message_bytes::limit(topition.topic(), watermarks.max_message_bytes.as_deref());
         max_message_bytes::ensure_batch_fits(&deflated, limit)?;
