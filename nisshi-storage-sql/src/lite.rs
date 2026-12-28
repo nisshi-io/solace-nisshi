@@ -1,6 +1,7 @@
 // Copyright (c) Solace Corporation
 //
 // Contributors outside Solace:
+//   jellypork
 //   Or Hayat
 //   Shane Kennedy
 //
@@ -1025,6 +1026,15 @@ impl Delegate {
         let topic = topition.topic();
         let partition = topition.partition();
 
+        let watermarks = self
+            .watermark_select_for_write(topition, connection)
+            .await
+            .inspect_err(|err| debug!(?err))?;
+
+        debug!(after_watermark_select_for_write = elapsed_millis(start));
+
+        // The partition is looked up before the producer is checked, because the producer's sequence
+        // is read through the partition's row. Kafka also answers an unknown partition first.
         if deflated.is_idempotent() {
             self.idempotent_message_check(transaction_id, topition, &deflated, connection)
                 .await
@@ -1040,13 +1050,6 @@ impl Delegate {
         }
 
         debug!(after_idempotent_check = elapsed_millis(start));
-
-        let watermarks = self
-            .watermark_select_for_write(topition, connection)
-            .await
-            .inspect_err(|err| debug!(?err))?;
-
-        debug!(after_watermark_select_for_write = elapsed_millis(start));
 
         let limit =
             max_message_bytes::limit(topition.topic(), watermarks.max_message_bytes.as_deref());

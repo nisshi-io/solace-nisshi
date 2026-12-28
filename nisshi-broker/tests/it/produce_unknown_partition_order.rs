@@ -1,5 +1,8 @@
 // Copyright (c) Solace Corporation
 //
+// Contributors outside Solace:
+//   jellypork
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,6 +22,9 @@
 //! `ProduceService` validates the batch before it calls storage, so it asks storage for the
 //! partition when it rejects a batch. The same batch sent to a partition that exists keeps its
 //! own error code.
+//!
+//! A storage engine checks an idempotent batch against its producer's state. It looks up the
+//! partition before that check too.
 
 use std::assert_matches;
 
@@ -37,7 +43,8 @@ use nisshi_sans_io::{
     },
 };
 use nisshi_storage::{
-    ArcDynStorage, CreateTopicsService, CreateTopicsValidationLayer, ProduceService, Storage,
+    ArcDynStorage, CreateTopicsService, CreateTopicsValidationLayer, Error, ProduceService,
+    ProducerIdResponse, Storage, Topition,
 };
 use rama::{Layer as _, Service as _, extensions::Extensions};
 use rand::{RngExt as _, rng};
@@ -204,6 +211,45 @@ async fn rejected_batch_checks_the_partition_first(storage: impl Storage + Clone
     Ok(())
 }
 
+/// Returns the first batch of `producer`.
+fn idempotent(producer: &ProducerIdResponse) -> Result<deflated::Batch> {
+    inflated::Batch::builder()
+        .record(Record::builder().value(Bytes::from_static(b"idempotent").into()))
+        .producer_id(producer.id)
+        .producer_epoch(producer.epoch)
+        .base_sequence(0)
+        .build()
+        .and_then(deflated::Batch::try_from)
+        .map_err(Into::into)
+}
+
+async fn idempotent_batch_checks_the_partition_first(storage: impl Storage + Clone) -> Result<()> {
+    let name = &alphanumeric_string(15)[..];
+    create_topic(&storage, name).await?;
+
+    let producer = storage.init_producer(None, 0, Some(-1), Some(-1)).await?;
+    assert_eq!(ErrorCode::None, producer.error, "{producer:?}");
+
+    // `ProduceService` looks up the partition again after a storage error, so the answer of the
+    // engine shows only in a direct call.
+    assert_matches!(
+        storage
+            .produce(None, &Topition::new(name, MISSING), idempotent(&producer)?)
+            .await,
+        Err(Error::Api(ErrorCode::UnknownTopicOrPartition))
+    );
+
+    // The refused batch did not advance the producer's sequence.
+    assert_eq!(
+        0,
+        storage
+            .produce(None, &Topition::new(name, EXISTING), idempotent(&producer)?)
+            .await?
+    );
+
+    Ok(())
+}
+
 #[cfg(feature = "dynostore")]
 mod in_memory {
     use super::*;
@@ -212,6 +258,13 @@ mod in_memory {
     async fn rejected_batch_checks_the_partition_first() -> Result<()> {
         let _guard = init_tracing()?;
         super::rejected_batch_checks_the_partition_first(storage(StorageType::InMemory).await?)
+            .await
+    }
+
+    #[tokio::test]
+    async fn idempotent_batch_checks_the_partition_first() -> Result<()> {
+        let _guard = init_tracing()?;
+        super::idempotent_batch_checks_the_partition_first(storage(StorageType::InMemory).await?)
             .await
     }
 }
@@ -225,6 +278,12 @@ mod lite {
         let _guard = init_tracing()?;
         super::rejected_batch_checks_the_partition_first(storage(StorageType::Lite).await?).await
     }
+
+    #[tokio::test]
+    async fn idempotent_batch_checks_the_partition_first() -> Result<()> {
+        let _guard = init_tracing()?;
+        super::idempotent_batch_checks_the_partition_first(storage(StorageType::Lite).await?).await
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -236,5 +295,23 @@ mod pg {
         let _guard = init_tracing()?;
         super::rejected_batch_checks_the_partition_first(storage(StorageType::Postgres).await?)
             .await
+    }
+
+    #[tokio::test]
+    async fn idempotent_batch_checks_the_partition_first() -> Result<()> {
+        let _guard = init_tracing()?;
+        super::idempotent_batch_checks_the_partition_first(storage(StorageType::Postgres).await?)
+            .await
+    }
+}
+
+#[cfg(feature = "turso")]
+mod turso {
+    use super::*;
+
+    #[tokio::test]
+    async fn idempotent_batch_checks_the_partition_first() -> Result<()> {
+        let _guard = init_tracing()?;
+        super::idempotent_batch_checks_the_partition_first(storage(StorageType::Turso).await?).await
     }
 }
