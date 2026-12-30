@@ -16,7 +16,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read as _},
+    io::{self, Read},
     path::Path,
 };
 
@@ -91,25 +91,42 @@ const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
 /// The limit is here and not in `nisshi_pem`, which is given contents that are already in memory.
 fn contents(filename: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
     let file = File::open(filename)?;
+    let length = file.metadata()?.len();
 
-    // Only `contents` is wiped. A vector that grows leaves its old allocation behind, and
-    // `read_to_end` reads into a buffer of its own first when the vector has little room. So we
-    // reserve room for the largest file, not for the size that the file reports: a pipe reports 0.
-    let capacity = usize::try_from(MAX_FILE_SIZE + 1).map_err(io::Error::other)?;
+    read_bounded(file, length)
+}
+
+/// Reads `source` whole, if it holds at most `length` bytes, the length that its file reports, and
+/// at most [`MAX_FILE_SIZE`]. A `length` of 0 sets no bound of its own, because a pipe reports 0.
+fn read_bounded(source: impl Read, length: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+    /// `read_to_end` reads into an unwiped buffer of its own if the vector has less room than this.
+    const SPARE_CAPACITY: usize = 64;
+
+    let bound = match length {
+        0 => MAX_FILE_SIZE,
+        length => length.min(MAX_FILE_SIZE),
+    };
+
+    // A vector that grows leaves its old allocation behind unwiped, so we reserve all the room
+    // that the read can use. We don't reserve `MAX_FILE_SIZE` for every file, because the wipe
+    // overwrites the whole capacity.
+    let capacity = usize::try_from(bound).map_err(io::Error::other)? + SPARE_CAPACITY;
     let mut contents = Zeroizing::new(Vec::with_capacity(capacity));
 
-    let read = file.take(MAX_FILE_SIZE + 1).read_to_end(&mut contents)?;
-    if u64::try_from(read).map_err(io::Error::other)? > MAX_FILE_SIZE {
-        return Err(io::Error::new(
+    let read = source.take(bound + 1).read_to_end(&mut contents)?;
+    if u64::try_from(read).map_err(io::Error::other)? <= bound {
+        Ok(contents)
+    } else if bound == MAX_FILE_SIZE {
+        Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             format!(
                 "the file is larger than {} MiB",
                 MAX_FILE_SIZE / 1024 / 1024
             ),
-        ));
+        ))
+    } else {
+        Err(io::Error::other("the file grew while it was read"))
     }
-
-    Ok(contents)
 }
 
 /// Reads PEM certificates from `filename`, which the user gave as `option`.
@@ -400,6 +417,50 @@ mod tests {
                 cause,
             }) if path == large && cause.kind() == io::ErrorKind::FileTooLarge
         );
+    }
+
+    /// Fails every read.
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read past the bound"))
+        }
+    }
+
+    #[test]
+    fn the_read_stops_just_past_the_largest_size() {
+        let source = io::repeat(0).take(MAX_FILE_SIZE + 1).chain(FailingReader);
+
+        let error = read_bounded(source, MAX_FILE_SIZE + 2).expect_err("a source over the limit");
+
+        assert_eq!(io::ErrorKind::FileTooLarge, error.kind(), "{error}");
+    }
+
+    #[test]
+    fn a_source_that_reports_no_length_is_read_whole() {
+        let pem = ENCRYPTED_KEY.as_bytes();
+
+        assert_eq!(pem, read_bounded(pem, 0).unwrap().as_slice());
+    }
+
+    #[test]
+    fn a_file_that_grows_while_it_is_read_is_refused() {
+        let source = b"12345".as_slice().chain(FailingReader);
+
+        let error = read_bounded(source, 4).expect_err("a source longer than its length");
+
+        assert_eq!("the file grew while it was read", error.to_string());
+    }
+
+    #[test]
+    fn a_small_file_gets_a_small_buffer() {
+        let (_directory, path) = key_file("ten bytes.");
+
+        let contents = contents(&path).unwrap();
+
+        assert_eq!(b"ten bytes.", contents.as_slice());
+        assert!(contents.capacity() < 1024, "{}", contents.capacity());
     }
 
     #[test]
