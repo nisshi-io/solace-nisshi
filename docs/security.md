@@ -17,7 +17,8 @@ during the handshake, so clients must be configured with `security.protocol=SSL`
 `--listener-url` keeps its `tcp://` scheme. TLS here provides encryption only;
 client authentication is still SASL (see `--authentication`). The private key
 is a PKCS#8, SEC1 or RSA PEM key. `--cert` and `--key` may point at the same
-file when the certificate chain and key are kept in one PEM bundle. Any
+file when the certificate chain and key are kept in one PEM bundle. The
+certificate, key and passphrase files can each be at most 16 MiB. Any
 problem loading the certificate or key, or a key that does not match the
 certificate, fails startup rather than falling back to plaintext.
 

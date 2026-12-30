@@ -292,6 +292,8 @@ environment variable when the option is absent. The `.env` file is read too.
 | `--sasl-password-file <file>` | `SASL_PASSWORD_FILE` | A file with the password (a trailing newline is not part of it), in place of `SASL_PASSWORD`. Setting both is an error |
 | `--sasl-mechanism <mechanism>` | `SASL_MECHANISM` | `plain`, `scram-sha-256` or `scram-sha-512` (the default) |
 
+The files that the `--tls-*` options name can each be at most 16 MiB.
+
 These variable names are the same ones that other Kafka tools and CI setups use. A shell or
 `.env` that already sets `SASL_USERNAME` makes every one of these commands log in, and one that
 sets `TLS_CA_FILE` makes them connect over TLS, even when you pass no option. Unset the variable

@@ -314,3 +314,53 @@ fn a_broker_that_fails_to_start_exits_with_1() {
 
     assert_eq!(Some(1), output.status.code(), "{output:?}");
 }
+
+/// The user can fix the key file, so the message must not call the error unknown.
+#[test]
+fn a_malformed_encrypted_key_is_reported_without_an_unknown_error_prefix() {
+    let directory = tempfile::tempdir().unwrap();
+    let certified = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let certificate = directory.path().join("cert.pem");
+    std::fs::write(&certificate, certified.cert.pem()).unwrap();
+    let key = directory.path().join("key.pem");
+    std::fs::write(
+        &key,
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBX\n-----END ENCRYPTED PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let passphrase = directory.path().join("passphrase");
+    std::fs::write(&passphrase, "secret").unwrap();
+    let [certificate, key, passphrase] =
+        [&certificate, &key, &passphrase].map(|path| path.to_str().unwrap());
+
+    let broker = run(&[
+        "broker",
+        "--cert",
+        certificate,
+        "--key",
+        key,
+        "--key-passphrase-file",
+        passphrase,
+    ]);
+    let client = run(&[
+        "topic",
+        "list",
+        "--tls-cert-file",
+        certificate,
+        "--tls-key-file",
+        key,
+        "--tls-key-passphrase-file",
+        passphrase,
+    ]);
+
+    for (output, status, option) in [(broker, 1, "(--key)."), (client, 2, "(--tls-key-file).")] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(Some(status), output.status.code(), "{output:?}");
+        assert!(
+            stderr.contains(&format!("error: TLS private key {key} could not be loaded")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(option), "{stderr}");
+    }
+}

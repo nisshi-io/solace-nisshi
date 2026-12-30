@@ -6087,6 +6087,7 @@ dependencies = [
  "nisshi-cat",
  "nisshi-client",
  "nisshi-generator",
+ "nisshi-pem",
  "nisshi-perf",
  "nisshi-proxy",
  "nisshi-sans-io",
@@ -6127,6 +6128,7 @@ dependencies = [
  "dotenv",
  "humantime",
  "nisshi-client-scenario",
+ "nisshi-pem",
  "nisshi-sans-io",
  "nisshi-service",
  "opentelemetry",
@@ -6254,6 +6256,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "nisshi-pem"
+version = "0.9.2"
+dependencies = [
+ "pkcs8",
+ "rcgen",
+ "rustls-pki-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7602,6 +7614,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "rand_core 0.10.1",
  "scrypt",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "spki 0.8.1",
 ]
