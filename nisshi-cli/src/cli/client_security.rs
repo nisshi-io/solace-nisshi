@@ -231,7 +231,7 @@ impl ClientSecurity {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{assert_matches, fs, path::Path};
 
     use clap::{CommandFactory as _, Parser};
     use nisshi_client::{Sasl, SaslMechanism, Security};
@@ -474,13 +474,9 @@ mod tests {
         )
         .expect_err("both files are missing");
 
-        assert!(
-            matches!(
-                error,
-                Error::TlsCertificate { option: "--tls-cert-file", ref path, .. }
-                    if *path == certificate
-            ),
-            "{error:?}"
+        assert_matches!(
+            error,
+            Error::TlsCertificate { option: "--tls-cert-file", path, .. } if path == certificate
         );
     }
 

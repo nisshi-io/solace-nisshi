@@ -1133,12 +1133,9 @@ mod tests {
         let err = server_config(&certificate, &certificate, Some(&passphrase))
             .expect_err("both files are missing");
 
-        assert!(
-            matches!(
-                err,
-                Error::TlsCertificate { option: "--cert", ref path, .. } if *path == certificate
-            ),
-            "{err:?}"
+        assert_matches!(
+            err,
+            Error::TlsCertificate { option: "--cert", path, .. } if path == certificate
         );
     }
 

@@ -104,7 +104,7 @@ const ASSIGNOR_CLASSES: [(&str, Assignor); 4] = [
 /// [`Topic`]: https://github.com/apache/kafka/blob/3.9.1/clients/src/main/java/org/apache/kafka/common/internals/Topic.java#L50-L63
 const MAX_GROUP_INSTANCE_ID_LENGTH: usize = 249;
 
-/// Why an encrypted `ssl.keystore.key` and any `ssl.key.password` are refused.
+/// Why the consumer rejects an encrypted `ssl.keystore.key` or a nonblank `ssl.key.password`.
 const ONLY_UNENCRYPTED_KEYS: &str = "the client supports only private keys that are not encrypted";
 
 impl Settings {

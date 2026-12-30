@@ -191,8 +191,8 @@ fn refused_encryption(scheme: &EncryptionScheme) -> Option<String> {
         .map(algorithm_name)
 }
 
-/// Returns the error for a decryption that failed with `cause`. The parser accepts encryption
-/// parameters with invalid values, so only the decryption reports them.
+/// Returns the error for a decryption that failed with `cause`. Decryption catches some invalid
+/// encryption parameters that the parser accepts.
 fn decryption_error(cause: pkcs8::Error) -> PrivateKeyError {
     match cause {
         pkcs8::Error::EncryptedPrivateKey(Pkcs5Error::AlgorithmParametersInvalid { .. }) => {

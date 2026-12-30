@@ -17,7 +17,7 @@ use std::assert_matches;
 use nisshi_pem::{KeyEncryption, PrivateKeyError};
 use pkcs8::{
     PrivateKeyInfoRef, SecretDocument,
-    der::pem::{LineEnding, encode_string},
+    der::pem::{self, LineEnding},
 };
 use rcgen::KeyPair;
 use rustls_pki_types::{PrivateKeyDer, pem::Error as PemError};
@@ -56,7 +56,7 @@ fn is_key_of(key: &PrivateKeyDer<'_>, certificate_pem: &str) -> bool {
 fn older_format(encrypted_pkcs8_pem: &str, label: &str) -> String {
     let key = decrypted(encrypted_pkcs8_pem);
     let key_info = PrivateKeyInfoRef::try_from(key.secret_der()).unwrap();
-    encode_string(label, LineEnding::LF, key_info.private_key.as_bytes()).unwrap()
+    pem::encode_string(label, LineEnding::LF, key_info.private_key.as_bytes()).unwrap()
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn an_encrypted_key_with_an_invalid_scrypt_cost_is_unreadable() {
     let mut der = document.as_bytes().to_vec();
     let cost = der.windows(COST.len()).position(|w| w == COST).unwrap();
     der[cost..cost + COST.len()].copy_from_slice(&INVALID_COST);
-    let pem = encode_string(label, LineEnding::LF, &der).unwrap();
+    let pem = pem::encode_string(label, LineEnding::LF, &der).unwrap();
 
     assert_matches!(
         nisshi_pem::private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)),
@@ -186,7 +186,7 @@ fn an_encrypted_key_with_an_invalid_scrypt_cost_is_unreadable() {
 #[test]
 fn a_der_document_that_is_not_an_encrypted_key_is_unreadable() {
     const EMPTY_SEQUENCE: [u8; 2] = [0x30, 0x00];
-    let pem = encode_string("ENCRYPTED PRIVATE KEY", LineEnding::LF, &EMPTY_SEQUENCE).unwrap();
+    let pem = pem::encode_string("ENCRYPTED PRIVATE KEY", LineEnding::LF, &EMPTY_SEQUENCE).unwrap();
 
     assert_matches!(
         nisshi_pem::private_key(pem.as_bytes(), Some(FIXTURE_PASSPHRASE)),
